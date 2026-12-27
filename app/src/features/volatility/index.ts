@@ -11,6 +11,7 @@ export {
 	shortOutcomeLabel,
 } from "./components/format";
 export {
+	type CanvasMultiSeries,
 	type CanvasProbabilityPoint,
 	type LiveProbabilityAlgoLine,
 	type LiveProbabilityAlgoMarker,
@@ -18,6 +19,8 @@ export {
 	type LiveProbabilityAlgoTone,
 	type LiveProbabilityAlgoZone,
 	LiveProbabilityCanvas,
+	type LiveProbabilityPositionDirection,
+	type LiveProbabilityPositionStep,
 } from "./components/LiveProbabilityCanvas";
 export { VolatilityRadarView } from "./components/VolatilityRadarView";
 export {
@@ -27,8 +30,11 @@ export {
 } from "./hooks/useClobMarketIdentity";
 export {
 	type ChartTimeframe,
+	fetchMarketPriceHistory,
 	type HistoryPricePoint,
+	type MultiHistoryTarget,
 	useMarketPriceHistory,
+	useMultiMarketPriceHistory,
 } from "./hooks/useMarketPriceHistory";
 export {
 	type LiveFeedMarketTarget,

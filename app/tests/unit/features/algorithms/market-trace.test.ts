@@ -5,9 +5,13 @@ import { describe, expect, it } from "vitest";
 import {
 	type AlgorithmMarketTraceInput,
 	computeAlgorithmTraceDigests,
+	computeTrackingPnlAtPrice,
+	dedupeDesiredQuotesAgainstResting,
+	formatPositionDirectionSummary,
 	formatTraceUtcAxis,
 	projectAlgorithmMarketTrace,
 	renderAlgorithmMarketTraceSvg,
+	replayPositionTimeline,
 } from "@/features/algorithms";
 
 const BASE_MM_CONFIG = {
@@ -207,8 +211,8 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		expect(hedgeLine?.nativePrice).toBeCloseTo(0.4133, 3);
 
 		// Outcome B pill tags clarify leg B and equivalent A probability.
-		expect(svg).toContain("REST B 38¢ (≡62¢)");
-		expect(svg).toContain("PLAN B 37¢ (≡63¢)");
+		expect(svg).toContain("Bid B 38¢ (≡62¢)");
+		expect(svg).toContain("Plan Bid B 37¢ (≡63¢)");
 		expect(svg).not.toContain('opacity="0.0"');
 	});
 
@@ -378,15 +382,461 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		);
 		expect(unknown.exitMechanism).toBe("none");
 		expect(unknown.summary.configAvailable).toBe(false);
-		expect(unknown.lines).toEqual([]);
+		expect(unknown.lines.every((l) => l.kind === "resting_order")).toBe(true);
+		expect(unknown.lines.some((l) => l.kind === "desired_quote")).toBe(false);
 
 		const rewards = projectAlgorithmMarketTrace(
-			baseInput({ algorithmId: "poly.rewards-maker" }),
+			baseInput({
+				algorithmId: "poly.rewards-maker",
+				effectiveConfig: {
+					quoteOffsetFraction: 0.35,
+					maxQuoteOffsetCents: 1.5,
+					sizeShares: 20,
+					marketCapUsd: 50,
+					maxInventorySkewShares: 20,
+					requoteTicks: 1,
+					staleBookMs: 45_000,
+					minMid: 0.27,
+					maxMid: 0.73,
+					minHoursToExpiry: 1.5,
+				},
+			}),
 		);
-		expect(rewards.exitMechanism).toBe("none");
-		expect(rewards.summary.configAvailable).toBe(false);
-		expect(rewards.lines).toEqual([]);
-		expect(rewards.zones).toEqual([]);
+		expect(rewards.exitMechanism).toBe("paired_opposite_buy_to_settlement");
+		expect(rewards.summary.configAvailable).toBe(true);
+		expect(rewards.positionTimeline?.length).toBe(2);
+		expect(
+			rewards.lines.some(
+				(l) => l.kind === "quoting_band_min" || l.kind === "quoting_band_max",
+			),
+		).toBe(false);
+		expect(rewards.lines.some((l) => l.kind === "resting_order")).toBe(true);
+	});
+
+	it("omits Min/Max quoting bands from market-maker traces and deduplicates desired quotes within 0.5c", () => {
+		const trace = projectAlgorithmMarketTrace(
+			baseInput({
+				restingOrders: [
+					{
+						orderId: "ord-rest-1",
+						tokenId: TOKEN_A,
+						side: "BUY",
+						limitPrice: 0.34,
+						shares: 20,
+						placedAtMs: 1_766_699_000_000,
+						status: "open",
+					},
+				],
+				desiredQuotes: [
+					{
+						tokenId: TOKEN_A,
+						outcome: "Player A",
+						side: "BUY",
+						limitPrice: 0.344, // within 0.5c -> suppressed
+						shares: 20,
+					},
+					{
+						tokenId: TOKEN_B,
+						outcome: "Player B",
+						side: "BUY",
+						limitPrice: 0.62, // distinct -> kept
+						shares: 20,
+					},
+				],
+			}),
+		);
+		expect(
+			trace.lines.some(
+				(l) => l.kind === "quoting_band_min" || l.kind === "quoting_band_max",
+			),
+		).toBe(false);
+		expect(trace.zones.some((z) => z.kind === "extreme_odds_no_quote")).toBe(
+			false,
+		);
+		expect(trace.lines.filter((l) => l.kind === "resting_order")).toHaveLength(
+			1,
+		);
+		expect(trace.lines.filter((l) => l.kind === "desired_quote")).toHaveLength(
+			1,
+		);
+		expect(
+			dedupeDesiredQuotesAgainstResting(
+				[
+					{
+						orderId: "r1",
+						tokenId: TOKEN_A,
+						side: "BUY",
+						limitPrice: 0.5,
+						shares: 10,
+						placedAtMs: null,
+						status: "open",
+					},
+				],
+				[
+					{
+						tokenId: TOKEN_A,
+						outcome: "A",
+						side: "BUY",
+						limitPrice: 0.504,
+						shares: 10,
+					},
+					{
+						tokenId: TOKEN_A,
+						outcome: "A",
+						side: "BUY",
+						limitPrice: 0.51,
+						shares: 10,
+					},
+				],
+			),
+		).toHaveLength(1);
+	});
+
+	it("replays FIFO positionTimeline with exact Tokyo 7C/10C/8C breakeven, SELL+fees invariant, flips, out-of-range BE, and oversells", () => {
+		// Tokyo 7C: 20 NO @ 0.64 + 8 YES @ 0.35 -> net +12 NO, BE ~0.3667, YES->0 gives +$4.40
+		const tokyo7 = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_B,
+					side: "BUY",
+					price: 0.64,
+					shares: 20,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: 0,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.35,
+					shares: 8,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0,
+				},
+			],
+		});
+		const last7 = tokyo7[tokyo7.length - 1];
+		if (!last7 || last7.breakevenProbA === null) {
+			throw new Error("expected tokyo7 step with breakeven");
+		}
+		expect(last7.preferredDirection).toBe("down");
+		expect(last7.matchedShares).toBe(8);
+		expect(last7.netDeltaShares).toBe(-12);
+		expect(last7.breakevenProbA).toBeCloseTo((2.8 + 12.8 - 20) / -12, 3);
+		expect(computeTrackingPnlAtPrice(last7, 0)).toBeCloseTo(4.4, 2);
+		expect(computeTrackingPnlAtPrice(last7, last7.breakevenProbA)).toBeCloseTo(
+			0,
+			2,
+		);
+
+		// Tokyo 10C: 20 NO @ 0.802 + 16.28 YES @ 0.22 -> net +3.72 NO, BE ~0.1025
+		const tokyo10 = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_B,
+					side: "BUY",
+					price: 0.802,
+					shares: 20,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: 0,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.22,
+					shares: 16.28,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0,
+				},
+			],
+		});
+		const last10 = tokyo10[tokyo10.length - 1];
+		if (!last10 || last10.breakevenProbA === null) {
+			throw new Error("expected tokyo10 step with breakeven");
+		}
+		expect(last10.preferredDirection).toBe("down");
+		expect(last10.breakevenProbA).toBeCloseTo(0.1017, 4);
+		expect(
+			computeTrackingPnlAtPrice(last10, last10.breakevenProbA),
+		).toBeCloseTo(0, 2);
+
+		// SELL + fees basis consistency (gross realized P&L + separate fees)
+		const sellFees = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.5,
+					shares: 10,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: 0.1,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_A,
+					side: "SELL",
+					price: 0.7,
+					shares: 5,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0.05,
+				},
+			],
+		});
+		const sf = sellFees[sellFees.length - 1];
+		if (!sf || sf.breakevenProbA === null) {
+			throw new Error("expected sellFees step with breakeven");
+		}
+		expect(sf.realizedPnlUsdc).toBeCloseTo(1.0, 4);
+		expect(sf.feesUsdc).toBeCloseTo(0.15, 4);
+		expect(sf.feesComplete).toBe(true);
+		expect(sf.basisComplete).toBe(true);
+		expect(sf.breakevenProbA).toBeCloseTo(0.33, 4);
+		expect(computeTrackingPnlAtPrice(sf, sf.breakevenProbA)).toBeCloseTo(0, 4);
+
+		// Direction flip + locked profit
+		const flips = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.4,
+					shares: 5,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: 0,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_B,
+					side: "BUY",
+					price: 0.55,
+					shares: 10,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0,
+				},
+				{
+					id: "3",
+					tsMs: 3000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.44,
+					shares: 5,
+					role: "maker",
+					orderId: "o3",
+					feeUsdc: 0,
+				},
+				{
+					id: "4",
+					tsMs: 4000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.6,
+					shares: 4,
+					role: "maker",
+					orderId: "o4",
+					feeUsdc: 0,
+				},
+			],
+		});
+		expect(flips[1]?.preferredDirection).toBe("down");
+		expect(flips[1]?.breakevenProbA).toBeCloseTo(0.5, 4);
+		expect(flips[2]?.preferredDirection).toBe("locked_profit");
+		expect(flips[2]?.breakevenProbA).toBeNull();
+		expect(flips[2]?.pnlAtYesWinUsdc).toBeCloseTo(0.3, 2);
+		expect(flips[3]?.preferredDirection).toBe("up");
+		expect(flips[3]?.breakevenProbA).toBeCloseTo(0.525, 4);
+
+		// Out-of-range breakeven stays raw (never clamped to [0.01, 0.99])
+		const alwaysWin = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.3,
+					shares: 10,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: 0,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_B,
+					side: "BUY",
+					price: 0.4,
+					shares: 6,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0,
+				},
+			],
+		});
+		expect(alwaysWin[1]?.breakevenProbA).toBeCloseTo(-0.15, 4);
+
+		// Nullable fee sets feesComplete=false; oversell sets basisComplete=false; truncation returns []
+		const nullFeeOversell = replayPositionTimeline({
+			tokenA: TOKEN_A,
+			tokenB: TOKEN_B,
+			holdingsComplete: true,
+			fills: [
+				{
+					id: "1",
+					tsMs: 1000,
+					tokenId: TOKEN_A,
+					side: "BUY",
+					price: 0.5,
+					shares: 2,
+					role: "maker",
+					orderId: "o1",
+					feeUsdc: null,
+				},
+				{
+					id: "2",
+					tsMs: 2000,
+					tokenId: TOKEN_A,
+					side: "SELL",
+					price: 0.6,
+					shares: 5,
+					role: "maker",
+					orderId: "o2",
+					feeUsdc: 0,
+				},
+			],
+		});
+		expect(nullFeeOversell[1]?.feesComplete).toBe(false);
+		expect(nullFeeOversell[1]?.basisComplete).toBe(false);
+		expect(
+			replayPositionTimeline({
+				tokenA: TOKEN_A,
+				tokenB: TOKEN_B,
+				holdingsComplete: false,
+				fills: [
+					{
+						id: "1",
+						tsMs: 1000,
+						tokenId: TOKEN_A,
+						side: "BUY",
+						price: 0.5,
+						shares: 2,
+						role: "maker",
+						orderId: "o1",
+						feeUsdc: 0,
+					},
+				],
+			}),
+		).toEqual([]);
+	});
+
+	it("renders live non-zero Tracking P&L in SVG when priceSeries ends before fills and unwraps rewards-maker policy envelope", () => {
+		const trace = projectAlgorithmMarketTrace(
+			baseInput({
+				algorithmId: "poly.rewards-maker",
+				effectiveConfig: {
+					market: { kind: "event" },
+					config: {
+						quoteOffsetFraction: 0.35,
+						maxQuoteOffsetCents: 1.5,
+						sizeShares: 20,
+						marketCapUsd: 50,
+						maxInventorySkewShares: 20,
+						requoteTicks: 1,
+						staleBookMs: 45_000,
+						minMid: 0.27,
+						maxMid: 0.73,
+						minHoursToExpiry: 1.5,
+					},
+					maxMarkets: 6,
+				},
+				priceSeries: [
+					{ tsMs: 1_766_700_000_000, mid: 0.4 },
+					{ tsMs: 1_766_700_060_000, mid: 0.42 },
+				],
+				fills: [
+					{
+						id: "f-late",
+						tsMs: 1_766_703_600_000,
+						tokenId: TOKEN_A,
+						side: "BUY",
+						price: 0.4,
+						shares: 10,
+						role: "maker",
+						orderId: "o-late",
+						feeUsdc: 0,
+					},
+				],
+			}),
+		);
+		expect(trace.summary.configAvailable).toBe(true);
+		expect(trace.currentMidA).toBeCloseTo(0.42, 4);
+		const svg = renderAlgorithmMarketTraceSvg(trace);
+		expect(svg).toContain("+$0.20");
+		const svgLive = renderAlgorithmMarketTraceSvg({
+			...trace,
+			currentMidA: 0.65,
+			windowEndMs: 1_766_707_200_000,
+		});
+		expect(svgLive).toContain("+$2.50");
+		expect(svgLive).toContain('text-anchor="end">BE 40¢</text>');
+
+		const lossSummary = formatPositionDirectionSummary(
+			{
+				tsMs: 1_000,
+				sharesA: 10,
+				sharesB: 6,
+				costUsdcA: 8,
+				costUsdcB: 5,
+				realizedPnlUsdc: 0,
+				feesUsdc: 0,
+				feesComplete: true,
+				basisComplete: true,
+				matchedShares: 6,
+				netDeltaShares: 4,
+				preferredDirection: "up",
+				breakevenProbA: 1.75,
+				pnlAtYesWinUsdc: -3,
+				pnlAtNoWinUsdc: -7,
+			},
+			"Yes",
+			"No",
+		);
+		expect(lossSummary).toContain("Always -");
 	});
 
 	it("escapes XML special characters in SVG text and formats UTC axis labels purely", () => {

@@ -17,7 +17,9 @@ import {
 	type RegisteredAlgorithmDefinition,
 	schemaParser,
 } from "../contract";
+import type { AlgorithmMarketTraceInput } from "../market-trace-types";
 import { REWARDS_MAKER_CONTROL } from "./control";
+import { projectRewardsMakerTrace } from "./market-trace";
 import {
 	joinRewardsMakerInput,
 	REWARDS_MAKER_INPUT_CONTRACT_V2,
@@ -165,6 +167,11 @@ export const rewardsMakerDefinition: AlgorithmDefinition<
 		RewardsMakerConfigSchema as z.ZodType<RewardsMakerConfig>,
 	),
 	decide: rewardsMakerDecision,
+	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
+		projectRewardsMakerTrace(input, (raw) => {
+			const parsed = RewardsMakerConfigSchema.safeParse(raw);
+			return parsed.success ? (parsed.data as RewardsMakerConfig) : null;
+		}),
 	splitInput: splitRewardsMakerInput,
 	joinInput(facts: unknown, runFacts: unknown) {
 		return joinRewardsMakerInput(

@@ -63,6 +63,7 @@ export type MarketsTableProps = {
   emptyMessage?: string | undefined;
   selectedConditionId?: string | null | undefined;
   onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  onSelectLine?: ((conditionId: string) => void) | undefined;
 };
 
 const NARROW_QUERY = "(max-width: 639px)";
@@ -149,6 +150,7 @@ export function MarketsTable({
   emptyMessage,
   selectedConditionId,
   onSelectConditionId,
+  onSelectLine,
 }: MarketsTableProps): ReactElement {
   const data = useMemo(
     () => (groups ? groups.filter((g) => g.status === statusFilter) : []),
@@ -165,8 +167,14 @@ export function MarketsTable({
   }, []);
 
   const columns = useMemo(
-    () => makeColumns({ showCopyColumns, narrow }),
-    [showCopyColumns, narrow]
+    () =>
+      makeColumns({
+        showCopyColumns,
+        narrow,
+        selectedConditionId,
+        onSelectLine,
+      }),
+    [showCopyColumns, narrow, selectedConditionId, onSelectLine]
   );
   const [mounted, setMounted] = useState(false);
   const [nowMs, setNowMs] = useState<number | null>(null);

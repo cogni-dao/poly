@@ -134,16 +134,19 @@ export function ExecutionActivityCard({
   principalId,
   selectedConditionId,
   onSelectConditionId,
+  onSelectLine,
   renderSelectedMarket,
 }: {
   principalId?: string | undefined;
   selectedConditionId?: string | null | undefined;
   onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  onSelectLine?: ((conditionId: string) => void) | undefined;
   renderSelectedMarket?:
     | ((args: {
         conditionId: string;
         row: MarketsTableRowGroup | null;
         mode: "live" | "paper" | undefined;
+        onSelectLine: (conditionId: string) => void;
       }) => ReactNode)
     | undefined;
 } = {}): ReactElement {
@@ -493,6 +496,7 @@ export function ExecutionActivityCard({
             onIntervalChange={dashboard.setInterval}
             selectedConditionId={selectedConditionId}
             onSelectConditionId={onSelectConditionId}
+            onSelectLine={onSelectLine}
             accountMode={accountMode}
             renderSelectedMarket={renderSelectedMarket}
           />
@@ -514,6 +518,7 @@ function MarketGroupsPanel({
   onIntervalChange,
   selectedConditionId,
   onSelectConditionId,
+  onSelectLine,
   accountMode,
   renderSelectedMarket,
 }: {
@@ -530,12 +535,14 @@ function MarketGroupsPanel({
   onIntervalChange: (interval: PolyWalletOverviewInterval) => void;
   selectedConditionId?: string | null | undefined;
   onSelectConditionId?: ((conditionId: string) => void) | undefined;
+  onSelectLine?: ((conditionId: string) => void) | undefined;
   accountMode?: "live" | "paper" | undefined;
   renderSelectedMarket?:
     | ((args: {
         conditionId: string;
         row: MarketsTableRowGroup | null;
         mode: "live" | "paper" | undefined;
+        onSelectLine: (conditionId: string) => void;
       }) => ReactNode)
     | undefined;
 }): ReactElement {
@@ -724,6 +731,8 @@ function MarketGroupsPanel({
                   conditionId: resolvedConditionId,
                   row: resolvedRow,
                   mode: accountMode,
+                  onSelectLine:
+                    onSelectLine ?? onSelectConditionId ?? (() => undefined),
                 })
               : null
           : null}
@@ -749,6 +758,7 @@ function MarketGroupsPanel({
                 showSlateColumns
                 selectedConditionId={resolvedConditionId}
                 onSelectConditionId={onSelectConditionId}
+                onSelectLine={onSelectLine}
                 emptyMessage="No closed markets in this window."
               />
             )}
@@ -776,6 +786,7 @@ function MarketGroupsPanel({
               showSlateColumns
               selectedConditionId={resolvedConditionId}
               onSelectConditionId={onSelectConditionId}
+              onSelectLine={onSelectLine}
               emptyMessage={
                 statusFilter === "upcoming"
                   ? benchCount > 0 && !showBench && allTargetedSlotsActive

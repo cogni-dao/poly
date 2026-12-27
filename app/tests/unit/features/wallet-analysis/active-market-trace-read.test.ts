@@ -392,7 +392,7 @@ describe("getActiveMarketTraceForAccount", () => {
 		expect(result?.response.trace.summary.holdingsComplete).toBe(false);
 	});
 
-	it("scopes Query 4 strictly to poly.market-maker.two-sided and bounds Query 6 by captured_at", async () => {
+	it("scopes Query 4 to market-maker and rewards-maker when algorithm is unknown and bounds Query 6 by captured_at", async () => {
 		const { tx, seen } = makeMockTx((q) => {
 			if (q.includes("clock_timestamp")) {
 				return [{ captured_at: "2026-12-26T06:00:00.000Z" }];
@@ -447,7 +447,9 @@ describe("getActiveMarketTraceForAccount", () => {
 		);
 		expect(result).not.toBeNull();
 		const q4 = seen.find((q) => q.includes("FROM poly_copy_trade_decisions"));
-		expect(q4).toContain("algorithm_id = 'poly.market-maker.two-sided'");
+		expect(q4).toContain(
+			"algorithm_id IN ('poly.market-maker.two-sided', 'poly.rewards-maker')",
+		);
 		const q6 = seen.filter((q) => q.includes("FROM poly_market_price_history"));
 		expect(q6.length).toBeGreaterThanOrEqual(1);
 		for (const stmt of q6) {
@@ -622,5 +624,182 @@ describe("getActiveMarketTraceForAccount", () => {
 		expect(
 			m1.seen.some((q) => q.includes("FROM poly_algorithm_observations")),
 		).toBe(true);
+	});
+
+	it("queries rewards-maker decisions via COALESCE(plan.quotes, orders) with token_id and returns sorted event_siblings", async () => {
+		const SIB_A = `0x${"01".repeat(32)}`;
+		const SIB_B = `0x${"02".repeat(32)}`;
+		const { tx, seen } = makeMockTx((q) => {
+			if (q.includes("clock_timestamp")) {
+				return [{ captured_at: "2026-12-27T06:00:00.000Z" }];
+			}
+			if (q.includes("poly_wallet_connections")) {
+				return [
+					{
+						kind: "privy_live",
+						address: `0x${"11".repeat(20)}`,
+						funder_address: null,
+					},
+				];
+			}
+			if (
+				q.includes("FROM poly_copy_trade_fills") &&
+				!q.includes("NOT COALESCE")
+			) {
+				return [
+					{
+						target_id: "t-rw",
+						fill_id: "f-rw-1",
+						client_order_id: "c-rw-1",
+						order_id: "ord-rw-1",
+						status: "filled",
+						position_lifecycle: "open",
+						observed_at: "2026-12-27T05:00:00.000Z",
+						created_at: "2026-12-27T05:00:00.000Z",
+						price: "0.35",
+						shares: "8",
+						fees_usdc: "0",
+						algorithm_id: "poly.rewards-maker",
+						algorithm_version_id: `sha256:${"c".repeat(64)}`,
+						config_hash: `sha256:${"d".repeat(64)}`,
+						token_id: TOKEN_A,
+						side: "BUY",
+						outcome: "Yes",
+						limit_price: "0.35",
+						size_usdc: "2.80",
+						filled_size_usdc: "2.80",
+						venue_fill_role: "maker",
+					},
+				];
+			}
+			if (q.includes("FROM poly_copy_trade_decisions")) {
+				return [
+					{
+						decided_at: "2026-12-27T05:30:00.000Z",
+						outcome: "placed",
+						reason: "quote_active",
+						algorithm_id: "poly.rewards-maker",
+						algorithm_version_id: `sha256:${"c".repeat(64)}`,
+						config_hash: `sha256:${"d".repeat(64)}`,
+						plan_status: "ready",
+						plan_detail: "quote_active",
+						plan_quotes: [
+							{
+								token_id: TOKEN_B,
+								outcome: "No",
+								side: "BUY",
+								limit_price: 0.62,
+								shares: 20,
+								size_usdc: 12.4,
+							},
+						],
+					},
+				];
+			}
+			if (q.includes("FROM poly_algorithm_controls")) {
+				return [
+					{
+						algorithm_id: "poly.rewards-maker",
+						desired_enabled: 1,
+						updated_at: "2026-12-27T04:00:00.000Z",
+						config: {
+							market: { kind: "event", slugs: ["tokyo"] },
+							config: {
+								quoteOffsetFraction: 0.35,
+								maxQuoteOffsetCents: 1.5,
+								sizeShares: 20,
+								marketCapUsd: 50,
+								maxInventorySkewShares: 20,
+								requoteTicks: 1,
+								staleBookMs: 45_000,
+								minMid: 0.27,
+								maxMid: 0.73,
+								minHoursToExpiry: 1.5,
+							},
+							maxMarkets: 6,
+							risk: { maxOrderUsdc: 15 },
+						},
+					},
+				];
+			}
+			if (q.includes("WHERE event_slug =")) {
+				return [
+					{
+						condition_id: SIB_A,
+						event_title: null,
+						market_title:
+							"Will the highest temperature in Tokyo be 7°C on December 27?",
+						market_slug: "highest-temperature-in-tokyo-on-december-27-7c",
+						raw: {
+							groupItemTitle: "7°C",
+							clobTokenIds: JSON.stringify([TOKEN_A, TOKEN_B]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.01", "0.99"]),
+						},
+					},
+					{
+						condition_id: SIB_B,
+						event_title: null,
+						market_title:
+							"Will the highest temperature in Tokyo be 9°C on December 27?",
+						market_slug: "highest-temperature-in-tokyo-on-december-27-9c",
+						raw: {
+							groupItemTitle: "9°C",
+							clobTokenIds: JSON.stringify(["3001", "3002"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.94", "0.06"]),
+						},
+					},
+				];
+			}
+			if (q.includes("FROM poly_market_metadata")) {
+				return [
+					{
+						condition_id: SIB_A,
+						market_title:
+							"Will the highest temperature in Tokyo be 7°C on December 27?",
+						event_title: null,
+						event_slug: "highest-temperature-in-tokyo-on-december-27",
+						market_slug: "highest-temperature-in-tokyo-on-december-27-7c",
+						raw: {
+							clobTokenIds: JSON.stringify([TOKEN_A, TOKEN_B]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+						},
+					},
+				];
+			}
+			return [];
+		});
+
+		const res = await getActiveMarketTraceForAccount(
+			tx,
+			ACCOUNT_ID,
+			{ condition_id: SIB_A },
+			"production",
+		);
+		expect(res).not.toBeNull();
+		expect(res?.response.trace.algorithmId).toBe("poly.rewards-maker");
+		expect(res?.response.trace.summary.configAvailable).toBe(true);
+		expect(res?.response.trace.exitMechanism).toBe(
+			"paired_opposite_buy_to_settlement",
+		);
+		expect(
+			res?.response.trace.lines.some((l) => l.kind === "desired_quote"),
+		).toBe(true);
+		expect(res?.response.event_siblings).toHaveLength(2);
+		expect(res?.response.event_siblings?.[0]?.label).toBe("7°C");
+		expect(res?.response.event_siblings?.[1]?.label).toBe("9°C");
+		expect(res?.response.event_siblings?.[1]?.last_price_a).toBe(0.94);
+
+		const decSql =
+			seen.find((q) => q.includes("FROM poly_copy_trade_decisions")) ?? "";
+		expect(decSql).toContain(
+			"COALESCE(intent->'plan'->'quotes', intent->'orders')",
+		);
+		expect(decSql).toContain(
+			"ORDER BY decided_at DESC NULLS LAST, id DESC NULLS LAST",
+		);
+		const sibSql = seen.find((q) => q.includes("WHERE event_slug =")) ?? "";
+		expect(sibSql).toContain("ORDER BY condition_id ASC");
 	});
 });

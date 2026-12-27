@@ -305,9 +305,13 @@ export function makeColumns(options?: {
 	showCopyColumns?: boolean | undefined;
 	/** Below 640 px: a narrower Market column so Market and P/L fit a phone. */
 	narrow?: boolean | undefined;
+	selectedConditionId?: string | null | undefined;
+	onSelectLine?: ((conditionId: string) => void) | undefined;
 }): AnyCol[] {
 	const showCopyColumns = options?.showCopyColumns ?? true;
 	const narrow = options?.narrow ?? false;
+	const selectedConditionId = options?.selectedConditionId ?? null;
+	const onSelectLine = options?.onSelectLine;
 	return [
 		col.display({
 			id: "expand",
@@ -342,6 +346,8 @@ export function makeColumns(options?: {
 					<MarketGroupExpandedBody
 						group={group}
 						showCopyColumns={showCopyColumns}
+						selectedConditionId={selectedConditionId}
+						onSelectLine={onSelectLine}
 					/>
 				),
 			},
@@ -514,10 +520,10 @@ export function makeColumns(options?: {
 								size="xs"
 								className="font-mono text-muted-foreground"
 								title={
-										makerStats.waitingDetail ??
-										displayWaitingReason(makerStats) ??
-										undefined
-									}
+									makerStats.waitingDetail ??
+									displayWaitingReason(makerStats) ??
+									undefined
+								}
 							>
 								{displayWaitingReason(makerStats)}
 							</Badge>
@@ -867,9 +873,13 @@ export function makeColumns(options?: {
 function MarketGroupExpandedBody({
 	group,
 	showCopyColumns = true,
+	selectedConditionId = null,
+	onSelectLine,
 }: {
 	group: MarketsTableRowGroup;
 	showCopyColumns?: boolean | undefined;
+	selectedConditionId?: string | null | undefined;
+	onSelectLine?: ((conditionId: string) => void) | undefined;
 }): ReactElement | null {
 	// bug.5209: one block per market of the event row, each with its own
 	// stage, Open and waiting cell (MakerLineBreakdown).
@@ -880,12 +890,15 @@ function MarketGroupExpandedBody({
 				{group.marketLines.map((market) => (
 					<MarketLineBlock
 						key={market.conditionId}
+						conditionId={market.conditionId}
 						line={market.line}
 						title={marketLineTitle(market)}
 						eventSlug={group.eventSlug}
 						stage={market.stage}
 						showCopyColumns={showCopyColumns}
 						makerStats={market.makerStats}
+						selectedConditionId={selectedConditionId}
+						onSelectLine={onSelectLine}
 					/>
 				))}
 			</div>
@@ -897,11 +910,14 @@ function MarketGroupExpandedBody({
 			{group.lines.map((line) => (
 				<MarketLineBlock
 					key={line.conditionId}
+					conditionId={line.conditionId}
 					line={line}
 					title={line.marketTitle}
 					eventSlug={group.eventSlug}
 					showCopyColumns={showCopyColumns}
 					makerStats={line.makerStats ?? null}
+					selectedConditionId={selectedConditionId}
+					onSelectLine={onSelectLine}
 				/>
 			))}
 		</div>
@@ -913,21 +929,35 @@ function marketLineTitle(market: MarketsTableMarketLine): string {
 }
 
 function MarketLineBlock({
+	conditionId,
 	line,
 	title,
 	eventSlug,
 	stage,
 	showCopyColumns,
 	makerStats,
+	selectedConditionId,
+	onSelectLine,
 }: {
+	conditionId: string;
 	line: WalletExecutionMarketLine | null;
 	title: string;
 	eventSlug: string | null;
 	stage?: MarketSlateRowStage | undefined;
 	showCopyColumns: boolean;
 	makerStats: WalletExecutionMakerConditionStats | null;
+	selectedConditionId?: string | null | undefined;
+	onSelectLine?: ((conditionId: string) => void) | undefined;
 }): ReactElement {
 	const href = polymarketMarketUrl(eventSlug, line?.marketSlug ?? null);
+	const isValidCid = /^0x[0-9a-fA-F]{64}$/.test(conditionId);
+	const normalizedCid = isValidCid ? conditionId.toLowerCase() : null;
+	const isSelected = Boolean(
+		normalizedCid &&
+			selectedConditionId &&
+			selectedConditionId.toLowerCase() === normalizedCid,
+	);
+	const selectable = Boolean(normalizedCid && onSelectLine);
 	const hasCopyTargets =
 		line?.participants.some(
 			(participant) => participant.side === "copy_target",
@@ -936,9 +966,44 @@ function MarketLineBlock({
 	const traderCount = line?.participants.length ?? 0;
 	const stageSpec = stage ? stageBadgeSpec(stage, "live") : null;
 	return (
-		<div className="space-y-2">
-			<div className="flex items-baseline gap-2">
-				{href ? (
+		<div
+			className={cn(
+				"space-y-2 rounded-md border border-transparent p-2 -m-2 transition-colors",
+				isSelected && "border-sky-400/40 bg-sky-400/[0.04]",
+			)}
+		>
+			<div className="flex items-center gap-2">
+				{selectable ? (
+					<>
+						<button
+							type="button"
+							aria-pressed={isSelected}
+							onClick={(e) => {
+								e.stopPropagation();
+								onSelectLine?.(normalizedCid as string);
+							}}
+							className={cn(
+								"min-w-0 cursor-pointer truncate text-left font-medium text-sm transition-colors hover:text-sky-400 focus:outline-none focus-visible:underline",
+								isSelected && "text-sky-400",
+							)}
+						>
+							{title}
+						</button>
+						{href ? (
+							<a
+								href={href}
+								target="_blank"
+								rel="noreferrer"
+								onClick={(e) => e.stopPropagation()}
+								aria-label="Open on Polymarket"
+								title="Open on Polymarket"
+								className="shrink-0 text-muted-foreground/60 transition-colors hover:text-foreground"
+							>
+								<ArrowUpRight className="size-3.5" aria-hidden="true" />
+							</a>
+						) : null}
+					</>
+				) : href ? (
 					<a
 						href={href}
 						target="_blank"

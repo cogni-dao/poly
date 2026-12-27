@@ -17,7 +17,7 @@
 
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 
 export type ChartTimeframe = "ALL" | "GAME" | "LIVE";
 
@@ -74,7 +74,7 @@ async function fetchIntervalPoints(
 	return parsePoints(json);
 }
 
-async function fetchMarketPriceHistory(
+export async function fetchMarketPriceHistory(
 	tokenId: string,
 	timeframe: ChartTimeframe,
 	startedAtIso: string | null,
@@ -138,5 +138,64 @@ export function useMarketPriceHistory({
 	return {
 		points: query.data ?? [],
 		isLoading: query.isLoading,
+	};
+}
+
+export interface MultiHistoryTarget {
+	readonly id: string;
+	readonly tokenId: string;
+}
+
+const MAX_MULTI_HISTORY_TARGETS = 6;
+
+export function useMultiMarketPriceHistory({
+	targets,
+	timeframe,
+	startedAtIso,
+}: {
+	readonly targets: readonly MultiHistoryTarget[];
+	readonly timeframe: ChartTimeframe;
+	readonly startedAtIso: string | null;
+}) {
+	const deduped: MultiHistoryTarget[] = [];
+	const seen = new Set<string>();
+	for (const t of targets) {
+		if (!t.tokenId || t.tokenId.startsWith("unknown-") || seen.has(t.tokenId)) {
+			continue;
+		}
+		seen.add(t.tokenId);
+		deduped.push(t);
+		if (deduped.length >= MAX_MULTI_HISTORY_TARGETS) break;
+	}
+
+	const queries = useQueries({
+		queries: deduped.map((t) => ({
+			queryKey: [
+				"polymarket",
+				"data-api-v2",
+				"prices-history",
+				t.tokenId,
+				timeframe,
+				timeframe === "GAME" ? startedAtIso : null,
+			] as const,
+			queryFn: ({ signal }: { signal?: AbortSignal }) =>
+				fetchMarketPriceHistory(t.tokenId, timeframe, startedAtIso, signal),
+			enabled: t.tokenId.length > 0,
+			staleTime: 60_000,
+			gcTime: 5 * 60_000,
+			retry: 1,
+			refetchOnWindowFocus: false,
+		})),
+	});
+
+	const pointsById: Record<string, readonly HistoryPricePoint[]> = {};
+	deduped.forEach((t, idx) => {
+		const data = queries[idx]?.data;
+		if (data) pointsById[t.id] = data;
+	});
+
+	return {
+		pointsById,
+		isLoading: queries.some((q) => q.isLoading),
 	};
 }

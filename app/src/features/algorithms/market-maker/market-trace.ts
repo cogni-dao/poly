@@ -21,6 +21,12 @@
  * @public
  */
 
+import {
+	dedupeDesiredQuotesAgainstResting,
+	formatPositionDirectionSummary,
+	formatStandingOrderLabel,
+	replayPositionTimeline,
+} from "../market-trace-position";
 import type {
 	AlgorithmMarketTrace,
 	AlgorithmMarketTraceInput,
@@ -214,7 +220,7 @@ export function projectMarketMakerTrace(
 				b.limitPrice - a.limitPrice ||
 				compareStrings(a.orderId, b.orderId),
 		);
-	const desiredQuotes = [...input.desiredQuotes]
+	const rawDesiredQuotes = [...input.desiredQuotes]
 		.filter(
 			(q) =>
 				Number.isFinite(q.limitPrice) && q.limitPrice >= 0 && q.limitPrice <= 1,
@@ -226,6 +232,10 @@ export function projectMarketMakerTrace(
 				(a.level ?? -1) - (b.level ?? -1) ||
 				compareStrings(a.outcome ?? "", b.outcome ?? ""),
 		);
+	const desiredQuotes = dedupeDesiredQuotesAgainstResting(
+		restingOrders,
+		rawDesiredQuotes,
+	);
 
 	// Execution markers in canonical Outcome A probability coordinates
 	let buyFillsCount = 0;
@@ -261,6 +271,18 @@ export function projectMarketMakerTrace(
 			label: `${fill.side} ${outcomeLabel} ${fill.shares.toFixed(1)} @ ${formatCents(fill.price)}`,
 		};
 	});
+
+	const positionTimeline = replayPositionTimeline({
+		fills,
+		tokenA,
+		tokenB,
+		holdingsComplete,
+	});
+	const latestStep =
+		positionTimeline.length > 0
+			? (positionTimeline[positionTimeline.length - 1] ?? null)
+			: null;
+	const hasPositionTimeline = positionTimeline.length > 0;
 
 	// Price series: prefer saved market price history; honestly fall back to fill trace when empty.
 	const rawSeries = sortPriceSeries(input.priceSeries);
@@ -351,60 +373,8 @@ export function projectMarketMakerTrace(
 	const lines: AlgorithmTraceLine[] = [];
 	const zones: AlgorithmTraceZone[] = [];
 
-	// Quoting band & extreme-odds no-quote zones from configured policy
-	if (config?.minFairPrice !== undefined) {
-		lines.push({
-			id: "band:min",
-			kind: "quoting_band_min",
-			side: null,
-			tokenId: null,
-			nativePrice: round4(config.minFairPrice),
-			chartProbA: round4(config.minFairPrice),
-			shares: null,
-			label: `Min fair ${formatCents(config.minFairPrice)}`,
-			sublabel: "extreme_odds floor",
-			tone: "slate",
-			style: "dotted",
-			extendsFuture: false,
-		});
-		zones.push({
-			id: "zone:extreme-low",
-			kind: "extreme_odds_no_quote",
-			minProbA: 0,
-			maxProbA: round4(config.minFairPrice),
-			scope: "full",
-			tone: "slate",
-			label: `No-quote <${formatCents(config.minFairPrice)}`,
-		});
-	}
-	if (config?.maxFairPrice !== undefined) {
-		lines.push({
-			id: "band:max",
-			kind: "quoting_band_max",
-			side: null,
-			tokenId: null,
-			nativePrice: round4(config.maxFairPrice),
-			chartProbA: round4(config.maxFairPrice),
-			shares: null,
-			label: `Max fair ${formatCents(config.maxFairPrice)}`,
-			sublabel: "extreme_odds cap",
-			tone: "slate",
-			style: "dotted",
-			extendsFuture: false,
-		});
-		zones.push({
-			id: "zone:extreme-high",
-			kind: "extreme_odds_no_quote",
-			minProbA: round4(config.maxFairPrice),
-			maxProbA: 1,
-			scope: "full",
-			tone: "slate",
-			label: `No-quote >${formatCents(config.maxFairPrice)}`,
-		});
-	}
-
-	// Held VWAP traces & locked-pair spread band
-	if (vwapA !== null) {
+	// Held VWAP traces & locked-pair spread band (only when positionTimeline is absent)
+	if (!hasPositionTimeline && vwapA !== null) {
 		lines.push({
 			id: "vwap:a",
 			kind: "vwap_a",
@@ -420,7 +390,7 @@ export function projectMarketMakerTrace(
 			extendsFuture: false,
 		});
 	}
-	if (vwapB !== null) {
+	if (!hasPositionTimeline && vwapB !== null) {
 		const equivA = round4(1 - vwapB);
 		lines.push({
 			id: "vwap:b",
@@ -437,7 +407,12 @@ export function projectMarketMakerTrace(
 			extendsFuture: false,
 		});
 	}
-	if (vwapA !== null && vwapB !== null && lockedEdgeCents !== null) {
+	if (
+		!hasPositionTimeline &&
+		vwapA !== null &&
+		vwapB !== null &&
+		lockedEdgeCents !== null
+	) {
 		const bEquiv = round4(1 - vwapB);
 		const isProfit = lockedEdgeCents >= 0;
 		zones.push({
@@ -451,7 +426,7 @@ export function projectMarketMakerTrace(
 		});
 	}
 
-	// Solid resting standing orders
+	// Solid resting standing unfilled orders (standardized across all algorithms)
 	for (const order of restingOrders) {
 		const isSecondary = order.tokenId === tokenB;
 		const chartProbA = isSecondary
@@ -466,9 +441,15 @@ export function projectMarketMakerTrace(
 			nativePrice: round4(order.limitPrice),
 			chartProbA,
 			shares: order.shares !== null ? round4(order.shares) : null,
-			label: isSecondary
-				? `REST ${order.side} ${outcomeLabel} @ ${formatCents(order.limitPrice)} (≡ ${formatCents(chartProbA)})`
-				: `REST ${order.side} ${outcomeLabel} @ ${formatCents(order.limitPrice)}`,
+			label: formatStandingOrderLabel({
+				kind: "resting",
+				side: order.side,
+				outcome: outcomeLabel,
+				limitPrice: order.limitPrice,
+				chartProbA,
+				isSecondary,
+				shares: order.shares,
+			}),
 			sublabel: order.status,
 			tone: isSecondary ? "amber" : "emerald",
 			style: "solid",
@@ -476,7 +457,7 @@ export function projectMarketMakerTrace(
 		});
 	}
 
-	// Dashed desired standing quotes from latest saved decision plan
+	// Dashed desired standing quotes (deduplicated against resting orders within 0.5¢)
 	desiredQuotes.forEach((quote, idx) => {
 		const isSecondary = quote.tokenId === tokenB;
 		const chartProbA = isSecondary
@@ -491,9 +472,15 @@ export function projectMarketMakerTrace(
 			nativePrice: round4(quote.limitPrice),
 			chartProbA,
 			shares: quote.shares !== null ? round4(quote.shares) : null,
-			label: isSecondary
-				? `DESIRED ${quote.side} ${outcomeLabel} @ ${formatCents(quote.limitPrice)} (≡ ${formatCents(chartProbA)})`
-				: `DESIRED ${quote.side} ${outcomeLabel} @ ${formatCents(quote.limitPrice)}`,
+			label: formatStandingOrderLabel({
+				kind: "desired",
+				side: quote.side,
+				outcome: outcomeLabel,
+				limitPrice: quote.limitPrice,
+				chartProbA,
+				isSecondary,
+				shares: quote.shares,
+			}),
 			sublabel: "latest decision",
 			tone: "sky",
 			style: "dashed",
@@ -565,24 +552,26 @@ export function projectMarketMakerTrace(
 							style: "dashed",
 							extendsFuture: true,
 						});
-						zones.push({
-							id: "zone:future-target",
-							kind: "hedge_profit_target",
-							minProbA: equivSellA,
-							maxProbA: Math.min(1, round4(equivSellA + 0.12)),
-							scope: "future",
-							tone: "emerald",
-							label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
-						});
-						zones.push({
-							id: "zone:future-risk",
-							kind: "adverse_risk",
-							minProbA: Math.max(0, round4(heavyVwap - 0.12)),
-							maxProbA: heavyVwap,
-							scope: "future",
-							tone: "rose",
-							label: `Heavy ${outcomeA} risk`,
-						});
+						if (!hasPositionTimeline) {
+							zones.push({
+								id: "zone:future-target",
+								kind: "hedge_profit_target",
+								minProbA: equivSellA,
+								maxProbA: Math.min(1, round4(equivSellA + 0.12)),
+								scope: "future",
+								tone: "emerald",
+								label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
+							});
+							zones.push({
+								id: "zone:future-risk",
+								kind: "adverse_risk",
+								minProbA: Math.max(0, round4(heavyVwap - 0.12)),
+								maxProbA: heavyVwap,
+								scope: "future",
+								tone: "rose",
+								label: `Heavy ${outcomeA} risk`,
+							});
+						}
 						desiredStandingSummary = `BUY ${outcomeB} ≤ ${formatCents(maxOppBuy)} (≡ SELL ${outcomeA} @ ${formatCents(equivSellA)}) for ${unmatchedShares.toFixed(1)} sh`;
 					} else {
 						const heavyEquivA = round4(1 - heavyVwap);
@@ -600,24 +589,26 @@ export function projectMarketMakerTrace(
 							style: "dashed",
 							extendsFuture: true,
 						});
-						zones.push({
-							id: "zone:future-target",
-							kind: "hedge_profit_target",
-							minProbA: Math.max(0, round4(maxOppBuy - 0.12)),
-							maxProbA: maxOppBuy,
-							scope: "future",
-							tone: "emerald",
-							label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
-						});
-						zones.push({
-							id: "zone:future-risk",
-							kind: "adverse_risk",
-							minProbA: heavyEquivA,
-							maxProbA: Math.min(1, round4(heavyEquivA + 0.12)),
-							scope: "future",
-							tone: "rose",
-							label: `Heavy ${outcomeB} risk`,
-						});
+						if (!hasPositionTimeline) {
+							zones.push({
+								id: "zone:future-target",
+								kind: "hedge_profit_target",
+								minProbA: Math.max(0, round4(maxOppBuy - 0.12)),
+								maxProbA: maxOppBuy,
+								scope: "future",
+								tone: "emerald",
+								label: `Hedge target ≤${Math.round(targetSum * 100)}¢ pair`,
+							});
+							zones.push({
+								id: "zone:future-risk",
+								kind: "adverse_risk",
+								minProbA: heavyEquivA,
+								maxProbA: Math.min(1, round4(heavyEquivA + 0.12)),
+								scope: "future",
+								tone: "rose",
+								label: `Heavy ${outcomeB} risk`,
+							});
+						}
 						desiredStandingSummary = `BUY ${outcomeA} ≤ ${formatCents(maxOppBuy)} for ${unmatchedShares.toFixed(1)} sh`;
 					}
 				} else {
@@ -648,6 +639,7 @@ export function projectMarketMakerTrace(
 		markers,
 		lines,
 		zones,
+		positionTimeline,
 		summary: {
 			configAvailable,
 			holdingsComplete,
@@ -667,7 +659,11 @@ export function projectMarketMakerTrace(
 			activeDetail,
 			activeReasonClass: classifyReason(activeReason),
 			hedgeCapBasis,
-			desiredStandingSummary,
+			desiredStandingSummary:
+				desiredStandingSummary ??
+				(latestStep
+					? formatPositionDirectionSummary(latestStep, outcomeA, outcomeB)
+					: null),
 		},
 		dataQuality: {
 			fillSource:

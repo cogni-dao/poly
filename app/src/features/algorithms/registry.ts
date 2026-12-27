@@ -31,9 +31,15 @@ import {
 	marketMakerDefinition,
 	marketMakerPlugin,
 } from "./market-maker/definition";
+import {
+	formatPositionDirectionSummary,
+	formatStandingOrderLabel,
+	replayPositionTimeline,
+} from "./market-trace-position";
 import type {
 	AlgorithmMarketTrace,
 	AlgorithmMarketTraceInput,
+	AlgorithmTraceLine,
 	AlgorithmTraceMarker,
 	AlgorithmTracePricePoint,
 } from "./market-trace-types";
@@ -206,6 +212,56 @@ function fallbackAlgorithmMarketTrace(
 			: markers.length > 0
 				? (markers[markers.length - 1]?.chartProbA ?? null)
 				: null;
+	const positionTimeline = replayPositionTimeline({
+		fills,
+		tokenA,
+		tokenB,
+		holdingsComplete:
+			input.fillsTruncated !== true && input.tradesTruncated !== true,
+	});
+	const latestStep =
+		positionTimeline.length > 0
+			? (positionTimeline[positionTimeline.length - 1] ?? null)
+			: null;
+	const lines: AlgorithmTraceLine[] = [...input.restingOrders]
+		.filter(
+			(o) =>
+				Number.isFinite(o.limitPrice) && o.limitPrice >= 0 && o.limitPrice <= 1,
+		)
+		.sort(
+			(a, b) =>
+				compareStrings(a.tokenId, b.tokenId) ||
+				b.limitPrice - a.limitPrice ||
+				compareStrings(a.orderId, b.orderId),
+		)
+		.map((order) => {
+			const isSecondary = order.tokenId === tokenB;
+			const chartProbA = isSecondary
+				? round4(1 - order.limitPrice)
+				: round4(order.limitPrice);
+			return {
+				id: `rest:${order.orderId}`,
+				kind: "resting_order",
+				side: order.side,
+				tokenId: order.tokenId,
+				nativePrice: round4(order.limitPrice),
+				chartProbA,
+				shares: order.shares !== null ? round4(order.shares) : null,
+				label: formatStandingOrderLabel({
+					kind: "resting",
+					side: order.side,
+					outcome: isSecondary ? outcomeB : outcomeA,
+					limitPrice: order.limitPrice,
+					chartProbA,
+					isSecondary,
+					shares: order.shares,
+				}),
+				sublabel: order.status,
+				tone: isSecondary ? "amber" : "emerald",
+				style: "solid",
+				extendsFuture: true,
+			};
+		});
 	return {
 		schemaVersion: "algo-market-trace/v1",
 		algorithmId: input.algorithmId,
@@ -223,27 +279,38 @@ function fallbackAlgorithmMarketTrace(
 		currentMidA,
 		priceSeries,
 		markers,
-		lines: [],
+		lines,
 		zones: [],
+		positionTimeline,
 		summary: {
 			configAvailable: false,
-			holdingsComplete: input.fillsTruncated !== true,
-			matchedShares: null,
-			unmatchedShares: null,
-			heavyOutcome: null,
+			holdingsComplete:
+				input.fillsTruncated !== true && input.tradesTruncated !== true,
+			matchedShares: latestStep?.matchedShares ?? null,
+			unmatchedShares:
+				latestStep !== null ? Math.abs(latestStep.netDeltaShares) : null,
+			heavyOutcome: latestStep
+				? latestStep.preferredDirection === "up"
+					? outcomeA
+					: latestStep.preferredDirection === "down"
+						? outcomeB
+						: null
+				: null,
 			vwapA: null,
 			vwapB: null,
 			pairVwap: null,
 			lockedEdgeCents: null,
 			buyFillsCount,
 			sellFillsCount,
-			restingOrdersCount: input.restingOrders.length,
+			restingOrdersCount: lines.length,
 			desiredQuotesCount: 0,
 			activeReason: input.latestDecision?.reason ?? null,
 			activeDetail: input.latestDecision?.detail ?? null,
 			activeReasonClass: "unclassified",
 			hedgeCapBasis: "unavailable",
-			desiredStandingSummary: null,
+			desiredStandingSummary: latestStep
+				? formatPositionDirectionSummary(latestStep, outcomeA, outcomeB)
+				: null,
 		},
 		dataQuality: {
 			fillSource:

@@ -26,6 +26,31 @@ import { cn } from "@/shared/util/cn";
 import type { LiveTradePrint } from "../hooks/usePolymarketLiveFeed";
 import { shortOutcomeLabel } from "./format";
 
+export type LiveProbabilityPositionDirection =
+	| "up"
+	| "down"
+	| "locked_profit"
+	| "locked_loss"
+	| "flat";
+
+export interface LiveProbabilityPositionStep {
+	readonly tsMs: number;
+	readonly sharesA: number;
+	readonly sharesB: number;
+	readonly costUsdcA: number;
+	readonly costUsdcB: number;
+	readonly realizedPnlUsdc: number;
+	readonly feesUsdc: number;
+	readonly feesComplete: boolean;
+	readonly basisComplete: boolean;
+	readonly matchedShares: number;
+	readonly netDeltaShares: number;
+	readonly preferredDirection: LiveProbabilityPositionDirection;
+	readonly breakevenProbA: number | null;
+	readonly pnlAtYesWinUsdc: number;
+	readonly pnlAtNoWinUsdc: number;
+}
+
 export interface CanvasProbabilityPoint {
 	readonly tsMs: number;
 	readonly mid: number;
@@ -68,10 +93,40 @@ export interface LiveProbabilityAlgoZone {
 	readonly label: string | null;
 }
 
+export interface CanvasMultiSeries {
+	readonly id: string;
+	readonly label: string;
+	readonly color: string;
+	readonly points: readonly CanvasProbabilityPoint[];
+	readonly liveMid: number;
+	readonly badge?: string | null | undefined;
+	readonly badgeTone?: "emerald" | "rose" | "slate" | undefined;
+}
+
 export interface LiveProbabilityAlgoOverlay {
 	readonly lines: readonly LiveProbabilityAlgoLine[];
 	readonly markers: readonly LiveProbabilityAlgoMarker[];
 	readonly zones: readonly LiveProbabilityAlgoZone[];
+	readonly positionTimeline?:
+		| readonly LiveProbabilityPositionStep[]
+		| undefined;
+	readonly showPnlSubpane?: boolean | undefined;
+	readonly computeTrackingPnl?:
+		| ((step: LiveProbabilityPositionStep, probA: number) => number)
+		| undefined;
+	readonly findActiveStep?:
+		| ((
+				timeline: readonly LiveProbabilityPositionStep[] | undefined,
+				tsMs: number,
+		  ) => LiveProbabilityPositionStep | null)
+		| undefined;
+	readonly formatPositionSummary?:
+		| ((
+				step: LiveProbabilityPositionStep,
+				outcomeA: string,
+				outcomeB: string,
+		  ) => string)
+		| undefined;
 }
 
 export interface LiveProbabilityCanvasProps {
@@ -82,6 +137,7 @@ export interface LiveProbabilityCanvasProps {
 	readonly liveMid: number;
 	readonly timeframe: "ALL" | "GAME" | "LIVE";
 	readonly algoOverlay?: LiveProbabilityAlgoOverlay | null | undefined;
+	readonly multiSeries?: readonly CanvasMultiSeries[] | undefined;
 	readonly venueTheme?: PredictionVenueId | undefined;
 	readonly showTradePrints?: boolean | undefined;
 }
@@ -124,9 +180,42 @@ function hsla(c: HslColor, alpha: number): string {
 	return `hsla(${c.h}, ${c.s}%, ${c.l}%, ${alpha.toFixed(2)})`;
 }
 
-function getPadRight(width: number, hasAlgoLines: boolean): number {
-	if (width < 480) return 48;
+function getPadRight(
+	width: number,
+	hasAlgoLines: boolean,
+	isMultiSeries = false,
+): number {
+	if (width < 480) return isMultiSeries ? 76 : 48;
+	if (isMultiSeries) return 112;
 	return hasAlgoLines ? 158 : 128;
+}
+
+function formatCentsCompact(prob: number): string {
+	const c = Math.round(prob * 1000) / 10;
+	return Number.isInteger(c) ? `${c}¢` : `${c.toFixed(1)}¢`;
+}
+
+function formatSignedUsdCompact(val: number): string {
+	const sign = val > 0 ? "+" : val < 0 ? "-" : "";
+	return `${sign}$${Math.abs(val).toFixed(2)}`;
+}
+
+function interpolateMidAtTs(
+	pts: readonly CanvasProbabilityPoint[],
+	targetTs: number,
+	fallback: number,
+): number {
+	if (pts.length === 0) return fallback;
+	let best = pts[0] as CanvasProbabilityPoint;
+	let bestDist = Math.abs(best.tsMs - targetTs);
+	for (const pt of pts) {
+		const d = Math.abs(pt.tsMs - targetTs);
+		if (d < bestDist) {
+			best = pt;
+			bestDist = d;
+		}
+	}
+	return best.mid;
 }
 
 const ALGO_TONE_HEX: Readonly<Record<LiveProbabilityAlgoTone, string>> = {
@@ -225,6 +314,7 @@ export function LiveProbabilityCanvas({
 	liveMid,
 	timeframe,
 	algoOverlay = null,
+	multiSeries = undefined,
 	venueTheme = "polymarket",
 	showTradePrints = false,
 }: LiveProbabilityCanvasProps): ReactElement {
@@ -240,16 +330,33 @@ export function LiveProbabilityCanvas({
 	const showTradePrintsRef = useRef<boolean>(showTradePrints);
 	const outcomesRef = useRef<readonly [string, string]>(outcomes);
 	const overlayRef = useRef<LiveProbabilityAlgoOverlay | null>(algoOverlay);
+	const multiSeriesRef = useRef<readonly CanvasMultiSeries[] | undefined>(
+		multiSeries,
+	);
 	const targetMidRef = useRef<number>(liveMid);
 	const displayMidRef = useRef<number>(liveMid);
 	const midVelocityRef = useRef<number>(0);
 	const hoverXRef = useRef<number | null>(null);
+	const renderedSpanRef = useRef<{ firstTs: number; lastTs: number } | null>(
+		null,
+	);
 	const [hoverInfo, setHoverInfo] = useState<{
 		x: number;
 		y: number;
 		tsMs: number;
 		primaryPct: number;
 		secondaryPct: number;
+		positionSummary?: string | null;
+		trackingPnlUsd?: number | null;
+		feesComplete?: boolean;
+		multiRows?: ReadonlyArray<{
+			id: string;
+			label: string;
+			color: string;
+			pct: number;
+			badge?: string | null | undefined;
+			badgeTone?: "emerald" | "rose" | "slate" | undefined;
+		}>;
 	} | null>(null);
 
 	pointsRef.current = points;
@@ -257,7 +364,16 @@ export function LiveProbabilityCanvas({
 	showTradePrintsRef.current = showTradePrints;
 	outcomesRef.current = outcomes;
 	overlayRef.current = algoOverlay;
+	multiSeriesRef.current = multiSeries;
 	targetMidRef.current = Math.min(1, Math.max(0, liveMid));
+
+	const hasPnlSubpaneLayout = Boolean(
+		(!multiSeries || multiSeries.length === 0) &&
+			algoOverlay?.showPnlSubpane !== false &&
+			algoOverlay?.computeTrackingPnl &&
+			algoOverlay.positionTimeline &&
+			algoOverlay.positionTimeline.length > 0,
+	);
 
 	// Resolve venue CSS token only when `venueTheme` changes (never inside RAF).
 	useEffect(() => {
@@ -279,6 +395,7 @@ export function LiveProbabilityCanvas({
 		displayMidRef.current = targetMidRef.current;
 		midVelocityRef.current = 0;
 		hoverXRef.current = null;
+		renderedSpanRef.current = null;
 		setHoverInfo(null);
 	}, [marketKey]);
 
@@ -377,7 +494,17 @@ export function LiveProbabilityCanvas({
 			ctx.fillRect(0, 0, width, height);
 
 			const compact = width < 480;
-			const overlay = overlayRef.current;
+			const activeMulti = multiSeriesRef.current;
+			const isMultiMode = Boolean(activeMulti && activeMulti.length > 0);
+			const overlay = isMultiMode ? null : overlayRef.current;
+			const timeline =
+				!isMultiMode && overlay?.showPnlSubpane !== false
+					? (overlay?.positionTimeline ?? [])
+					: [];
+			const computePnl = overlay?.computeTrackingPnl;
+			const hasPnlSubpane = timeline.length > 0 && Boolean(computePnl);
+			const pnlSubpaneH = hasPnlSubpane ? (compact ? 40 : 48) : 0;
+			const pnlGap = hasPnlSubpane ? 10 : 0;
 			const hasAlgoLines = Boolean(overlay && overlay.lines.length > 0);
 			const hasFutureRegion = Boolean(
 				!compact &&
@@ -386,17 +513,194 @@ export function LiveProbabilityCanvas({
 						overlay.zones.some((z) => z.scope === "future")),
 			);
 			const padLeft = 10;
-			const padRight = getPadRight(width, hasAlgoLines);
-			const padTop = 22;
+			const padRight = getPadRight(width, hasAlgoLines, isMultiMode);
+			const padTop = 20;
 			const padBottom = 26;
 			const plotW = Math.max(40, width - padLeft - padRight);
-			const plotH = Math.max(40, height - padTop - padBottom);
+			const plotH = Math.max(
+				40,
+				height - padTop - padBottom - pnlSubpaneH - pnlGap,
+			);
 			const histW = hasFutureRegion ? plotW * 0.78 : plotW;
 			const nowX = padLeft + histW;
 			const rightEdgeX = padLeft + plotW;
 			const futureW = rightEdgeX - nowX;
 
-			const yForProb = (p: number) => padTop + (1 - p) * plotH;
+			const yForProb = (p: number) =>
+				padTop + (1 - Math.min(1, Math.max(0, p))) * plotH;
+
+			// Polymarket-style multi-line event chart branch
+			if (isMultiMode && activeMulti) {
+				renderedSpanRef.current = null;
+				const nowWallMs = Date.now();
+				let firstTs = nowWallMs - 3_600_000;
+				let lastTs = nowWallMs;
+				let foundAny = false;
+				for (const s of activeMulti) {
+					for (const pt of s.points) {
+						if (!foundAny) {
+							firstTs = pt.tsMs;
+							lastTs = pt.tsMs;
+							foundAny = true;
+						} else {
+							if (pt.tsMs < firstTs) firstTs = pt.tsMs;
+							if (pt.tsMs > lastTs) lastTs = pt.tsMs;
+						}
+					}
+				}
+				lastTs = Math.max(
+					firstTs + 1_000,
+					foundAny ? Math.max(lastTs, nowWallMs) : nowWallMs,
+				);
+				const spanMs = lastTs - firstTs;
+				const xForTs = (tsMs: number) =>
+					padLeft + ((tsMs - firstTs) / spanMs) * plotW;
+
+				// Horizontal dashed grid + % ticks
+				ctx.font =
+					"500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				ctx.textBaseline = "middle";
+				ctx.textAlign = "right";
+				for (const pct of [0, 25, 50, 75, 100]) {
+					const y = yForProb(pct / 100);
+					ctx.beginPath();
+					ctx.setLineDash([2, 4]);
+					ctx.strokeStyle = GRID_COLOR;
+					ctx.lineWidth = 1;
+					ctx.moveTo(padLeft, y);
+					ctx.lineTo(rightEdgeX, y);
+					ctx.stroke();
+					ctx.setLineDash([]);
+					ctx.fillStyle = Y_LABEL_COLOR;
+					ctx.fillText(`${pct}%`, width - 6, y);
+				}
+
+				// X-axis ticks
+				ctx.fillStyle = LABEL_COLOR;
+				ctx.textAlign = "center";
+				ctx.textBaseline = "top";
+				ctx.font =
+					"500 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				const tickCount = compact ? 3 : 4;
+				for (let i = 1; i <= tickCount; i++) {
+					const frac = i / (tickCount + 1);
+					const ts = firstTs + spanMs * frac;
+					const x = padLeft + plotW * frac;
+					ctx.fillText(formatAxisTime(ts, spanMs), x, height - padBottom + 8);
+				}
+
+				// Draw each sibling series line + endpoint dot
+				const rightLabels: Array<{
+					s: CanvasMultiSeries;
+					y: number;
+					labelY: number;
+				}> = [];
+				for (const s of activeMulti) {
+					const clampedLive = Math.min(1, Math.max(0, s.liveMid));
+					const pts: CanvasProbabilityPoint[] =
+						s.points.length > 0
+							? (() => {
+									const last = s.points[
+										s.points.length - 1
+									] as CanvasProbabilityPoint;
+									if (nowWallMs - last.tsMs <= 2_000) {
+										return [
+											...s.points.slice(0, -1),
+											{
+												tsMs: Math.max(last.tsMs, nowWallMs),
+												mid: clampedLive,
+											},
+										];
+									}
+									return [...s.points, { tsMs: nowWallMs, mid: clampedLive }];
+								})()
+							: [
+									{ tsMs: firstTs, mid: clampedLive },
+									{ tsMs: lastTs, mid: clampedLive },
+								];
+
+					ctx.beginPath();
+					ctx.strokeStyle = s.color;
+					ctx.lineWidth = s.badge ? 2.4 : 1.75;
+					ctx.globalAlpha = s.badge ? 0.96 : 0.78;
+					ctx.lineJoin = "round";
+					ctx.lineCap = "round";
+					pts.forEach((pt, idx) => {
+						const x = xForTs(pt.tsMs);
+						const y = yForProb(pt.mid);
+						if (idx === 0) ctx.moveTo(x, y);
+						else ctx.lineTo(x, y);
+					});
+					ctx.stroke();
+					ctx.globalAlpha = 1;
+
+					const endY = yForProb(clampedLive);
+					ctx.beginPath();
+					ctx.arc(rightEdgeX, endY, s.badge ? 4.2 : 3.2, 0, Math.PI * 2);
+					ctx.fillStyle = s.color;
+					ctx.fill();
+					ctx.strokeStyle = BG_HEX;
+					ctx.lineWidth = 1.2;
+					ctx.stroke();
+					rightLabels.push({ s, y: endY, labelY: endY });
+				}
+
+				// De-overlapped right-edge series labels
+				rightLabels.sort((a, b) => a.y - b.y);
+				const minGap = 15;
+				for (let i = 1; i < rightLabels.length; i++) {
+					const prev = rightLabels[i - 1] as (typeof rightLabels)[number];
+					const curr = rightLabels[i] as (typeof rightLabels)[number];
+					if (curr.labelY - prev.labelY < minGap) {
+						curr.labelY = prev.labelY + minGap;
+					}
+				}
+				const maxY = padTop + plotH - 6;
+				for (let i = rightLabels.length - 1; i >= 0; i--) {
+					const curr = rightLabels[i] as (typeof rightLabels)[number];
+					if (curr.labelY > maxY) {
+						curr.labelY = maxY;
+						if (i > 0) {
+							const prev = rightLabels[i - 1] as (typeof rightLabels)[number];
+							if (curr.labelY - prev.labelY < minGap) {
+								prev.labelY = Math.max(padTop + 6, curr.labelY - minGap);
+							}
+						}
+					}
+				}
+				ctx.textAlign = "left";
+				ctx.textBaseline = "middle";
+				ctx.font =
+					"600 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				for (const item of rightLabels) {
+					ctx.fillStyle = item.s.color;
+					const pct = Math.round(
+						Math.min(1, Math.max(0, item.s.liveMid)) * 100,
+					);
+					const tag = compact
+						? `${pct}%`
+						: `${shortOverlayLabel(item.s.label, 8)} ${pct}%`;
+					ctx.fillText(tag, rightEdgeX + 8, item.labelY);
+				}
+
+				// Crosshair
+				if (hoverXRef.current !== null) {
+					const hx = Math.min(rightEdgeX, Math.max(padLeft, hoverXRef.current));
+					ctx.beginPath();
+					ctx.setLineDash([3, 3]);
+					ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+					ctx.lineWidth = 1;
+					ctx.moveTo(hx, padTop);
+					ctx.lineTo(hx, padTop + plotH);
+					ctx.stroke();
+					ctx.setLineDash([]);
+				}
+
+				ctx.restore();
+				rafId = 0;
+				if (isActive()) rafId = requestAnimationFrame(render);
+				return;
+			}
 
 			// Future standing/target lane backdrop
 			if (hasFutureRegion) {
@@ -536,6 +840,7 @@ export function LiveProbabilityCanvas({
 				firstTs + 1_000,
 				effectivePoints[effectivePoints.length - 1]?.tsMs ?? nowWallMs,
 			);
+			renderedSpanRef.current = { firstTs, lastTs };
 			const spanMs = lastTs - firstTs;
 			const xForTs = (tsMs: number) =>
 				padLeft + ((tsMs - firstTs) / spanMs) * histW;
@@ -585,9 +890,109 @@ export function LiveProbabilityCanvas({
 				ctx.fillText("TARGET", nowX + futureW / 2, height - padBottom + 8);
 			}
 
+			// TradingView stepped Position Box (anchored strictly from each entry tsMs -> next step / NOW)
+			if (hasPnlSubpane) {
+				for (let i = 0; i < timeline.length; i++) {
+					const step = timeline[i];
+					if (!step || step.preferredDirection === "flat") continue;
+					const nextStep = timeline[i + 1];
+					const x1 = Math.max(padLeft, xForTs(step.tsMs));
+					const x2 = nextStep
+						? Math.min(nowX, Math.max(x1, xForTs(nextStep.tsMs)))
+						: nowX;
+					const boxW = x2 - x1;
+					if (boxW < 0.5) continue;
+
+					if (
+						step.preferredDirection === "locked_profit" ||
+						step.preferredDirection === "locked_loss"
+					) {
+						const isProfit = step.preferredDirection === "locked_profit";
+						ctx.fillStyle = isProfit
+							? "rgba(34, 197, 94, 0.13)"
+							: "rgba(244, 63, 94, 0.13)";
+						ctx.fillRect(x1, padTop, boxW, plotH);
+						continue;
+					}
+
+					const rawBe = step.breakevenProbA;
+					if (rawBe === null || !Number.isFinite(rawBe)) continue;
+					if (rawBe < 0 || rawBe > 1) {
+						// Guaranteed profit/loss across [0, 1] — never clamp to a fake breakeven line!
+						const alwaysProfit =
+							(step.preferredDirection === "up" && rawBe < 0) ||
+							(step.preferredDirection === "down" && rawBe > 1);
+						ctx.fillStyle = alwaysProfit
+							? "rgba(34, 197, 94, 0.12)"
+							: "rgba(244, 63, 94, 0.12)";
+						ctx.fillRect(x1, padTop, boxW, plotH);
+						continue;
+					}
+
+					const yBe = yForProb(rawBe);
+					const greenTop = step.preferredDirection === "up" ? padTop : yBe;
+					const greenH =
+						step.preferredDirection === "up"
+							? Math.max(0, yBe - padTop)
+							: Math.max(0, padTop + plotH - yBe);
+					const redTop = step.preferredDirection === "up" ? yBe : padTop;
+					const redH =
+						step.preferredDirection === "up"
+							? Math.max(0, padTop + plotH - yBe)
+							: Math.max(0, yBe - padTop);
+
+					if (greenH > 0) {
+						ctx.fillStyle = "rgba(34, 197, 94, 0.15)";
+						ctx.fillRect(x1, greenTop, boxW, greenH);
+					}
+					if (redH > 0) {
+						ctx.fillStyle = "rgba(244, 63, 94, 0.13)";
+						ctx.fillRect(x1, redTop, boxW, redH);
+					}
+
+					ctx.beginPath();
+					ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+					ctx.lineWidth = 1.25;
+					ctx.moveTo(x1, yBe);
+					ctx.lineTo(x2, yBe);
+					ctx.stroke();
+
+					if (!nextStep && computePnl) {
+						const yLive = yForProb(headMid);
+						const livePnl = computePnl(step, headMid);
+						ctx.beginPath();
+						ctx.setLineDash([4, 3]);
+						ctx.strokeStyle =
+							livePnl >= 0
+								? "rgba(134, 239, 172, 0.85)"
+								: "rgba(253, 164, 175, 0.85)";
+						ctx.lineWidth = 1.15;
+						ctx.moveTo(x1, yBe);
+						ctx.lineTo(nowX, yLive);
+						ctx.stroke();
+						ctx.setLineDash([]);
+
+						if (!compact) {
+							const beLabel = `BE ${formatCentsCompact(rawBe)}`;
+							const ly = Math.max(
+								padTop + 10,
+								Math.min(padTop + plotH - 8, yBe - 7),
+							);
+							ctx.font =
+								"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+							ctx.textAlign = "left";
+							ctx.textBaseline = "middle";
+							ctx.fillStyle = "#e2e8f0";
+							ctx.fillText(beLabel, x1 + 6, ly);
+						}
+					}
+				}
+			}
+
 			// Draw curves only when >= 2 distinct points exist (or flat live baseline).
 			const primaryColor = themeColorRef.current;
 			const primaryStroke = hsl(primaryColor);
+			const secondaryAlpha = hasPnlSubpane ? 0.42 : 1;
 			if (effectivePoints.length >= 2) {
 				// Subtle vertical venue-themed gradient fill under primary line.
 				const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
@@ -620,8 +1025,9 @@ export function LiveProbabilityCanvas({
 
 				// Secondary mirrored line (`1 - mid`).
 				ctx.beginPath();
+				ctx.globalAlpha = secondaryAlpha;
 				ctx.strokeStyle = SECONDARY_HEX;
-				ctx.lineWidth = 1.6;
+				ctx.lineWidth = hasPnlSubpane ? 1.3 : 1.6;
 				ctx.lineJoin = "round";
 				ctx.lineCap = "round";
 				effectivePoints.forEach((pt, idx) => {
@@ -631,6 +1037,7 @@ export function LiveProbabilityCanvas({
 					else ctx.lineTo(x, y);
 				});
 				ctx.stroke();
+				ctx.globalAlpha = 1;
 
 				// Primary line (`mid`).
 				ctx.beginPath();
@@ -899,6 +1306,111 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
+			// Synced bottom Tracking P&L ($) sub-pane
+			if (hasPnlSubpane && computePnl) {
+				const pTop = padTop + plotH + pnlGap;
+				const pPts: Array<{ x: number; pnl: number }> = [];
+				let sIdx = 0;
+				const firstEntryTs = timeline[0]?.tsMs ?? Infinity;
+				for (const pt of effectivePoints) {
+					while (
+						sIdx + 1 < timeline.length &&
+						(timeline[sIdx + 1]?.tsMs ?? Infinity) <= pt.tsMs
+					) {
+						sIdx += 1;
+					}
+					const step = timeline[sIdx];
+					if (!step || pt.tsMs < firstEntryTs) {
+						pPts.push({ x: xForTs(pt.tsMs), pnl: 0 });
+					} else {
+						pPts.push({
+							x: xForTs(pt.tsMs),
+							pnl: computePnl(step, pt.mid),
+						});
+					}
+				}
+				const maxAbs = Math.max(1, ...pPts.map((p) => Math.abs(p.pnl)));
+				const yForPnl = (v: number) =>
+					pTop + pnlSubpaneH / 2 - (v / maxAbs) * (pnlSubpaneH / 2 - 6);
+				const zeroY = yForPnl(0);
+
+				drawRoundedRect(
+					ctx,
+					padLeft,
+					pTop,
+					rightEdgeX - padLeft,
+					pnlSubpaneH,
+					4,
+				);
+				ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+				ctx.fill();
+				ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+				ctx.lineWidth = 0.8;
+				ctx.stroke();
+
+				ctx.beginPath();
+				ctx.setLineDash([2, 3]);
+				ctx.strokeStyle = "rgba(148, 163, 184, 0.30)";
+				ctx.lineWidth = 0.8;
+				ctx.moveTo(padLeft, zeroY);
+				ctx.lineTo(rightEdgeX, zeroY);
+				ctx.stroke();
+				ctx.setLineDash([]);
+
+				ctx.fillStyle = "#64748b";
+				ctx.textAlign = "left";
+				ctx.textBaseline = "top";
+				ctx.font =
+					"600 8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				ctx.fillText("TRACKING P&L", padLeft + 6, pTop + 4);
+
+				if (pPts.length >= 2) {
+					const lastPnl = pPts[pPts.length - 1]?.pnl ?? 0;
+					const strokeColor = lastPnl >= 0 ? "#22c55e" : "#f43f5e";
+					const fillColor =
+						lastPnl >= 0
+							? "rgba(34, 197, 94, 0.20)"
+							: "rgba(244, 63, 94, 0.20)";
+					ctx.beginPath();
+					ctx.moveTo((pPts[0] as { x: number; pnl: number }).x, zeroY);
+					for (const p of pPts) {
+						ctx.lineTo(p.x, yForPnl(p.pnl));
+					}
+					ctx.lineTo(
+						(pPts[pPts.length - 1] as { x: number; pnl: number }).x,
+						zeroY,
+					);
+					ctx.closePath();
+					ctx.fillStyle = fillColor;
+					ctx.fill();
+
+					ctx.beginPath();
+					pPts.forEach((p, idx) => {
+						const py = yForPnl(p.pnl);
+						if (idx === 0) ctx.moveTo(p.x, py);
+						else ctx.lineTo(p.x, py);
+					});
+					ctx.strokeStyle = strokeColor;
+					ctx.lineWidth = 1.6;
+					ctx.lineJoin = "round";
+					ctx.lineCap = "round";
+					ctx.stroke();
+
+					if (!compact) {
+						ctx.fillStyle = strokeColor;
+						ctx.textAlign = "left";
+						ctx.textBaseline = "middle";
+						ctx.font =
+							"700 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+						ctx.fillText(
+							formatSignedUsdCompact(lastPnl),
+							rightEdgeX + 8,
+							pTop + pnlSubpaneH / 2,
+						);
+					}
+				}
+			}
+
 			// Interactive vertical crosshair line when hovering.
 			if (hoverXRef.current !== null) {
 				const hx = Math.min(
@@ -910,7 +1422,12 @@ export function LiveProbabilityCanvas({
 				ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
 				ctx.lineWidth = 1;
 				ctx.moveTo(hx, padTop);
-				ctx.lineTo(hx, padTop + plotH);
+				ctx.lineTo(
+					hx,
+					hasPnlSubpane
+						? padTop + plotH + pnlGap + pnlSubpaneH
+						: padTop + plotH,
+				);
 				ctx.stroke();
 				ctx.setLineDash([]);
 			}
@@ -961,19 +1478,73 @@ export function LiveProbabilityCanvas({
 
 	const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
 		const canvas = canvasRef.current;
-		if (!canvas || points.length === 0) return;
+		if (!canvas) return;
 		const rect = canvas.getBoundingClientRect();
 		const x = e.clientX - rect.left;
 		const padLeft = 10;
-		const hasAlgoLines = Boolean(algoOverlay && algoOverlay.lines.length > 0);
 		const compact = rect.width < 480;
+		const isMultiMode = Boolean(multiSeries && multiSeries.length > 0);
+
+		if (isMultiMode && multiSeries) {
+			const padRight = getPadRight(rect.width, false, true);
+			const plotW = Math.max(40, rect.width - padLeft - padRight);
+			if (x < padLeft || x > padLeft + plotW) {
+				hoverXRef.current = null;
+				setHoverInfo(null);
+				return;
+			}
+			hoverXRef.current = x;
+			const nowWallMs = Date.now();
+			let firstTs = nowWallMs - 3_600_000;
+			let lastTs = nowWallMs;
+			let found = false;
+			for (const s of multiSeries) {
+				for (const pt of s.points) {
+					if (!found) {
+						firstTs = pt.tsMs;
+						lastTs = pt.tsMs;
+						found = true;
+					} else {
+						if (pt.tsMs < firstTs) firstTs = pt.tsMs;
+						if (pt.tsMs > lastTs) lastTs = pt.tsMs;
+					}
+				}
+			}
+			lastTs = Math.max(
+				firstTs + 1_000,
+				found ? Math.max(lastTs, nowWallMs) : nowWallMs,
+			);
+			const targetTs = firstTs + ((x - padLeft) / plotW) * (lastTs - firstTs);
+			const multiRows = multiSeries
+				.map((s) => ({
+					id: s.id,
+					label: s.label,
+					color: s.color,
+					pct: interpolateMidAtTs(s.points, targetTs, s.liveMid) * 100,
+					badge: s.badge,
+					badgeTone: s.badgeTone,
+				}))
+				.sort((a, b) => b.pct - a.pct);
+			setHoverInfo({
+				x,
+				y: Math.max(8, Math.min(rect.height - 96, e.clientY - rect.top - 40)),
+				tsMs: targetTs,
+				primaryPct: multiRows[0]?.pct ?? 0,
+				secondaryPct: 0,
+				multiRows,
+			});
+			return;
+		}
+
+		if (points.length === 0) return;
+		const hasAlgoLines = Boolean(algoOverlay && algoOverlay.lines.length > 0);
 		const hasFutureRegion = Boolean(
 			!compact &&
 				algoOverlay &&
 				(algoOverlay.lines.some((l) => l.extendsFuture) ||
 					algoOverlay.zones.some((z) => z.scope === "future")),
 		);
-		const padRight = getPadRight(rect.width, hasAlgoLines);
+		const padRight = getPadRight(rect.width, hasAlgoLines, false);
 		const plotW = Math.max(40, rect.width - padLeft - padRight);
 		const histW = hasFutureRegion ? plotW * 0.78 : plotW;
 		if (x < padLeft || x > padLeft + histW) {
@@ -983,11 +1554,11 @@ export function LiveProbabilityCanvas({
 		}
 		hoverXRef.current = x;
 		const frac = (x - padLeft) / histW;
-		const firstTs = points[0]?.tsMs ?? Date.now();
-		const lastTs = Math.max(
-			firstTs + 1_000,
-			points[points.length - 1]?.tsMs ?? Date.now(),
-		);
+		const firstTs =
+			renderedSpanRef.current?.firstTs ?? points[0]?.tsMs ?? Date.now();
+		const lastTs =
+			renderedSpanRef.current?.lastTs ??
+			Math.max(firstTs + 1_000, points[points.length - 1]?.tsMs ?? Date.now());
 		const targetTs = firstTs + frac * (lastTs - firstTs);
 		let best = points[0] as CanvasProbabilityPoint;
 		let bestDist = Math.abs(best.tsMs - targetTs);
@@ -998,12 +1569,29 @@ export function LiveProbabilityCanvas({
 				bestDist = dist;
 			}
 		}
+		const activeStep =
+			algoOverlay?.showPnlSubpane !== false && algoOverlay?.findActiveStep
+				? algoOverlay.findActiveStep(algoOverlay.positionTimeline, best.tsMs)
+				: null;
 		setHoverInfo({
 			x,
-			y: Math.max(8, Math.min(rect.height - 64, e.clientY - rect.top - 36)),
+			y: Math.max(8, Math.min(rect.height - 96, e.clientY - rect.top - 40)),
 			tsMs: best.tsMs,
 			primaryPct: best.mid * 100,
 			secondaryPct: (1 - best.mid) * 100,
+			positionSummary:
+				activeStep && algoOverlay?.formatPositionSummary
+					? algoOverlay.formatPositionSummary(
+							activeStep,
+							outcomes[0],
+							outcomes[1],
+						)
+					: null,
+			trackingPnlUsd:
+				activeStep && algoOverlay?.computeTrackingPnl
+					? algoOverlay.computeTrackingPnl(activeStep, best.mid)
+					: null,
+			feesComplete: activeStep?.feesComplete ?? true,
 		});
 	};
 
@@ -1015,7 +1603,10 @@ export function LiveProbabilityCanvas({
 	return (
 		<div
 			ref={containerRef}
-			className="relative h-56 w-full select-none sm:h-72"
+			className={cn(
+				"relative w-full select-none",
+				hasPnlSubpaneLayout ? "h-72 sm:h-80" : "h-56 sm:h-72",
+			)}
 			data-timeframe={timeframe}
 		>
 			<canvas
@@ -1025,57 +1616,136 @@ export function LiveProbabilityCanvas({
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
 				className="block h-full w-full cursor-crosshair touch-none"
 			/>
-			{hoverInfo ? (
-				<div
-					className="pointer-events-none absolute z-10 min-w-36 rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
-					style={{
-						left: Math.min(
+			{hoverInfo
+				? (() => {
+						const tooltipLeft = Math.min(
 							Math.max(8, hoverInfo.x + 12),
-							Math.max(8, sizeRef.current.width - 160),
-						),
-						top: hoverInfo.y,
-					}}
-				>
-					<div className="mb-1 font-mono text-[10px] text-slate-400">
-						{formatTooltipTime(hoverInfo.tsMs)}
-					</div>
-					<div className="flex items-center justify-between gap-3">
-						<span className="flex items-center gap-1.5 text-slate-300">
-							<span
-								className={cn(
-									"inline-block size-2 rounded-full",
-									venueTheme === "kalshi"
-										? "bg-venue-kalshi"
-										: "bg-venue-polymarket",
+							Math.max(8, sizeRef.current.width - 188),
+						);
+						return (
+							<div
+								className="pointer-events-none absolute z-10 min-w-40 rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
+								style={{
+									left: tooltipLeft,
+									maxWidth: Math.max(
+										160,
+										sizeRef.current.width - tooltipLeft - 8,
+									),
+									top: hoverInfo.y,
+								}}
+							>
+								<div className="mb-1 font-mono text-[10px] text-slate-400">
+									{formatTooltipTime(hoverInfo.tsMs)}
+								</div>
+								{hoverInfo.multiRows ? (
+									<div className="space-y-0.5">
+										{hoverInfo.multiRows.map((row) => (
+											<div
+												key={row.id}
+												className="flex items-center justify-between gap-3"
+											>
+												<span className="flex items-center gap-1.5 truncate text-slate-200">
+													<span
+														className="inline-block size-2 shrink-0 rounded-full"
+														style={{ backgroundColor: row.color }}
+													/>
+													<span className="truncate">{row.label}</span>
+												</span>
+												<span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
+													<span className="text-slate-100">
+														{row.pct.toFixed(1)}%
+													</span>
+													{row.badge ? (
+														<span
+															className={cn(
+																"text-[10px]",
+																row.badgeTone === "emerald"
+																	? "text-emerald-400"
+																	: row.badgeTone === "rose"
+																		? "text-rose-400"
+																		: "text-slate-400",
+															)}
+														>
+															{row.badge}
+														</span>
+													) : null}
+												</span>
+											</div>
+										))}
+									</div>
+								) : (
+									<>
+										<div className="flex items-center justify-between gap-3">
+											<span className="flex items-center gap-1.5 text-slate-300">
+												<span
+													className={cn(
+														"inline-block size-2 rounded-full",
+														venueTheme === "kalshi"
+															? "bg-venue-kalshi"
+															: "bg-venue-polymarket",
+													)}
+												/>
+												{shortOutcomeLabel(outcomes[0], 12)}
+											</span>
+											<span
+												className={cn(
+													"font-mono font-semibold tabular-nums",
+													venueTheme === "kalshi"
+														? "text-venue-kalshi"
+														: "text-venue-polymarket",
+												)}
+											>
+												{hoverInfo.primaryPct.toFixed(1)}%
+											</span>
+										</div>
+										<div className="mt-0.5 flex items-center justify-between gap-3">
+											<span className="flex items-center gap-1.5 text-slate-400">
+												<span
+													className="inline-block size-2 rounded-full"
+													style={{ backgroundColor: SECONDARY_HEX }}
+												/>
+												{shortOutcomeLabel(outcomes[1], 12)}
+											</span>
+											<span className="font-mono tabular-nums text-slate-300">
+												{hoverInfo.secondaryPct.toFixed(1)}%
+											</span>
+										</div>
+										{hoverInfo.positionSummary ||
+										(hoverInfo.trackingPnlUsd !== null &&
+											hoverInfo.trackingPnlUsd !== undefined) ? (
+											<div className="mt-1.5 space-y-0.5 border-white/10 border-t pt-1 font-mono text-[10px] tabular-nums">
+												{hoverInfo.positionSummary ? (
+													<div className="break-words text-slate-300">
+														{hoverInfo.positionSummary}
+													</div>
+												) : null}
+												{hoverInfo.trackingPnlUsd !== null &&
+												hoverInfo.trackingPnlUsd !== undefined ? (
+													<div className="flex items-center justify-between gap-2">
+														<span className="text-slate-400">
+															{hoverInfo.feesComplete === false
+																? "P&L (pre-fee)"
+																: "Tracking P&L"}
+														</span>
+														<span
+															className={
+																hoverInfo.trackingPnlUsd >= 0
+																	? "font-semibold text-emerald-400"
+																	: "font-semibold text-rose-400"
+															}
+														>
+															{formatSignedUsdCompact(hoverInfo.trackingPnlUsd)}
+														</span>
+													</div>
+												) : null}
+											</div>
+										) : null}
+									</>
 								)}
-							/>
-							{shortOutcomeLabel(outcomes[0], 12)}
-						</span>
-						<span
-							className={cn(
-								"font-mono font-semibold tabular-nums",
-								venueTheme === "kalshi"
-									? "text-venue-kalshi"
-									: "text-venue-polymarket",
-							)}
-						>
-							{hoverInfo.primaryPct.toFixed(1)}%
-						</span>
-					</div>
-					<div className="mt-0.5 flex items-center justify-between gap-3">
-						<span className="flex items-center gap-1.5 text-slate-400">
-							<span
-								className="inline-block size-2 rounded-full"
-								style={{ backgroundColor: SECONDARY_HEX }}
-							/>
-							{shortOutcomeLabel(outcomes[1], 12)}
-						</span>
-						<span className="font-mono tabular-nums text-slate-300">
-							{hoverInfo.secondaryPct.toFixed(1)}%
-						</span>
-					</div>
-				</div>
-			) : null}
+							</div>
+						);
+					})()
+				: null}
 		</div>
 	);
 }

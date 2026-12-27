@@ -16,6 +16,12 @@
  * @public
  */
 
+import {
+	dedupeDesiredQuotesAgainstResting,
+	formatPositionDirectionSummary,
+	formatStandingOrderLabel,
+	replayPositionTimeline,
+} from "../market-trace-position";
 import type {
 	AlgorithmMarketTrace,
 	AlgorithmMarketTraceInput,
@@ -180,7 +186,18 @@ export function projectLateSettleTrace(
 	const lines: AlgorithmTraceLine[] = [];
 	const zones: AlgorithmTraceZone[] = [];
 
-	if (vwapA !== null) {
+	const positionTimeline = replayPositionTimeline({
+		fills,
+		tokenA,
+		tokenB,
+		holdingsComplete,
+	});
+	const latestStep =
+		positionTimeline.length > 0
+			? (positionTimeline[positionTimeline.length - 1] ?? null)
+			: null;
+
+	if (positionTimeline.length === 0 && vwapA !== null) {
 		lines.push({
 			id: "vwap:a",
 			kind: "vwap_a",
@@ -226,6 +243,7 @@ export function projectLateSettleTrace(
 		const chartProbA = isSecondary
 			? round4(1 - order.limitPrice)
 			: round4(order.limitPrice);
+		const outcomeLabel = isSecondary ? outcomeB : outcomeA;
 		lines.push({
 			id: `rest:${order.orderId}`,
 			kind: "resting_order",
@@ -234,25 +252,54 @@ export function projectLateSettleTrace(
 			nativePrice: round4(order.limitPrice),
 			chartProbA,
 			shares: order.shares !== null ? round4(order.shares) : null,
-			label: `REST ${order.side} ${formatCents(order.limitPrice)}`,
+			label: formatStandingOrderLabel({
+				kind: "resting",
+				side: order.side,
+				outcome: outcomeLabel,
+				limitPrice: order.limitPrice,
+				chartProbA,
+				isSecondary,
+				shares: order.shares,
+			}),
 			sublabel: order.status,
-			tone: "emerald",
+			tone: isSecondary ? "amber" : "emerald",
 			style: "solid",
 			extendsFuture: true,
 		});
 	}
 
-	const sortedLevels = config ? [...config.levels].sort((a, b) => b - a) : [];
-	sortedLevels.forEach((level, idx) => {
+	const rawDesiredLevels = (config ? [...config.levels] : [])
+		.sort((a, b) => b - a)
+		.map((level, idx) => ({
+			tokenId: tokenA,
+			outcome: outcomeA,
+			side: "BUY" as const,
+			limitPrice: round4(level),
+			shares: null,
+			level: idx,
+		}));
+	const desiredLevels = dedupeDesiredQuotesAgainstResting(
+		restingOrders,
+		rawDesiredLevels,
+	);
+	desiredLevels.forEach((quote, idx) => {
 		lines.push({
-			id: `ladder:${idx}:${round4(level)}`,
+			id: `ladder:${idx}:${round4(quote.limitPrice)}`,
 			kind: "desired_quote",
 			side: "BUY",
 			tokenId: tokenA,
-			nativePrice: round4(level),
-			chartProbA: round4(level),
+			nativePrice: round4(quote.limitPrice),
+			chartProbA: round4(quote.limitPrice),
 			shares: null,
-			label: `LADDER BUY ${formatCents(level)}`,
+			label: formatStandingOrderLabel({
+				kind: "desired",
+				side: "BUY",
+				outcome: outcomeA,
+				limitPrice: quote.limitPrice,
+				chartProbA: quote.limitPrice,
+				isSecondary: false,
+				shares: null,
+			}),
 			sublabel: "configured level",
 			tone: "sky",
 			style: "dashed",
@@ -279,6 +326,7 @@ export function projectLateSettleTrace(
 		markers,
 		lines,
 		zones,
+		positionTimeline,
 		summary: {
 			configAvailable: config !== null,
 			holdingsComplete,
@@ -292,14 +340,15 @@ export function projectLateSettleTrace(
 			buyFillsCount,
 			sellFillsCount,
 			restingOrdersCount: restingOrders.length,
-			desiredQuotesCount: sortedLevels.length,
+			desiredQuotesCount: desiredLevels.length,
 			activeReason: input.latestDecision?.reason ?? null,
 			activeDetail: input.latestDecision?.detail ?? null,
 			activeReasonClass: "unclassified",
 			hedgeCapBasis: "unavailable",
-			desiredStandingSummary:
-				sortedLevels.length > 0
-					? `Hold to $1.00 settlement · ${sortedLevels.length} configured BUY level(s)`
+			desiredStandingSummary: latestStep
+				? formatPositionDirectionSummary(latestStep, outcomeA, outcomeB)
+				: desiredLevels.length > 0
+					? `Hold to $1.00 settlement · ${desiredLevels.length} configured BUY level(s)`
 					: "Hold to $1.00 settlement",
 		},
 		dataQuality: {
