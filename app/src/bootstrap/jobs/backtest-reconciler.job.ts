@@ -26,6 +26,10 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import type { Sql } from "postgres";
 import {
+	BACKTEST_CALIBRATION_RETENTION_DAYS,
+	pruneBacktestCalibrations,
+} from "@/adapters/server/db/backtest-calibrations";
+import {
 	BACKTEST_RUN_RETENTION_DAYS,
 	buildBacktestRunRowFromStatus,
 	hasBacktestRunForEnv,
@@ -66,92 +70,117 @@ export function startBacktestReconcilerJob(
 
 	async function tick(): Promise<void> {
 		if (stopped || running) return;
-		const cap = deps.capability();
-		if (!cap) return;
 		running = true;
 		try {
-			if (!seeded) {
-				const hasAny = await hasBacktestRunForEnv(deps.sql, deps.environment);
-				if (hasAny && seededIds.size === 0) {
-					seeded = true;
-				} else {
-					const listed = await cap.listRuns(50);
-					if (listed.ok) {
-						let allSucceeded = true;
-						for (const item of listed.data.runs) {
-							if (stopped) return;
-							if (seededIds.has(item.runId)) continue;
-							const status = await cap.getRunStatus(item.runId, {
-								includeMarkets: false,
-								includeFills: false,
-							});
-							if (status.ok) {
-								if (
-									!deps.capabilityPersistsStatus ||
-									status.data.status === "running"
-								) {
-									await upsertBacktestRun(
-										deps.sql,
-										buildBacktestRunRowFromStatus({
-											environment: deps.environment,
-											status: status.data,
-										}),
-									);
+			const cap = deps.capability();
+			if (cap) {
+				try {
+					if (!seeded) {
+						const hasAny = await hasBacktestRunForEnv(
+							deps.sql,
+							deps.environment,
+						);
+						if (hasAny && seededIds.size === 0) {
+							seeded = true;
+						} else {
+							const listed = await cap.listRuns(50);
+							if (listed.ok) {
+								let allSucceeded = true;
+								for (const item of listed.data.runs) {
+									if (stopped) return;
+									if (seededIds.has(item.runId)) continue;
+									const status = await cap.getRunStatus(item.runId, {
+										includeMarkets: false,
+										includeFills: false,
+									});
+									if (status.ok) {
+										if (
+											!deps.capabilityPersistsStatus ||
+											status.data.status === "running"
+										) {
+											await upsertBacktestRun(
+												deps.sql,
+												buildBacktestRunRowFromStatus({
+													environment: deps.environment,
+													status: status.data,
+												}),
+											);
+										}
+										seededIds.add(item.runId);
+									} else if (status.error === "not_found") {
+										seededIds.add(item.runId);
+									} else {
+										allSucceeded = false;
+									}
 								}
-								seededIds.add(item.runId);
-							} else if (status.error === "not_found") {
-								seededIds.add(item.runId);
-							} else {
-								allSucceeded = false;
+								if (allSucceeded) seeded = true;
 							}
 						}
-						if (allSucceeded) seeded = true;
 					}
-				}
-			}
 
-			const runningIds = await listRunningBacktestRunIds(
-				deps.sql,
-				deps.environment,
-				1,
-			);
-			const nextRunId = runningIds[0];
-			if (nextRunId && !stopped) {
-				const status = await cap.getRunStatus(nextRunId, {
-					includeMarkets: false,
-					includeFills: false,
-				});
-				if (status.ok && status.data.status !== "running") {
-					if (!deps.capabilityPersistsStatus) {
-						await upsertBacktestRun(
-							deps.sql,
-							buildBacktestRunRowFromStatus({
+					const runningIds = await listRunningBacktestRunIds(
+						deps.sql,
+						deps.environment,
+						1,
+					);
+					const nextRunId = runningIds[0];
+					if (nextRunId && !stopped) {
+						const status = await cap.getRunStatus(nextRunId, {
+							includeMarkets: false,
+							includeFills: false,
+						});
+						if (status.ok && status.data.status !== "running") {
+							if (!deps.capabilityPersistsStatus) {
+								await upsertBacktestRun(
+									deps.sql,
+									buildBacktestRunRowFromStatus({
+										environment: deps.environment,
+										status: status.data,
+									}),
+								);
+							}
+						} else if (!status.ok && status.error === "not_found") {
+							await markBacktestRunLost(deps.sql, {
 								environment: deps.environment,
-								status: status.data,
-							}),
-						);
+								runId: nextRunId,
+							});
+						}
 					}
-				} else if (!status.ok && status.error === "not_found") {
-					await markBacktestRunLost(deps.sql, {
-						environment: deps.environment,
-						runId: nextRunId,
-					});
+
+					const cutoffIso = new Date(
+						Date.now() - BACKTEST_RUN_RETENTION_DAYS * DAY_MS,
+					).toISOString();
+					await pruneBacktestRuns(deps.sql, cutoffIso);
+				} catch (err: unknown) {
+					const fields = failureFields(err);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+							error_code: fields.errorCode ?? fields.errorName,
+						},
+						"backtest reconciler tick failed; will retry",
+					);
 				}
 			}
 
-			const cutoffIso = new Date(
-				Date.now() - BACKTEST_RUN_RETENTION_DAYS * DAY_MS,
-			).toISOString();
-			await pruneBacktestRuns(deps.sql, cutoffIso);
-		} catch (err: unknown) {
-			const fields = failureFields(err);
-			log.warn(
-				{
-					event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
-					error_code: fields.errorCode ?? fields.errorName,
-				},
-				"backtest reconciler tick failed; will retry",
-			);
+			if (!stopped) {
+				try {
+					const calCutoffIso = new Date(
+						Date.now() - BACKTEST_CALIBRATION_RETENTION_DAYS * DAY_MS,
+					).toISOString();
+					await pruneBacktestCalibrations(deps.sql, calCutoffIso);
+				} catch (err: unknown) {
+					const fields = failureFields(err);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_BACKTEST_PERSIST_FAILED,
+							error_code: fields.errorCode ?? fields.errorName,
+							table: "poly_backtest_calibrations",
+						},
+						"backtest calibration retention prune failed; will retry",
+					);
+				}
+			}
 		} finally {
 			running = false;
 		}

@@ -97,6 +97,7 @@ export const POLY_BACKTEST_RUN_ROUTE_IDS = [
 	"poly.backtest.list",
 	"poly.backtest.status",
 	"poly.backtest.stop",
+	"poly.backtest.calibrations.list",
 ] as const;
 
 /** The capability id of Poly's hosted sandbox backtest runner (task.1791071242). */

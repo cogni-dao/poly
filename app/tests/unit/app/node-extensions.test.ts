@@ -218,6 +218,7 @@ describe("poly node extensions: the quant read is the shared account:read grant"
       "api/v1/poly/backtest/route.ts",
       "api/v1/poly/backtest/[runId]/route.ts",
       "api/v1/poly/backtest/[runId]/stop/route.ts",
+      "api/v1/poly/backtest/calibrations/route.ts",
     ];
     const ids = files.flatMap((file) =>
       [

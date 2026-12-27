@@ -1,0 +1,45 @@
+CREATE TABLE "poly_backtest_calibrations" (
+	"environment" text NOT NULL,
+	"calibration_id" text NOT NULL,
+	"algorithm_id" text NOT NULL,
+	"cohort_id" text NOT NULL,
+	"cohort_sha256" text NOT NULL,
+	"backtest_run_id" text,
+	"arm_spec" text,
+	"arm_hash" text,
+	"commit_sha" text,
+	"policy_hash" text NOT NULL,
+	"planner_digest" text,
+	"config_hash" text,
+	"evaluated_at" timestamp with time zone NOT NULL,
+	"window_start" timestamp with time zone NOT NULL,
+	"window_end" timestamp with time zone NOT NULL,
+	"overlap_markets" integer NOT NULL,
+	"live_settled_markets" integer NOT NULL,
+	"live_fills" integer,
+	"backtest_fills" integer,
+	"live_cost_usdc" double precision,
+	"backtest_cost_usdc" double precision,
+	"live_edge_pct" double precision,
+	"backtest_edge_pct" double precision,
+	"edge_bias_pct" double precision,
+	"edge_wmae_pct" double precision,
+	"fill_ratio" double precision,
+	"live_rewards_usdc" double precision,
+	"modeled_rewards_usdc" double precision,
+	"rewards_ratio" double precision,
+	"stale_policy" boolean DEFAULT false NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "poly_backtest_calibrations_pk" PRIMARY KEY("environment","calibration_id"),
+	CONSTRAINT "poly_backtest_calibrations_algorithm_check" CHECK ("poly_backtest_calibrations"."algorithm_id" IN ('poly.market-maker.two-sided','poly.rewards-maker')),
+	CONSTRAINT "poly_backtest_calibrations_cohort_sha256_check" CHECK ("poly_backtest_calibrations"."cohort_sha256" ~ '^sha256:[a-f0-9]{64}$'),
+	CONSTRAINT "poly_backtest_calibrations_window_check" CHECK ("poly_backtest_calibrations"."window_end" >= "poly_backtest_calibrations"."window_start"),
+	CONSTRAINT "poly_backtest_calibrations_counts_check" CHECK ("poly_backtest_calibrations"."overlap_markets" >= 0 AND "poly_backtest_calibrations"."live_settled_markets" >= 0 AND "poly_backtest_calibrations"."overlap_markets" <= "poly_backtest_calibrations"."live_settled_markets" AND ("poly_backtest_calibrations"."live_fills" IS NULL OR "poly_backtest_calibrations"."live_fills" >= 0) AND ("poly_backtest_calibrations"."backtest_fills" IS NULL OR "poly_backtest_calibrations"."backtest_fills" >= 0)),
+	CONSTRAINT "poly_backtest_calibrations_nonneg_finite_check" CHECK (("poly_backtest_calibrations"."live_cost_usdc" IS NULL OR ("poly_backtest_calibrations"."live_cost_usdc" >= 0 AND "poly_backtest_calibrations"."live_cost_usdc" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."backtest_cost_usdc" IS NULL OR ("poly_backtest_calibrations"."backtest_cost_usdc" >= 0 AND "poly_backtest_calibrations"."backtest_cost_usdc" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."edge_wmae_pct" IS NULL OR ("poly_backtest_calibrations"."edge_wmae_pct" >= 0 AND "poly_backtest_calibrations"."edge_wmae_pct" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."fill_ratio" IS NULL OR ("poly_backtest_calibrations"."fill_ratio" >= 0 AND "poly_backtest_calibrations"."fill_ratio" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."live_rewards_usdc" IS NULL OR ("poly_backtest_calibrations"."live_rewards_usdc" >= 0 AND "poly_backtest_calibrations"."live_rewards_usdc" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."modeled_rewards_usdc" IS NULL OR ("poly_backtest_calibrations"."modeled_rewards_usdc" >= 0 AND "poly_backtest_calibrations"."modeled_rewards_usdc" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."rewards_ratio" IS NULL OR ("poly_backtest_calibrations"."rewards_ratio" >= 0 AND "poly_backtest_calibrations"."rewards_ratio" < 'Infinity'::double precision))),
+	CONSTRAINT "poly_backtest_calibrations_signed_finite_check" CHECK (("poly_backtest_calibrations"."live_edge_pct" IS NULL OR ("poly_backtest_calibrations"."live_edge_pct" > '-Infinity'::double precision AND "poly_backtest_calibrations"."live_edge_pct" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."backtest_edge_pct" IS NULL OR ("poly_backtest_calibrations"."backtest_edge_pct" > '-Infinity'::double precision AND "poly_backtest_calibrations"."backtest_edge_pct" < 'Infinity'::double precision)) AND ("poly_backtest_calibrations"."edge_bias_pct" IS NULL OR ("poly_backtest_calibrations"."edge_bias_pct" > '-Infinity'::double precision AND "poly_backtest_calibrations"."edge_bias_pct" < 'Infinity'::double precision)))
+);
+--> statement-breakpoint
+ALTER TABLE "poly_backtest_calibrations" ENABLE ROW LEVEL SECURITY;--> statement-breakpoint
+ALTER TABLE "poly_backtest_calibrations" FORCE ROW LEVEL SECURITY;--> statement-breakpoint
+CREATE INDEX "poly_backtest_calibrations_env_alg_eval_idx" ON "poly_backtest_calibrations" USING btree ("environment","algorithm_id","evaluated_at" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "poly_backtest_calibrations_env_alg_cohort_eval_idx" ON "poly_backtest_calibrations" USING btree ("environment","algorithm_id","cohort_id","evaluated_at" DESC NULLS LAST);
