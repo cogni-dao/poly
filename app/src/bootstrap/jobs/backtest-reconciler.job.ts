@@ -168,7 +168,20 @@ export function startBacktestReconcilerJob(
 					const calCutoffIso = new Date(
 						Date.now() - BACKTEST_CALIBRATION_RETENTION_DAYS * DAY_MS,
 					).toISOString();
-					await pruneBacktestCalibrations(deps.sql, calCutoffIso);
+					const pruned = await pruneBacktestCalibrations(
+						deps.sql,
+						calCutoffIso,
+					);
+					if (pruned > 0) {
+						log.info(
+							{
+								event: "poly.backtest_calibrations.pruned",
+								deleted: pruned,
+								cutoffIso: calCutoffIso,
+							},
+							"pruned expired backtest calibration rows",
+						);
+					}
 				} catch (err: unknown) {
 					const fields = failureFields(err);
 					log.warn(

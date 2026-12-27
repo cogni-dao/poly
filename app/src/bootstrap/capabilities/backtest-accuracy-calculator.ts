@@ -267,7 +267,7 @@ export function createBacktestAccuracyCalculator(deps: {
 				...(configHash ? [`config_hash:${configHash}`] : []),
 			];
 
-			const staleFlag = row.stale_policy === true;
+			const staleFlag = row.stale_policy !== false;
 			const policyMismatch =
 				p.expected_policy_hash !== undefined &&
 				p.expected_policy_hash !== policyHash;
@@ -299,7 +299,7 @@ export function createBacktestAccuracyCalculator(deps: {
 			const pickField = (
 				key: string,
 				nullReason: NonNullable<MetricSample["reason"]>,
-				transform?: (n: number) => number,
+				opts?: { transform?: (n: number) => number; nonNeg?: boolean },
 			): MetricSample => {
 				const parsed = parseNullableFinite(row[key]);
 				if (!parsed.ok) {
@@ -318,13 +318,29 @@ export function createBacktestAccuracyCalculator(deps: {
 						evaluatedAt,
 					);
 				}
+				if (opts?.nonNeg && parsed.value < 0) {
+					return unavailable(
+						unit,
+						"incomplete_or_invalid_source",
+						[...refs, `detail=invalid_${key}`],
+						evaluatedAt,
+					);
+				}
 				const value = round4(
-					transform ? transform(parsed.value) : parsed.value,
+					opts?.transform ? opts.transform(parsed.value) : parsed.value,
 				);
+				if (!Number.isFinite(value)) {
+					return unavailable(
+						unit,
+						"incomplete_or_invalid_source",
+						[...refs, `detail=invalid_${key}`],
+						evaluatedAt,
+					);
+				}
 				return {
 					value,
 					unit,
-					complete: Number.isFinite(value),
+					complete: true,
 					sourceWatermarks: [{ source: SOURCE, asOf: evaluatedAt }],
 					evidenceRefs: refs,
 				};
@@ -332,15 +348,19 @@ export function createBacktestAccuracyCalculator(deps: {
 
 			switch (p.output) {
 				case "edge_abs_bias_pct":
-					return pickField("edge_bias_pct", "insufficient_history", (n) =>
-						Math.abs(n),
-					);
+					return pickField("edge_bias_pct", "insufficient_history", {
+						transform: (n) => Math.abs(n),
+					});
 				case "edge_wmae_pct":
-					return pickField("edge_wmae_pct", "insufficient_history");
+					return pickField("edge_wmae_pct", "insufficient_history", {
+						nonNeg: true,
+					});
 				case "fill_ratio":
-					return pickField("fill_ratio", "zero_denominator");
+					return pickField("fill_ratio", "zero_denominator", { nonNeg: true });
 				case "rewards_ratio":
-					return pickField("rewards_ratio", "zero_denominator");
+					return pickField("rewards_ratio", "zero_denominator", {
+						nonNeg: true,
+					});
 			}
 		},
 	};

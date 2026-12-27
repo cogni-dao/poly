@@ -31,10 +31,14 @@ const Sha256PrefixedSchema = z
 	.string()
 	.regex(/^sha256:[a-f0-9]{64}$/, "must be sha256:<64 lowercase hex>");
 
+const ISO_TS_RE =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
 const IsoTimestampSchema = z
 	.string()
 	.min(10)
 	.max(64)
+	.regex(ISO_TS_RE, "must be an ISO-8601 timestamp with timezone")
 	.refine((v) => Number.isFinite(Date.parse(v)), {
 		message: "must be a valid ISO timestamp",
 	});
@@ -45,7 +49,7 @@ const NullableNonNegInt = z
 	.number()
 	.int()
 	.min(0)
-	.max(Number.MAX_SAFE_INTEGER)
+	.max(2_147_483_647)
 	.nullable()
 	.optional();
 

@@ -7,6 +7,7 @@
  *   public Polymarket Data API v2 activity (`TRADE` fills by `condition_id`,
  *   `REWARD` payouts by wallet x UTC window `[windowStart, windowEnd)`) and
  *   optionally publish the row via admin `POST /api/v1/poly/backtest/calibrations`.
+ *   Note: `--publish` requires an **admin** bearer token in `COGNI_NODE_API_KEY`.
  * Usage:
  *   pnpm exec tsx scripts/quant/calibrate-backtest-accuracy.ts \
  *     --origin https://poly.cognidao.org --run-id <uuid> \
@@ -26,6 +27,9 @@ import {
 const DATA_API_V2_ACTIVITY_URL = "https://data-api.polymarket.com/v2/activity";
 const PAGE_LIMIT = 500;
 const MAX_PAGES = 10;
+const FETCH_TIMEOUT_MS = 15_000;
+const ISO_TS_RE =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 interface CliArgs {
 	origin: string;
@@ -92,23 +96,34 @@ interface ActivityPage {
 	pagination: { has_more: boolean; next_cursor: string | null };
 }
 
-async function fetchActivityCursorAll(
+async function fetchAllActivityUnfiltered(
 	wallet: string,
-	type: "TRADE" | "REWARD",
 	windowStart: string,
 	windowEnd: string,
 ): Promise<Array<Record<string, unknown>>> {
-	const startSec = Math.max(0, Math.floor(Date.parse(windowStart) / 1_000));
-	const endSec = Math.max(startSec, Math.ceil(Date.parse(windowEnd) / 1_000));
+	if (!ISO_TS_RE.test(windowStart) || !ISO_TS_RE.test(windowEnd)) {
+		throw new Error(
+			"windowStart and windowEnd must be ISO-8601 timestamps with timezone",
+		);
+	}
+	const startMs = Date.parse(windowStart);
+	const endMs = Date.parse(windowEnd);
+	if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+		throw new Error("invalid calibration window bounds");
+	}
+	const startSec = Math.max(0, Math.floor(startMs / 1_000));
+	const endSec = Math.max(startSec, Math.ceil(endMs / 1_000));
 	const out: Array<Record<string, unknown>> = [];
 	const seenCursors = new Set<string>();
 	const seenRows = new Set<string>();
 	let cursor: string | null = null;
 
+	// Fetch unfiltered /v2/activity (omit `type`) so SPLIT/MERGE/CONVERSION rows
+	// reach computeBacktestAccuracyMetrics and fail closed rather than being hidden
+	// by server-side filtering.
 	for (let page = 0; page < MAX_PAGES; page += 1) {
 		const url = new URL(DATA_API_V2_ACTIVITY_URL);
 		url.searchParams.set("user", wallet);
-		url.searchParams.set("type", type);
 		url.searchParams.set("start", String(startSec));
 		url.searchParams.set("end", String(endSec));
 		url.searchParams.set("limit", String(PAGE_LIMIT));
@@ -116,35 +131,54 @@ async function fetchActivityCursorAll(
 
 		const res = await fetch(url.toString(), {
 			headers: { accept: "application/json" },
+			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 		});
 		if (!res.ok) {
-			throw new Error(`data-api v2 ${type} HTTP ${res.status}`);
+			throw new Error(`data-api v2 activity HTTP ${res.status}`);
 		}
-		const body = (await res.json()) as ActivityPage;
-		if (!Array.isArray(body.data) || !body.pagination) {
-			throw new Error(`invalid data-api v2 ${type} payload`);
+		const body = (await res.json()) as Partial<ActivityPage>;
+		if (
+			!Array.isArray(body.data) ||
+			!body.pagination ||
+			typeof body.pagination.has_more !== "boolean"
+		) {
+			throw new Error("invalid data-api v2 activity payload");
 		}
+		const { has_more: hasMore, next_cursor: nextCursor } = body.pagination;
+		if (
+			nextCursor !== null &&
+			(typeof nextCursor !== "string" || nextCursor.length === 0)
+		) {
+			throw new Error("data-api v2 activity invalid next_cursor");
+		}
+		if (hasMore !== (nextCursor !== null)) {
+			throw new Error("data-api v2 activity inconsistent pagination state");
+		}
+
 		const batchKeys: string[] = [];
 		for (const row of body.data) {
+			const rowWallet = String(row.proxy_wallet ?? "").toLowerCase();
+			if (rowWallet && rowWallet !== wallet) {
+				throw new Error("data-api v2 activity proxy_wallet mismatch");
+			}
 			const serialized = JSON.stringify(row);
 			if (seenRows.has(serialized)) {
-				throw new Error(`data-api v2 ${type} overlapping pages`);
+				throw new Error("data-api v2 activity overlapping pages");
 			}
 			batchKeys.push(serialized);
 			out.push(row);
 		}
 		for (const k of batchKeys) seenRows.add(k);
 
-		const { has_more: hasMore, next_cursor: nextCursor } = body.pagination;
 		if (!hasMore && nextCursor === null) return out;
 		if (nextCursor === null || seenCursors.has(nextCursor)) {
-			throw new Error(`data-api v2 ${type} invalid or cyclic cursor`);
+			throw new Error("data-api v2 activity invalid or cyclic cursor");
 		}
 		seenCursors.add(nextCursor);
 		cursor = nextCursor;
 	}
 	throw new Error(
-		`data-api v2 ${type} hit MAX_PAGES=${MAX_PAGES} with has_more=true`,
+		`data-api v2 activity hit MAX_PAGES=${MAX_PAGES} with has_more=true`,
 	);
 }
 
@@ -155,7 +189,10 @@ async function main(): Promise<void> {
 
 	const runRes = await fetch(
 		`${args.origin}/api/v1/poly/backtest/${encodeURIComponent(args.runId)}?include=markets`,
-		{ headers: { Authorization: `Bearer ${apiKey}` } },
+		{
+			headers: { Authorization: `Bearer ${apiKey}` },
+			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+		},
 	);
 	if (!runRes.ok) {
 		throw new Error(`backtest status HTTP ${runRes.status}`);
@@ -182,22 +219,13 @@ async function main(): Promise<void> {
 		throw new Error(`backtest arm[${args.armIndex}] markets unavailable`);
 	}
 
-	const rawTrades = await fetchActivityCursorAll(
+	const rawAll = await fetchAllActivityUnfiltered(
 		args.wallet,
-		"TRADE",
 		args.windowStart,
 		args.windowEnd,
 	);
-	const rawRewards = args.includeRewardsWindow
-		? await fetchActivityCursorAll(
-				args.wallet,
-				"REWARD",
-				args.windowStart,
-				args.windowEnd,
-			)
-		: [];
 
-	const liveActivities: LiveTradeActivityRow[] = rawTrades.map((r) => ({
+	const liveActivities: LiveTradeActivityRow[] = rawAll.map((r) => ({
 		type: String(r.type ?? ""),
 		condition_id: String(r.condition_id ?? ""),
 		token_id: String(r.token_id ?? ""),
@@ -206,11 +234,20 @@ async function main(): Promise<void> {
 		usdc_size: Number(r.usdc_size ?? Number.NaN),
 		timestamp: Number(r.timestamp ?? Number.NaN),
 	}));
-	const liveRewards: LiveRewardActivityRow[] = rawRewards.map((r) => ({
-		type: String(r.type ?? ""),
-		usdc_size: Number(r.usdc_size ?? Number.NaN),
-		timestamp: Number(r.timestamp ?? Number.NaN),
-	}));
+	const liveRewards: LiveRewardActivityRow[] = args.includeRewardsWindow
+		? rawAll
+				.filter(
+					(r) =>
+						String(r.type ?? "")
+							.trim()
+							.toUpperCase() === "REWARD",
+				)
+				.map((r) => ({
+					type: String(r.type ?? ""),
+					usdc_size: Number(r.usdc_size ?? Number.NaN),
+					timestamp: Number(r.timestamp ?? Number.NaN),
+				}))
+		: [];
 
 	const metrics = computeBacktestAccuracyMetrics({
 		algorithmId: args.algorithmId,
@@ -224,9 +261,10 @@ async function main(): Promise<void> {
 	});
 
 	const nowIso = new Date().toISOString();
+	const safeCohort = args.cohortId.replace(/[^A-Za-z0-9._:-]/g, "-");
 	const calibrationId =
 		args.calibrationId ??
-		`${args.cohortId}:${args.runId.slice(0, 8)}:${nowIso.replace(/[^0-9]/g, "").slice(0, 14)}`;
+		`${safeCohort}:${args.runId.slice(0, 8)}:${nowIso.replace(/[^0-9]/g, "").slice(0, 14)}`;
 
 	const payload = {
 		calibrationId,
@@ -272,6 +310,7 @@ async function main(): Promise<void> {
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 			},
 		);
 		const text = await pubRes.text();

@@ -71,6 +71,8 @@ export function computeCohortSha256(args: {
 	readonly windowEnd: string;
 	readonly conditionIds: readonly string[];
 }): string {
+	const startIso = new Date(Date.parse(args.windowStart)).toISOString();
+	const endIso = new Date(Date.parse(args.windowEnd)).toISOString();
 	const uniqueSorted = [
 		...new Set(args.conditionIds.map((c) => c.trim().toLowerCase())),
 	]
@@ -79,8 +81,8 @@ export function computeCohortSha256(args: {
 	const canonical = JSON.stringify({
 		algorithmId: args.algorithmId,
 		conditionIds: uniqueSorted,
-		windowEnd: args.windowEnd,
-		windowStart: args.windowStart,
+		windowEnd: endIso,
+		windowStart: startIso,
 	});
 	return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
 }
@@ -113,7 +115,10 @@ export function computeBacktestAccuracyMetrics(args: {
 			!m.winnerTokenId ||
 			m.netUsdc === null ||
 			!Number.isFinite(m.netUsdc) ||
-			!Number.isFinite(m.costUsdc)
+			!Number.isFinite(m.costUsdc) ||
+			m.costUsdc < 0 ||
+			!Number.isFinite(m.fills) ||
+			m.fills < 0
 		) {
 			continue;
 		}
@@ -148,6 +153,7 @@ export function computeBacktestAccuracyMetrics(args: {
 			continue;
 		}
 		const side = row.side.trim().toUpperCase();
+		if (side !== "BUY" && side !== "SELL") continue;
 		let agg = liveByCond.get(cid);
 		if (!agg) {
 			agg = { fills: 0, buyCost: 0, sellProceeds: 0, winningShares: 0 };
@@ -157,7 +163,7 @@ export function computeBacktestAccuracyMetrics(args: {
 		if (side === "BUY") {
 			agg.buyCost += row.usdc_size;
 			if (row.token_id === bt.winnerTokenId) agg.winningShares += row.size;
-		} else if (side === "SELL") {
+		} else {
 			agg.sellProceeds += row.usdc_size;
 			if (row.token_id === bt.winnerTokenId) agg.winningShares -= row.size;
 		}

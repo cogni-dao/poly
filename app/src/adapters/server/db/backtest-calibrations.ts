@@ -265,12 +265,18 @@ WHERE ctid IN (
 	SELECT ctid
 	FROM poly_backtest_calibrations
 	WHERE evaluated_at < $1::timestamptz
+	ORDER BY evaluated_at ASC
 	LIMIT $2::integer
 )
 `,
 			[cutoffIso, bounded],
 		);
-		const count = (result as { count?: number } | null)?.count;
-		return typeof count === "number" && Number.isFinite(count) ? count : 0;
+		const r = result as {
+			count?: number | string;
+			rowCount?: number | null;
+		} | null;
+		const raw = r?.count ?? r?.rowCount;
+		const n = typeof raw === "string" ? Number(raw) : raw;
+		return typeof n === "number" && Number.isFinite(n) ? n : 0;
 	});
 }

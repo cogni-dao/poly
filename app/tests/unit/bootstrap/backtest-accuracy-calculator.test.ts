@@ -281,6 +281,45 @@ describe("poly.backtest-accuracy@1", () => {
 			reason: "incomplete_or_invalid_source",
 		});
 		expect(inf.evidenceRefs).toContain("detail=invalid_edge_bias_pct");
+
+		const overflow = await createBacktestAccuracyCalculator({
+			read: makeReader([{ ...VALID_ROW, edge_bias_pct: 1e306 }]).read,
+		}).compute(
+			{
+				algorithm_id: "poly.market-maker.two-sided",
+				output: "edge_abs_bias_pct",
+			},
+			makeCtx(),
+		);
+		expect(overflow).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(overflow.evidenceRefs).toContain("detail=invalid_edge_bias_pct");
+
+		const negRatio = await createBacktestAccuracyCalculator({
+			read: makeReader([{ ...VALID_ROW, fill_ratio: -0.5 }]).read,
+		}).compute(
+			{ algorithm_id: "poly.market-maker.two-sided", output: "fill_ratio" },
+			makeCtx(),
+		);
+		expect(negRatio).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(negRatio.evidenceRefs).toContain("detail=invalid_fill_ratio");
+
+		const badStale = await createBacktestAccuracyCalculator({
+			read: makeReader([{ ...VALID_ROW, stale_policy: "no" }]).read,
+		}).compute(
+			{ algorithm_id: "poly.market-maker.two-sided", output: "fill_ratio" },
+			makeCtx(),
+		);
+		expect(badStale).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(badStale.evidenceRefs).toContain("detail=stale_policy_cohort");
 	});
 });
 

@@ -25,8 +25,8 @@ describe("backtest-accuracy-lib", () => {
 		});
 		const b = computeCohortSha256({
 			algorithmId: "poly.rewards-maker",
-			windowStart: WIN_START,
-			windowEnd: WIN_END,
+			windowStart: "2026-12-20T00:00:00Z",
+			windowEnd: "2026-12-27T00:00:00Z",
 			conditionIds: ["0xaa", "0xbb"],
 		});
 		expect(a).toBe(b);
@@ -74,6 +74,16 @@ describe("backtest-accuracy-lib", () => {
 					size: 20,
 					usdc_size: 18,
 					timestamp: IN_WIN + 10,
+				},
+				{
+					// Ignored: unknown side must not inflate liveFills
+					type: "TRADE",
+					condition_id: "0xcond1",
+					token_id: "tok-win",
+					side: "UNKNOWN",
+					size: 10,
+					usdc_size: 10,
+					timestamp: IN_WIN + 20,
 				},
 				{
 					// Ignored: REDEEM must never double-count settlement payout

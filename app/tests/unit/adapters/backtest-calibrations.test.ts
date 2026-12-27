@@ -117,6 +117,18 @@ describe("BacktestCalibrationInputSchema", () => {
 				rewardsRatio: Number.NaN,
 			}).success,
 		).toBe(false);
+		expect(
+			BacktestCalibrationInputSchema.safeParse({
+				...VALID_INPUT,
+				liveFills: 2_147_483_648,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCalibrationInputSchema.safeParse({
+				...VALID_INPUT,
+				evaluatedAt: "2026-12-27 06:00:00",
+			}).success,
+		).toBe(false);
 	});
 });
 
@@ -198,10 +210,15 @@ describe("backtest-calibrations DB adapter", () => {
 		expect(deleted).toBe(12);
 		expect(prune.calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
 		expect(prune.calls[1]?.text).toContain("WHERE ctid IN");
+		expect(prune.calls[1]?.text).toContain("ORDER BY evaluated_at ASC");
 		expect(prune.calls[1]?.params).toEqual([
 			"2026-06-01T00:00:00.000Z",
 			BACKTEST_CALIBRATION_RETENTION_BATCH_SIZE,
 		]);
+		const pruneRc = makeFakeSql(Object.assign([], { rowCount: 7 }));
+		expect(
+			await pruneBacktestCalibrations(pruneRc.sql, "2026-06-01T00:00:00.000Z"),
+		).toBe(7);
 	});
 });
 
@@ -267,6 +284,29 @@ describe("requireBacktestAdmin vs requireBacktestAccess", () => {
 		);
 		expect(listRes.ok).toBe(true);
 		expect(mockAuthorizeRoute).toHaveBeenCalledOnce();
+
+		// Admin allow + cookie non-GET CSRF rejection
+		mockAdminCheck.mockResolvedValue("allow");
+		const adminOk = await requireBacktestAdmin(
+			req,
+			"poly.backtest.calibrations.write",
+		);
+		expect(adminOk.ok).toBe(true);
+		const csrfDenied = await requireBacktestAdmin(
+			new Request(
+				"https://poly.cognidao.org/api/v1/poly/backtest/calibrations",
+				{
+					method: "POST",
+					headers: {
+						origin: "https://evil.example",
+						host: "poly.cognidao.org",
+					},
+				},
+			),
+			"poly.backtest.calibrations.write",
+		);
+		expect(csrfDenied.ok).toBe(false);
+		if (!csrfDenied.ok) expect(csrfDenied.response.status).toBe(403);
 	});
 });
 
