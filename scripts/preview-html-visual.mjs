@@ -4,9 +4,9 @@
 /**
  * Preview and lint an `entryType=html` knowledge fragment against the live
  * `@cogni/knowledge-base-ui` shell (`buildHtmlShell`) without copying tokens,
- * CSS, or browser paths. Renders dark and light PNGs via Playwright and checks
- * static token hygiene plus live SVG DOM geometry (overflow, clipping, overlap,
- * and effective rendered text size).
+ * CSS, or browser paths. Renders dark and light PNGs via Playwright with JS
+ * disabled and outbound network aborted, and checks static token hygiene plus
+ * live SVG DOM geometry (overflow, clipping, overlap, and rendered font size).
  *
  * Usage:
  *   node scripts/preview-html-visual.mjs <fragment.html|-> [--title "..."] [--out <dir>] [--no-render] [--strict]
@@ -21,6 +21,24 @@ const MAX_DATA_URI_BYTES = 50 * 1024;
 const MIN_EFFECTIVE_SVG_FONT_PX = 9.5;
 const CLIP_TOLERANCE_PX = 2;
 const OVERLAP_TOLERANCE_PX = 2;
+
+const FORBIDDEN_TAGS = new Set([
+	"style",
+	"script",
+	"link",
+	"iframe",
+	"object",
+	"embed",
+]);
+
+const RESOURCE_HREF_TAGS = new Set(["image", "use", "feimage", "link"]);
+const COLOR_ATTRS = new Set([
+	"fill",
+	"stroke",
+	"stop-color",
+	"color",
+	"bgcolor",
+]);
 
 const ALLOWED_COLOR_KEYWORDS = new Set([
 	"none",
@@ -213,11 +231,16 @@ function stripComments(css) {
 
 function collectVarDecls(cssText, scopeSelector, names) {
 	const cleaned = stripComments(cssText);
-	const re = new RegExp(`(?:^|[\\s{])${scopeSelector}\\s*\\{([^{}]+)\\}`, "gm");
+	const re = new RegExp(
+		`(?:^|[}\\n{])[\\t ]*${scopeSelector}[\\t ]*\\{([^{}]+)\\}`,
+		"gm",
+	);
 	const found = new Map();
 	for (const match of cleaned.matchAll(re)) {
 		const block = match[1];
-		for (const decl of block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+		for (const decl of block.matchAll(
+			/(--[a-z0-9-]+)\s*:\s*([^;]+?)(?:;|$)/gi,
+		)) {
 			const name = decl[1].toLowerCase();
 			if (names.has(name)) {
 				found.set(name, decl[2].trim());
@@ -263,6 +286,103 @@ function stripSvgIdUrls(value) {
 	return value.replace(/url\(\s*['"]?#[^)'"]+['"]?\s*\)/gi, "");
 }
 
+function isExternalResourceUrl(value) {
+	const trimmed = value.trim();
+	return /^(?:https?:)?\/\//i.test(trimmed);
+}
+
+function parseAttributes(rawAttrs) {
+	const attrs = new Map();
+	const re =
+		/([a-z_:][a-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
+	for (const match of rawAttrs.matchAll(re)) {
+		const name = match[1].toLowerCase();
+		const value = match[2] ?? match[3] ?? match[4] ?? "";
+		if (!attrs.has(name)) {
+			attrs.set(name, value);
+		}
+	}
+	return attrs;
+}
+
+function parseOpeningTags(source) {
+	const tags = [];
+	const re = /<([a-z][a-z0-9:-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)\/?>/gi;
+	for (const match of source.matchAll(re)) {
+		tags.push({
+			name: match[1].toLowerCase(),
+			attrs: parseAttributes(match[2] ?? ""),
+		});
+	}
+	return tags;
+}
+
+function splitStyleDecls(styleValue) {
+	const decls = [];
+	let current = "";
+	let parenDepth = 0;
+	let quote = "";
+	for (let i = 0; i < styleValue.length; i += 1) {
+		const ch = styleValue[i];
+		if (quote) {
+			current += ch;
+			if (ch === quote && styleValue[i - 1] !== "\\") quote = "";
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "(") parenDepth += 1;
+		else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+		if (ch === ";" && parenDepth === 0) {
+			if (current.trim()) decls.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	if (current.trim()) decls.push(current);
+	return decls;
+}
+
+function extractVarFallbacks(value) {
+	const fallbacks = [];
+	let idx = 0;
+	while (idx < value.length) {
+		const start = value.toLowerCase().indexOf("var(", idx);
+		if (start === -1) break;
+		let depth = 1;
+		let pos = start + 4;
+		let comma = -1;
+		while (pos < value.length && depth > 0) {
+			const ch = value[pos];
+			if (ch === "(") depth += 1;
+			else if (ch === ")") depth -= 1;
+			else if (ch === "," && depth === 1 && comma === -1) comma = pos;
+			pos += 1;
+		}
+		if (comma !== -1 && depth === 0) {
+			fallbacks.push(value.slice(comma + 1, pos - 1).trim());
+		}
+		idx = pos;
+	}
+	return fallbacks;
+}
+
+function checkDataUriSize(value, label, errors) {
+	for (const match of value.matchAll(/data:[\s\S]*?(?=["')]|$)/gi)) {
+		const compact = match[0].replace(/\s+/g, "");
+		const bytes = Buffer.byteLength(compact, "utf8");
+		if (bytes > MAX_DATA_URI_BYTES) {
+			errors.push(
+				`data: URI in ${label} exceeds 50 KB limit (${bytes} bytes); use inline SVG`,
+			);
+		}
+	}
+}
+
 function checkColorValue(value, label, errors) {
 	const withoutIdUrls = stripSvgIdUrls(value).trim();
 	if (!withoutIdUrls) return;
@@ -273,7 +393,12 @@ function checkColorValue(value, label, errors) {
 	if (/\brgba?\s*\(/i.test(withoutIdUrls)) {
 		errors.push(`hardcoded rgb()/rgba() color in ${label}: "${value.trim()}"`);
 	}
-	if (/\bhsla?\s*\(\s*\d/i.test(withoutIdUrls)) {
+	if (/\b(?:oklch|oklab|lch|lab|hwb|color)\s*\(/i.test(withoutIdUrls)) {
+		errors.push(
+			`hardcoded literal CSS color function in ${label}: "${value.trim()}"`,
+		);
+	}
+	if (/\bhsla?\s*\(\s*[-+]?\d/i.test(withoutIdUrls)) {
 		errors.push(
 			`hardcoded literal hsl()/hsla() color in ${label}: "${value.trim()}"`,
 		);
@@ -282,6 +407,10 @@ function checkColorValue(value, label, errors) {
 		errors.push(
 			`nested fallback inside hsl(var(...)) in ${label}: "${value.trim()}"`,
 		);
+	}
+
+	for (const fallback of extractVarFallbacks(withoutIdUrls)) {
+		checkColorValue(fallback, `${label} fallback`, errors);
 	}
 
 	// Tokenize outside var(...) and hsl(...) functions to spot bare CSS named colors.
@@ -296,6 +425,10 @@ function checkColorValue(value, label, errors) {
 			errors.push(`hardcoded named color "${word}" in ${label}`);
 		}
 	}
+}
+
+function addUniqueError(errors, message) {
+	if (!errors.includes(message)) errors.push(message);
 }
 
 /**
@@ -316,113 +449,96 @@ export function lintHtmlFragment(html, { validTokens = new Set() } = {}) {
 			"fragment must not include <head> or <body> tags (use body fragment only)",
 		);
 	}
-	for (const tag of ["style", "script", "link", "iframe", "object", "embed"]) {
-		if (new RegExp(`<\\s*${tag}\\b`, "i").test(source)) {
-			errors.push(`forbidden <${tag}> tag in fragment`);
-		}
-	}
-
 	if (/@font-face\b/i.test(source)) {
 		errors.push("forbidden @font-face declaration in fragment");
 	}
-	if (/\b(?:src|href)\s*=\s*["']?https?:\/\//i.test(source)) {
-		const hasExternalSrc = /\bsrc\s*=\s*["']?https?:\/\//i.test(source);
-		if (hasExternalSrc) {
-			errors.push("forbidden external src= URL in fragment");
-		}
-	}
-	if (/\burl\(\s*['"]?https?:\/\//i.test(source)) {
-		errors.push("forbidden external url(http...) reference in fragment");
-	}
 
-	// Inline event handlers inside opening tags (avoid matching prose like "onClick=").
-	for (const tagMatch of source.matchAll(/<[a-z][a-z0-9-]*\b[^>]*>/gi)) {
-		const tag = tagMatch[0];
-		for (const evt of tag.matchAll(/\s(on[a-z]+)\s*=/gi)) {
-			errors.push(`forbidden inline event handler attribute "${evt[1]}"`);
-		}
-	}
-
-	// Oversized data: URIs (> 50 KB).
-	for (const dataMatch of source.matchAll(/data:[^"'\s)>]+/gi)) {
-		const uri = dataMatch[0];
-		const bytes = Buffer.byteLength(uri, "utf8");
-		if (bytes > MAX_DATA_URI_BYTES) {
-			errors.push(
-				`data: URI exceeds 50 KB limit (${bytes} bytes); use inline SVG`,
-			);
-		}
-	}
-
-	// Collect custom properties declared inside the fragment itself.
+	const tags = parseOpeningTags(source);
 	const localTokens = new Set(["--cogni-tone"]);
-	for (const localDecl of source.matchAll(
-		/style\s*=\s*(["'])([\s\S]*?)\1/gi,
-	)) {
-		for (const def of localDecl[2].matchAll(/(--[a-z0-9-]+)\s*:/gi)) {
-			localTokens.add(def[1].toLowerCase());
+
+	for (const tag of tags) {
+		if (FORBIDDEN_TAGS.has(tag.name)) {
+			addUniqueError(errors, `forbidden <${tag.name}> tag in fragment`);
 		}
-	}
-	const knownTokens = new Set([...validTokens, ...localTokens]);
-
-	// Check inline style declarations and color attributes.
-	for (const styleMatch of source.matchAll(
-		/\bstyle\s*=\s*(["'])([\s\S]*?)\1/gi,
-	)) {
-		const styleBody = styleMatch[2];
-		for (const part of styleBody.split(";")) {
-			const colonIdx = part.indexOf(":");
-			if (colonIdx === -1) continue;
-			const prop = part.slice(0, colonIdx).trim().toLowerCase();
-			const val = part.slice(colonIdx + 1).trim();
-			if (!prop || !val) continue;
-
-			if (COLOR_PROPERTIES.has(prop) || prop.startsWith("--")) {
-				checkColorValue(val, `style "${prop}"`, errors);
+		const styleVal = tag.attrs.get("style");
+		if (styleVal) {
+			for (const part of splitStyleDecls(styleVal)) {
+				const colonIdx = part.indexOf(":");
+				if (colonIdx === -1) continue;
+				const prop = part.slice(0, colonIdx).trim().toLowerCase();
+				if (prop.startsWith("--")) localTokens.add(prop);
 			}
 		}
 	}
 
-	for (const attrMatch of source.matchAll(
-		/\b(fill|stroke|stop-color|color|bgcolor)\s*=\s*(["'])([^"']*)\2/gi,
-	)) {
-		const attr = attrMatch[1].toLowerCase();
-		const val = attrMatch[3].trim();
-		checkColorValue(val, `attribute ${attr}`, errors);
-	}
-
-	// Check nested var() fallback inside hsl(...) anywhere in fragment and unknown var(--foo).
-	for (const nested of source.matchAll(/\bhsla?\(\s*var\([^)]*,/gi)) {
-		const snippet = nested[0];
-		if (
-			!errors.some(
-				(e) => e.includes("nested fallback") && e.includes(snippet.trim()),
-			)
-		) {
-			errors.push(`nested fallback inside hsl(var(...)): "${snippet}..."`);
-		}
-	}
-	for (const varMatch of source.matchAll(/\bvar\(\s*(--[a-z0-9-]+)/gi)) {
-		const token = varMatch[1].toLowerCase();
-		if (knownTokens.size > 0 && !knownTokens.has(token)) {
-			errors.push(`unknown CSS custom property "${token}"`);
-		}
-	}
-
-	// Check every <svg> has role="img", non-empty aria-label, and viewBox.
+	const knownTokens = new Set([...validTokens, ...localTokens]);
 	let svgIndex = 0;
-	for (const svgMatch of source.matchAll(/<svg\b([^>]*)>/gi)) {
-		svgIndex += 1;
-		const attrs = svgMatch[1];
-		if (!/\brole\s*=\s*["']img["']/i.test(attrs)) {
-			errors.push(`svg #${svgIndex} missing role="img"`);
+
+	for (const tag of tags) {
+		for (const [attr, val] of tag.attrs.entries()) {
+			if (/^on[a-z]+$/i.test(attr)) {
+				errors.push(`forbidden inline event handler attribute "${attr}"`);
+			}
+			if (
+				(attr === "src" || attr === "poster" || attr === "data") &&
+				isExternalResourceUrl(val)
+			) {
+				errors.push(`forbidden external ${attr}= URL in fragment`);
+			}
+			if (
+				RESOURCE_HREF_TAGS.has(tag.name) &&
+				(attr === "href" || attr === "xlink:href") &&
+				isExternalResourceUrl(val)
+			) {
+				errors.push(
+					`forbidden external ${attr}= URL on <${tag.name}> in fragment`,
+				);
+			}
+			if (/\burl\(\s*['"]?(?:https?:)?\/\//i.test(val)) {
+				errors.push("forbidden external url(http...) reference in fragment");
+			}
+			if (/\bdata:/i.test(val)) {
+				checkDataUriSize(val, `<${tag.name} ${attr}>`, errors);
+			}
+			if (COLOR_ATTRS.has(attr)) {
+				checkColorValue(val, `attribute ${attr}`, errors);
+			}
+			if (attr === "style") {
+				for (const part of splitStyleDecls(val)) {
+					const colonIdx = part.indexOf(":");
+					if (colonIdx === -1) continue;
+					const prop = part.slice(0, colonIdx).trim().toLowerCase();
+					const propVal = part.slice(colonIdx + 1).trim();
+					if (!prop || !propVal) continue;
+					if (COLOR_PROPERTIES.has(prop) || prop.startsWith("--")) {
+						checkColorValue(propVal, `style "${prop}"`, errors);
+					}
+					if (validTokens.size > 0) {
+						for (const varMatch of propVal.matchAll(
+							/\bvar\(\s*(--[a-z0-9-]+)/gi,
+						)) {
+							const token = varMatch[1].toLowerCase();
+							if (!knownTokens.has(token)) {
+								errors.push(`unknown CSS custom property "${token}"`);
+							}
+						}
+					}
+				}
+			}
 		}
-		const ariaMatch = attrs.match(/\baria-label\s*=\s*(["'])([\s\S]*?)\1/i);
-		if (!ariaMatch || !ariaMatch[2].trim()) {
-			errors.push(`svg #${svgIndex} missing non-empty aria-label`);
-		}
-		if (!/\bviewBox\s*=\s*["'][^"']+["']/i.test(attrs)) {
-			errors.push(`svg #${svgIndex} missing viewBox`);
+
+		if (tag.name === "svg") {
+			svgIndex += 1;
+			if ((tag.attrs.get("role") ?? "").trim().toLowerCase() !== "img") {
+				errors.push(`svg #${svgIndex} missing role="img"`);
+			}
+			const ariaLabel = tag.attrs.get("aria-label");
+			if (!ariaLabel?.trim()) {
+				errors.push(`svg #${svgIndex} missing non-empty aria-label`);
+			}
+			if (!(tag.attrs.get("viewbox") ?? "").trim()) {
+				errors.push(`svg #${svgIndex} missing viewBox`);
+			}
 		}
 	}
 
@@ -446,8 +562,20 @@ async function launchChromium(repoRoot) {
 	const { chromium } = req("@playwright/test");
 	try {
 		return await chromium.launch({ headless: true });
-	} catch {
-		return await chromium.launch({ channel: "chrome", headless: true });
+	} catch (firstErr) {
+		try {
+			return await chromium.launch({ channel: "chrome", headless: true });
+		} catch (fallbackErr) {
+			const msg1 =
+				firstErr instanceof Error ? firstErr.message : String(firstErr);
+			const msg2 =
+				fallbackErr instanceof Error
+					? fallbackErr.message
+					: String(fallbackErr);
+			throw new Error(
+				`Failed to launch Chromium (default: ${msg1}; channel=chrome: ${msg2})`,
+			);
+		}
 	}
 }
 
@@ -480,7 +608,9 @@ async function auditRenderedPage(page, theme) {
 					const rect = el.getBoundingClientRect();
 					const label = (el.textContent ?? "").trim().slice(0, 32);
 					const ctm = el.getScreenCTM();
-					const scale = ctm ? Math.hypot(ctm.a, ctm.b) : 1;
+					const scale = ctm
+						? Math.min(Math.hypot(ctm.a, ctm.b), Math.hypot(ctm.c, ctm.d))
+						: 1;
 					const cssFontPx = Number.parseFloat(
 						window.getComputedStyle(el).fontSize || "0",
 					);
@@ -534,7 +664,7 @@ async function auditRenderedPage(page, theme) {
 
 /**
  * Render an HTML fragment in dark and light themes through `buildHtmlShell`,
- * save PNG screenshots, and audit DOM/SVG geometry.
+ * with JS disabled and outbound requests blocked, save PNGs, and audit geometry.
  */
 export async function renderAndAudit(
 	html,
@@ -551,6 +681,14 @@ export async function renderAndAudit(
 			const context = await browser.newContext({
 				viewport: { width: 1100, height: 820 },
 				deviceScaleFactor: 2,
+				javaScriptEnabled: false,
+			});
+			await context.route("**/*", (route) => {
+				const url = route.request().url();
+				if (url.startsWith("data:") || url.startsWith("about:")) {
+					return route.continue();
+				}
+				return route.abort();
 			});
 			const page = await context.newPage();
 			const doc = buildHtmlShell(html, title, theme, brandOptions);
@@ -571,7 +709,7 @@ export async function renderAndAudit(
 	return { errors, warnings, screenshots };
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
 	const args = {
 		input: "",
 		title: "Knowledge Visual Preview",
@@ -581,14 +719,20 @@ function parseArgs(argv) {
 	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const a = argv[i];
-		if (a === "--title") {
-			args.title = argv[++i] ?? args.title;
-		} else if (a === "--out") {
-			args.outDir = argv[++i] ?? "";
+		if (a === "--title" || a === "--out") {
+			const val = argv[i + 1];
+			if (!val || val.startsWith("-")) {
+				throw new Error(`Missing value for ${a}`);
+			}
+			i += 1;
+			if (a === "--title") args.title = val;
+			else args.outDir = val;
 		} else if (a === "--no-render") {
 			args.noRender = true;
 		} else if (a === "--strict") {
 			args.strict = true;
+		} else if (a.startsWith("-") && a !== "-") {
+			throw new Error(`Unknown flag: ${a}`);
 		} else if (!args.input) {
 			args.input = a;
 		} else {
@@ -650,7 +794,9 @@ async function main() {
 
 	console.log(`Fragment: ${opts.input}`);
 	if (brandOptions) {
-		console.log("Brand overrides: auto-detected from app/src/styles/tailwind.css");
+		console.log(
+			"Brand overrides: auto-detected from app/src/styles/tailwind.css",
+		);
 	}
 	for (const shot of screenshots) {
 		console.log(`Screenshot: ${shot}`);
@@ -661,7 +807,9 @@ async function main() {
 	for (const e of errors) {
 		console.error(`ERROR: ${e}`);
 	}
-	console.log(`Summary: ${errors.length} error(s), ${warnings.length} warning(s)`);
+	console.log(
+		`Summary: ${errors.length} error(s), ${warnings.length} warning(s)`,
+	);
 
 	if (errors.length > 0 || (opts.strict && warnings.length > 0)) {
 		process.exitCode = 1;

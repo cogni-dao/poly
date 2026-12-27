@@ -8,6 +8,7 @@ import {
 	extractBrandOptions,
 	extractValidTokens,
 	lintHtmlFragment,
+	parseArgs,
 } from "./preview-html-visual.mjs";
 
 const lightCss = `:root {
@@ -33,17 +34,19 @@ assert.ok(validTokens.has("--chart-1"));
 assert.ok(validTokens.has("--color-success"));
 assert.ok(validTokens.has("--cogni-tone"));
 
-// extractBrandOptions detects --primary and --ring without node hardcoding.
+// extractBrandOptions detects --primary and --ring without node hardcoding, ignores descendant selectors, and allows omitted final semicolon.
 const brand = extractBrandOptions(`
 @layer base {
   :root {
     --primary: 160 65% 22%;
-    --ring: 160 65% 28%;
-    --ignored: 1 2% 3%;
+    --ring: 160 65% 28%
   }
   .dark {
     --primary: 160 65% 45%;
     --ring: 160 65% 40%;
+  }
+  .foo .dark {
+    --primary: 1 2% 3%;
   }
 }`);
 assert.equal(
@@ -56,10 +59,26 @@ assert.equal(
 );
 assert.equal(extractBrandOptions("body { margin: 0; }"), undefined);
 
-// Clean fragment with local --cogni-tone and SVG url(#grad) passes.
-const cleanFragment = `<div class="cogni-shell">
+// parseArgs validates flags and missing values.
+assert.deepEqual(parseArgs(["frag.html", "--strict"]), {
+	input: "frag.html",
+	title: "Knowledge Visual Preview",
+	outDir: "",
+	noRender: false,
+	strict: true,
+});
+assert.throws(() => parseArgs(["frag.html", "--strct"]), /Unknown flag/);
+assert.throws(
+	() => parseArgs(["frag.html", "--title", "--strict"]),
+	/Missing value/,
+);
+assert.throws(() => parseArgs(["frag.html", "--out"]), /Missing value/);
+
+// Clean fragment with local --cogni-tone, SVG url(#grad), `>` in aria-label, prose `only=`, and `data-color` passes.
+const cleanFragment = `<div class="cogni-shell" data-color="red" data-style="color:red">
+  <p>Example: color="red" stays prose text.</p>
   <section class="cogni-card-accent" style="--cogni-tone: var(--color-success)">
-    <svg viewBox="0 0 280 120" role="img" aria-label="Sample tokenized chart.">
+    <svg aria-label="EV > 0 only=true" viewBox="0 0 280 120" role="img">
       <defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" style="stop-color:hsl(var(--chart-1))" stop-opacity="0.3"/>
       </linearGradient></defs>
@@ -68,8 +87,13 @@ const cleanFragment = `<div class="cogni-shell">
     </svg>
   </section>
 </div>`;
-const cleanResult = lintHtmlFragment(cleanFragment, { validTokens });
-assert.deepEqual(cleanResult.errors, []);
+assert.deepEqual(lintHtmlFragment(cleanFragment, { validTokens }).errors, []);
+
+// Calling lintHtmlFragment with omitted validTokens skips unknown-var rejection.
+assert.deepEqual(
+	lintHtmlFragment('<div style="color:hsl(var(--chart-1))">ok</div>').errors,
+	[],
+);
 
 const cases = [
 	["doctype wrapper", "<!doctype html><div>x</div>", "<!doctype>"],
@@ -77,11 +101,25 @@ const cases = [
 	["style tag", "<style>.a{}</style>", "<style>"],
 	["script tag", "<script>alert(1)</script>", "<script>"],
 	["link tag", '<link rel="stylesheet" href="a.css"/>', "<link>"],
-	["inline handler", '<div onclick="alert(1)">hi</div>', "onclick"],
+	[
+		"inline handler",
+		'<div title="x > 0" onclick="alert(1)">hi</div>',
+		"onclick",
+	],
 	["external src", '<img src="https://example.com/a.png"/>', "external src="],
 	[
-		"oversized data URI",
-		`<img src="data:image/png;base64,${"A".repeat(52 * 1024)}"/>`,
+		"protocol-relative src",
+		'<img src="//example.com/a.png"/>',
+		"external src=",
+	],
+	[
+		"external svg image href",
+		'<image href="https://example.com/a.png"/>',
+		"external href=",
+	],
+	[
+		"oversized wrapped data URI",
+		`<img src="data:image/png;base64,${"AAAA\n".repeat(14 * 1024)}"/>`,
 		"50 KB",
 	],
 	["hex color", '<div style="color:#ff00aa">hi</div>', "hex color"],
@@ -91,7 +129,31 @@ const cases = [
 		'<div style="color:hsl(200 50% 50%)">hi</div>',
 		"literal hsl()",
 	],
-	["named color attr", '<svg viewBox="0 0 10 10" role="img" aria-label="x"><rect fill="red"/></svg>', 'named color "red"'],
+	[
+		"negative literal hsl color",
+		'<div style="color:hsl(-120 50% 50%)">hi</div>',
+		"literal hsl()",
+	],
+	[
+		"literal oklch color",
+		'<div style="color:oklch(0.6 0.2 25)">hi</div>',
+		"color function",
+	],
+	[
+		"var fallback literal color",
+		'<div style="color:var(--chart-1, red)">hi</div>',
+		'named color "red"',
+	],
+	[
+		"named color inside semicolon url",
+		'<div style="background:url(data:image/svg+xml;utf8,red)">hi</div>',
+		'named color "red"',
+	],
+	[
+		"unquoted named color attr",
+		'<svg viewBox="0 0 10 10" role="img" aria-label="x"><rect fill=red/></svg>',
+		'named color "red"',
+	],
 	[
 		"nested hsl fallback",
 		'<div style="color:hsl(var(--chart-1, red))">hi</div>',
@@ -102,8 +164,16 @@ const cases = [
 		'<div style="color:hsl(var(--not-a-token))">hi</div>',
 		"unknown CSS custom property",
 	],
-	["svg missing role", '<svg viewBox="0 0 10 10" aria-label="x"></svg>', 'role="img"'],
-	["svg missing aria-label", '<svg viewBox="0 0 10 10" role="img"></svg>', "aria-label"],
+	[
+		"svg missing role",
+		'<svg viewBox="0 0 10 10" aria-label="x"></svg>',
+		'role="img"',
+	],
+	[
+		"svg missing aria-label",
+		'<svg viewBox="0 0 10 10" role="img"></svg>',
+		"aria-label",
+	],
 	["svg missing viewBox", '<svg role="img" aria-label="x"></svg>', "viewBox"],
 ];
 
@@ -115,4 +185,6 @@ for (const [name, input, expected] of cases) {
 	);
 }
 
-console.log(`preview-html-visual.test.mjs: passed (${cases.length + 3} checks)`);
+console.log(
+	`preview-html-visual.test.mjs: passed (${cases.length + 9} checks)`,
+);
