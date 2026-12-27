@@ -19,8 +19,13 @@
 import {
 	POLYGON_CONDITIONAL_TOKENS,
 	POLYGON_NEG_RISK_ADAPTER,
+	POLYGON_POLYMARKET_BINARY_MODULE,
+	POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+	POLYGON_POLYMARKET_NEG_RISK_MODULE,
 	POLYGON_POLYMARKET_POSITION_MANAGER,
+	POLYGON_POLYMARKET_ROUTER,
 	POLYGON_PUSD,
+	POLYGON_USDC_E,
 	polymarketCtfEventsAbi,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
@@ -49,13 +54,22 @@ const FUNDER = "0x1111111111111111111111111111111111111111" as const;
 const OTHER_FUNDER = "0x2222222222222222222222222222222222222222" as const;
 const PM_V2_CID =
 	"0x025ba9244217b967ec3a69e091ba1e6719000b00000000000000000000000500" as const;
+const PM_V2_BINARY_CID =
+	"0x015ba9244217b967ec3a69e091ba1e6719000000000000000000000000000000" as const;
+const PM_V2_COMBO_CID =
+	"0x035ba9244217b967ec3a69e091ba1e6719000b00000000000000000000000500" as const;
+const PM_V2_OTHER_CID =
+	"0x025ba9244217b967ec3a69e091ba1e6719000b00000000000000000000000600" as const;
 const CTF_CID =
 	"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab" as const;
-// Real PositionManager token ids (module byte 2, reserved bits 40..103 zero)
-const PM_YES_ID =
-	"990557488502141485769217991996841414306032969041889327178037255116433654272";
-const PM_NO_ID =
-	"990557488502141485769217991996841414306032969041889327178037255116433654273";
+// PositionManager token ids derived from conditionId per Ids.sol:computePositionId
+// (`(conditionId31 << 8) | outcomeIndex`, reserved bits 40..103 all zero).
+const PM_YES_ID = String(BigInt(PM_V2_CID) | 0n);
+const PM_NO_ID = String(BigInt(PM_V2_CID) | 1n);
+const PM_BINARY_YES_ID = String(BigInt(PM_V2_BINARY_CID) | 0n);
+const PM_BINARY_NO_ID = String(BigInt(PM_V2_BINARY_CID) | 1n);
+const PM_COMBO_YES_ID = String(BigInt(PM_V2_COMBO_CID) | 0n);
+const PM_COMBO_NO_ID = String(BigInt(PM_V2_COMBO_CID) | 1n);
 // Real CTF token ids
 const CTF_YES_ID =
 	"42865728742506860386768556888821101266630139112044622335353850919229585308601";
@@ -372,19 +386,13 @@ describe("MergeWorker", () => {
 	});
 
 	it("handles submittedAtBlock=null deferral, finalized backfill, and null-receipt timeout", async () => {
-		const pmSingleLog = makeTransferSingleLog({
-			address: POLYGON_POLYMARKET_POSITION_MANAGER,
-			from: FUNDER,
-			to: zeroAddress,
-			id: BigInt(PM_YES_ID),
-			value: 25_000_000n,
-		});
-		const pmSingleLogNo = makeTransferSingleLog({
-			address: POLYGON_POLYMARKET_POSITION_MANAGER,
-			from: FUNDER,
-			to: zeroAddress,
-			id: BigInt(PM_NO_ID),
-			value: 25_000_000n,
+		const nullBlockLogs = makePmV2MergeLogs({
+			conditionId: PM_V2_CID,
+			moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+			yesId: BigInt(PM_YES_ID),
+			noId: BigInt(PM_NO_ID),
+			funder: FUNDER,
+			amount: 25_000_000n,
 		});
 		const nullBlockJob = makeJob({
 			status: "submitted",
@@ -400,7 +408,7 @@ describe("MergeWorker", () => {
 			receipt: {
 				blockNumber: 108n,
 				status: "success",
-				logs: [pmSingleLog, pmSingleLogNo],
+				logs: nullBlockLogs,
 			} as unknown as TransactionReceipt,
 		});
 		await hShallow.worker.tick();
@@ -419,7 +427,7 @@ describe("MergeWorker", () => {
 			receipt: {
 				blockNumber: 100n,
 				status: "success",
-				logs: [pmSingleLog, pmSingleLogNo],
+				logs: nullBlockLogs,
 			} as unknown as TransactionReceipt,
 		});
 		await hFinal.worker.tick();
@@ -557,6 +565,91 @@ describe("MergeWorker", () => {
 			}),
 		);
 	});
+	it("passes decision.amountAtomic to observeReceiptBurn in drainOnePending and confirms reaper at N=5 with 0.10-sh buffer", async () => {
+		// Job enqueued with 25_000_000, chain balances yield decision.amountAtomic = 25_100_000.
+		const hExact = makeHarness({
+			job: makeJob({ mergeAmountAtomic: "25000000" }),
+			yesBalance: 25_200_000n,
+			noBalance: 30_000_000n,
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: makePmV2MergeLogs({
+					conditionId: PM_V2_CID,
+					moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+					yesId: BigInt(PM_YES_ID),
+					noId: BigInt(PM_NO_ID),
+					funder: FUNDER,
+					amount: 25_100_000n,
+				}),
+			} as unknown as TransactionReceipt,
+		});
+		await hExact.worker.tick();
+		expect(hExact.mergeJobs.markSubmitted).toHaveBeenCalledWith(
+			expect.objectContaining({
+				receiptBurnObserved: true,
+				mergeAmountAtomic: "25100000",
+			}),
+		);
+
+		const hStaleAmt = makeHarness({
+			job: makeJob({ mergeAmountAtomic: "25000000" }),
+			yesBalance: 25_200_000n,
+			noBalance: 30_000_000n,
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: makePmV2MergeLogs({
+					conditionId: PM_V2_CID,
+					moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+					yesId: BigInt(PM_YES_ID),
+					noId: BigInt(PM_NO_ID),
+					funder: FUNDER,
+					amount: 25_000_000n,
+				}),
+			} as unknown as TransactionReceipt,
+		});
+		await hStaleAmt.worker.tick();
+		expect(hStaleAmt.mergeJobs.markSubmitted).toHaveBeenCalledWith(
+			expect.objectContaining({
+				receiptBurnObserved: false,
+				mergeAmountAtomic: "25100000",
+			}),
+		);
+
+		// Reaper at N=5 confirms when 0.10-sh safety buffer (100_000n) remains.
+		const hReapBuffered = makeHarness({
+			job: null,
+			reaperCandidates: [
+				makeJob({
+					status: "submitted",
+					submittedAtBlock: 100n,
+					mergeAmountAtomic: "25100000",
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+			yesBalance: 100_000n,
+			noBalance: 4_900_000n,
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: makePmV2MergeLogs({
+					conditionId: PM_V2_CID,
+					moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+					yesId: BigInt(PM_YES_ID),
+					noId: BigInt(PM_NO_ID),
+					funder: FUNDER,
+					amount: 25_100_000n,
+				}),
+			} as unknown as TransactionReceipt,
+		});
+		await hReapBuffered.worker.tick();
+		expect(hReapBuffered.mergeJobs.markConfirmed).toHaveBeenCalledWith({
+			jobId: "job-1",
+			lastError: null,
+		});
+		expect(hReapBuffered.mergeJobs.markAbandoned).not.toHaveBeenCalled();
+	});
 });
 
 const erc1155Abi = parseAbi([
@@ -564,46 +657,218 @@ const erc1155Abi = parseAbi([
 	"event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
 ]);
 
+const pmV2EventsAbi = parseAbi([
+	"event RouterPositionsMerged(address indexed initiator, bytes31 indexed conditionId, uint256 amount)",
+	"event PositionsMerged(address indexed initiator, bytes31 indexed conditionId, address indexed recipient, uint256 amount)",
+	"event Transfer(address indexed from, address indexed to, uint256 value)",
+]);
+
 function makeTransferSingleLog(args: {
 	address: `0x${string}`;
+	operator?: `0x${string}`;
 	from: `0x${string}`;
 	to: `0x${string}`;
 	id: bigint;
 	value: bigint;
+	removed?: boolean;
 }): Log {
 	return {
 		address: args.address,
 		topics: encodeEventTopics({
 			abi: erc1155Abi,
 			eventName: "TransferSingle",
-			args: { operator: args.from, from: args.from, to: args.to },
+			args: {
+				operator: args.operator ?? args.from,
+				from: args.from,
+				to: args.to,
+			},
 		}),
 		data: encodeAbiParameters(parseAbiParameters("uint256, uint256"), [
 			args.id,
 			args.value,
 		]),
+		removed: args.removed ?? false,
 	} as Log;
 }
 
 function makeTransferBatchLog(args: {
 	address: `0x${string}`;
+	operator?: `0x${string}`;
 	from: `0x${string}`;
 	to: `0x${string}`;
 	ids: bigint[];
 	values: bigint[];
+	removed?: boolean;
 }): Log {
 	return {
 		address: args.address,
 		topics: encodeEventTopics({
 			abi: erc1155Abi,
 			eventName: "TransferBatch",
-			args: { operator: args.from, from: args.from, to: args.to },
+			args: {
+				operator: args.operator ?? args.from,
+				from: args.from,
+				to: args.to,
+			},
 		}),
 		data: encodeAbiParameters(parseAbiParameters("uint256[], uint256[]"), [
 			args.ids,
 			args.values,
 		]),
+		removed: args.removed ?? false,
 	} as Log;
+}
+
+function makePositionsMergedV2Log(args: {
+	address: `0x${string}`;
+	initiator: `0x${string}`;
+	conditionId: `0x${string}`;
+	recipient: `0x${string}`;
+	amount: bigint;
+	removed?: boolean;
+}): Log {
+	return {
+		address: args.address,
+		topics: encodeEventTopics({
+			abi: pmV2EventsAbi,
+			eventName: "PositionsMerged",
+			args: {
+				initiator: args.initiator,
+				conditionId: args.conditionId.slice(0, 64) as `0x${string}`,
+				recipient: args.recipient,
+			},
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256"), [args.amount]),
+		removed: args.removed ?? false,
+	} as Log;
+}
+
+function makeRouterPositionsMergedLog(args: {
+	address?: `0x${string}`;
+	initiator: `0x${string}`;
+	conditionId: `0x${string}`;
+	amount: bigint;
+	removed?: boolean;
+}): Log {
+	return {
+		address: args.address ?? POLYGON_POLYMARKET_ROUTER,
+		topics: encodeEventTopics({
+			abi: pmV2EventsAbi,
+			eventName: "RouterPositionsMerged",
+			args: {
+				initiator: args.initiator,
+				conditionId: args.conditionId.slice(0, 64) as `0x${string}`,
+			},
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256"), [args.amount]),
+		removed: args.removed ?? false,
+	} as Log;
+}
+
+function makeErc20TransferLog(args: {
+	address?: `0x${string}`;
+	from: `0x${string}`;
+	to: `0x${string}`;
+	value: bigint;
+	removed?: boolean;
+}): Log {
+	return {
+		address: args.address ?? POLYGON_PUSD,
+		topics: encodeEventTopics({
+			abi: pmV2EventsAbi,
+			eventName: "Transfer",
+			args: { from: args.from, to: args.to },
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256"), [args.value]),
+		removed: args.removed ?? false,
+	} as Log;
+}
+
+/**
+ * Emit the exact `Polymarket/polymarket-v2-external` `Router.merge` log
+ * sequence: hop-1 `unsafeTransferFrom` (x2), `pUSD` mint, hop-2 `burn` (x2)
+ * or `batchBurn` (CombinatorialModule), module `PositionsMerged`, and router
+ * `RouterPositionsMerged`.
+ */
+function makePmV2MergeLogs(args: {
+	conditionId: `0x${string}`;
+	moduleAddress: `0x${string}`;
+	yesId: bigint;
+	noId: bigint;
+	funder: `0x${string}`;
+	amount: bigint;
+	hop2Batch?: boolean;
+}): Log[] {
+	const hop1 = [
+		makeTransferSingleLog({
+			address: POLYGON_POLYMARKET_POSITION_MANAGER,
+			operator: POLYGON_POLYMARKET_ROUTER,
+			from: args.funder,
+			to: args.moduleAddress,
+			id: args.yesId,
+			value: args.amount,
+		}),
+		makeTransferSingleLog({
+			address: POLYGON_POLYMARKET_POSITION_MANAGER,
+			operator: POLYGON_POLYMARKET_ROUTER,
+			from: args.funder,
+			to: args.moduleAddress,
+			id: args.noId,
+			value: args.amount,
+		}),
+	];
+	const mint = makeErc20TransferLog({
+		address: POLYGON_PUSD,
+		from: zeroAddress,
+		to: args.funder,
+		value: args.amount,
+	});
+	const hop2 = args.hop2Batch
+		? [
+				makeTransferBatchLog({
+					address: POLYGON_POLYMARKET_POSITION_MANAGER,
+					operator: args.moduleAddress,
+					from: args.moduleAddress,
+					to: zeroAddress,
+					ids: [args.yesId, args.noId],
+					values: [args.amount, args.amount],
+				}),
+			]
+		: [
+				makeTransferSingleLog({
+					address: POLYGON_POLYMARKET_POSITION_MANAGER,
+					operator: args.moduleAddress,
+					from: args.moduleAddress,
+					to: zeroAddress,
+					id: args.yesId,
+					value: args.amount,
+				}),
+				makeTransferSingleLog({
+					address: POLYGON_POLYMARKET_POSITION_MANAGER,
+					operator: args.moduleAddress,
+					from: args.moduleAddress,
+					to: zeroAddress,
+					id: args.noId,
+					value: args.amount,
+				}),
+			];
+	return [
+		...hop1,
+		mint,
+		...hop2,
+		makePositionsMergedV2Log({
+			address: args.moduleAddress,
+			initiator: POLYGON_POLYMARKET_ROUTER,
+			conditionId: args.conditionId,
+			recipient: args.funder,
+			amount: args.amount,
+		}),
+		makeRouterPositionsMergedLog({
+			initiator: args.funder,
+			conditionId: args.conditionId,
+			amount: args.amount,
+		}),
+	];
 }
 
 function makePositionsMergeLog(args: {
@@ -631,7 +896,6 @@ function makePositionsMergeLog(args: {
 }
 
 describe("observeReceiptBurn", () => {
-	const pmJob = makeJob();
 	const ctfStdJob = makeJob({
 		protocol: "ctf",
 		flavor: "ctf-standard",
@@ -646,100 +910,464 @@ describe("observeReceiptBurn", () => {
 	const asReceipt = (logs: Log[]): TransactionReceipt =>
 		({ logs }) as unknown as TransactionReceipt;
 
-	it("accepts valid pm_v2 TransferSingle and TransferBatch burns for funder + pair", () => {
+	it("accepts valid pm_v2 two-hop burns for BinaryModule, NegRiskModule, and CombinatorialModule (TransferBatch)", () => {
+		const binaryJob = makeJob({
+			conditionId: PM_V2_BINARY_CID,
+			yesPositionId: PM_BINARY_YES_ID,
+			noPositionId: PM_BINARY_NO_ID,
+			mergeAmountAtomic: "20000000",
+		});
+		const negRiskJob = makeJob({ mergeAmountAtomic: "20000000" });
+		const comboJob = makeJob({
+			conditionId: PM_V2_COMBO_CID,
+			yesPositionId: PM_COMBO_YES_ID,
+			noPositionId: PM_COMBO_NO_ID,
+			mergeAmountAtomic: "20000000",
+		});
+
 		expect(
 			observeReceiptBurn(
-				asReceipt([
-					makeTransferSingleLog({
-						address: POLYGON_POLYMARKET_POSITION_MANAGER,
-						from: FUNDER,
-						to: zeroAddress,
-						id: BigInt(PM_YES_ID),
-						value: 20n,
+				asReceipt(
+					makePmV2MergeLogs({
+						conditionId: PM_V2_BINARY_CID,
+						moduleAddress: POLYGON_POLYMARKET_BINARY_MODULE,
+						yesId: BigInt(PM_BINARY_YES_ID),
+						noId: BigInt(PM_BINARY_NO_ID),
+						funder: FUNDER,
+						amount: 20_000_000n,
 					}),
-					makeTransferSingleLog({
-						address: POLYGON_POLYMARKET_POSITION_MANAGER,
-						from: FUNDER,
-						to: zeroAddress,
-						id: BigInt(PM_NO_ID),
-						value: 20n,
-					}),
-				]),
-				pmJob,
+				),
+				binaryJob,
 			),
 		).toBe(true);
 
 		expect(
 			observeReceiptBurn(
-				asReceipt([
-					makeTransferBatchLog({
-						address: POLYGON_POLYMARKET_POSITION_MANAGER,
-						from: FUNDER,
-						to: zeroAddress,
-						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
-						values: [20n, 20n],
+				asReceipt(
+					makePmV2MergeLogs({
+						conditionId: PM_V2_CID,
+						moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+						yesId: BigInt(PM_YES_ID),
+						noId: BigInt(PM_NO_ID),
+						funder: FUNDER,
+						amount: 20_000_000n,
 					}),
-				]),
-				pmJob,
+				),
+				negRiskJob,
+			),
+		).toBe(true);
+
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					makePmV2MergeLogs({
+						conditionId: PM_V2_COMBO_CID,
+						moduleAddress: POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+						yesId: BigInt(PM_COMBO_YES_ID),
+						noId: BigInt(PM_COMBO_NO_ID),
+						funder: FUNDER,
+						amount: 20_000_000n,
+						hop2Batch: true,
+					}),
+				),
+				comboJob,
 			),
 		).toBe(true);
 	});
 
-	it("rejects pm_v2 wrong contract, non-burn destination, wrong funder, and single-leg burn", () => {
-		const validNo = makeTransferSingleLog({
-			address: POLYGON_POLYMARKET_POSITION_MANAGER,
-			from: FUNDER,
-			to: zeroAddress,
-			id: BigInt(PM_NO_ID),
-			value: 20n,
+	it("rejects pm_v2 single-hop spoofs, wrong module/condition/tokens/operator, missing proofs, mismatched amounts/parties, bad batch length, and removed logs", () => {
+		const amount = 20_000_000n;
+		const negRiskJob = makeJob({ mergeAmountAtomic: amount.toString() });
+		const validLogs = makePmV2MergeLogs({
+			conditionId: PM_V2_CID,
+			moduleAddress: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+			yesId: BigInt(PM_YES_ID),
+			noId: BigInt(PM_NO_ID),
+			funder: FUNDER,
+			amount,
 		});
-		// Wrong contract
-		expect(
-			observeReceiptBurn(
-				asReceipt([
-					makeTransferBatchLog({
-						address: POLYGON_CONDITIONAL_TOKENS,
-						from: FUNDER,
-						to: zeroAddress,
-						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
-						values: [20n, 20n],
-					}),
-				]),
-				pmJob,
-			),
-		).toBe(false);
-		// Non-burn (to !== 0x0)
+		// Indices: 0=hop1Yes, 1=hop1No, 2=pUsdMint, 3=hop2Yes, 4=hop2No, 5=PositionsMerged, 6=RouterPositionsMerged
+		const replaceAt = (index: number, replacement: Log): Log[] =>
+			validLogs.map((log, i) => (i === index ? replacement : log));
+		const removeAt = (index: number): Log[] =>
+			validLogs.filter((_, i) => i !== index);
+		const markRemoved = (index: number): Log[] =>
+			validLogs.map((log, i) =>
+				i === index ? ({ ...log, removed: true } as Log) : log,
+			);
+
+		// Single-hop funder -> 0x0 spoof (without module hop, and even with events/mint)
 		expect(
 			observeReceiptBurn(
 				asReceipt([
 					makeTransferBatchLog({
 						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						operator: POLYGON_POLYMARKET_ROUTER,
 						from: FUNDER,
-						to: OTHER_FUNDER,
-						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
-						values: [20n, 20n],
-					}),
-				]),
-				pmJob,
-			),
-		).toBe(false);
-		// Wrong from !== funder
-		expect(
-			observeReceiptBurn(
-				asReceipt([
-					makeTransferBatchLog({
-						address: POLYGON_POLYMARKET_POSITION_MANAGER,
-						from: OTHER_FUNDER,
 						to: zeroAddress,
 						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
-						values: [20n, 20n],
+						values: [amount, amount],
 					}),
+					validLogs[2] as Log,
+					validLogs[5] as Log,
+					validLogs[6] as Log,
 				]),
-				pmJob,
+				negRiskJob,
 			),
 		).toBe(false);
-		// Only one leg burned
-		expect(observeReceiptBurn(asReceipt([validNo]), pmJob)).toBe(false);
+
+		// Wrong module (BinaryModule logs on a NegRisk module=2 conditionId)
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					makePmV2MergeLogs({
+						conditionId: PM_V2_CID,
+						moduleAddress: POLYGON_POLYMARKET_BINARY_MODULE,
+						yesId: BigInt(PM_YES_ID),
+						noId: BigInt(PM_NO_ID),
+						funder: FUNDER,
+						amount,
+					}),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+
+		// Non-bytes31 conditionId (non-zero trailing byte) and unknown module byte (0x04)
+		expect(
+			observeReceiptBurn(
+				asReceipt(validLogs),
+				makeJob({
+					...negRiskJob,
+					conditionId: `0x${PM_V2_CID.slice(2, 64)}01` as `0x${string}`,
+				}),
+			),
+		).toBe(false);
+		const unknownModCid = `0x04${PM_V2_CID.slice(4)}` as `0x${string}`;
+		expect(
+			observeReceiptBurn(
+				asReceipt(validLogs),
+				makeJob({
+					...negRiskJob,
+					conditionId: unknownModCid,
+					yesPositionId: String(BigInt(unknownModCid) | 0n),
+					noPositionId: String(BigInt(unknownModCid) | 1n),
+				}),
+			),
+		).toBe(false);
+
+		// Wrong conditionId / mismatched token IDs / unparseable or zero mergeAmountAtomic
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						5,
+						makePositionsMergedV2Log({
+							address: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							initiator: POLYGON_POLYMARKET_ROUTER,
+							conditionId: PM_V2_OTHER_CID,
+							recipient: FUNDER,
+							amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						6,
+						makeRouterPositionsMergedLog({
+							initiator: FUNDER,
+							conditionId: PM_V2_OTHER_CID,
+							amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(validLogs),
+				makeJob({
+					...negRiskJob,
+					yesPositionId: String(BigInt(PM_V2_OTHER_CID) | 0n),
+					noPositionId: String(BigInt(PM_V2_OTHER_CID) | 1n),
+				}),
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(validLogs),
+				makeJob({ ...negRiskJob, mergeAmountAtomic: "not-a-bigint" }),
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(validLogs),
+				makeJob({ ...negRiskJob, mergeAmountAtomic: "0" }),
+			),
+		).toBe(false);
+
+		// Wrong operator on hop 1 (!== Router) and hop 2 (!== module)
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						0,
+						makeTransferSingleLog({
+							address: POLYGON_POLYMARKET_POSITION_MANAGER,
+							operator: OTHER_FUNDER,
+							from: FUNDER,
+							to: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							id: BigInt(PM_YES_ID),
+							value: amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						3,
+						makeTransferSingleLog({
+							address: POLYGON_POLYMARKET_POSITION_MANAGER,
+							operator: POLYGON_POLYMARKET_ROUTER,
+							from: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							to: zeroAddress,
+							id: BigInt(PM_YES_ID),
+							value: amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+
+		// Missing each of the 5 proofs individually (including single-leg hop 1 / hop 2)
+		for (const idx of [0, 1, 2, 3, 4, 5, 6]) {
+			expect(observeReceiptBurn(asReceipt(removeAt(idx)), negRiskJob)).toBe(
+				false,
+			);
+		}
+
+		// USDC.e mint instead of pUSD mint
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makeErc20TransferLog({
+							address: POLYGON_USDC_E,
+							from: zeroAddress,
+							to: FUNDER,
+							value: amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+
+		// Mismatched amount on hop 1, hop 2, PositionsMerged, RouterPositionsMerged, and pUSD mint
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						0,
+						makeTransferSingleLog({
+							address: POLYGON_POLYMARKET_POSITION_MANAGER,
+							operator: POLYGON_POLYMARKET_ROUTER,
+							from: FUNDER,
+							to: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							id: BigInt(PM_YES_ID),
+							value: amount - 1n,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						4,
+						makeTransferSingleLog({
+							address: POLYGON_POLYMARKET_POSITION_MANAGER,
+							operator: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							from: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							to: zeroAddress,
+							id: BigInt(PM_NO_ID),
+							value: amount - 1n,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						5,
+						makePositionsMergedV2Log({
+							address: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							initiator: POLYGON_POLYMARKET_ROUTER,
+							conditionId: PM_V2_CID,
+							recipient: FUNDER,
+							amount: amount - 1n,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						6,
+						makeRouterPositionsMergedLog({
+							initiator: FUNDER,
+							conditionId: PM_V2_CID,
+							amount: amount - 1n,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makeErc20TransferLog({
+							from: zeroAddress,
+							to: FUNDER,
+							value: amount - 1n,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+
+		// Mismatched recipient / initiator
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						5,
+						makePositionsMergedV2Log({
+							address: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							initiator: OTHER_FUNDER,
+							conditionId: PM_V2_CID,
+							recipient: FUNDER,
+							amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						5,
+						makePositionsMergedV2Log({
+							address: POLYGON_POLYMARKET_NEG_RISK_MODULE,
+							initiator: POLYGON_POLYMARKET_ROUTER,
+							conditionId: PM_V2_CID,
+							recipient: OTHER_FUNDER,
+							amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						6,
+						makeRouterPositionsMergedLog({
+							initiator: OTHER_FUNDER,
+							conditionId: PM_V2_CID,
+							amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makeErc20TransferLog({
+							from: zeroAddress,
+							to: OTHER_FUNDER,
+							value: amount,
+						}),
+					),
+				),
+				negRiskJob,
+			),
+		).toBe(false);
+
+		// TransferBatch length mismatch (ids.length !== values.length)
+		const comboJob = makeJob({
+			conditionId: PM_V2_COMBO_CID,
+			yesPositionId: PM_COMBO_YES_ID,
+			noPositionId: PM_COMBO_NO_ID,
+			mergeAmountAtomic: amount.toString(),
+		});
+		const comboLogs = makePmV2MergeLogs({
+			conditionId: PM_V2_COMBO_CID,
+			moduleAddress: POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+			yesId: BigInt(PM_COMBO_YES_ID),
+			noId: BigInt(PM_COMBO_NO_ID),
+			funder: FUNDER,
+			amount,
+			hop2Batch: true,
+		});
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					comboLogs.map((log, i) =>
+						i === 3
+							? makeTransferBatchLog({
+									address: POLYGON_POLYMARKET_POSITION_MANAGER,
+									operator: POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+									from: POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+									to: zeroAddress,
+									ids: [BigInt(PM_COMBO_YES_ID), BigInt(PM_COMBO_NO_ID)],
+									values: [amount],
+								})
+							: log,
+					),
+				),
+				comboJob,
+			),
+		).toBe(false);
+
+		// log.removed = true rejected across every proof
+		for (const idx of [0, 2, 3, 5, 6]) {
+			expect(observeReceiptBurn(asReceipt(markRemoved(idx)), negRiskJob)).toBe(
+				false,
+			);
+		}
 	});
 
 	it("validates CTF PositionsMerge contract, conditionId, and stakeholder (incl. neg-risk adapter)", () => {
