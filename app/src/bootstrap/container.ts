@@ -558,6 +558,8 @@ let _feeProvenanceReconcilerStop: (() => void) | null = null;
 let _dbStorageTelemetryStop: (() => void) | null = null;
 // Hosted backtest run reconciler + one-time seed + 90d retention (task.1791071317).
 let _backtestReconcilerStop: (() => void) | null = null;
+// Daily Liquidity Rewards payout sync (task.1791071340). Public Data API v2, service pool.
+let _walletRewardsSyncStop: (() => void) | null = null;
 // Unresolved-orders read report (task.1791071195). Read-only, service pool.
 let _fillsUnresolvedReportStop: (() => void) | null = null;
 let _decisionsRetentionReportStop: (() => void) | null = null;
@@ -741,6 +743,14 @@ function stopAllJobHandles(): void {
 			// Best-effort.
 		}
 		_backtestReconcilerStop = null;
+	}
+	if (_walletRewardsSyncStop) {
+		try {
+			_walletRewardsSyncStop();
+		} catch {
+			// Best-effort.
+		}
+		_walletRewardsSyncStop = null;
 	}
 	if (_fillsUnresolvedReportStop) {
 		try {
@@ -2398,6 +2408,38 @@ function createContainer(): Container {
 			}
 		})();
 
+		// task.1791071340 — Leader-only daily Liquidity Rewards payout sync
+		// (`poly_wallet_rewards_payouts` + `poly_wallet_rewards_sync_state`).
+		// Public Data API v2 only, `kind = 'privy_live'` wallets + 7d revoked tail.
+		void (async () => {
+			try {
+				const { startWalletRewardsSyncJob } = await import(
+					"@/bootstrap/jobs/wallet-rewards-sync.job"
+				);
+				const rewardsSyncStop = asCaller(
+					"wallet-rewards-sync-job",
+					startWalletRewardsSyncJob,
+				)({
+					sql: serviceDb.$client,
+					logger:
+						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
+				});
+				if (epoch !== _jobsEpoch) {
+					rewardsSyncStop();
+					return;
+				}
+				_walletRewardsSyncStop = rewardsSyncStop;
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: "poly.wallet_rewards_sync.boot_failed",
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"wallet rewards sync boot failed — continuing without rewards sync",
+				);
+			}
+		})();
+
 		// task.1791071201 — decision-retention dry run: once an hour the leader logs the
 		// last 24 h of poly_copy_trade_decisions by algorithm and outcome (stored bytes) and
 		// the maker skipped rows a delete would remove. Read-only, service pool, 5 s timeout;
@@ -3445,11 +3487,13 @@ function createContainer(): Container {
 								...policy.risk,
 								startMs: control.riskStart.getTime(),
 							};
+							let lastRewardsIncomeWarnMs = 0;
 							const guard = guardModule.createAssignmentRiskGuard({
 								limits: guardLimits,
 								read: guardModule.createAssignmentRiskReader({
 									limits: guardLimits,
 									algorithmId: contractsModule.REWARDS_MAKER_ALGORITHM_ID,
+									walletAddress: executor.funderAddress.toLowerCase(),
 									exposureWindows: (args) =>
 										orderLedger.readMakerAlgorithmExposureWindows
 											? orderLedger.readMakerAlgorithmExposureWindows({
@@ -3465,6 +3509,47 @@ function createContainer(): Container {
 													.algorithmExposureWindows(args),
 									readMarks: (conditionIds) =>
 										gamma.readMarkets(conditionIds),
+									readRewardsIncome: async ({
+										algorithm_id,
+										wallet_address,
+										since,
+										night_since,
+									}) => {
+										const { readAttributedRewardsIncome } = await import(
+											"@/adapters/server/db/wallet-rewards-payouts"
+										);
+										const income = await readAttributedRewardsIncome(
+											serviceDb.$client,
+											{
+												billingAccountId,
+												walletAddress: wallet_address,
+												algorithmId: algorithm_id,
+												since,
+												nightSince: night_since,
+											},
+										);
+										return {
+											totalUsd: income.totalUsd,
+											nightUsd: income.nightUsd,
+											complete: true,
+										};
+									},
+									onRewardsIncomeError: (error) => {
+										const nowMs = Date.now();
+										if (nowMs - lastRewardsIncomeWarnMs < 10 * 60_000) return;
+										lastRewardsIncomeWarnMs = nowMs;
+										providerLog.warn(
+											{
+												event: "poly.assignment_guard.rewards_income_failed",
+												billing_account_id: billingAccountId,
+												err:
+													error instanceof Error
+														? error.message
+														: String(error),
+											},
+											"rewards income read failed; conservatively crediting 0",
+										);
+									},
 								}),
 							});
 							const assignmentId = `rewards-maker:${deployEnvironment}`;
