@@ -26,9 +26,10 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronDown, ChevronUp } from "lucide-react";
-import { type ReactElement, useEffect, useMemo, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import type { MarketsTableRowGroup } from "@/app/(app)/_components/markets-table/mergeSlate";
 import {
+	computeStepNetEntryProbA,
 	computeTrackingPnlAtPrice,
 	findActivePositionStep,
 	formatPositionDirectionSummary,
@@ -60,6 +61,7 @@ type ViewMode = "event" | "line";
 
 const SIX_HOURS_MS = 6 * 3_600_000;
 const MAX_EVENT_CURVES = 6;
+const MAX_EVENT_PILLS = 12;
 const MULTI_SERIES_COLORS = [
 	"#6ca0ff",
 	"#f59e0b",
@@ -112,19 +114,53 @@ function rowStageSummary(row: MarketsTableRowGroup | null): string | null {
 	return row.slate?.rank ? `${label} · #${row.slate.rank}` : label;
 }
 
+function hasTemperatureCue(text: string): boolean {
+	return /-?\d+\s*°[CF]/i.test(text);
+}
+
 function extractShortLabel(
 	rawTitle: string | null | undefined,
 	conditionId: string,
 ): string {
 	const title = rawTitle?.trim() ?? "";
-	const tempMatch = title.match(
-		/\b(-?\d+\s*°[CF](?:\s+or\s+(?:higher|lower|above|below))?)\b/i,
+	const betweenMatch = title.match(
+		/between\s+(-?\d+)\s*°([CF])\s+and\s+(-?\d+)\s*°[CF]/i,
 	);
-	if (tempMatch?.[1]) return tempMatch[1].replace(/\s+/g, " ");
+	if (betweenMatch?.[1] && betweenMatch[2] && betweenMatch[3]) {
+		return `${betweenMatch[1]}-${betweenMatch[3]}°${betweenMatch[2].toUpperCase()}`;
+	}
+	const rangeMatch = title.match(/(-?\d+)\s*[-–]\s*(-?\d+)\s*°([CF])/i);
+	if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {
+		return `${rangeMatch[1]}-${rangeMatch[2]}°${rangeMatch[3].toUpperCase()}`;
+	}
+	const higherMatch = title.match(/(-?\d+)\s*°([CF])\s+or\s+(?:higher|above)/i);
+	if (higherMatch?.[1] && higherMatch[2]) {
+		return `${higherMatch[1]}°${higherMatch[2].toUpperCase()}+`;
+	}
+	const lowerMatch = title.match(/(-?\d+)\s*°([CF])\s+or\s+(?:lower|below)/i);
+	if (lowerMatch?.[1] && lowerMatch[2]) {
+		return `≤${lowerMatch[1]}°${lowerMatch[2].toUpperCase()}`;
+	}
+	const tempMatch = title.match(/(-?\d+\s*°[CF])/i);
+	if (tempMatch?.[1]) return tempMatch[1].replace(/\s+/g, "");
 	if (title.length > 0) {
 		return title.length <= 16 ? title : `${title.slice(0, 15)}…`;
 	}
 	return conditionId.slice(0, 8);
+}
+
+function countRowLines(row: MarketsTableRowGroup | null): number {
+	if (!row) return 0;
+	const ids = new Set<string>();
+	for (const ml of row.marketLines ?? []) {
+		const cid = ml.conditionId.toLowerCase();
+		if (/^0x[0-9a-f]{64}$/.test(cid)) ids.add(cid);
+	}
+	for (const l of row.lines ?? []) {
+		const cid = l.conditionId.toLowerCase();
+		if (/^0x[0-9a-f]{64}$/.test(cid)) ids.add(cid);
+	}
+	return ids.size;
 }
 
 function linePnlFromRow(
@@ -219,11 +255,34 @@ export function MarketTraceLens({
 	onSelectLine,
 }: MarketTraceLensProps): ReactElement | null {
 	const normalizedCid = conditionId ? conditionId.toLowerCase() : null;
-	const [viewMode, setViewMode] = useState<ViewMode>(
-		selectionScope === "line" ? "line" : "event",
+	const rowGroupKey = row?.groupKey ?? "";
+	const initialRowLineCount = countRowLines(row);
+	const [viewMode, setViewMode] = useState<ViewMode>(() =>
+		selectionScope === "line"
+			? "line"
+			: initialRowLineCount >= 2
+				? "event"
+				: "line",
+	);
+	const [inspectedUnheldCid, setInspectedUnheldCid] = useState<string | null>(
+		null,
 	);
 	const [ledgerOpen, setLedgerOpen] = useState(false);
 	const [nowMs, setNowMs] = useState<number>(() => Date.now());
+	const lastServerSiblingsRef = useRef<
+		Map<
+			string,
+			readonly {
+				readonly condition_id: string;
+				readonly label: string;
+				readonly title: string;
+				readonly market_slug: string | null;
+				readonly token_ids: readonly [string, string];
+				readonly outcomes: readonly [string, string];
+				readonly last_price_a: number | null;
+			}[]
+		>
+	>(new Map());
 
 	const startedAtIso = row?.slate?.startsAt ?? null;
 	const startsMs = startedAtIso ? Date.parse(startedAtIso) : Number.NaN;
@@ -239,8 +298,8 @@ export function MarketTraceLens({
 		return () => window.clearInterval(timer);
 	}, []);
 
-	// Reset zoom, ledger, and default view mode strictly on selection change.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset visual state on market/scope change only
+	// Reset zoom, ledger, unheld preview, and synchronous default view mode on selection/account/row change.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset visual state strictly on selection/account/row change
 	useEffect(() => {
 		const now = Date.now();
 		const sMs = startedAtIso ? Date.parse(startedAtIso) : Number.NaN;
@@ -248,8 +307,15 @@ export function MarketTraceLens({
 			Number.isFinite(sMs) && now >= sMs && now - sMs <= SIX_HOURS_MS;
 		setTimeframe(recent ? "GAME" : "ALL");
 		setLedgerOpen(false);
-		setViewMode(selectionScope === "line" ? "line" : "event");
-	}, [normalizedCid, selectionScope]);
+		setInspectedUnheldCid(null);
+		setViewMode(
+			selectionScope === "line"
+				? "line"
+				: countRowLines(row) >= 2
+					? "event"
+					: "line",
+		);
+	}, [principalId, normalizedCid, selectionScope, rowGroupKey]);
 
 	const activeTimeframe: ChartTimeframe =
 		!hasGameStart && timeframe === "GAME" ? "ALL" : timeframe;
@@ -274,11 +340,27 @@ export function MarketTraceLens({
 	const traceData = traceQuery.data ?? null;
 	const trace = traceData?.trace ?? null;
 
+	const rawEventSlug = traceData?.market.event_slug ?? row?.eventSlug ?? null;
+	const distinctEventSlug =
+		rawEventSlug &&
+		rawEventSlug.trim().length > 0 &&
+		rawEventSlug.toLowerCase() !== normalizedCid
+			? rawEventSlug.trim()
+			: null;
+	const eventCacheKey = `${principalId}:${rowGroupKey || distinctEventSlug || normalizedCid || "none"}`;
+	if (traceData?.event_siblings && traceData.event_siblings.length > 0) {
+		lastServerSiblingsRef.current.set(eventCacheKey, traceData.event_siblings);
+	}
+	const cachedServerSiblings =
+		traceData?.event_siblings && traceData.event_siblings.length > 0
+			? traceData.event_siblings
+			: (lastServerSiblingsRef.current.get(eventCacheKey) ?? []);
+
 	const { identity } = useClobMarketIdentity(normalizedCid);
 
 	const heldMissingTokenCids = useMemo(() => {
 		const serverSet = new Set(
-			(traceData?.event_siblings ?? [])
+			cachedServerSiblings
 				.filter(
 					(s) =>
 						s.token_ids[0] &&
@@ -303,7 +385,7 @@ export function MarketTraceLens({
 		for (const ml of row?.marketLines ?? []) add(ml.conditionId);
 		for (const l of row?.lines ?? []) add(l.conditionId);
 		return out;
-	}, [traceData?.event_siblings, row, normalizedCid]);
+	}, [cachedServerSiblings, row, normalizedCid]);
 
 	const heldIdentitiesByCid = useClobMarketIdentities(heldMissingTokenCids);
 
@@ -340,10 +422,10 @@ export function MarketTraceLens({
 		return ["Outcome A", "Outcome B"];
 	}, [hasDbOutcomes, traceData, hasDbTokenIds, identity, tokenIds]);
 
-	// Build unified ordered event sibling list: ALL held/quoted lines first, then top unheld leaders.
+	// Build unified ordered event sibling list: ALL held/quoted lines first, then unheld leaders.
 	const eventSiblings = useMemo<EventSiblingEntry[]>(() => {
 		const byCid = new Map<string, EventSiblingEntry>();
-		const serverSiblings = traceData?.event_siblings ?? [];
+		const serverSiblings = cachedServerSiblings;
 		const serverByCid = new Map(
 			serverSiblings.map((s) => [s.condition_id.toLowerCase(), s]),
 		);
@@ -364,14 +446,27 @@ export function MarketTraceLens({
 					: cid === normalizedCid
 						? tokenIds
 						: ["", ""];
+			const bestTitle =
+				srv?.title ??
+				fetched?.question ??
+				(cid === normalizedCid
+					? (identity?.question ??
+						(traceData && !/^Condition 0x/i.test(traceData.market.title)
+							? traceData.market.title
+							: null))
+					: null) ??
+				titleRaw;
+			const label =
+				srv?.label &&
+				(hasTemperatureCue(srv.label) ||
+					!bestTitle ||
+					!hasTemperatureCue(bestTitle))
+					? srv.label
+					: extractShortLabel(bestTitle, cid);
 			byCid.set(cid, {
 				conditionId: cid,
-				label: srv?.label ?? extractShortLabel(titleRaw, cid),
-				title:
-					srv?.title ??
-					fetched?.question ??
-					titleRaw ??
-					`Condition ${cid.slice(0, 10)}…`,
+				label,
+				title: bestTitle ?? `Condition ${cid.slice(0, 10)}…`,
 				tokenIds: tokens,
 				outcomes: srv?.outcomes ?? fetched?.outcomes ?? ["Yes", "No"],
 				lastPriceA: srv?.last_price_a ?? fetched?.initialMid ?? null,
@@ -395,9 +490,14 @@ export function MarketTraceLens({
 		for (const srv of serverSiblings) {
 			const cid = srv.condition_id.toLowerCase();
 			if (byCid.has(cid)) continue;
+			const unheldLabel =
+				srv.label &&
+				(hasTemperatureCue(srv.label) || !hasTemperatureCue(srv.title))
+					? srv.label
+					: extractShortLabel(srv.title, cid);
 			unheld.push({
 				conditionId: cid,
-				label: srv.label,
+				label: unheldLabel,
 				title: srv.title,
 				tokenIds: srv.token_ids,
 				outcomes: srv.outcomes,
@@ -412,22 +512,43 @@ export function MarketTraceLens({
 				(a.conditionId < b.conditionId ? -1 : 1),
 		);
 
-		const ordered = [...byCid.values(), ...unheld];
-		return ordered.slice(0, MAX_EVENT_CURVES);
+		return [...byCid.values(), ...unheld].slice(0, MAX_EVENT_PILLS);
 	}, [
-		traceData?.event_siblings,
+		cachedServerSiblings,
 		heldIdentitiesByCid,
 		row,
 		normalizedCid,
 		tokenIds,
+		identity?.question,
+		traceData,
 	]);
 
+	const chartedSiblings = useMemo(
+		() => eventSiblings.slice(0, MAX_EVENT_CURVES),
+		[eventSiblings],
+	);
 	const isMultiLineEvent = eventSiblings.length > 1;
 	const showEventMultiView = isMultiLineEvent && viewMode === "event";
+	const inspectedSib = useMemo(() => {
+		if (showEventMultiView || !inspectedUnheldCid) return null;
+		return (
+			eventSiblings.find(
+				(s) => s.conditionId === inspectedUnheldCid && !s.isHeldOrQuoted,
+			) ?? null
+		);
+	}, [showEventMultiView, inspectedUnheldCid, eventSiblings]);
+
+	const effectiveCid = inspectedSib?.conditionId ?? normalizedCid;
+	const effectiveTokenIds: readonly [string, string] = inspectedSib
+		? inspectedSib.tokenIds
+		: tokenIds;
+	const effectiveOutcomes: readonly [string, string] = inspectedSib
+		? inspectedSib.outcomes
+		: outcomes;
 
 	const trackedTargets = useMemo<LiveFeedMarketTarget[]>(() => {
 		if (showEventMultiView) {
-			return eventSiblings
+			return chartedSiblings
 				.filter(
 					(s) =>
 						s.tokenIds[0] &&
@@ -441,25 +562,25 @@ export function MarketTraceLens({
 				}));
 		}
 		if (
-			normalizedCid &&
-			tokenIds[0] &&
-			tokenIds[1] &&
-			!tokenIds[0].startsWith("unknown-") &&
-			!tokenIds[1].startsWith("unknown-")
+			effectiveCid &&
+			effectiveTokenIds[0] &&
+			effectiveTokenIds[1] &&
+			!effectiveTokenIds[0].startsWith("unknown-") &&
+			!effectiveTokenIds[1].startsWith("unknown-")
 		) {
-			return [{ conditionId: normalizedCid, tokenIds }];
+			return [{ conditionId: effectiveCid, tokenIds: effectiveTokenIds }];
 		}
 		return [];
-	}, [showEventMultiView, eventSiblings, normalizedCid, tokenIds]);
+	}, [showEventMultiView, chartedSiblings, effectiveCid, effectiveTokenIds]);
 
 	const liveFeed = usePolymarketLiveFeed(trackedTargets);
 
 	const multiHistoryTargets = useMemo<MultiHistoryTarget[]>(() => {
 		if (!showEventMultiView) return [];
-		return eventSiblings
+		return chartedSiblings
 			.filter((s) => s.tokenIds[0] && !s.tokenIds[0].startsWith("unknown-"))
 			.map((s) => ({ id: s.conditionId, tokenId: s.tokenIds[0] }));
-	}, [showEventMultiView, eventSiblings]);
+	}, [showEventMultiView, chartedSiblings]);
 
 	const { pointsById: multiHistoryById, isLoading: multiHistoryLoading } =
 		useMultiMarketPriceHistory({
@@ -474,7 +595,9 @@ export function MarketTraceLens({
 	);
 	const singleHistoryTokenId = showEventMultiView
 		? ""
-		: tokenIds[0] || rowYesTokenId;
+		: inspectedSib
+			? inspectedSib.tokenIds[0]
+			: tokenIds[0] || rowYesTokenId;
 	const { points: historyPoints, isLoading: singleHistoryLoading } =
 		useMarketPriceHistory({
 			tokenId: singleHistoryTokenId,
@@ -483,17 +606,17 @@ export function MarketTraceLens({
 		});
 
 	const serverPoints = useMemo<CanvasProbabilityPoint[]>(
-		() => trace?.priceSeries ?? [],
-		[trace?.priceSeries],
+		() => (inspectedSib ? [] : (trace?.priceSeries ?? [])),
+		[inspectedSib, trace?.priceSeries],
 	);
-	const liveTicks = normalizedCid
-		? (liveFeed.liveTicksByConditionId[normalizedCid] ?? [])
+	const liveTicks = effectiveCid
+		? (liveFeed.liveTicksByConditionId[effectiveCid] ?? [])
 		: [];
-	const liveQuote = normalizedCid
-		? liveFeed.quotesByConditionId[normalizedCid]
+	const liveQuote = effectiveCid
+		? liveFeed.quotesByConditionId[effectiveCid]
 		: undefined;
-	const tradePrints = normalizedCid
-		? (liveFeed.tradePrintsByConditionId[normalizedCid] ?? [])
+	const tradePrints = effectiveCid
+		? (liveFeed.tradePrintsByConditionId[effectiveCid] ?? [])
 		: [];
 
 	const canvasPoints = useMemo(
@@ -512,6 +635,9 @@ export function MarketTraceLens({
 		if (liveQuote) return liveQuote.mid;
 		const lastCanvas = canvasPoints[canvasPoints.length - 1];
 		if (lastCanvas) return lastCanvas.mid;
+		if (inspectedSib) {
+			return inspectedSib.lastPriceA ?? 0.5;
+		}
 		if (trace?.currentMidA !== null && trace?.currentMidA !== undefined) {
 			return trace.currentMidA;
 		}
@@ -519,11 +645,17 @@ export function MarketTraceLens({
 			return identity.initialMid;
 		}
 		return 0.5;
-	}, [liveQuote, canvasPoints, trace?.currentMidA, identity?.initialMid]);
+	}, [
+		liveQuote,
+		canvasPoints,
+		inspectedSib,
+		trace?.currentMidA,
+		identity?.initialMid,
+	]);
 
 	const multiSeries = useMemo<CanvasMultiSeries[] | undefined>(() => {
 		if (!showEventMultiView) return undefined;
-		return eventSiblings.map((sib, idx) => {
+		return chartedSiblings.map((sib, idx) => {
 			const q = liveFeed.quotesByConditionId[sib.conditionId];
 			const hist = multiHistoryById[sib.conditionId] ?? [];
 			const ticks = liveFeed.liveTicksByConditionId[sib.conditionId] ?? [];
@@ -552,7 +684,7 @@ export function MarketTraceLens({
 		});
 	}, [
 		showEventMultiView,
-		eventSiblings,
+		chartedSiblings,
 		liveFeed.quotesByConditionId,
 		liveFeed.liveTicksByConditionId,
 		multiHistoryById,
@@ -561,7 +693,7 @@ export function MarketTraceLens({
 	]);
 
 	const algoOverlay = useMemo<LiveProbabilityAlgoOverlay | null>(() => {
-		if (!trace || showEventMultiView) return null;
+		if (!trace || showEventMultiView || inspectedSib) return null;
 		return {
 			lines: trace.lines.filter((l) => l.kind === "resting_order"),
 			markers: trace.markers,
@@ -569,10 +701,11 @@ export function MarketTraceLens({
 			positionTimeline: trace.positionTimeline,
 			showPnlSubpane: true,
 			computeTrackingPnl: computeTrackingPnlAtPrice,
+			computeNetEntryProbA: computeStepNetEntryProbA,
 			findActiveStep: findActivePositionStep,
 			formatPositionSummary: formatPositionDirectionSummary,
 		};
-	}, [trace, showEventMultiView]);
+	}, [trace, showEventMultiView, inspectedSib]);
 
 	const isStreamLoading = showEventMultiView
 		? multiHistoryLoading ||
@@ -586,20 +719,26 @@ export function MarketTraceLens({
 		? (row?.eventTitle ??
 			traceData?.market.title ??
 			`Event ${normalizedCid.slice(0, 10)}…`)
-		: (identity?.question ??
-			(traceData && !/^Condition 0x/i.test(traceData.market.title)
-				? traceData.market.title
-				: null) ??
-			row?.eventTitle ??
-			row?.marketLines?.[0]?.marketTitle ??
-			`Condition ${normalizedCid.slice(0, 10)}…`);
+		: inspectedSib
+			? inspectedSib.title
+			: (identity?.question ??
+				(traceData && !/^Condition 0x/i.test(traceData.market.title)
+					? traceData.market.title
+					: null) ??
+				row?.eventTitle ??
+				row?.marketLines?.[0]?.marketTitle ??
+				`Condition ${normalizedCid.slice(0, 10)}…`);
 
 	const pmUrl = polymarketMarketUrl(
-		traceData?.market.event_slug ?? row?.eventSlug ?? null,
+		distinctEventSlug,
 		showEventMultiView
 			? null
-			: (traceData?.market.market_slug ?? identity?.marketSlug ?? null),
-		normalizedCid,
+			: inspectedSib
+				? (cachedServerSiblings.find(
+						(s) => s.condition_id.toLowerCase() === inspectedSib.conditionId,
+					)?.market_slug ?? null)
+				: (traceData?.market.market_slug ?? identity?.marketSlug ?? null),
+		effectiveCid ?? normalizedCid,
 	);
 
 	const pctA = Math.round(liveMid * 100);
@@ -609,25 +748,33 @@ export function MarketTraceLens({
 		: ["ALL", "LIVE"];
 
 	const latestStep =
-		trace?.positionTimeline && trace.positionTimeline.length > 0
+		!inspectedSib &&
+		trace?.positionTimeline &&
+		trace.positionTimeline.length > 0
 			? (trace.positionTimeline[trace.positionTimeline.length - 1] ?? null)
 			: null;
 
 	// Strict per-line vs event P&L isolation!
 	const displayedPnlUsd = showEventMultiView
 		? (row?.pnlUsd ?? null)
-		: (linePnlFromRow(row, normalizedCid) ??
-			(latestStep ? computeTrackingPnlAtPrice(latestStep, liveMid) : null));
+		: inspectedSib
+			? null
+			: (linePnlFromRow(row, normalizedCid) ??
+				(latestStep ? computeTrackingPnlAtPrice(latestStep, liveMid) : null));
 	const displayedPnlLabel = showEventMultiView
 		? "Event P/L"
 		: latestStep && latestStep.feesComplete === false
 			? "P/L (pre-fee)"
 			: "P/L";
 
-	const matchedShares = trace?.summary.matchedShares ?? 0;
-	const unmatchedShares = trace?.summary.unmatchedShares ?? 0;
-	const fillsCount = traceData?.recent_fills.length ?? 0;
-	const restingCount = traceData?.resting_orders.length ?? 0;
+	const matchedShares = inspectedSib ? 0 : (trace?.summary.matchedShares ?? 0);
+	const unmatchedShares = inspectedSib
+		? 0
+		: (trace?.summary.unmatchedShares ?? 0);
+	const fillsCount = inspectedSib ? 0 : (traceData?.recent_fills.length ?? 0);
+	const restingCount = inspectedSib
+		? 0
+		: (traceData?.resting_orders.length ?? 0);
 	const hasActivity =
 		matchedShares > 0 ||
 		unmatchedShares > 0 ||
@@ -636,18 +783,20 @@ export function MarketTraceLens({
 		displayedPnlUsd != null;
 
 	const positionDirectionText =
-		!showEventMultiView && latestStep
+		!showEventMultiView && !inspectedSib && latestStep
 			? formatPositionDirectionSummary(latestStep, outcomes[0], outcomes[1])
 			: null;
-	const standingLine = !showEventMultiView
-		? trace?.lines.find((l) => l.kind === "resting_order")
-		: undefined;
-	const stageFallback = rowStageSummary(row);
+	const standingLines =
+		!showEventMultiView && !inspectedSib
+			? (trace?.lines.filter((l) => l.kind === "resting_order") ?? [])
+			: [];
+	const stageFallback = inspectedSib ? "No position" : rowStageSummary(row);
+	const reserveSiblingBar = isMultiLineEvent || Boolean(distinctEventSlug);
 
 	return (
 		<div
 			data-testid="market-trace-lens"
-			data-condition-id={normalizedCid}
+			data-condition-id={effectiveCid}
 			data-view-mode={showEventMultiView ? "event" : "line"}
 			className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] text-slate-100"
 		>
@@ -681,35 +830,15 @@ export function MarketTraceLens({
 					</div>
 
 					{showEventMultiView ? (
-						<div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-							{eventSiblings.map((sib, idx) => {
-								const color =
-									MULTI_SERIES_COLORS[idx % MULTI_SERIES_COLORS.length] ??
-									"#6ca0ff";
-								const q = liveFeed.quotesByConditionId[sib.conditionId];
-								const pct = Math.round(
-									Math.min(1, Math.max(0, q?.mid ?? sib.lastPriceA ?? 0.5)) *
-										100,
-								);
-								return (
-									<span
-										key={sib.conditionId}
-										className={cn(
-											"inline-flex items-center gap-1.5 font-mono",
-											sib.isHeldOrQuoted ? "text-slate-200" : "text-slate-400",
-										)}
-									>
-										<span
-											className="inline-block size-2 rounded-full"
-											style={{ backgroundColor: color }}
-										/>
-										<span>{sib.label}</span>
-										<span className="font-semibold text-white tabular-nums">
-											{pct}%
-										</span>
-									</span>
-								);
-							})}
+						<div className="flex items-baseline gap-2 text-slate-400 text-xs">
+							<span className="font-mono tabular-nums">
+								{eventSiblings.length} lines
+							</span>
+							{chartedSiblings.length < eventSiblings.length ? (
+								<span className="font-mono text-[11px] text-slate-500">
+									· plotting top {chartedSiblings.length}
+								</span>
+							) : null}
 						</div>
 					) : (
 						<div className="flex items-baseline gap-4">
@@ -718,7 +847,7 @@ export function MarketTraceLens({
 									<AnimatedNumber value={pctA} format={(v) => `${v}%`} />
 								</span>
 								<span className="text-slate-400 text-xs">
-									{shortOutcomeLabel(outcomes[0], 18)}
+									{shortOutcomeLabel(effectiveOutcomes[0], 18)}
 								</span>
 							</div>
 							<div className="flex items-baseline gap-1.5">
@@ -726,7 +855,7 @@ export function MarketTraceLens({
 									<AnimatedNumber value={pctB} format={(v) => `${v}%`} />
 								</span>
 								<span className="text-slate-500 text-xs">
-									{shortOutcomeLabel(outcomes[1], 18)}
+									{shortOutcomeLabel(effectiveOutcomes[1], 18)}
 								</span>
 							</div>
 						</div>
@@ -758,60 +887,95 @@ export function MarketTraceLens({
 				</div>
 			</div>
 
-			{/* Multi-line sibling switcher bar (omitted on single-line events) */}
-			{isMultiLineEvent ? (
-				<div className="flex flex-wrap items-center gap-1.5 px-4 pb-2">
-					<button
-						type="button"
-						aria-pressed={viewMode === "event"}
-						onClick={() => setViewMode("event")}
-						className={cn(
-							"rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors",
-							viewMode === "event"
-								? "border-sky-400/50 bg-sky-400/15 text-sky-200"
-								: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
-						)}
-					>
-						All lines
-					</button>
-					{eventSiblings
-						.filter((sib) => sib.isHeldOrQuoted)
-						.map((sib) => {
-							const active =
-								viewMode === "line" && sib.conditionId === normalizedCid;
-							return (
-								<button
-									key={sib.conditionId}
-									type="button"
-									aria-pressed={active}
-									onClick={() => {
-										setViewMode("line");
-										onSelectLine?.(sib.conditionId);
-									}}
-									className={cn(
-										"inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
-										active
-											? "border-sky-400/50 bg-sky-400/15 text-white"
-											: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
-									)}
-								>
-									<span>{sib.label}</span>
-									{sib.pnlUsd !== null ? (
-										<span
-											className={
-												sib.pnlUsd > 0
-													? "text-emerald-400"
-													: sib.pnlUsd < 0
-														? "text-rose-400"
-														: "text-slate-400"
+			{/* Unified single-bar sibling switcher (reserved min-height prevents CLS when siblings arrive) */}
+			{reserveSiblingBar ? (
+				<div className="flex min-h-[28px] flex-wrap items-center gap-1.5 px-4 pb-2">
+					{isMultiLineEvent ? (
+						<>
+							<button
+								type="button"
+								aria-pressed={viewMode === "event"}
+								onClick={() => {
+									setInspectedUnheldCid(null);
+									setViewMode("event");
+								}}
+								className={cn(
+									"rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors",
+									viewMode === "event"
+										? "border-sky-400/50 bg-sky-400/15 text-sky-200"
+										: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
+								)}
+							>
+								All lines
+							</button>
+							{eventSiblings.map((sib, idx) => {
+								const isInspected =
+									inspectedSib?.conditionId === sib.conditionId;
+								const active =
+									viewMode === "line" &&
+									(isInspected ||
+										(!inspectedSib && sib.conditionId === normalizedCid));
+								const dotColor =
+									idx < MAX_EVENT_CURVES
+										? (MULTI_SERIES_COLORS[idx % MULTI_SERIES_COLORS.length] ??
+											"#6ca0ff")
+										: null;
+								const q = liveFeed.quotesByConditionId[sib.conditionId];
+								const pct = Math.round(
+									Math.min(1, Math.max(0, q?.mid ?? sib.lastPriceA ?? 0.5)) *
+										100,
+								);
+								return (
+									<button
+										key={sib.conditionId}
+										type="button"
+										aria-pressed={active}
+										onClick={() => {
+											if (sib.isHeldOrQuoted) {
+												setInspectedUnheldCid(null);
+												setViewMode("line");
+												onSelectLine?.(sib.conditionId);
+											} else {
+												setInspectedUnheldCid(sib.conditionId);
+												setViewMode("line");
 											}
-										>
-											{formatSignedUsd(sib.pnlUsd)}
-										</span>
-									) : null}
-								</button>
-							);
-						})}
+										}}
+										className={cn(
+											"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
+											active
+												? "border-sky-400/50 bg-sky-400/15 text-white"
+												: sib.isHeldOrQuoted
+													? "border-white/10 bg-white/[0.03] text-slate-200 hover:text-white"
+													: "border-white/[0.06] bg-white/[0.02] text-slate-400 hover:text-slate-200",
+										)}
+									>
+										{dotColor ? (
+											<span
+												className="inline-block size-2 shrink-0 rounded-full"
+												style={{ backgroundColor: dotColor }}
+											/>
+										) : null}
+										<span>{sib.label}</span>
+										{sib.pnlUsd !== null ? (
+											<span
+												className={
+													sib.pnlUsd > 0
+														? "text-emerald-400"
+														: sib.pnlUsd < 0
+															? "text-rose-400"
+															: "text-slate-400"
+												}
+											>
+												{formatSignedUsd(sib.pnlUsd)}
+											</span>
+										) : (
+											<span className="text-slate-500">{pct}%</span>
+										)}
+									</button>
+								);
+							})}
+						</>
+					) : null}
 				</div>
 			) : null}
 
@@ -821,10 +985,10 @@ export function MarketTraceLens({
 					marketKey={
 						showEventMultiView
 							? `event:${row?.groupKey ?? normalizedCid}`
-							: `${normalizedCid}:${tokenIds[0] || "pending"}`
+							: `${effectiveCid}:${effectiveTokenIds[0] || "pending"}`
 					}
 					points={canvasPoints}
-					outcomes={outcomes}
+					outcomes={effectiveOutcomes}
 					tradePrints={tradePrints}
 					liveMid={liveMid}
 					timeframe={activeTimeframe}
@@ -853,15 +1017,34 @@ export function MarketTraceLens({
 							>
 								{formatSignedUsd(displayedPnlUsd)} {displayedPnlLabel}
 							</span>
-						) : hasActivity ? null : (
+						) : hasActivity || inspectedSib ? null : (
 							<span className="text-slate-500">—</span>
 						)}
 						{positionDirectionText ? (
 							<span className="text-slate-200">{positionDirectionText}</span>
 						) : null}
-						{standingLine ? (
-							<span className="truncate text-sky-300">
-								{standingLine.label}
+						{standingLines.length > 0 ? (
+							<span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+								{standingLines.slice(0, 2).map((line) => (
+									<span
+										key={line.id}
+										className={cn(
+											"whitespace-nowrap",
+											line.tone === "emerald"
+												? "text-emerald-300"
+												: line.tone === "amber"
+													? "text-amber-300"
+													: "text-sky-300",
+										)}
+									>
+										{line.label}
+									</span>
+								))}
+								{standingLines.length > 2 ? (
+									<span className="text-slate-400">
+										+{standingLines.length - 2} more
+									</span>
+								) : null}
 							</span>
 						) : stageFallback ? (
 							<span className="text-slate-400">{stageFallback}</span>
@@ -869,6 +1052,7 @@ export function MarketTraceLens({
 					</div>
 
 					{!showEventMultiView &&
+					!inspectedSib &&
 					traceData &&
 					(fillsCount > 0 || restingCount > 0) ? (
 						<button
@@ -887,7 +1071,7 @@ export function MarketTraceLens({
 					) : null}
 				</div>
 
-				{!showEventMultiView && ledgerOpen && traceData ? (
+				{!showEventMultiView && !inspectedSib && ledgerOpen && traceData ? (
 					<div className="mt-2.5 grid gap-3 border-white/[0.06] border-t pt-2.5 sm:grid-cols-2">
 						<div>
 							<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">

@@ -433,6 +433,7 @@ export function ExecutionActivityCard({
               </p>
             ) : null}
             <MarketGroupsPanel
+            latchKey={`${principalId ?? "anonymous"}:${activeAlgorithmId ?? "default"}`}
             groups={executionData?.market_groups ?? []}
             slate={activeSlate}
             makerStatsByCondition={makerStatsByCondition}
@@ -456,6 +457,7 @@ export function ExecutionActivityCard({
 }
 
 function MarketGroupsPanel({
+  latchKey,
   groups,
   slate,
   makerStatsByCondition,
@@ -471,6 +473,7 @@ function MarketGroupsPanel({
   accountMode,
   renderSelectedMarket,
 }: {
+  latchKey: string;
   groups: readonly WalletExecutionMarketGroup[];
   slate: PolyAlgorithmSlate | null;
   makerStatsByCondition:
@@ -539,10 +542,58 @@ function MarketGroupsPanel({
         ? displayedUpcomingRows
         : allRows;
   const activeTabRows = statusFilter === "closed" ? closedRows : displayedRows;
-  const resolvedConditionId = useMemo(() => {
-    if (isValidConditionId(selectedConditionId)) {
-      return selectedConditionId.toLowerCase();
+  const [autoLatchedCid, setAutoLatchedCid] = useState<string | null>(null);
+  const [latchedForKey, setLatchedForKey] = useState<string>(latchKey);
+  const explicitCid = isValidConditionId(selectedConditionId)
+    ? selectedConditionId.toLowerCase()
+    : null;
+  const latchMatchesKey = latchedForKey === latchKey;
+  const latchedInPool = useMemo(() => {
+    if (!autoLatchedCid || !latchMatchesKey) return false;
+    return [activeTabRows, allRows, closedRows].some((pool) =>
+      pool.some((row) => rowHasConditionId(row, autoLatchedCid))
+    );
+  }, [autoLatchedCid, latchMatchesKey, activeTabRows, allRows, closedRows]);
+
+  // Clear auto-latch on explicit selection, account/algorithm switch, or pool eviction.
+  useEffect(() => {
+    if (explicitCid) {
+      if (autoLatchedCid !== null || latchedForKey !== latchKey) {
+        setAutoLatchedCid(null);
+        setLatchedForKey(latchKey);
+      }
+      return;
     }
+    if (latchedForKey === latchKey && autoLatchedCid && latchedInPool) return;
+    let next: string | null = null;
+    for (const pool of [activeTabRows, allRows, closedRows]) {
+      for (const row of pool) {
+        const cid = firstValidConditionId(row);
+        if (cid) {
+          next = cid;
+          break;
+        }
+      }
+      if (next) break;
+    }
+    if (next !== autoLatchedCid || latchedForKey !== latchKey) {
+      setAutoLatchedCid(next);
+      setLatchedForKey(latchKey);
+    }
+  }, [
+    explicitCid,
+    autoLatchedCid,
+    latchKey,
+    latchedForKey,
+    latchedInPool,
+    activeTabRows,
+    allRows,
+    closedRows,
+  ]);
+
+  const resolvedConditionId = useMemo(() => {
+    if (explicitCid) return explicitCid;
+    if (autoLatchedCid && latchMatchesKey && latchedInPool) return autoLatchedCid;
     for (const pool of [activeTabRows, allRows, closedRows]) {
       for (const row of pool) {
         const cid = firstValidConditionId(row);
@@ -550,7 +601,15 @@ function MarketGroupsPanel({
       }
     }
     return null;
-  }, [selectedConditionId, activeTabRows, allRows, closedRows]);
+  }, [
+    explicitCid,
+    autoLatchedCid,
+    latchMatchesKey,
+    latchedInPool,
+    activeTabRows,
+    allRows,
+    closedRows,
+  ]);
   const resolvedRow = useMemo(() => {
     if (!resolvedConditionId) return null;
     for (const pool of [activeTabRows, allRows, closedRows]) {
