@@ -97,6 +97,8 @@ export const ACCOUNT_READ_TERMINAL_EVENTS: Record<
 	// task.1791071342 — deterministic active-market trace projection and SVG artifact.
 	"poly.account.active-market-trace.v1":
 		EVENT_NAMES.POLY_ACCOUNT_ACTIVE_MARKET_TRACE_COMPLETE,
+	// task.1791071379 — per-account on-chain settlement merge policy.
+	"poly.account.settlement.v1": EVENT_NAMES.POLY_ACCOUNT_SETTLEMENT_COMPLETE,
 };
 
 /**

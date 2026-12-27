@@ -24,6 +24,7 @@ import {
 	PolyAccountAlgorithmsApplyInputSchema,
 	PolyAccountAlgorithmsApplyOutputSchema,
 } from "./poly.account-algorithms.v1.contract";
+import { polyAccountWriteSettlementOperation } from "./poly.account-settlement.v1.contract";
 
 /** "Change your account settings": the write peer of `account:read`, approved by the account owner on `/profile`, until Off. */
 export const POLY_ACCOUNT_WRITE_SCOPE = "poly.account:write" as const;
@@ -83,6 +84,7 @@ export const polyAccountWriteAlgorithmsOperation = defineAccountWriteOperation({
  */
 export const POLY_ACCOUNT_WRITE_OPERATIONS = [
 	polyAccountWriteAlgorithmsOperation,
+	polyAccountWriteSettlementOperation,
 ] as const;
 
 export type PolyAccountWriteOperation =

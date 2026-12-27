@@ -189,6 +189,9 @@ export const EVENT_NAMES = {
 	POLY_ACCOUNT_ALGORITHMS_COMPLETE: "feature.poly_account.algorithms.complete",
 	POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE:
 		"feature.poly_account.algorithms_apply.complete",
+	POLY_ACCOUNT_SETTLEMENT_COMPLETE: "feature.poly_account.settlement.complete",
+	POLY_ACCOUNT_SETTLEMENT_APPLY_COMPLETE:
+		"feature.poly_account.settlement_apply.complete",
 	POLY_ACCOUNT_RECENT_ATTEMPTS_COMPLETE:
 		"feature.poly_account.recent_attempts.complete",
 	POLY_ACCOUNT_TARGET_POSITIONS_COMPLETE:

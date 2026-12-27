@@ -41,6 +41,7 @@ import {
 import { polyAccountMakerLedgerSnapshotOperation } from "./poly.account.maker-ledger-snapshot.v1.contract";
 import { polyAccountMakerOrderLifecycleOperation } from "./poly.account.maker-order-lifecycle.v1.contract";
 import { polyAccountMakerStatusOperation } from "./poly.account.maker-status.v1.contract";
+import { polyAccountReadSettlementOperation } from "./poly.account-settlement.v1.contract";
 import {
 	PolyAccountMarketDeltasOwnerQuerySchema,
 	polyAccountMarketDeltasOperation,
@@ -653,6 +654,7 @@ export const POLY_ACCOUNT_READ_OPERATIONS = [
 	polyAccountReadAlgorithmFailuresOperation,
 	polyAccountReadMakerStatusOperation,
 	polyAccountReadActiveMarketTraceOperation,
+	polyAccountReadSettlementOperation,
 ] as const;
 
 export type PolyAccountReadOperation =

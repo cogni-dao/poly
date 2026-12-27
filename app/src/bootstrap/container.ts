@@ -2616,11 +2616,10 @@ function createContainer(): Container {
 			})();
 		}
 
-		// task.1791071364 — CTF + pm_v2 matched-share merge recycling (default OFF).
-		if (env.POLYGON_RPC_URL && env.POLY_CTF_MERGE_MODE !== "off") {
+		// task.1791071379 — CTF + pm_v2 matched-share merge recycling controlled
+		// dynamically per account via poly_account_settlement_controls (default off).
+		if (env.POLYGON_RPC_URL) {
 			const polygonRpcUrl = env.POLYGON_RPC_URL;
-			const mergeMode = env.POLY_CTF_MERGE_MODE;
-			const allowPmV2 = env.POLY_CTF_MERGE_ALLOW_PM_V2 === "true";
 			void (async () => {
 				try {
 					const walletPort = getPolyTraderWalletAdapter(log);
@@ -2632,8 +2631,7 @@ function createContainer(): Container {
 						serviceDb,
 						walletPort,
 						polygonRpcUrl,
-						mode: mergeMode,
-						allowPmV2,
+						environment: env.DEPLOY_ENVIRONMENT,
 						log,
 					});
 					if (epoch !== _jobsEpoch) {

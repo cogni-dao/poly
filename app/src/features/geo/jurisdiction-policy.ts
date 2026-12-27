@@ -404,7 +404,10 @@ export function classifyGeoRoute(input: {
 		if (TRADING_EXIT_WRITE_EXACT.has(pathname)) {
 			return "trading_exit_write";
 		}
-		if (pathname === "/api/v1/poly/account/algorithms") {
+		if (
+			pathname === "/api/v1/poly/account/algorithms" ||
+			pathname === "/api/v1/poly/account/settlement"
+		) {
 			return "algorithm_apply_route";
 		}
 	}

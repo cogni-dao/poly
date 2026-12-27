@@ -112,6 +112,13 @@ describe("route classification & decision matrix", () => {
 		).toBe("algorithm_apply_route");
 		expect(
 			classifyGeoRoute({
+				pathname: "/api/v1/poly/account/settlement",
+				method: "POST",
+				hasAgentBearerSyntax: false,
+			}),
+		).toBe("algorithm_apply_route");
+		expect(
+			classifyGeoRoute({
 				pathname: "/api/v1/public/poly/volatility",
 				method: "GET",
 				hasAgentBearerSyntax: true,

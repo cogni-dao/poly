@@ -21,6 +21,11 @@ export const activeRestingPositionLifecycle = sql`(${polyCopyTradeFills.position
 export const notPositionTerminal = nonTerminalPositionLifecycle;
 export const activeRestingPosition = sql`${activeRestingPositionLifecycle} AND ${polyCopyTradeFills.attributes}->>'closed_at' IS NULL`;
 
+/** Canonical normalized lowercase condition_id SQL expression over `poly_copy_trade_fills.market_id`. */
+export function normalizedMarketConditionSql() {
+	return sql<string>`regexp_replace(lower(${polyCopyTradeFills.marketId}), '^prediction-market:polymarket:', '')`;
+}
+
 export const intendedReservation = sql`CASE
   WHEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric > 0
     THEN COALESCE(${polyCopyTradeFills.attributes}->>'size_usdc', 'missing_intent')::numeric

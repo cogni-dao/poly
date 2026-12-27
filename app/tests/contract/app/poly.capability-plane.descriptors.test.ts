@@ -396,7 +396,19 @@ describe("account-write discovery", () => {
     expect(actions.applyCopySetup).toBeUndefined();
     expect(accountWriteDiscoveryEndpoints(ORIGIN)).toMatchObject({
       algorithmApply: `${ORIGIN}/api/v1/poly/account/algorithms`,
+      settlementApply: `${ORIGIN}/api/v1/poly/account/settlement`,
     });
+    expect(actions.applySettlement).toMatchObject({
+      method: "POST",
+      endpoint: `${ORIGIN}/api/v1/poly/account/settlement`,
+      auth: {
+        type: "bearer",
+        requiredScope: "poly.account:write",
+        alsoRequires: "account:read",
+      },
+    });
+    expect(actions.applySettlement?.inputSchema).toBeDefined();
+    expect(actions.applySettlement?.outputSchema).toBeDefined();
     expect(accountWriteDiscoveryEndpoints(ORIGIN)).not.toHaveProperty(
       "copySetupApply",
     );

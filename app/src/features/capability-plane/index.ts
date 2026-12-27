@@ -107,6 +107,13 @@ export {
 	type WalletDashboardReadDiagnostics,
 } from "./portfolio-snapshot";
 export {
+	createSettlementApplyHandler,
+	DEFAULT_SETTLEMENT_ALLOW_PM_V2,
+	DEFAULT_SETTLEMENT_MERGE_MODE,
+	DEFAULT_SETTLEMENT_MIN_SHARES,
+	settlementReadHandler,
+} from "./settlement-control-handler";
+export {
 	classifyTargetPositionsError,
 	targetPositionsAccountReadHandler,
 	targetPositionsExtra,

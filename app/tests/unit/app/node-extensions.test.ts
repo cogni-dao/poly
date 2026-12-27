@@ -184,7 +184,10 @@ describe("poly node extensions: the quant read is the shared account:read grant"
   });
 
   it("lists the routeId of a real route file for every account write route", () => {
-    const files = ["api/v1/poly/account/algorithms/route.ts"];
+    const files = [
+      "api/v1/poly/account/algorithms/route.ts",
+      "api/v1/poly/account/settlement/route.ts",
+    ];
     const ids = files.flatMap((file) =>
       [
         ...readFileSync(path.join(apiRoot, file), "utf8").matchAll(

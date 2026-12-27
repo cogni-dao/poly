@@ -49,6 +49,9 @@ export interface MergeJobsPort {
 
 	claimNextPending(funderAddress: `0x${string}`): Promise<MergeJob | null>;
 
+	/** Returns true if at least one `status = 'submitted'` row exists for this funder (zero RPC when false). */
+	hasSubmitted(funderAddress: `0x${string}`): Promise<boolean>;
+
 	claimReaperCandidates(
 		funderAddress: `0x${string}`,
 		headBlock: bigint,

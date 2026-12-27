@@ -28,6 +28,7 @@ export const tsupConfig = defineConfig({
     "src/identity.ts",
     "src/market-delta.ts",
     "src/attribution.ts",
+    "src/poly-account-settlement.ts",
     "src/poly-merge-jobs.ts",
     "src/poly-redeem-jobs.ts",
     "src/profile.ts",
