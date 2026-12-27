@@ -1107,15 +1107,10 @@ export function LiveProbabilityCanvas({
 								: "rgba(244, 63, 94, 0.08)";
 							ctx.fillRect(xStart, padTop, boxW, plotH);
 							if (!compact && computePnl) {
-								const lockedVal = isLockedProfit
-									? Math.min(
-											latestStep.pnlAtYesWinUsdc,
-											latestStep.pnlAtNoWinUsdc,
-										)
-									: Math.max(
-											latestStep.pnlAtYesWinUsdc,
-											latestStep.pnlAtNoWinUsdc,
-										);
+								const lockedVal = Math.min(
+									latestStep.pnlAtYesWinUsdc,
+									latestStep.pnlAtNoWinUsdc,
+								);
 								const badgeText = `${isLockedProfit ? "LOCKED" : "MAX LOSS"} ${formatSignedUsdCompact(lockedVal)}`;
 								ctx.font =
 									"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
