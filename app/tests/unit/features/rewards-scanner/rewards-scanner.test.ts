@@ -15,7 +15,9 @@ import {
 	classifyCategory,
 	createRewardsUniverseSource,
 	isSportsMarket,
+	type RawRewardSeed,
 	resolveEffectiveEndDateMs,
+	selectSeedsToEnrich,
 } from "@/adapters/server/market-data/rewards-universe-source";
 import {
 	rankRewardsAtVersion,
@@ -513,12 +515,214 @@ describe("true local station weather clock (dayEndUtcMs)", () => {
 			throw new Error(`unexpected url: ${url}`);
 		});
 
-		const res = await createRewardsUniverseSource({ fetchFn }).read();
+		const res = await createRewardsUniverseSource({
+			fetchFn,
+			now: () => Date.parse("2026-12-27T04:00:00.000Z"),
+		}).read();
 		const bj = res.candidates.find((c) => c.conditionId === "0xbeijing");
 		const mia = res.candidates.find(
 			(c) => c.conditionId === "0xmiami_sampling",
 		);
 		expect(bj?.endDateMs).toBe(Date.parse("2026-12-27T16:00:00.000Z"));
 		expect(mia?.endDateMs).toBe(Date.parse("2026-12-28T05:00:00.000Z"));
+	});
+
+	it("exempts unhydrated sampling-only weather seeds from placeholder 12:00Z expiry pre-filter", async () => {
+		const requestedUrls: string[] = [];
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			requestedUrls.push(url);
+			if (url.includes("/events?")) return jsonResponse([]);
+			if (url.includes("/markets?active=true")) return jsonResponse([]);
+			if (url.includes("/sampling-markets")) {
+				return jsonResponse({
+					data: [
+						{
+							condition_id: "0xmiami_sampling",
+							market_slug:
+								"highest-temperature-in-miami-on-december-27-2026-80-81f",
+							question: "Highest temperature in Miami between 80°F and 81°F?",
+							closed: false,
+							accepting_orders: true,
+							end_date_iso: "2026-12-27T12:00:00Z",
+							tokens: [
+								{ token_id: "t-mia-y", outcome: "Yes" },
+								{ token_id: "t-mia-n", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 25 }],
+							},
+						},
+					],
+				});
+			}
+			if (url.includes("/markets?condition_ids=")) {
+				return jsonResponse([
+					{
+						conditionId: "0xmiami_sampling",
+						slug: "highest-temperature-in-miami-on-december-27-2026-80-81f",
+						events: [
+							{
+								slug: "highest-temperature-in-miami-on-december-27-2026",
+								resolutionSource:
+									"https://aviationweather.gov/api/data/metar?ids=KMIA&format=raw&date=2026-12-28T08:00:00Z&hours=30",
+							},
+						],
+					},
+				]);
+			}
+			if (url.includes("/book?")) {
+				return jsonResponse({
+					bids: [{ price: "0.48", size: "30" }],
+					asks: [{ price: "0.52", size: "30" }],
+				});
+			}
+			if (url.includes("/v2/prices-history?")) {
+				return jsonResponse({ data: [] });
+			}
+			throw new Error(`unexpected url: ${url}`);
+		});
+
+		const res = await createRewardsUniverseSource({
+			fetchFn,
+			now: () => Date.parse("2026-12-27T11:30:00.000Z"),
+		}).read();
+		expect(
+			requestedUrls.some(
+				(u) => u.includes("limit=100") && u.includes("tag_slug=weather"),
+			),
+		).toBe(true);
+		const mia = res.candidates.find(
+			(c) => c.conditionId === "0xmiami_sampling",
+		);
+		expect(mia?.endDateMs).toBe(Date.parse("2026-12-28T05:00:00.000Z"));
+	});
+});
+
+function makeSeed(overrides: Partial<RawRewardSeed> = {}): RawRewardSeed {
+	return {
+		conditionId: "0xseed",
+		eventSlug: "highest-temperature-in-nyc-on-december-28-2026",
+		marketSlug: "nyc-40f",
+		question: "Highest temperature in NYC be 40°F?",
+		category: "weather_daily",
+		isSports: false,
+		outcomes: ["Yes", "No"],
+		tokenIds: ["ty", "tn"],
+		dailyRateUsd: 25,
+		maxSpreadCents: 4.5,
+		minSizeShares: 20,
+		feesEnabled: true,
+		closed: false,
+		endDateMs: BASE_NOW + 24 * 3_600_000,
+		volume24hUsd: 1000,
+		liquidityUsd: 500,
+		...overrides,
+	};
+}
+
+describe("selectSeedsToEnrich (Wave 7 pre-filter, round-robin, non-weather reserve)", () => {
+	it("drops blown-out spreads, extreme tails, and near-expiry pools while keeping missing books fail-open", () => {
+		const selected = selectSeedsToEnrich(
+			[
+				makeSeed({
+					conditionId: "0xblown",
+					gammaBestBid: 0.44,
+					gammaBestAsk: 0.56,
+				}),
+				makeSeed({
+					conditionId: "0xlow",
+					gammaBestBid: 0.05,
+					gammaBestAsk: 0.08,
+				}),
+				makeSeed({
+					conditionId: "0xhigh",
+					gammaBestBid: 0.92,
+					gammaBestAsk: 0.95,
+				}),
+				makeSeed({
+					conditionId: "0xexpiring",
+					endDateMs: BASE_NOW + 60 * 60_000,
+				}),
+				makeSeed({
+					conditionId: "0xhealthy",
+					gammaBestBid: 0.48,
+					gammaBestAsk: 0.52,
+				}),
+				makeSeed({
+					conditionId: "0xnobook",
+					gammaBestBid: null,
+					gammaBestAsk: null,
+				}),
+				makeSeed({
+					conditionId: "0xcrossed",
+					gammaBestBid: 0.55,
+					gammaBestAsk: 0.5,
+				}),
+			],
+			{ maxEnrich: 12, nowMs: BASE_NOW },
+		);
+		expect(selected.map((s) => s.conditionId).sort()).toEqual([
+			"0xcrossed",
+			"0xhealthy",
+			"0xnobook",
+		]);
+	});
+
+	it("round-robins distinct events before taking second brackets and reserves non-weather slots without duplication", () => {
+		const seeds: RawRewardSeed[] = [
+			makeSeed({ conditionId: "0xnyc1", eventSlug: "nyc", dailyRateUsd: 50 }),
+			makeSeed({ conditionId: "0xnyc2", eventSlug: "nyc", dailyRateUsd: 49 }),
+			makeSeed({ conditionId: "0xnyc3", eventSlug: "nyc", dailyRateUsd: 48 }),
+			makeSeed({ conditionId: "0xmia1", eventSlug: "miami", dailyRateUsd: 30 }),
+			makeSeed({
+				conditionId: "0xchi1",
+				eventSlug: "chicago",
+				dailyRateUsd: 28,
+			}),
+			makeSeed({ conditionId: "0xla1", eventSlug: "la", dailyRateUsd: 27 }),
+			makeSeed({
+				conditionId: "0xmac1",
+				eventSlug: "fed-cuts",
+				category: "macro_politics",
+				dailyRateUsd: 100,
+			}),
+			makeSeed({
+				conditionId: "0xmac2",
+				eventSlug: "iran-deal",
+				category: "macro_politics",
+				dailyRateUsd: 80,
+			}),
+		];
+		// cap=6 -> reserveOther = min(2, min(8, floor(6/6))) = 1; weatherTake = 5 -> 4 distinct cities first, then nyc2; backfill adds mac2 (no dupe of mac1)!
+		const res6 = selectSeedsToEnrich(seeds, { maxEnrich: 6, nowMs: BASE_NOW });
+		expect(res6.map((s) => s.conditionId)).toEqual([
+			"0xnyc1",
+			"0xmia1",
+			"0xchi1",
+			"0xla1",
+			"0xnyc2",
+			"0xmac1",
+		]);
+
+		// Backfill when weather < cap - reserveOther does not duplicate reserved non-weather seed.
+		const res8 = selectSeedsToEnrich(seeds, { maxEnrich: 8, nowMs: BASE_NOW });
+		expect(new Set(res8.map((s) => s.conditionId)).size).toBe(8);
+		expect(res8.map((s) => s.conditionId)).toContain("0xmac1");
+		expect(res8.map((s) => s.conditionId)).toContain("0xmac2");
+
+		// Small maxEnrich < 6 returns cleanly with 0 reserved crash.
+		const res4 = selectSeedsToEnrich(seeds, { maxEnrich: 4, nowMs: BASE_NOW });
+		expect(res4.map((s) => s.conditionId)).toEqual([
+			"0xnyc1",
+			"0xmia1",
+			"0xchi1",
+			"0xla1",
+		]);
+		expect(
+			selectSeedsToEnrich(seeds, { maxEnrich: 0, nowMs: BASE_NOW }),
+		).toEqual([]);
 	});
 });
