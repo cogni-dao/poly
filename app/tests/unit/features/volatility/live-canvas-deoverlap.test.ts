@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
 	clusterFillMarkers,
 	deoverlapRightLabels,
+	isBullishOutcomeAMarker,
 } from "@/features/volatility/components/LiveProbabilityCanvas";
 
 describe("deoverlapRightLabels", () => {
@@ -158,5 +159,55 @@ describe("clusterFillMarkers", () => {
 		expect(clusters[0]?.representative.id).toBe("f2");
 		expect(clusters[1]?.count).toBe(1);
 		expect(clusters[1]?.representative.id).toBe("f3");
+		expect(clusters[0]?.bullishA).toBe(true);
+		expect(clusters[1]?.bullishA).toBe(false);
+	});
+
+	it("maps outcome-A marker polarity accurately and keeps overlapping opposite legs separate", () => {
+		expect(isBullishOutcomeAMarker({ side: "BUY", kind: "long_entry" })).toBe(
+			true,
+		);
+		expect(
+			isBullishOutcomeAMarker({ side: "SELL", kind: "opposite_leg_sell" }),
+		).toBe(true);
+		expect(
+			isBullishOutcomeAMarker({ side: "BUY", kind: "opposite_leg_buy" }),
+		).toBe(false);
+		expect(isBullishOutcomeAMarker({ side: "SELL", kind: "long_exit" })).toBe(
+			false,
+		);
+
+		const overlapping = [
+			{
+				id: "yes-buy",
+				tsMs: 1_000,
+				side: "BUY" as const,
+				nativePrice: 0.42,
+				chartProbA: 0.42,
+				shares: 10,
+				kind: "long_entry",
+			},
+			{
+				id: "no-buy",
+				tsMs: 1_000,
+				side: "BUY" as const,
+				nativePrice: 0.58,
+				chartProbA: 0.42,
+				shares: 10,
+				kind: "opposite_leg_buy",
+			},
+		];
+		const clusters = clusterFillMarkers(
+			overlapping,
+			(ts) => ts - 1_000,
+			(p) => (1 - p) * 200,
+			10,
+		);
+		expect(clusters).toHaveLength(2);
+		expect(clusters.map((c) => c.bullishA)).toEqual([true, false]);
+		expect(clusters.map((c) => c.representative.id)).toEqual([
+			"yes-buy",
+			"no-buy",
+		]);
 	});
 });

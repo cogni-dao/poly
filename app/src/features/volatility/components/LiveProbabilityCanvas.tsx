@@ -154,14 +154,33 @@ export interface ClusteredFillMarker<
 	readonly y: number;
 	readonly side: "BUY" | "SELL";
 	readonly kind: string;
+	readonly bullishA: boolean;
 	readonly count: number;
 	readonly representative: T;
 }
 
 /**
- * Pure spatial clustering for execution fill markers so overlapping fills
- * collapse into one clean triangle with an optional `×N` badge instead of
- * piling onto each other.
+ * Pure outcome-A directional polarity for execution fill markers:
+ * - Long YES (`long_entry`, or closing a NO short `opposite_leg_sell`) -> true (`▲` green)
+ * - Short YES / Buy NO (`opposite_leg_buy`, or selling YES `long_exit`) -> false (`▼` rose)
+ */
+export function isBullishOutcomeAMarker(marker: {
+	readonly side: "BUY" | "SELL";
+	readonly kind: string;
+}): boolean {
+	if (marker.kind === "long_entry" || marker.kind === "opposite_leg_sell") {
+		return true;
+	}
+	if (marker.kind === "opposite_leg_buy" || marker.kind === "long_exit") {
+		return false;
+	}
+	return marker.side === "BUY";
+}
+
+/**
+ * Pure spatial clustering for execution fill markers so overlapping fills of
+ * the same outcome-A polarity collapse into one clean directional triangle
+ * with an optional `×N` badge while opposite legs stay separate.
  */
 export function clusterFillMarkers<T extends LiveProbabilityAlgoMarker>(
 	markers: readonly T[],
@@ -175,6 +194,7 @@ export function clusterFillMarkers<T extends LiveProbabilityAlgoMarker>(
 		count: number;
 		side: "BUY" | "SELL";
 		kind: string;
+		bullishA: boolean;
 		representative: T;
 	}> = [];
 	const r2 = radiusPx * radiusPx;
@@ -182,8 +202,10 @@ export function clusterFillMarkers<T extends LiveProbabilityAlgoMarker>(
 		const mx = xForTs(m.tsMs);
 		const my = yForProb(Math.min(1, Math.max(0, m.chartProbA)));
 		if (!Number.isFinite(mx) || !Number.isFinite(my)) continue;
+		const bullishA = isBullishOutcomeAMarker(m);
 		let matched: (typeof clusters)[number] | undefined;
 		for (const c of clusters) {
+			if (c.bullishA !== bullishA) continue;
 			const cx = c.sumX / c.count;
 			const cy = c.sumY / c.count;
 			const dx = mx - cx;
@@ -209,6 +231,7 @@ export function clusterFillMarkers<T extends LiveProbabilityAlgoMarker>(
 				count: 1,
 				side: m.side,
 				kind: m.kind,
+				bullishA,
 				representative: m,
 			});
 		}
@@ -218,6 +241,7 @@ export function clusterFillMarkers<T extends LiveProbabilityAlgoMarker>(
 		y: c.sumY / c.count,
 		side: c.side,
 		kind: c.kind,
+		bullishA: c.bullishA,
 		count: c.count,
 		representative: c.representative,
 	}));
@@ -1084,7 +1108,7 @@ export function LiveProbabilityCanvas({
 				}
 			}
 
-			// Single calm Current Active Net Position overlay (no per-step vertical barcode!)
+			// True stepped Net BE timeseries + calm price-to-BE ribbon (zero floating boxes or vertical barcodes).
 			const latestActiveStep =
 				hasPnlData && rawPoints.length >= 2
 					? (timeline[timeline.length - 1] ?? null)
@@ -1092,148 +1116,244 @@ export function LiveProbabilityCanvas({
 			const hasActivePosition = Boolean(
 				latestActiveStep && latestActiveStep.preferredDirection !== "flat",
 			);
-			if (hasActivePosition && latestActiveStep) {
-				const latestStep = latestActiveStep;
-				{
-					let activeStartIdx = timeline.length - 1;
-					while (activeStartIdx > 0) {
-						const prev = timeline[activeStartIdx - 1];
-						if (!prev || prev.preferredDirection === "flat") break;
-						activeStartIdx -= 1;
+			let topBadge: {
+				text: string;
+				x: number;
+				y: number;
+				color: string;
+				font: string;
+				bw: number;
+				bh: number;
+			} | null = null;
+			let mobileOrderPills: Array<{
+				line: LiveProbabilityAlgoLine;
+				y: number;
+				labelY: number;
+			}> = [];
+			if (hasPnlData && rawPoints.length >= 2 && timeline.length > 0) {
+				const interpMidAt = (ts: number): number => {
+					const firstPt = effectivePoints[0] as CanvasProbabilityPoint;
+					if (ts <= firstPt.tsMs) return firstPt.mid;
+					for (let j = 1; j < effectivePoints.length; j++) {
+						const prev = effectivePoints[j - 1] as CanvasProbabilityPoint;
+						const curr = effectivePoints[j] as CanvasProbabilityPoint;
+						if (ts <= curr.tsMs) {
+							const dt = curr.tsMs - prev.tsMs;
+							if (dt <= 0) return curr.mid;
+							return prev.mid + ((ts - prev.tsMs) / dt) * (curr.mid - prev.mid);
+						}
 					}
-					const activeStartTs =
-						timeline[activeStartIdx]?.tsMs ?? latestStep.tsMs;
-					const xStart = Math.max(
-						padLeft,
-						Math.min(nowX, xForTs(activeStartTs)),
-					);
-					const boxW = nowX - xStart;
+					return (
+						effectivePoints[
+							effectivePoints.length - 1
+						] as CanvasProbabilityPoint
+					).mid;
+				};
 
-					if (boxW >= 1) {
-						const rawBe = latestStep.breakevenProbA;
-						const isLockedProfit =
-							latestStep.preferredDirection === "locked_profit" ||
-							(rawBe !== null &&
-								Number.isFinite(rawBe) &&
-								((latestStep.preferredDirection === "up" && rawBe < 0) ||
-									(latestStep.preferredDirection === "down" && rawBe > 1)));
-						const isLockedLoss =
-							latestStep.preferredDirection === "locked_loss" ||
-							(rawBe !== null &&
-								Number.isFinite(rawBe) &&
-								((latestStep.preferredDirection === "up" && rawBe > 1) ||
-									(latestStep.preferredDirection === "down" && rawBe < 0)));
+				let prevInRangeBeY: number | null = null;
+				for (let i = 0; i < timeline.length; i++) {
+					const step = timeline[i];
+					const nextTs = timeline[i + 1]?.tsMs ?? lastTs;
+					if (!step || step.preferredDirection === "flat") {
+						prevInRangeBeY = null;
+						continue;
+					}
+					const t0 = Math.max(firstTs, step.tsMs);
+					const t1 = Math.min(lastTs, nextTs);
+					if (t1 <= t0) continue;
+					const x0 = xForTs(t0);
+					const x1 = xForTs(t1);
+					const segW = x1 - x0;
+					if (segW < 0.5) continue;
 
-						if (isLockedProfit || isLockedLoss) {
-							ctx.fillStyle = isLockedProfit
-								? "rgba(16, 185, 129, 0.08)"
-								: "rgba(244, 63, 94, 0.08)";
-							ctx.fillRect(xStart, padTop, boxW, plotH);
-							if (!compact && computePnl) {
-								const lockedVal = Math.min(
-									latestStep.pnlAtYesWinUsdc,
-									latestStep.pnlAtNoWinUsdc,
-								);
-								const badgeText = `${isLockedProfit ? "LOCKED" : "MAX LOSS"} ${formatSignedUsdCompact(lockedVal)}`;
-								ctx.font =
-									"600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-								const bw = ctx.measureText(badgeText).width + 10;
-								drawRoundedRect(ctx, xStart + 6, padTop + 6, bw, 15, 3);
-								ctx.fillStyle = "rgba(11, 14, 20, 0.85)";
-								ctx.fill();
-								ctx.fillStyle = isLockedProfit ? "#86efac" : "#fda4af";
-								ctx.textAlign = "left";
-								ctx.textBaseline = "middle";
-								ctx.fillText(badgeText, xStart + 11, padTop + 13.5);
-							}
-						} else if (
-							rawBe !== null &&
+					const rawBe = step.breakevenProbA;
+					const isLockedProfit =
+						step.preferredDirection === "locked_profit" ||
+						(rawBe !== null &&
 							Number.isFinite(rawBe) &&
-							rawBe >= 0 &&
-							rawBe <= 1
-						) {
-							const yBe = yForProb(rawBe);
-							const profitAbove = latestStep.preferredDirection === "up";
-							const greenTop = profitAbove ? padTop : yBe;
-							const greenH = profitAbove
-								? Math.max(0, yBe - padTop)
-								: Math.max(0, padTop + plotH - yBe);
-							const redTop = profitAbove ? yBe : padTop;
-							const redH = profitAbove
-								? Math.max(0, padTop + plotH - yBe)
-								: Math.max(0, yBe - padTop);
+							((step.preferredDirection === "up" && rawBe < 0) ||
+								(step.preferredDirection === "down" && rawBe > 1)));
+					const isLockedLoss =
+						step.preferredDirection === "locked_loss" ||
+						(rawBe !== null &&
+							Number.isFinite(rawBe) &&
+							((step.preferredDirection === "up" && rawBe > 1) ||
+								(step.preferredDirection === "down" && rawBe < 0)));
 
-							if (greenH > 0) {
-								const gGrad = ctx.createLinearGradient(
-									0,
-									yBe,
-									0,
-									profitAbove ? padTop : padTop + plotH,
-								);
-								gGrad.addColorStop(0, "rgba(16, 185, 129, 0.14)");
-								gGrad.addColorStop(1, "rgba(16, 185, 129, 0.02)");
-								ctx.fillStyle = gGrad;
-								ctx.fillRect(xStart, greenTop, boxW, greenH);
-							}
-							if (redH > 0) {
-								const rGrad = ctx.createLinearGradient(
-									0,
-									yBe,
-									0,
-									profitAbove ? padTop + plotH : padTop,
-								);
-								rGrad.addColorStop(0, "rgba(244, 63, 94, 0.12)");
-								rGrad.addColorStop(1, "rgba(244, 63, 94, 0.02)");
-								ctx.fillStyle = rGrad;
-								ctx.fillRect(xStart, redTop, boxW, redH);
-							}
+					if (isLockedProfit || isLockedLoss) {
+						ctx.fillStyle = isLockedProfit
+							? "rgba(16, 185, 129, 0.09)"
+							: "rgba(244, 63, 94, 0.09)";
+						ctx.fillRect(x0, padTop, segW, plotH);
+						prevInRangeBeY = null;
+						if (i === timeline.length - 1 && computePnl) {
+							const lockedVal = Math.min(
+								step.pnlAtYesWinUsdc,
+								step.pnlAtNoWinUsdc,
+							);
+							const text = `${isLockedProfit ? "LOCKED" : "MAX LOSS"} ${formatSignedUsdCompact(lockedVal)}`;
+							const font = compact
+								? "600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+								: "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+							ctx.font = font;
+							const bw = ctx.measureText(text).width + 10;
+							const bh = 15;
+							topBadge = {
+								text,
+								x: Math.max(padLeft + 4, Math.min(nowX - bw - 4, x0 + 6)),
+								y: padTop + 13.5,
+								color: isLockedProfit ? "#86efac" : "#fda4af",
+								font,
+								bw,
+								bh,
+							};
+						}
+						continue;
+					}
 
+					if (
+						rawBe === null ||
+						!Number.isFinite(rawBe) ||
+						rawBe < 0 ||
+						rawBe > 1
+					) {
+						prevInRangeBeY = null;
+						continue;
+					}
+
+					const yBe = yForProb(rawBe);
+					// Calm profit/loss ribbon strictly between Yes(t) and BE(t).
+					if (computePnl) {
+						const samples: CanvasProbabilityPoint[] = [
+							{ tsMs: t0, mid: interpMidAt(t0) },
+						];
+						for (const pt of effectivePoints) {
+							if (pt.tsMs > t0 && pt.tsMs < t1) samples.push(pt);
+						}
+						samples.push({ tsMs: t1, mid: interpMidAt(t1) });
+
+						const fillQuad = (
+							xa: number,
+							ya: number,
+							xb: number,
+							yb: number,
+							profit: boolean,
+						) => {
 							ctx.beginPath();
-							ctx.strokeStyle = "rgba(226, 232, 240, 0.70)";
-							ctx.lineWidth = 1.25;
-							ctx.moveTo(xStart, yBe);
-							ctx.lineTo(nowX, yBe);
-							ctx.stroke();
+							ctx.moveTo(xa, ya);
+							ctx.lineTo(xb, yb);
+							ctx.lineTo(xb, yBe);
+							ctx.lineTo(xa, yBe);
+							ctx.closePath();
+							ctx.fillStyle = profit
+								? "rgba(16, 185, 129, 0.22)"
+								: "rgba(244, 63, 94, 0.22)";
+							ctx.fill();
+						};
 
-							if (computePnl) {
-								const yLive = yForProb(headMid);
-								const livePnl = computePnl(latestStep, headMid);
-								ctx.beginPath();
-								ctx.setLineDash([4, 3]);
-								ctx.strokeStyle =
-									livePnl >= 0
-										? "rgba(134, 239, 172, 0.85)"
-										: "rgba(253, 164, 175, 0.85)";
-								ctx.lineWidth = 1.15;
-								ctx.moveTo(xStart, yBe);
-								ctx.lineTo(nowX, yLive);
-								ctx.stroke();
-								ctx.setLineDash([]);
-							}
-
-							{
-								const beLabel = `${shortOutcomeLabel(outcomesRef.current[0], 6)} BE ${formatCentsCompact(rawBe)}`;
-								ctx.font = compact
-									? "600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-									: "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-								const bw = ctx.measureText(beLabel).width + 8;
-								const ly = Math.max(
-									padTop + 10,
-									Math.min(padTop + plotH - 10, yBe - 9),
+						for (let j = 1; j < samples.length; j++) {
+							const p0 = samples[j - 1] as CanvasProbabilityPoint;
+							const p1 = samples[j] as CanvasProbabilityPoint;
+							const xA = xForTs(p0.tsMs);
+							const xB = xForTs(p1.tsMs);
+							const yA = yForProb(p0.mid);
+							const yB = yForProb(p1.mid);
+							const d0 = p0.mid - rawBe;
+							const d1 = p1.mid - rawBe;
+							if (d0 * d1 < 0) {
+								const frac = (rawBe - p0.mid) / (p1.mid - p0.mid);
+								const xC = xA + frac * (xB - xA);
+								const mid0 = (p0.mid + rawBe) / 2;
+								const mid1 = (rawBe + p1.mid) / 2;
+								fillQuad(xA, yA, xC, yBe, computePnl(step, mid0) >= 0);
+								fillQuad(xC, yBe, xB, yB, computePnl(step, mid1) >= 0);
+							} else {
+								fillQuad(
+									xA,
+									yA,
+									xB,
+									yB,
+									computePnl(step, (p0.mid + p1.mid) / 2) >= 0,
 								);
-								const beX = Math.max(
-									padLeft + 4,
-									Math.min(nowX - bw - 4, xStart + 5),
-								);
-								drawRoundedRect(ctx, beX, ly - 7, bw, 14, 3);
-								ctx.fillStyle = "rgba(11, 14, 20, 0.86)";
-								ctx.fill();
-								ctx.fillStyle = "#e2e8f0";
-								ctx.textAlign = "left";
-								ctx.textBaseline = "middle";
-								ctx.fillText(beLabel, beX + 4, ly + 0.5);
 							}
 						}
+					}
+
+					// Faint dashed vertical step connector on BE changes.
+					if (prevInRangeBeY !== null && Math.abs(prevInRangeBeY - yBe) > 0.5) {
+						ctx.beginPath();
+						ctx.setLineDash([2, 2]);
+						ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+						ctx.lineWidth = 1;
+						ctx.moveTo(x0, prevInRangeBeY);
+						ctx.lineTo(x0, yBe);
+						ctx.stroke();
+						ctx.setLineDash([]);
+					}
+
+					// Subtle directional halo on the profitable side of the latest active segment.
+					if (i === timeline.length - 1) {
+						const profitAbove = step.preferredDirection === "up";
+						const available = profitAbove ? yBe - padTop : padTop + plotH - yBe;
+						const haloH = Math.min(44, Math.max(0, available));
+						if (haloH > 1) {
+							const haloEndY = profitAbove ? yBe - haloH : yBe + haloH;
+							const hGrad = ctx.createLinearGradient(0, yBe, 0, haloEndY);
+							hGrad.addColorStop(0, "rgba(16, 185, 129, 0.11)");
+							hGrad.addColorStop(1, "rgba(16, 185, 129, 0.00)");
+							ctx.fillStyle = hGrad;
+							ctx.fillRect(x0, profitAbove ? haloEndY : yBe, segW, haloH);
+						}
+					}
+
+					// Crisp horizontal stepped BE line.
+					ctx.beginPath();
+					ctx.strokeStyle = "rgba(226, 232, 240, 0.75)";
+					ctx.lineWidth = 1.3;
+					ctx.moveTo(x0, yBe);
+					ctx.lineTo(x1, yBe);
+					ctx.stroke();
+					prevInRangeBeY = yBe;
+
+					if (i === timeline.length - 1) {
+						if (computePnl) {
+							const yLive = yForProb(headMid);
+							const livePnl = computePnl(step, headMid);
+							ctx.beginPath();
+							ctx.setLineDash([4, 3]);
+							ctx.strokeStyle =
+								livePnl >= 0
+									? "rgba(134, 239, 172, 0.85)"
+									: "rgba(253, 164, 175, 0.85)";
+							ctx.lineWidth = 1.2;
+							ctx.moveTo(x0, yBe);
+							ctx.lineTo(nowX, yLive);
+							ctx.stroke();
+							ctx.setLineDash([]);
+						}
+
+						const dirArrow = step.preferredDirection === "up" ? "↑" : "↓";
+						const text = `${shortOutcomeLabel(outcomesRef.current[0], 6)} BE ${formatCentsCompact(rawBe)} ${dirArrow}`;
+						const font = compact
+							? "600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+							: "600 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+						ctx.font = font;
+						const bw = ctx.measureText(text).width + 10;
+						const bh = 14;
+						const ly = Math.max(
+							padTop + 10,
+							Math.min(padTop + plotH - 10, yBe - 10),
+						);
+						const beX = Math.max(padLeft + 4, Math.min(nowX - bw - 4, x0 + 5));
+						topBadge = {
+							text,
+							x: beX,
+							y: ly,
+							color: "#e2e8f0",
+							font,
+							bw,
+							bh,
+						};
 					}
 				}
 			}
@@ -1344,21 +1464,34 @@ export function LiveProbabilityCanvas({
 					const y = yForProb(Math.min(1, Math.max(0, line.chartProbA)));
 					const xStart = line.extendsFuture && hasFutureRegion ? nowX : padLeft;
 					const strokeColor = ALGO_TONE_HEX[line.tone];
+					const isResting = line.kind === "resting_order";
 					ctx.beginPath();
-					if (line.style === "dashed") ctx.setLineDash([6, 4]);
+					if (isResting) ctx.setLineDash([5, 3]);
+					else if (line.style === "dashed") ctx.setLineDash([6, 4]);
 					else if (line.style === "dotted") ctx.setLineDash([2, 3]);
 					else ctx.setLineDash([]);
 					ctx.strokeStyle = strokeColor;
-					ctx.lineWidth =
-						line.kind === "desired_hedge_target" ||
-						line.kind === "desired_sell" ||
-						line.kind === "resting_order"
+					ctx.lineWidth = isResting
+						? compact
+							? 1.6
+							: 2.0
+						: line.kind === "desired_hedge_target" ||
+								line.kind === "desired_sell"
 							? 2.0
 							: 1.4;
 					ctx.moveTo(xStart, y);
 					ctx.lineTo(rightEdgeX, y);
 					ctx.stroke();
 					ctx.setLineDash([]);
+					if (isResting && !compact && hasFutureRegion) {
+						ctx.beginPath();
+						ctx.arc(nowX, y, 3, 0, Math.PI * 2);
+						ctx.fillStyle = strokeColor;
+						ctx.fill();
+						ctx.strokeStyle = BG_HEX;
+						ctx.lineWidth = 1;
+						ctx.stroke();
+					}
 					pillItems.push({ line, y, labelY: y });
 				}
 
@@ -1405,16 +1538,7 @@ export function LiveProbabilityCanvas({
 						ctx.fillText(labelText, pillX + 6, item.labelY + 0.5);
 					}
 				} else {
-					for (const item of pillItems) {
-						const color = ALGO_TONE_HEX[item.line.tone];
-						ctx.beginPath();
-						ctx.arc(rightEdgeX, item.y, 3, 0, Math.PI * 2);
-						ctx.fillStyle = color;
-						ctx.fill();
-						ctx.strokeStyle = BG_HEX;
-						ctx.lineWidth = 1;
-						ctx.stroke();
-					}
+					mobileOrderPills = pillItems;
 				}
 			}
 
@@ -1431,15 +1555,10 @@ export function LiveProbabilityCanvas({
 					compact ? 8 : 7,
 				);
 				for (const c of clustered) {
-					const isBuy = c.side === "BUY";
-					const color =
-						c.kind === "opposite_leg_buy"
-							? "#f59e0b"
-							: isBuy
-								? "#22c55e"
-								: "#f43f5e";
+					const bullishA = c.bullishA;
+					const color = bullishA ? "#22c55e" : "#f43f5e";
 					ctx.beginPath();
-					if (isBuy) {
+					if (bullishA) {
 						ctx.moveTo(c.x, c.y - 5.5);
 						ctx.lineTo(c.x + 5, c.y + 4.5);
 						ctx.lineTo(c.x - 5, c.y + 4.5);
@@ -1506,6 +1625,68 @@ export function LiveProbabilityCanvas({
 				ctx.arc(endX, endYPrimary, 4, 0, Math.PI * 2);
 				ctx.fillStyle = hsl(primaryColor, 28);
 				ctx.fill();
+			}
+
+			// Top-layer mobile sitting-order pills (painted above curves, markers, and endpoint dots)
+			if (compact && mobileOrderPills.length > 0) {
+				deoverlapRightLabels(
+					mobileOrderPills,
+					padTop + 10,
+					padTop + plotH - 10,
+					16,
+				);
+				ctx.font =
+					"600 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+				ctx.textAlign = "left";
+				ctx.textBaseline = "middle";
+				for (const item of mobileOrderPills) {
+					const color = ALGO_TONE_HEX[item.line.tone];
+					const labelText = shortOverlayLabel(item.line.label, 18);
+					const pillW = Math.min(
+						Math.max(58, plotW - 16),
+						Math.ceil(ctx.measureText(labelText).width) + 10,
+					);
+					const pillX = Math.max(padLeft + 4, rightEdgeX - pillW - 10);
+					ctx.beginPath();
+					ctx.arc(rightEdgeX, item.y, 3, 0, Math.PI * 2);
+					ctx.fillStyle = color;
+					ctx.fill();
+					ctx.strokeStyle = BG_HEX;
+					ctx.lineWidth = 1;
+					ctx.stroke();
+
+					drawRoundedRect(ctx, pillX, item.labelY - 7, pillW, 14, 3);
+					ctx.fillStyle = "rgba(11, 14, 20, 0.92)";
+					ctx.fill();
+					ctx.strokeStyle = color;
+					ctx.lineWidth = 0.9;
+					ctx.stroke();
+
+					ctx.fillStyle = "#e2e8f0";
+					ctx.fillText(labelText, pillX + 5, item.labelY + 0.5);
+				}
+			}
+
+			// Top-layer breakeven / locked-range badge (painted above curves so lines never strike through text)
+			if (topBadge && !showEmptyLoading) {
+				ctx.font = topBadge.font;
+				drawRoundedRect(
+					ctx,
+					topBadge.x,
+					topBadge.y - topBadge.bh / 2,
+					topBadge.bw,
+					topBadge.bh,
+					3,
+				);
+				ctx.fillStyle = "rgba(11, 14, 20, 0.92)";
+				ctx.fill();
+				ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
+				ctx.lineWidth = 0.8;
+				ctx.stroke();
+				ctx.fillStyle = topBadge.color;
+				ctx.textAlign = "left";
+				ctx.textBaseline = "middle";
+				ctx.fillText(topBadge.text, topBadge.x + 5, topBadge.y + 0.5);
 			}
 
 			// Inline right-edge outcome % labels only in radar mode without algo pills.
