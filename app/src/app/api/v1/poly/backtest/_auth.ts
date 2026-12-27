@@ -23,7 +23,11 @@ import { POLY_BACKTEST_RUN_CAPABILITY } from "@/node-extensions";
 import { EVENT_NAMES } from "@/shared/observability";
 
 export type BacktestAccessResult =
-	| { readonly ok: true; readonly userId: string; readonly via: "bearer" | "session" }
+	| {
+			readonly ok: true;
+			readonly userId: string;
+			readonly via: "bearer" | "session";
+	  }
 	| { readonly ok: false; readonly response: NextResponse };
 
 const refuse = (error: string, status: number): BacktestAccessResult => ({
@@ -54,7 +58,8 @@ export async function requireBacktestAccess(
 		| "poly.backtest.start"
 		| "poly.backtest.list"
 		| "poly.backtest.status"
-		| "poly.backtest.stop",
+		| "poly.backtest.stop"
+		| "poly.backtest.calibrations.list",
 ): Promise<BacktestAccessResult> {
 	const container = getContainer();
 	const user = await getSessionUser().catch(() => "unavailable" as const);
@@ -66,7 +71,11 @@ export async function requireBacktestAccess(
 		? "bearer"
 		: "session";
 
-	if (via === "session" && request.method !== "GET" && !isPublicOrigin(request)) {
+	if (
+		via === "session" &&
+		request.method !== "GET" &&
+		!isPublicOrigin(request)
+	) {
 		return refuse("authz_denied", 403);
 	}
 
@@ -99,6 +108,58 @@ export async function requireBacktestAccess(
 		if (routeDecision.code === "authz_unavailable") {
 			return refuse("authz_unavailable", 503);
 		}
+	}
+
+	const allowed = await container.agentAuthority
+		.adminCheck(user.id)
+		.catch(() => "unavailable" as const);
+	if (allowed === "unavailable") return refuse("authz_unavailable", 503);
+	if (allowed !== "allow") {
+		container.log.warn(
+			{ event: EVENT_NAMES.ADMIN_DENIED, action, userId: user.id, via },
+			EVENT_NAMES.ADMIN_DENIED,
+		);
+		return refuse("authz_denied", 403);
+	}
+
+	container.log.info(
+		{
+			event: EVENT_NAMES.ADMIN_ACTION,
+			action,
+			adminUserId: user.id,
+			via,
+			basis: "node_admin",
+		},
+		EVENT_NAMES.ADMIN_ACTION,
+	);
+	return { ok: true, userId: user.id, via };
+}
+
+/**
+ * Admit ONLY a node admin (session or bearer); never calls `authorizeRoute`,
+ * so bearer agents with `poly.backtest:run` cannot forge calibration KPI rows
+ * (task.1791071327, Rev 3).
+ */
+export async function requireBacktestAdmin(
+	request: Request,
+	action: string,
+): Promise<BacktestAccessResult> {
+	const container = getContainer();
+	const user = await getSessionUser().catch(() => "unavailable" as const);
+	if (user === "unavailable") return refuse("authz_unavailable", 503);
+	if (!user) return refuse("unauthorized", 401);
+
+	const authHeader = request.headers.get("authorization") ?? "";
+	const via: "bearer" | "session" = /^bearer\s+\S+/i.test(authHeader.trim())
+		? "bearer"
+		: "session";
+
+	if (
+		via === "session" &&
+		request.method !== "GET" &&
+		!isPublicOrigin(request)
+	) {
+		return refuse("authz_denied", 403);
 	}
 
 	const allowed = await container.agentAuthority

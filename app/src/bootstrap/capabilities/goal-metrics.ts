@@ -29,6 +29,10 @@ import {
 	createAlgorithmNetPnlCalculator,
 } from "./algorithm-net-pnl-calculator";
 import {
+	type BacktestAccuracyReader,
+	createBacktestAccuracyCalculator,
+} from "./backtest-accuracy-calculator";
+import {
 	type BacktestHealthReader,
 	createBacktestHealthCalculator,
 } from "./backtest-health-calculator";
@@ -72,6 +76,8 @@ export function createGoalMetrics(deps: {
 	makerExecutionHealthReader?: MakerExecutionHealthReader;
 	/** Service-pool reader behind `poly.backtest-health@1` (task.1791071317); absent leaves it unregistered. */
 	backtestHealthReader?: BacktestHealthReader;
+	/** Service-pool reader behind `poly.backtest-accuracy@1` (task.1791071327); absent leaves it unregistered. */
+	backtestAccuracyReader?: BacktestAccuracyReader;
 	/** Service-pool sample reader behind `poly.db-runway@2` (bug.5326); absent leaves @2 unregistered. */
 	dbRunwaySamplesReader?: DbRunwaySamplesReader;
 	/** task.1791071152: the hosted twin's calculators, built only where a twin is named. */
@@ -84,6 +90,7 @@ export function createGoalMetrics(deps: {
 		makerMarkoutReader,
 		makerExecutionHealthReader,
 		backtestHealthReader,
+		backtestAccuracyReader,
 		dbRunwaySamplesReader,
 		twinCalculators,
 		...rest
@@ -120,6 +127,10 @@ export function createGoalMetrics(deps: {
 			// task.1791071317: hosted backtest speed, throughput, and clean success rate from poly_backtest_runs (service pool).
 			...(backtestHealthReader
 				? [createBacktestHealthCalculator({ read: backtestHealthReader })]
+				: []),
+			// task.1791071327: live-vs-backtest accuracy calibration metrics from poly_backtest_calibrations (service pool).
+			...(backtestAccuracyReader
+				? [createBacktestAccuracyCalculator({ read: backtestAccuracyReader })]
 				: []),
 			...(twinCalculators ?? []),
 			// This node's own `poly_db_*` gauges, read through the same port as

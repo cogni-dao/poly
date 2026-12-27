@@ -158,6 +158,7 @@ import { POLY_CORE_TOOL_BUNDLE } from "@/bootstrap/ai/evaluation-baseline";
 import { createToolBindings } from "@/bootstrap/ai/tool-bindings";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { createNodeAiAlgorithmNetPnlReader } from "@/bootstrap/algorithm-net-pnl-node-ai-reader";
+import { createBacktestAccuracyReader } from "@/bootstrap/capabilities/backtest-accuracy-reader";
 import { createBacktestHealthReader } from "@/bootstrap/capabilities/backtest-health-reader";
 import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import { createDbRunwaySamplesReader } from "@/bootstrap/capabilities/db-runway-samples-reader";
@@ -3722,6 +3723,11 @@ function createContainer(): Container {
 			}),
 			// task.1791071317: poly.backtest-health@1 reads poly_backtest_runs (service-only) on the service pool.
 			backtestHealthReader: createBacktestHealthReader({
+				sql: serviceDb.$client,
+				environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
+			}),
+			// task.1791071327: poly.backtest-accuracy@1 reads poly_backtest_calibrations (service-only) on the service pool.
+			backtestAccuracyReader: createBacktestAccuracyReader({
 				sql: serviceDb.$client,
 				environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
 			}),
