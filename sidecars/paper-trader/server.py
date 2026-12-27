@@ -62,6 +62,7 @@ from paper_engine import (
     PaperOrder,
     Venue,
     VenueError,
+    parse_queue_position,
 )
 import external_signals as external_signals_mod
 import slate as slate_mod
@@ -74,8 +75,8 @@ NODE_ID = os.environ.get("NODE_ID", "poly")
 SERVICE_NAME = "poly-paper-sidecar"
 CLOB_BASE_URL = os.environ.get("POLYMARKET_CLOB_URL", "https://clob.polymarket.com").rstrip("/")
 # One queue mode per sidecar, set by deployment config. Hosted paper runs the
-# lower bound (`queue_position=True`) until spike.5019 calibration picks one.
-QUEUE_POSITION = os.environ.get("PAPER_QUEUE_POSITION", "true").strip().lower() not in ("0", "false", "no", "off")
+# lower bound (`queue_position=True`) until spike.5019/bug.5351 calibration picks one.
+QUEUE_POSITION = parse_queue_position(os.environ)
 QUEUE_MODE = "queue_position" if QUEUE_POSITION else "no_queue_position"
 FEED_DOWN_READY_SECONDS = float(os.environ.get("PAPER_FEED_DOWN_READY_SECONDS", "30"))
 DEFAULT_ACTION_SECONDS = 8.0

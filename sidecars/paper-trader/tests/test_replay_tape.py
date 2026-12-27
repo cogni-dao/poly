@@ -645,3 +645,277 @@ def test_replay_handles_legacy_mixed_precision_parquet_without_fault(tmp_path):
     assert report["disagree_causes"].get("account_faulted", 0) == 0
     assert report["tape"]["read_error_count"] == 0
 
+
+def test_parse_queue_position_is_strict_and_shared():
+    import paper_engine as pe
+
+    assert pe.parse_queue_position({}) is True
+    assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": ""}) is True
+    for raw in ("1", "true", "TRUE", " yes ", "On"):
+        assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": raw}) is True
+    for raw in ("0", "false", "FALSE", " no ", "Off"):
+        assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": raw}) is False
+    for bad in ("flase", "maybe", "2"):
+        with pytest.raises(ValueError, match="PAPER_QUEUE_POSITION"):
+            pe.parse_queue_position({"PAPER_QUEUE_POSITION": bad})
+
+
+def test_queue_columns_are_isolated_and_dual_bounds_populates_both(tmp_path):
+    with Session(tmp_path, "dddddddddddd") as s:
+        s.play(s.at(90))
+        r1 = s.maker(1, 0.43, "db-1")
+        assert r1.status_code == 200
+        s.play(s.feed.frames[-1][0])
+
+    qon_path = tmp_path / "qon.jsonl"
+    r_on = rt.run([str(s.root)], records_out=qon_path, queue_position=True)
+    assert r_on["queue_position"] is True
+    assert r_on["dual_bounds"] is False
+    (row_on,) = [json.loads(line) for line in qon_path.read_text().splitlines()]
+    assert row_on["twin_filled_shares_queue_on"] is not None
+    assert row_on["twin_filled_shares_queue_off"] is None
+
+    qoff_path = tmp_path / "qoff.jsonl"
+    r_off = rt.run([str(s.root)], records_out=qoff_path, queue_position=False)
+    assert r_off["queue_position"] is False
+    assert r_off["dual_bounds"] is False
+    (row_off,) = [json.loads(line) for line in qoff_path.read_text().splitlines()]
+    assert row_off["twin_filled_shares_queue_on"] is None
+    assert row_off["twin_fill_count_queue_on"] is None
+    assert row_off["twin_fee_queue_on"] is None
+    assert row_off["twin_filled_shares_queue_off"] is not None
+
+    dual_path = tmp_path / "dual.jsonl"
+    r_dual = rt.run([str(s.root)], records_out=dual_path, dual_bounds=True)
+    assert r_dual["queue_position"] is True
+    assert r_dual["dual_bounds"] is True
+    (row_dual,) = [json.loads(line) for line in dual_path.read_text().splitlines()]
+    assert row_dual["twin_filled_shares_queue_on"] is not None
+    assert row_dual["twin_filled_shares_queue_off"] is not None
+    assert row_dual["twin_filled_shares_queue_off"] >= row_dual["twin_filled_shares_queue_on"]
+    assert r_dual["queue_off_summary"]["orders"] == 1
+
+
+def test_cli_refuses_invalid_dual_bounds_and_queue_position(tmp_path, monkeypatch):
+    with Session(tmp_path, "eeeeeeeeeeee") as s:
+        s.play(s.at(90))
+    assert rt.main([str(s.root), "--dual-bounds"]) == 2
+    assert rt.main([str(s.root), "--dual-bounds", "--records-jsonl", str(tmp_path / "x.jsonl"), "--queue-position", "false"]) == 2
+    assert rt.main([str(s.root), "--live-orders-jsonl", str(tmp_path / "l.jsonl")]) == 2
+    assert rt.main([str(s.root), "--replay-balance-usdc", "1000"]) == 2
+    # Blocker 3a: --dual-bounds without --queue-position succeeds even when env is false.
+    monkeypatch.setenv("PAPER_QUEUE_POSITION", "false")
+    out_dual = tmp_path / "env-false-dual.jsonl"
+    assert rt.main([str(s.root), "--dual-bounds", "--records-jsonl", str(out_dual), "--json", str(tmp_path / "ef.json"), "--md", str(tmp_path / "ef.md")]) == 0
+    assert json.loads((tmp_path / "ef.json").read_text())["dual_bounds"] is True
+    assert json.loads((tmp_path / "ef.json").read_text())["queue_position"] is True
+    monkeypatch.setenv("PAPER_QUEUE_POSITION", "not-a-bool")
+    assert rt.main([str(s.root)]) == 2
+
+
+def test_live_orders_jsonl_roundtrips_null_geometry_unknown_fee_and_book_unavailable(tmp_path, monkeypatch):
+    """Covers blockers 1, 2, and 3b from implementation review wia-36517789."""
+    with Session(tmp_path, "000011112222") as s:
+        s.play(s.at(90))
+        s.play(s.feed.frames[-1][0])
+    placed_ms = s.at(90) // 1_000_000
+    live_rows = [
+        {
+            "order_id": "live-unknown-fee-and-ts",
+            "client_order_id": "c-uf",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": None,
+            "live_avg_price": 0.43,
+            "live_fills": [{"ts_ms": None, "qty": 10.0, "price": 0.43, "fee_usdc": None}],
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+        {
+            "order_id": "live-null-geom",
+            "client_order_id": "c-ng",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": None,
+            "token_id": None,
+            "side": None,
+            "limit_price": None,
+            "size_shares": None,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": False,
+            "live_filled_shares": 0.0,
+            "live_fill_count": 0,
+            "live_fee_usdc": 0.0,
+            "live_avg_price": None,
+            "live_fills": [],
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": "no_tape",
+        },
+        {
+            "order_id": "live-book-unavail",
+            "client_order_id": "c-bu",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 0.0,
+            "live_fill_count": 0,
+            "live_fee_usdc": 0.0,
+            "live_avg_price": None,
+            "live_fills": [],
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+    ]
+    in_path = tmp_path / "edge-live.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in live_rows) + "\n")
+    out_path = tmp_path / "edge-out.jsonl"
+
+    orig_place = rt.Replay.place
+
+    def patched_place(self, row, boot, ts):
+        if row["order_id"] == "live-book-unavail":
+            return {"live": row, "boot": boot, "t": ts, "account": row["account_hash"], "po": None, "error": "paper_book_unavailable:book_not_ready", "refusal": "paper_book_unavailable"}
+        return orig_place(self, row, boot, ts)
+
+    monkeypatch.setattr(rt.Replay, "place", patched_place)
+    report = rt.run_live_orders([str(s.root)], in_path, 1000.0, records_out=out_path, dual_bounds=True)
+    hour_cells = [c for hs in report["fills_per_account_hour"].values() for c in hs.values()]
+    assert sum(c["live_fills"] for c in hour_cells) == 0  # ts_ms=None never fabricates placed_ms
+    assert sum(c["replay_fills"] for c in hour_cells) == 2
+    assert report["live_fills_missing_ts"] == 1
+    assert "Live fills missing timestamp" in rt.markdown(report)
+    by_id = {json.loads(line)["order_id"]: json.loads(line) for line in out_path.read_text().splitlines()}
+    # Unknown fee never coerces to 0 -> cannot falsely agree.
+    assert by_id["live-unknown-fee-and-ts"]["agree"] is False
+    assert by_id["live-unknown-fee-and-ts"]["cause"] == "fee_unknown"
+    # Null geometry round-trips honestly without crashing or fabricating ""/0/"BUY".
+    ng = by_id["live-null-geom"]
+    assert ng["condition_id"] is None and ng["token_id"] is None and ng["side"] is None
+    assert ng["limit_price"] is None and ng["size_shares"] is None
+    assert ng["exclusion_reason"] == "no_tape"
+    # paper_book_unavailable:<reason> maps to no_tape.
+    assert by_id["live-book-unavail"]["exclusion_reason"] == "no_tape"
+    assert by_id["live-book-unavail"]["twin_filled_shares_queue_on"] is None
+
+
+def test_live_orders_jsonl_preserves_lineage_and_exclusions_with_dual_bounds(tmp_path):
+    with Session(tmp_path, "ffffffffffff") as s:
+        s.play(s.at(90))
+        s.play(s.feed.frames[-1][0])
+    placed_ms = s.at(90) // 1_000_000
+    pre_raw_ms = (s.feed.frames[0][0] - 1_000_000_000) // 1_000_000
+    live_rows = [
+        {
+            "order_id": "live-1",
+            "client_order_id": "c-live-1",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+        {
+            "order_id": "live-unjournaled",
+            "client_order_id": "c-live-u",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": None,
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": "version_unjournaled",
+        },
+        {
+            "order_id": "live-off-tape",
+            "client_order_id": "c-live-o",
+            "observed_at": "2026-12-20T01:37:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": pre_raw_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 0.0,
+            "live_fill_count": 0,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+    ]
+    in_path = tmp_path / "live-orders.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in live_rows) + "\n")
+    out_path = tmp_path / "live-out.jsonl"
+    report = rt.run_live_orders([str(s.root)], in_path, 1000.0, records_out=out_path, dual_bounds=True)
+    assert report["mode"] == "live_orders"
+    assert report["live_orders_total"] == 3
+    by_id = {json.loads(line)["order_id"]: json.loads(line) for line in out_path.read_text().splitlines()}
+    assert set(by_id) == {"live-1", "live-unjournaled", "live-off-tape"}
+    ok = by_id["live-1"]
+    assert ok["exclusion_reason"] is None
+    assert ok["algorithm_id"] == "poly.market-maker.two-sided"
+    assert ok["planner_digest"] == "pd-1"
+    assert ok["config_hash"] == "sha256:entry-1"
+    assert ok["twin_filled_shares_queue_on"] == pytest.approx(10.0)
+    assert ok["twin_filled_shares_queue_off"] == pytest.approx(10.0)
+    assert by_id["live-unjournaled"]["exclusion_reason"] == "version_unjournaled"
+    assert by_id["live-unjournaled"]["twin_filled_shares_queue_on"] is None
+    assert by_id["live-off-tape"]["exclusion_reason"] == "no_tape"
+    assert by_id["live-off-tape"]["twin_filled_shares_queue_on"] is None
+
