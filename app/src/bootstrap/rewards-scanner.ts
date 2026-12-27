@@ -17,7 +17,7 @@ import {
 	type RewardsUniverseSource,
 } from "@/adapters/server/market-data/rewards-universe-source";
 import {
-	REWARDS_RANKER_LATEST_VERSION,
+	REWARDS_RANKER_ABSENT_VERSION,
 	type RewardsRankerVersion,
 	rankRewardsAtVersion,
 	resolveRewardsRankerVersion,
@@ -31,8 +31,7 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 export const POLY_REWARDS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.rewards-universe-source";
-export const POLY_REWARDS_SCANNER_SERVICE_KEY =
-	"poly.rewards.scanner-service";
+export const POLY_REWARDS_SCANNER_SERVICE_KEY = "poly.rewards.scanner-service";
 
 export function getRewardsScannerService(): RewardsScannerService {
 	const log = makeLogger({ component: "rewards-scanner" });
@@ -45,7 +44,7 @@ export function getRewardsScannerService(): RewardsScannerService {
 		createRewardsScannerService({
 			readUniverse: () => universe.read(),
 			resolveVersion: (version) => resolveRewardsRankerVersion(version),
-			defaultVersionId: REWARDS_RANKER_LATEST_VERSION,
+			defaultVersionId: REWARDS_RANKER_ABSENT_VERSION,
 			rankMarkets: (version, request) =>
 				rankRewardsAtVersion(version as RewardsRankerVersion, {
 					markets: request.markets as unknown as Parameters<

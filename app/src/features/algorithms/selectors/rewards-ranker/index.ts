@@ -17,6 +17,7 @@ export {
 	computeAnonymousPoolScoreProxy,
 	computeJumpRiskSummary,
 	computeQuadraticDistanceFactor,
+	type JumpLookbackWindow,
 	type JumpRiskSummary,
 	MAX_SCORING_SLOT_CAP_USD,
 	MIN_SCORING_SLOT_CAP_USD,
@@ -37,6 +38,8 @@ export {
 export {
 	REWARDS_RANKER_ABSENT_VERSION,
 	REWARDS_RANKER_LATEST_VERSION,
+	REWARDS_RANKER_V2_CONFIG,
+	REWARDS_RANKER_V2_VERSION,
 	REWARDS_RANKER_VERSIONS,
 	type RewardsRankerVersion,
 	rankRewardsAtVersion,

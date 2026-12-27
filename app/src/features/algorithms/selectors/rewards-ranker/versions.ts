@@ -24,14 +24,30 @@ import {
 	rankRewardsMarkets,
 } from "./rules/rank-rewards";
 
+export const REWARDS_RANKER_V2_VERSION = "rewards-ranker/v2";
+
+/**
+ * Append-only calibration (`task.1791071361`): evaluates jump toxicity over the
+ * recent 6h window (filtering empty-book opening-bootstrap jumps 18–24h ago;
+ * falling back to full series strictly when `< 2` points fall in 6h) and uses
+ * opt-in uncalibrated ranking prior `adverseWeight: 0.25` (canceling the 4x
+ * annualization on a single 6h jump while discounting sustained frequency 4x).
+ */
+export const REWARDS_RANKER_V2_CONFIG: RewardsRankerConfig = Object.freeze({
+	...REWARDS_RANKER_CONFIG,
+	jumpLookbackHours: 6,
+	adverseWeight: 0.25,
+});
+
 export const REWARDS_RANKER_VERSIONS: Readonly<
 	Record<string, RewardsRankerConfig>
 > = Object.freeze({
 	[REWARDS_RANKER_VERSION]: REWARDS_RANKER_CONFIG,
+	[REWARDS_RANKER_V2_VERSION]: REWARDS_RANKER_V2_CONFIG,
 });
 
 export const REWARDS_RANKER_ABSENT_VERSION = REWARDS_RANKER_VERSION;
-export const REWARDS_RANKER_LATEST_VERSION = REWARDS_RANKER_VERSION;
+export const REWARDS_RANKER_LATEST_VERSION = REWARDS_RANKER_V2_VERSION;
 
 export interface RewardsRankerVersion {
 	readonly id: string;
