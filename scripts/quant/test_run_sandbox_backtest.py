@@ -957,6 +957,82 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(rm_sum["catalogArms"][0]["scoringMinutes"], 14)
             self.assertEqual(rm_sum["catalogArms"][0]["quotedMinutes"], 18)
 
+            # 3e. task.1791071368: converged market-maker rewardsBand / RN1_V2_REWARDS triggers trusted rewardsParamSourceCounts.
+            for idx, (cfg_spec, vs_spec) in enumerate([
+                ("RN1_V2_REWARDS", ""),
+                ("RN1_V2", "RN1_V2,rewardsBand=default"),
+                ("RN1_V2", "RN1_V2,rewardsBand.quoteOffsetFraction=0.25"),
+            ]):
+                wb_run = rm_bt / "runs" / f"77777777-3333-4333-8333-33333333340{idx}"
+                wb_run.mkdir(parents=True, exist_ok=True)
+                wb_proc = wb_run / "fake_proc"
+                wb_proc.mkdir(parents=True, exist_ok=True)
+                (wb_run / "request.json").write_text(json.dumps({
+                    "runId": f"77777777-3333-4333-8333-33333333340{idx}",
+                    "replayEngine": "catalog",
+                    "skipParity": True,
+                    "config": cfg_spec,
+                    "versus": vs_spec,
+                }))
+                wb_res = subprocess.run(
+                    [bash_bin, str(rm_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(wb_run / "request.json")],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "BACKTEST_ROOT": str(rm_bt),
+                        "BACKTEST_CACHE_DIR": str(rm_cache),
+                        "BACKTEST_PROC_ROOT": str(wb_proc),
+                        "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                        "POLY_TAPE_S3_BUCKET": "bucket",
+                        "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                        "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(wb_res.returncode, 0, msg=wb_res.stderr)
+                wb_sum = json.loads((wb_run / "summary.json").read_text())
+                self.assertEqual(
+                    wb_sum["rewardsParamSourceCounts"],
+                    {"marker": 1, "gamma_fallback_non_pit": 1, "unavailable": 1},
+                    msg=f"failed for config={cfg_spec} versus={vs_spec}",
+                )
+                self.assertEqual(
+                    wb_sum["externalSignalCounts"],
+                    {"awc_metar:metar_obs": 2},
+                    msg=f"failed for config={cfg_spec} versus={vs_spec}",
+                )
+
+            # Negative case: RN1_V2 without rewardsBand/RN1_V2_REWARDS omits rewardsParamSourceCounts.
+            neg_run = rm_bt / "runs" / "77777777-3333-4333-8333-333333333499"
+            neg_run.mkdir(parents=True, exist_ok=True)
+            neg_proc = neg_run / "fake_proc"
+            neg_proc.mkdir(parents=True, exist_ok=True)
+            (neg_run / "request.json").write_text(json.dumps({
+                "runId": "77777777-3333-4333-8333-333333333499",
+                "replayEngine": "catalog",
+                "skipParity": True,
+                "config": "RN1_V2",
+                "versus": "",
+            }))
+            neg_res = subprocess.run(
+                [bash_bin, str(rm_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(neg_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(rm_bt),
+                    "BACKTEST_CACHE_DIR": str(rm_cache),
+                    "BACKTEST_PROC_ROOT": str(neg_proc),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(neg_res.returncode, 0, msg=neg_res.stderr)
+            neg_sum = json.loads((neg_run / "summary.json").read_text())
+            self.assertIsNone(neg_sum.get("rewardsParamSourceCounts"))
+
             # 4. Symlinked --json-out is refused (never followed) and emits catalogArms=null.
             rc_sym, st_sym, sum_sym, info_sym = run_catalog(
                 tmp,
