@@ -73,7 +73,14 @@ def _cid(market_id: Optional[str]) -> str:
 
 
 class Replay:
-    def __init__(self, roots: list[str], storage_options: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        roots: list[str],
+        storage_options: Optional[dict[str, Any]] = None,
+        *,
+        queue_position: bool = True,
+    ) -> None:
+        self.queue_position = bool(queue_position)
         self.feed = CatalogFeed(roots, storage_options, on_boot_change=self._boot_changed)
         self.venue: Optional[pe.Venue] = None
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}  # (bootId, live order_id) -> replay record
@@ -89,7 +96,12 @@ class Replay:
     # ── boots ───────────────────────────────────────────────────────────────
 
     def _new_venue(self) -> None:
-        self.venue = pe.Venue(self.feed, None, boot_id=f"replay-{self.feed.active_boot}"[:24], queue_position=True)  # type: ignore[arg-type]
+        self.venue = pe.Venue(
+            self.feed,
+            None,
+            boot_id=f"replay-{self.feed.active_boot}"[:24],
+            queue_position=self.queue_position,
+        )  # type: ignore[arg-type]
         self.feed.attach(self.venue)
 
     def _note_faults(self, ts: int) -> None:
@@ -358,13 +370,74 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     }
 
 
-def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+def _cause_for_order(live: dict[str, float], po: Any, error: Optional[str]) -> tuple[bool, Optional[str], Optional[dict[str, float]]]:
+    if po is None:
+        if error and error.startswith("account_faulted"):
+            return False, "account_faulted", None
+        return False, f"replay_refused:{error}", None
+    r = _replay_totals(po)
+    if not _close(live["qty"], r["qty"]):
+        return False, "qty_mismatch", r
+    if live["qty"] > 0 and not _close(live["avg_px"], r["avg_px"]):
+        return False, "price_mismatch", r
+    if live["qty"] > 0 and not _close(live["fee"], r["fee"]):
+        return False, "fee_mismatch", r
+    if live["qty"] > 0 and not _close(live["rebate"], r["rebate"]):
+        return False, "rebate_mismatch", r
+    return True, None, r
+
+
+def _replay_qty_by_order(replay: Replay) -> dict[tuple[str, str], float]:
+    out: dict[tuple[str, str], float] = {}
+    for key, rec in replay.orders.items():
+        po = rec.get("po")
+        if po is not None:
+            out[key] = _replay_totals(po)["qty"]
+    return out
+
+
+def _queue_columns(
+    *,
+    queue_position: bool,
+    po: Any,
+    r: Optional[dict[str, float]],
+    key: tuple[str, str],
+    queue_off_qty_by_order: Optional[dict[tuple[str, str], float]],
+) -> dict[str, Any]:
+    """Never cross-populate queue_on vs queue_off columns (poly.twin-fidelity@1)."""
+    if queue_position:
+        return {
+            "twin_filled_shares_queue_on": r["qty"] if r is not None else None,
+            "twin_filled_shares_queue_off": (
+                queue_off_qty_by_order.get(key) if queue_off_qty_by_order is not None else None
+            ),
+            "twin_fill_count_queue_on": len(po.fill_ts) if po is not None else None,
+            "twin_fee_queue_on": r["fee"] if r is not None else None,
+            "twin_markout_30s_queue_on": None,
+        }
+    return {
+        "twin_filled_shares_queue_on": None,
+        "twin_filled_shares_queue_off": r["qty"] if r is not None else None,
+        "twin_fill_count_queue_on": None,
+        "twin_fee_queue_on": None,
+        "twin_markout_30s_queue_on": None,
+    }
+
+
+def per_order_records(
+    replay: Replay,
+    fills_by_order: dict[tuple[str, str], list[dict[str, Any]]],
+    *,
+    queue_position: Optional[bool] = None,
+    queue_off_qty_by_order: Optional[dict[tuple[str, str], float]] = None,
+) -> list[dict[str, Any]]:
     """Emit one privacy-scoped JSONL record per accepted order for `ingest-twin-replay.ts`
     (opt-in `--records-jsonl`; never written to public artifacts).
 
     `paper_commands` carries no `(algorithm_id, planner_digest, config_hash)` triple, so those
     stay None and `exclusion_reason` stays `"version_unjournaled"` — never guessed.
     """
+    qp = replay.queue_position if queue_position is None else bool(queue_position)
     tape_gap_free = len(replay.feed.tape_gaps) == 0 and len(replay.feed.read_errors) == 0
     out: list[dict[str, Any]] = []
     for (boot_id, oid), rec in replay.orders.items():
@@ -372,28 +445,13 @@ def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list
         fills = fills_by_order.get((boot_id, oid), [])
         live = _live_totals(fills)
         po = rec["po"]
-        r = _replay_totals(po) if po is not None else None
+        agree, cause, r = _cause_for_order(live, po, rec["error"])
         limit_price = float(cmd["limit_price"]) if cmd.get("limit_price") is not None else None
         size_usdc = float(cmd["size_usdc"]) if cmd.get("size_usdc") is not None else None
         size_shares = round(size_usdc / limit_price, 8) if size_usdc is not None and limit_price and limit_price > 0 else None
         placed_ms = int(rec["t"] // 1_000_000)
         observed_at = datetime.fromtimestamp(rec["t"] / 1e9, timezone.utc).isoformat().replace("+00:00", "Z")
         cancel_ms = int(rec["cancel_ns"] // 1_000_000) if rec.get("cancel_ns") is not None else None
-        cause: Optional[str] = None
-        agree = False
-        if po is None:
-            cause = "account_faulted" if (rec["error"] or "").startswith("account_faulted") else f"replay_refused:{rec['error']}"
-        elif r is not None:
-            if not _close(live["qty"], r["qty"]):
-                cause = "qty_mismatch"
-            elif live["qty"] > 0 and not _close(live["avg_px"], r["avg_px"]):
-                cause = "price_mismatch"
-            elif live["qty"] > 0 and not _close(live["fee"], r["fee"]):
-                cause = "fee_mismatch"
-            elif live["qty"] > 0 and not _close(live["rebate"], r["rebate"]):
-                cause = "rebate_mismatch"
-            else:
-                agree = True
         out.append(
             {
                 "order_id": oid,
@@ -417,11 +475,13 @@ def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list
                 "live_fill_count": len(fills),
                 "live_fee_usdc": live["fee"],
                 "live_markout_30s": None,
-                "twin_filled_shares_queue_on": r["qty"] if r is not None else None,
-                "twin_filled_shares_queue_off": None,
-                "twin_fill_count_queue_on": len(po.fill_ts) if po is not None else None,
-                "twin_fee_queue_on": r["fee"] if r is not None else None,
-                "twin_markout_30s_queue_on": None,
+                **_queue_columns(
+                    queue_position=qp,
+                    po=po,
+                    r=r,
+                    key=(boot_id, oid),
+                    queue_off_qty_by_order=queue_off_qty_by_order,
+                ),
                 "order_class": "take" if cmd.get("fill_or_kill") else "rest",
                 "exclusion_reason": "version_unjournaled",
                 "ended_by_boot": bool(rec.get("ended_by_boot")),
@@ -433,12 +493,56 @@ def per_order_records(replay: Replay, fills_by_order: dict[tuple[str, str], list
     return out
 
 
+def _tape_metadata(replay: Replay, commands_count: int, live_fills_count: int) -> dict[str, Any]:
+    feed = replay.feed
+    return {
+        "roots": [
+            {"boot": r.boot_id, "start_ns": r.start_ns, "end_ns": r.end_ns, "markers": len(r.markers)} for r in feed.roots
+        ],
+        "boot_changes": feed.boot_changes,
+        "instrument_updates": feed.instrument_updates,
+        "book_resets": feed.book_resets,
+        "tape_gaps": feed.tape_gaps[:50],
+        "tape_gap_count": len(feed.tape_gaps),
+        "read_errors": feed.read_errors[:50],
+        "read_error_count": len(feed.read_errors),
+        "commands": commands_count,
+        "live_fills": live_fills_count,
+    }
+
+
+def _write_records_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    lines = [json.dumps(item, separators=(",", ":"), default=str) for item in records]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+
+
+def _validate_run_flags(
+    *,
+    records_out: Optional[Path],
+    queue_position: Optional[bool],
+    dual_bounds: bool,
+) -> bool:
+    if dual_bounds and records_out is None:
+        raise ValueError("--dual-bounds requires --records-jsonl")
+    if dual_bounds and queue_position is False:
+        raise ValueError("--dual-bounds cannot be combined with --queue-position false")
+    return pe.parse_queue_position(os.environ) if queue_position is None else bool(queue_position)
+
+
 def run(
     roots: list[str],
     storage_options: Optional[dict[str, Any]] = None,
     records_out: Optional[Path] = None,
+    *,
+    queue_position: Optional[bool] = None,
+    dual_bounds: bool = False,
 ) -> dict[str, Any]:
-    replay = Replay(roots, storage_options)
+    qp = _validate_run_flags(
+        records_out=records_out, queue_position=queue_position, dual_bounds=dual_bounds
+    )
+    effective_qp = True if dual_bounds else qp
+    replay = Replay(roots, storage_options, queue_position=effective_qp)
     feed = replay.feed
     commands: list[dict[str, Any]] = []
     fills_by_order: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
@@ -451,26 +555,369 @@ def run(
             fills_by_order[(root.boot_id, row["order_id"])].append(row)
     commands.sort(key=lambda r: (r["_t"], r["seq"]))
     replay.run(commands)
+    queue_off_qty: Optional[dict[tuple[str, str], float]] = None
+    queue_off_summary: Optional[dict[str, Any]] = None
+    if dual_bounds:
+        replay_off = Replay(roots, storage_options, queue_position=False)
+        replay_off.run(commands)
+        queue_off_qty = _replay_qty_by_order(replay_off)
+        off_report = score(replay_off, fills_by_order)
+        queue_off_summary = {
+            "orders": off_report["orders"],
+            "agree": off_report["agree"],
+            "replay_only_fills": off_report["replay_only_fills"],
+            "filled_replay": sum(1 for v in queue_off_qty.values() if v > 0),
+        }
     if records_out is not None:
-        lines = [json.dumps(item, separators=(",", ":"), default=str) for item in per_order_records(replay, fills_by_order)]
-        records_out.parent.mkdir(parents=True, exist_ok=True)
-        records_out.write_text("\n".join(lines) + ("\n" if lines else ""))
+        _write_records_jsonl(
+            records_out,
+            per_order_records(
+                replay,
+                fills_by_order,
+                queue_position=effective_qp,
+                queue_off_qty_by_order=queue_off_qty,
+            ),
+        )
     report = score(replay, fills_by_order)
-    report["tape"] = {
-        "roots": [
-            {"boot": r.boot_id, "start_ns": r.start_ns, "end_ns": r.end_ns, "markers": len(r.markers)} for r in feed.roots
-        ],
-        "boot_changes": feed.boot_changes,
-        "instrument_updates": feed.instrument_updates,
-        "book_resets": feed.book_resets,
-        "tape_gaps": feed.tape_gaps[:50],
-        "tape_gap_count": len(feed.tape_gaps),
-        "read_errors": feed.read_errors[:50],
-        "read_error_count": len(feed.read_errors),
-        "commands": len(commands),
-        "live_fills": sum(len(v) for v in fills_by_order.values()),
+    report["tape"] = _tape_metadata(replay, len(commands), sum(len(v) for v in fills_by_order.values()))
+    report["queue_position"] = effective_qp
+    report["dual_bounds"] = dual_bounds
+    if queue_off_summary is not None:
+        report["queue_off_summary"] = queue_off_summary
+    return report
+
+
+_ALLOWED_EXCLUSIONS = frozenset(
+    {
+        "no_tape",
+        "tape_gap",
+        "no_receipt_times",
+        "cancel_unanchored",
+        "open_at_end",
+        "fill_incomplete",
+        "version_unjournaled",
     }
-    report["queue_position"] = True
+)
+
+
+def _opt_pos_float(val: Any, key: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{key} must be a positive finite number")
+    return float(val)
+
+
+def _opt_str(val: Any, key: str) -> Optional[str]:
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"{key} must be a non-empty string or null")
+    return val
+
+
+def load_live_orders_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read and validate JSONL emitted by `scripts/quant/export-live-orders-for-replay.ts`."""
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            raise ValueError(f"live_orders line {lineno}: expected JSON object")
+        oid = _opt_str(obj.get("order_id"), "order_id")
+        if oid is None:
+            raise ValueError(f"live_orders line {lineno}: order_id is required")
+        if oid in seen_ids:
+            raise ValueError(f"live_orders line {lineno}: duplicate order_id {oid!r}")
+        seen_ids.add(oid)
+        if _opt_str(obj.get("observed_at"), "observed_at") is None:
+            raise ValueError(f"live_orders line {lineno}: observed_at is required")
+        if _opt_str(obj.get("condition_id"), "condition_id") is None:
+            raise ValueError(f"live_orders line {lineno}: condition_id is required")
+        if _opt_str(obj.get("token_id"), "token_id") is None:
+            raise ValueError(f"live_orders line {lineno}: token_id is required")
+        side = obj.get("side")
+        if side not in ("BUY", "SELL"):
+            raise ValueError(f"live_orders line {lineno}: side must be 'BUY' or 'SELL'")
+        _opt_pos_float(obj.get("limit_price"), f"live_orders line {lineno}: limit_price")
+        _opt_pos_float(obj.get("size_shares"), f"live_orders line {lineno}: size_shares")
+        excl = _opt_str(obj.get("exclusion_reason"), "exclusion_reason")
+        if excl is not None and excl not in _ALLOWED_EXCLUSIONS:
+            raise ValueError(f"live_orders line {lineno}: invalid exclusion_reason {excl!r}")
+        rows.append(obj)
+    return rows
+
+
+def _boot_for_ts(roots: list[Any], ts_ns: int) -> Optional[str]:
+    for root in roots:
+        if root.start_ns <= ts_ns <= root.end_ns:
+            return root.boot_id
+    return None
+
+
+def _build_live_commands(
+    live_rows: list[dict[str, Any]],
+    roots: list[Any],
+    replay_balance_usdc: float,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], list[dict[str, Any]]]]:
+    """Build synthetic Replay commands for non-excluded live orders."""
+    if (
+        isinstance(replay_balance_usdc, bool)
+        or not isinstance(replay_balance_usdc, (int, float))
+        or not math.isfinite(replay_balance_usdc)
+        or replay_balance_usdc <= 0
+    ):
+        raise ValueError("replay_balance_usdc must be a positive finite number")
+    commands: list[dict[str, Any]] = []
+    boot_key_by_oid: dict[str, tuple[str, str]] = {}
+    fallback_exclusion: dict[str, str] = {}
+    fills_by_order: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    seq = 0
+    acct = pe.account_key("live-replay")
+    for row in live_rows:
+        oid = row["order_id"]
+        alg = _opt_str(row.get("algorithm_id"), "algorithm_id")
+        pdg = _opt_str(row.get("planner_digest"), "planner_digest")
+        cfg = _opt_str(row.get("config_hash"), "config_hash")
+        excl = _opt_str(row.get("exclusion_reason"), "exclusion_reason")
+        if alg is None or pdg is None or cfg is None:
+            fallback_exclusion[oid] = "version_unjournaled"
+            continue
+        if excl is not None:
+            fallback_exclusion[oid] = excl
+            continue
+        placed_ms = row.get("placed_ms")
+        if isinstance(placed_ms, bool) or not isinstance(placed_ms, int):
+            fallback_exclusion[oid] = "no_receipt_times"
+            continue
+        t_ns = placed_ms * 1_000_000
+        boot = _boot_for_ts(roots, t_ns)
+        if boot is None:
+            fallback_exclusion[oid] = "no_tape"
+            continue
+        order_class = _opt_str(row.get("order_class"), "order_class") or "rest"
+        is_take = order_class == "take"
+        price = float(row["limit_price"])
+        shares = float(row["size_shares"])
+        cond = row["condition_id"]
+        token = row["token_id"]
+        seq += 1
+        commands.append(
+            {
+                "seq": seq,
+                "_boot": boot,
+                "_t": t_ns,
+                "received_ns": t_ns,
+                "applied_ns": t_ns,
+                "command": "place_taker_fok" if is_take else "place_maker",
+                "account_hash": acct,
+                "client_order_id": str(row.get("client_order_id") or oid),
+                "order_id": oid,
+                "market_id": f"prediction-market:polymarket:{cond}",
+                "token_id": token,
+                "outcome": "",
+                "side": row["side"],
+                "size_usdc": round(shares * price, 8),
+                "limit_price": price,
+                "post_only": not is_take,
+                "fill_or_kill": is_take,
+                "result": "accepted",
+                "http_status": 200,
+                "code": None,
+                "request": json.dumps({"starting_balance_usdc": replay_balance_usdc}),
+                "receipt": None,
+            }
+        )
+        boot_key_by_oid[oid] = (boot, oid)
+        live_qty = row.get("live_filled_shares")
+        if isinstance(live_qty, (int, float)) and not isinstance(live_qty, bool) and live_qty > 0:
+            fills_by_order[(boot, oid)].append(
+                {
+                    "ts_ns": t_ns,
+                    "last_qty": float(live_qty),
+                    "last_px": price,
+                    "commission": float(row.get("live_fee_usdc") or 0.0),
+                }
+            )
+        cancel_ms = row.get("cancel_ms")
+        if isinstance(cancel_ms, int) and not isinstance(cancel_ms, bool):
+            c_ns = cancel_ms * 1_000_000
+            if c_ns >= t_ns:
+                seq += 1
+                commands.append(
+                    {
+                        "seq": seq,
+                        "_boot": boot,
+                        "_t": c_ns,
+                        "received_ns": c_ns,
+                        "applied_ns": c_ns,
+                        "command": "cancel",
+                        "account_hash": acct,
+                        "client_order_id": str(row.get("client_order_id") or oid),
+                        "order_id": oid,
+                        "market_id": f"prediction-market:polymarket:{cond}",
+                        "token_id": token,
+                        "outcome": "",
+                        "side": row["side"],
+                        "size_usdc": 0.0,
+                        "limit_price": price,
+                        "post_only": False,
+                        "fill_or_kill": False,
+                        "result": "canceled",
+                        "http_status": 204,
+                        "code": None,
+                        "request": "{}",
+                        "receipt": None,
+                    }
+                )
+    commands.sort(key=lambda r: (r["_t"], r["seq"]))
+    return commands, boot_key_by_oid, fallback_exclusion, fills_by_order
+
+
+def per_order_records_for_live(
+    live_rows: list[dict[str, Any]],
+    replay: Replay,
+    boot_key_by_oid: dict[str, tuple[str, str]],
+    fallback_exclusion: dict[str, str],
+    fills_by_order: dict[tuple[str, str], list[dict[str, Any]]],
+    *,
+    queue_position: bool,
+    queue_off_qty_by_order: Optional[dict[tuple[str, str], float]] = None,
+) -> list[dict[str, Any]]:
+    """Preserve every live order row, its version triple, and explicit exclusions."""
+    tape_gap_free = len(replay.feed.tape_gaps) == 0 and len(replay.feed.read_errors) == 0
+    out: list[dict[str, Any]] = []
+    for row in live_rows:
+        oid = row["order_id"]
+        alg = _opt_str(row.get("algorithm_id"), "algorithm_id")
+        pdg = _opt_str(row.get("planner_digest"), "planner_digest")
+        cfg = _opt_str(row.get("config_hash"), "config_hash")
+        key = boot_key_by_oid.get(oid)
+        rec = replay.orders.get(key) if key is not None else None
+        excl = fallback_exclusion.get(oid)
+        po = rec["po"] if rec is not None else None
+        error = rec["error"] if rec is not None else None
+        agree = False
+        cause: Optional[str] = None
+        r: Optional[dict[str, float]] = None
+        if excl is None and key is not None and rec is None:
+            # Skipped in Replay.run because token had no raw_book yet on tape.
+            excl = "no_tape"
+        elif excl is None and rec is not None and po is None and error in ("token_not_on_tape", "paper_book_unavailable"):
+            excl = "no_tape"
+        elif excl is None and rec is not None:
+            live_tot = _live_totals(fills_by_order.get(key, []))
+            agree, cause, r = _cause_for_order(live_tot, po, error)
+        if excl is None and (alg is None or pdg is None or cfg is None):
+            excl = "version_unjournaled"
+        t_ns = rec["t"] if rec is not None else (int(row["placed_ms"]) * 1_000_000 if isinstance(row.get("placed_ms"), int) else 0)
+        qcols = (
+            _queue_columns(
+                queue_position=queue_position,
+                po=po,
+                r=r,
+                key=key,
+                queue_off_qty_by_order=queue_off_qty_by_order,
+            )
+            if (excl is None and key is not None and rec is not None)
+            else {
+                "twin_filled_shares_queue_on": None,
+                "twin_filled_shares_queue_off": None,
+                "twin_fill_count_queue_on": None,
+                "twin_fee_queue_on": None,
+                "twin_markout_30s_queue_on": None,
+            }
+        )
+        out.append(
+            {
+                "order_id": oid,
+                "boot": key[0] if key is not None else None,
+                "t_ns": t_ns,
+                "observed_at": row["observed_at"],
+                "condition_id": row["condition_id"],
+                "token_id": row["token_id"],
+                "side": row["side"],
+                "limit_price": float(row["limit_price"]),
+                "size_shares": float(row["size_shares"]),
+                "placed_ms": row.get("placed_ms"),
+                "cancel_ms": row.get("cancel_ms"),
+                "algorithm_id": alg,
+                "planner_digest": pdg,
+                "config_hash": cfg,
+                "tape_id": key[0] if key is not None else row.get("tape_id"),
+                "tape_gap_free": bool(row.get("tape_gap_free", True)) and tape_gap_free,
+                "live_filled_shares": row.get("live_filled_shares"),
+                "live_fill_count": row.get("live_fill_count"),
+                "live_fee_usdc": row.get("live_fee_usdc"),
+                "live_markout_30s": row.get("live_markout_30s"),
+                **qcols,
+                "order_class": _opt_str(row.get("order_class"), "order_class") or "rest",
+                "exclusion_reason": excl,
+                "ended_by_boot": bool(rec.get("ended_by_boot")) if rec is not None else False,
+                "agree": agree,
+                "cause": cause,
+            }
+        )
+    out.sort(key=lambda item: (item["t_ns"], item["order_id"]))
+    return out
+
+
+def run_live_orders(
+    roots: list[str],
+    live_orders_path: Path,
+    replay_balance_usdc: float,
+    storage_options: Optional[dict[str, Any]] = None,
+    records_out: Optional[Path] = None,
+    *,
+    queue_position: Optional[bool] = None,
+    dual_bounds: bool = False,
+) -> dict[str, Any]:
+    """Replay exported live orders against R2 catalog roots without touching paper_commands."""
+    qp = _validate_run_flags(
+        records_out=records_out, queue_position=queue_position, dual_bounds=dual_bounds
+    )
+    effective_qp = True if dual_bounds else qp
+    live_rows = load_live_orders_jsonl(live_orders_path)
+    replay = Replay(roots, storage_options, queue_position=effective_qp)
+    commands, boot_key_by_oid, fallback_exclusion, fills_by_order = _build_live_commands(
+        live_rows, replay.feed.roots, replay_balance_usdc
+    )
+    replay.run(commands)
+    queue_off_qty: Optional[dict[tuple[str, str], float]] = None
+    queue_off_summary: Optional[dict[str, Any]] = None
+    if dual_bounds:
+        replay_off = Replay(roots, storage_options, queue_position=False)
+        replay_off.run(commands)
+        queue_off_qty = _replay_qty_by_order(replay_off)
+        off_report = score(replay_off, fills_by_order)
+        queue_off_summary = {
+            "orders": off_report["orders"],
+            "agree": off_report["agree"],
+            "replay_only_fills": off_report["replay_only_fills"],
+            "filled_replay": sum(1 for v in queue_off_qty.values() if v > 0),
+        }
+    if records_out is not None:
+        _write_records_jsonl(
+            records_out,
+            per_order_records_for_live(
+                live_rows,
+                replay,
+                boot_key_by_oid,
+                fallback_exclusion,
+                fills_by_order,
+                queue_position=effective_qp,
+                queue_off_qty_by_order=queue_off_qty,
+            ),
+        )
+    report = score(replay, fills_by_order)
+    report["tape"] = _tape_metadata(replay, len(commands), sum(len(v) for v in fills_by_order.values()))
+    report["queue_position"] = effective_qp
+    report["dual_bounds"] = dual_bounds
+    report["mode"] = "live_orders"
+    report["live_orders_total"] = len(live_rows)
+    if queue_off_summary is not None:
+        report["queue_off_summary"] = queue_off_summary
     return report
 
 
@@ -519,8 +966,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--json", dest="json_out", default="replay-report.json")
     ap.add_argument("--md", dest="md_out", default="replay-summary.md")
     ap.add_argument("--records-jsonl", dest="records_out", default="", help="optional opt-in per-order JSONL for poly_twin_replay_orders ingestion")
+    ap.add_argument("--queue-position", choices=("true", "false"), default=None, help="override PAPER_QUEUE_POSITION env (true|false)")
+    ap.add_argument("--dual-bounds", action="store_true", help="run both queue_position=True and False (requires --records-jsonl)")
+    ap.add_argument("--live-orders-jsonl", default="", help="optional live-order JSONL from scripts/quant/export-live-orders-for-replay.ts")
+    ap.add_argument("--replay-balance-usdc", type=float, default=None, help="starting USDC balance for --live-orders-jsonl replay")
     ap.add_argument("--storage-options-env", default="", help="env var holding fsspec storage options as JSON")
     args = ap.parse_args(argv)
+    if args.dual_bounds and not args.records_out:
+        print("--dual-bounds requires --records-jsonl", file=sys.stderr)
+        return 2
+    if args.dual_bounds and args.queue_position == "false":
+        print("--dual-bounds cannot be combined with --queue-position false", file=sys.stderr)
+        return 2
+    if args.live_orders_jsonl and (args.replay_balance_usdc is None or not math.isfinite(args.replay_balance_usdc) or args.replay_balance_usdc <= 0):
+        print("--live-orders-jsonl requires a positive finite --replay-balance-usdc", file=sys.stderr)
+        return 2
+    if args.replay_balance_usdc is not None and not args.live_orders_jsonl:
+        print("--replay-balance-usdc is only valid with --live-orders-jsonl", file=sys.stderr)
+        return 2
+    try:
+        qp = pe.parse_queue_position(os.environ) if args.queue_position is None else (args.queue_position == "true")
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     logging.getLogger("poly-paper-sidecar").setLevel(logging.ERROR)  # engine fill and gap logs are noise here
     opts = json.loads(os.environ[args.storage_options_env]) if args.storage_options_env else {}
     roots: list[str] = []
@@ -530,7 +998,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("no tape roots found", file=sys.stderr)
         return 2
     records_out = Path(args.records_out) if args.records_out else None
-    report = run(roots, opts, records_out=records_out)
+    try:
+        if args.live_orders_jsonl:
+            report = run_live_orders(
+                roots,
+                Path(args.live_orders_jsonl),
+                float(args.replay_balance_usdc),
+                opts,
+                records_out=records_out,
+                queue_position=qp,
+                dual_bounds=args.dual_bounds,
+            )
+        else:
+            report = run(
+                roots,
+                opts,
+                records_out=records_out,
+                queue_position=qp,
+                dual_bounds=args.dual_bounds,
+            )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     Path(args.json_out).write_text(json.dumps(report, indent=1, default=str))
     md = markdown(report)
     Path(args.md_out).write_text(md)

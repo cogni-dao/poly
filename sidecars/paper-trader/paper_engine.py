@@ -41,9 +41,10 @@ import asyncio
 import hashlib
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional, Protocol
+from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol
 
 from nautilus_trader.adapters.polymarket.common.symbol import (
     get_polymarket_instrument_id,
@@ -103,6 +104,32 @@ MARKET_IDLE_UNSUBSCRIBE_SECONDS = 600
 # `place()` still validates tick size against the live feed instrument and
 # `recorder.*` still stores raw un-widened events (bug.5333, RECORD_RAW_ONLY).
 ENGINE_PRICE_PRECISION = 4
+
+_TRUE_QUEUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_QUEUE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def parse_queue_position(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Strictly parse `PAPER_QUEUE_POSITION` (ONE_HOME for server and replay_tape).
+
+    Unset or empty defaults to True (the hosted lower bound until bug.5351 calibration).
+    Accepts `1|true|yes|on` or `0|false|no|off` (case-insensitive, trimmed); raises
+    `ValueError` on any other value.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get("PAPER_QUEUE_POSITION")
+    if raw is None:
+        return True
+    norm = raw.strip().lower()
+    if norm == "":
+        return True
+    if norm in _TRUE_QUEUE_VALUES:
+        return True
+    if norm in _FALSE_QUEUE_VALUES:
+        return False
+    raise ValueError(
+        f"invalid PAPER_QUEUE_POSITION: {raw!r} (expected one of 1/true/yes/on or 0/false/no/off)"
+    )
 
 
 def _align_price(price: Price, target_prec: int) -> Price:

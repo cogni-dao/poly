@@ -645,3 +645,159 @@ def test_replay_handles_legacy_mixed_precision_parquet_without_fault(tmp_path):
     assert report["disagree_causes"].get("account_faulted", 0) == 0
     assert report["tape"]["read_error_count"] == 0
 
+
+def test_parse_queue_position_is_strict_and_shared():
+    import paper_engine as pe
+
+    assert pe.parse_queue_position({}) is True
+    assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": ""}) is True
+    for raw in ("1", "true", "TRUE", " yes ", "On"):
+        assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": raw}) is True
+    for raw in ("0", "false", "FALSE", " no ", "Off"):
+        assert pe.parse_queue_position({"PAPER_QUEUE_POSITION": raw}) is False
+    for bad in ("flase", "maybe", "2"):
+        with pytest.raises(ValueError, match="PAPER_QUEUE_POSITION"):
+            pe.parse_queue_position({"PAPER_QUEUE_POSITION": bad})
+
+
+def test_queue_columns_are_isolated_and_dual_bounds_populates_both(tmp_path):
+    with Session(tmp_path, "dddddddddddd") as s:
+        s.play(s.at(90))
+        r1 = s.maker(1, 0.43, "db-1")
+        assert r1.status_code == 200
+        s.play(s.feed.frames[-1][0])
+
+    qon_path = tmp_path / "qon.jsonl"
+    r_on = rt.run([str(s.root)], records_out=qon_path, queue_position=True)
+    assert r_on["queue_position"] is True
+    assert r_on["dual_bounds"] is False
+    (row_on,) = [json.loads(line) for line in qon_path.read_text().splitlines()]
+    assert row_on["twin_filled_shares_queue_on"] is not None
+    assert row_on["twin_filled_shares_queue_off"] is None
+
+    qoff_path = tmp_path / "qoff.jsonl"
+    r_off = rt.run([str(s.root)], records_out=qoff_path, queue_position=False)
+    assert r_off["queue_position"] is False
+    assert r_off["dual_bounds"] is False
+    (row_off,) = [json.loads(line) for line in qoff_path.read_text().splitlines()]
+    assert row_off["twin_filled_shares_queue_on"] is None
+    assert row_off["twin_fill_count_queue_on"] is None
+    assert row_off["twin_fee_queue_on"] is None
+    assert row_off["twin_filled_shares_queue_off"] is not None
+
+    dual_path = tmp_path / "dual.jsonl"
+    r_dual = rt.run([str(s.root)], records_out=dual_path, dual_bounds=True)
+    assert r_dual["queue_position"] is True
+    assert r_dual["dual_bounds"] is True
+    (row_dual,) = [json.loads(line) for line in dual_path.read_text().splitlines()]
+    assert row_dual["twin_filled_shares_queue_on"] is not None
+    assert row_dual["twin_filled_shares_queue_off"] is not None
+    assert row_dual["twin_filled_shares_queue_off"] >= row_dual["twin_filled_shares_queue_on"]
+    assert r_dual["queue_off_summary"]["orders"] == 1
+
+
+def test_cli_refuses_invalid_dual_bounds_and_queue_position(tmp_path, monkeypatch):
+    with Session(tmp_path, "eeeeeeeeeeee") as s:
+        s.play(s.at(90))
+    assert rt.main([str(s.root), "--dual-bounds"]) == 2
+    assert rt.main([str(s.root), "--dual-bounds", "--records-jsonl", str(tmp_path / "x.jsonl"), "--queue-position", "false"]) == 2
+    assert rt.main([str(s.root), "--live-orders-jsonl", str(tmp_path / "l.jsonl")]) == 2
+    assert rt.main([str(s.root), "--replay-balance-usdc", "1000"]) == 2
+    monkeypatch.setenv("PAPER_QUEUE_POSITION", "not-a-bool")
+    assert rt.main([str(s.root)]) == 2
+
+
+def test_live_orders_jsonl_preserves_lineage_and_exclusions_with_dual_bounds(tmp_path):
+    with Session(tmp_path, "ffffffffffff") as s:
+        s.play(s.at(90))
+        s.play(s.feed.frames[-1][0])
+    placed_ms = s.at(90) // 1_000_000
+    pre_raw_ms = (s.feed.frames[0][0] - 1_000_000_000) // 1_000_000
+    live_rows = [
+        {
+            "order_id": "live-1",
+            "client_order_id": "c-live-1",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+        {
+            "order_id": "live-unjournaled",
+            "client_order_id": "c-live-u",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": None,
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": "version_unjournaled",
+        },
+        {
+            "order_id": "live-off-tape",
+            "client_order_id": "c-live-o",
+            "observed_at": "2026-12-20T01:37:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": pre_raw_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "pd-1",
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 0.0,
+            "live_fill_count": 0,
+            "live_fee_usdc": 0.0,
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+    ]
+    in_path = tmp_path / "live-orders.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in live_rows) + "\n")
+    out_path = tmp_path / "live-out.jsonl"
+    report = rt.run_live_orders([str(s.root)], in_path, 1000.0, records_out=out_path, dual_bounds=True)
+    assert report["mode"] == "live_orders"
+    assert report["live_orders_total"] == 3
+    by_id = {json.loads(line)["order_id"]: json.loads(line) for line in out_path.read_text().splitlines()}
+    assert set(by_id) == {"live-1", "live-unjournaled", "live-off-tape"}
+    ok = by_id["live-1"]
+    assert ok["exclusion_reason"] is None
+    assert ok["algorithm_id"] == "poly.market-maker.two-sided"
+    assert ok["planner_digest"] == "pd-1"
+    assert ok["config_hash"] == "sha256:entry-1"
+    assert ok["twin_filled_shares_queue_on"] == pytest.approx(10.0)
+    assert ok["twin_filled_shares_queue_off"] == pytest.approx(10.0)
+    assert by_id["live-unjournaled"]["exclusion_reason"] == "version_unjournaled"
+    assert by_id["live-unjournaled"]["twin_filled_shares_queue_on"] is None
+    assert by_id["live-off-tape"]["exclusion_reason"] == "no_tape"
+    assert by_id["live-off-tape"]["twin_filled_shares_queue_on"] is None
+
