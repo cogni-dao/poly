@@ -189,6 +189,56 @@ describe("poly_merge_jobs schema, RLS & adapter invariants (task.1791071364)", (
 		});
 		expect(second.alreadyActive).toBe(false);
 		expect(second.jobId).not.toBe(dup.jobId);
+
+		// submittedAtBlock: null is NOT reaped within 2m, IS reaped past 2m (funder-scoped), and supports backfill
+		const secondClaimed = await adapter.claimNextPending(FUNDER_A);
+		expect(secondClaimed?.id).toBe(second.jobId);
+		await adapter.markSubmitted({
+			jobId: second.jobId as string,
+			txHash: `0x${"2".repeat(64)}`,
+			submittedAtBlock: null,
+			receiptBurnObserved: false,
+			mergeAmountAtomic: "25000000",
+			expectedUsdcAtomic: "25000000",
+		});
+		expect(await adapter.claimReaperCandidates(FUNDER_A, 110n, 5n)).toEqual([]);
+		await seedDb.execute(sql`
+			UPDATE poly_merge_jobs
+			SET submitted_at = now() - interval '3 minutes'
+			WHERE id = ${second.jobId as string}
+		`);
+		expect(await adapter.claimReaperCandidates(FUNDER_B, 110n, 5n)).toEqual([]);
+		const nullBlockCands = await adapter.claimReaperCandidates(
+			FUNDER_A,
+			110n,
+			5n,
+		);
+		expect(nullBlockCands.map((j) => j.id)).toEqual([second.jobId]);
+
+		await adapter.backfillSubmittedAtBlock({
+			jobId: second.jobId as string,
+			submittedAtBlock: 109n,
+			receiptBurnObserved: true,
+		});
+		// Now depth = 110 - 109 = 1 < 5, so not reaped until head >= 114
+		expect(await adapter.claimReaperCandidates(FUNDER_A, 110n, 5n)).toEqual([]);
+		const finalizedAfterBackfill = await adapter.claimReaperCandidates(
+			FUNDER_A,
+			114n,
+			5n,
+		);
+		expect(finalizedAfterBackfill.map((j) => j.id)).toEqual([second.jobId]);
+		await adapter.markAbandoned({
+			jobId: second.jobId as string,
+			errorClass: "transient_exhausted",
+			error: "exhausted",
+			incrementAttemptCount: true,
+		});
+		const [abandonedRow] = await seedDb
+			.select()
+			.from(polyMergeJobs)
+			.where(eq(polyMergeJobs.id, second.jobId as string));
+		expect(abandonedRow?.attemptCount).toBe(2);
 	});
 
 	it("enforces lowercase hex and positive atomic numeric CHECK constraints", async () => {

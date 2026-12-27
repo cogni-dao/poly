@@ -64,6 +64,12 @@ export interface MergeJobsPort {
 		readonly expectedUsdcAtomic: string;
 	}): Promise<void>;
 
+	backfillSubmittedAtBlock(input: {
+		readonly jobId: string;
+		readonly submittedAtBlock: bigint;
+		readonly receiptBurnObserved: boolean;
+	}): Promise<void>;
+
 	markConfirmed(input: {
 		readonly jobId: string;
 		readonly lastError?: string | null;
@@ -83,5 +89,6 @@ export interface MergeJobsPort {
 		readonly jobId: string;
 		readonly errorClass: MergeFailureClass;
 		readonly error: string;
+		readonly incrementAttemptCount?: boolean;
 	}): Promise<void>;
 }

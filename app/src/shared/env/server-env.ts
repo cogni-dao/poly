@@ -379,7 +379,10 @@ export const serverSchema = z.object({
 		.optional()
 		.transform((v) => v ?? "off"),
 	// pm_v2 Router.merge gate — stays false until live PositionManager.isApprovedForAll(funder, Router) + eth_call pass.
-	POLY_CTF_MERGE_ALLOW_PM_V2: z.enum(["true", "false"]).optional(),
+	POLY_CTF_MERGE_ALLOW_PM_V2: z.preprocess(
+		emptyToUndefined,
+		z.enum(["true", "false"]).optional(),
+	),
 	// WSS endpoint for the copy-trade chain fill source (viem watchContractEvent
 	// via eth_subscribe). Falls back to deriving wss:// from POLYGON_RPC_URL.
 	POLYGON_RPC_WSS_URL: optionalUrl,

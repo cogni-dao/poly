@@ -14,4 +14,5 @@ export {
 	type MergeDispatchInput,
 	MergeWorker,
 	type MergeWorkerDeps,
+	observeReceiptBurn,
 } from "./merge-worker";

@@ -39,6 +39,7 @@ import { polyMergeJobs } from "@/shared/db";
 type Row = typeof polyMergeJobs.$inferSelect;
 
 const STALE_CLAIM_RECLAIM_AFTER_MINUTES = 10;
+const STALE_NULL_BLOCK_REAP_AFTER_MINUTES = 2;
 
 function lowerHex(value: `0x${string}`): `0x${string}` {
 	return value.toLowerCase() as `0x${string}`;
@@ -177,10 +178,34 @@ export class DrizzleMergeJobsAdapter implements MergeJobsPort {
 			.where(
 				sql`${polyMergeJobs.funderAddress} = ${funder}
 					AND ${polyMergeJobs.status} = 'submitted'
-					AND ${polyMergeJobs.submittedAtBlock} IS NOT NULL
-					AND ${polyMergeJobs.submittedAtBlock} <= ${cutoff}`,
+					AND (
+						(${polyMergeJobs.submittedAtBlock} IS NOT NULL AND ${polyMergeJobs.submittedAtBlock} <= ${cutoff})
+						OR (
+							${polyMergeJobs.submittedAtBlock} IS NULL
+							AND ${polyMergeJobs.submittedAt} < now() - make_interval(mins => ${STALE_NULL_BLOCK_REAP_AFTER_MINUTES})
+						)
+					)`,
 			);
 		return rows.map(mapRow);
+	}
+
+	async backfillSubmittedAtBlock(input: {
+		readonly jobId: string;
+		readonly submittedAtBlock: bigint;
+		readonly receiptBurnObserved: boolean;
+	}): Promise<void> {
+		await this.db
+			.update(polyMergeJobs)
+			.set({
+				submittedAtBlock: input.submittedAtBlock,
+				receiptBurnObserved: input.receiptBurnObserved,
+				updatedAt: new Date(),
+			})
+			.where(
+				sql`${polyMergeJobs.id} = ${input.jobId}
+					AND ${polyMergeJobs.status} = 'submitted'
+					AND ${polyMergeJobs.submittedAtBlock} IS NULL`,
+			);
 	}
 
 	async markSubmitted(input: {
@@ -258,6 +283,7 @@ export class DrizzleMergeJobsAdapter implements MergeJobsPort {
 		readonly jobId: string;
 		readonly errorClass: MergeFailureClass;
 		readonly error: string;
+		readonly incrementAttemptCount?: boolean;
 	}): Promise<void> {
 		await this.db
 			.update(polyMergeJobs)
@@ -265,6 +291,9 @@ export class DrizzleMergeJobsAdapter implements MergeJobsPort {
 				status: "abandoned",
 				errorClass: input.errorClass,
 				lastError: input.error,
+				...(input.incrementAttemptCount
+					? { attemptCount: sql`${polyMergeJobs.attemptCount} + 1` }
+					: {}),
 				abandonedAt: new Date(),
 				updatedAt: new Date(),
 			})

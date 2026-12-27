@@ -37,6 +37,7 @@ import {
 	POLYGON_POLYMARKET_ROUTER,
 	POLYMARKET_PROTOCOLS,
 	type PolymarketProtocol,
+	polymarketCtfEventsAbi,
 	polymarketCtfMergeAbi,
 	polymarketNegRiskAdapterAbi,
 	polymarketRouterMergeAbi,
@@ -48,11 +49,14 @@ import {
 } from "@cogni/poly-market-provider/policy";
 import {
 	type Account,
+	decodeEventLog,
 	keccak256,
 	type PublicClient,
+	parseAbi,
 	type TransactionReceipt,
 	toBytes,
 	type WalletClient,
+	zeroAddress,
 } from "viem";
 import { polygon } from "viem/chains";
 
@@ -66,6 +70,12 @@ import type { MergeJobsPort } from "@/ports";
 const RECEIPT_POLL_INTERVAL_MS = 4_000;
 const DEFAULT_IDLE_BACKOFF_MS = 60_000;
 const DEFAULT_REAPER_BURST_MS = 60_000;
+const STALE_NULL_RECEIPT_TIMEOUT_MS = 30 * 60_000;
+
+const erc1155TransferEventsAbi = parseAbi([
+	"event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
+	"event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
+]);
 
 // keccak256(PositionsMerge(address,address,bytes32,bytes32,uint256[],uint256))
 const POSITIONS_MERGE_TOPIC = keccak256(
@@ -74,6 +84,10 @@ const POSITIONS_MERGE_TOPIC = keccak256(
 // keccak256(TransferSingle(address,address,address,uint256,uint256))
 const TRANSFER_SINGLE_TOPIC = keccak256(
 	toBytes("TransferSingle(address,address,address,uint256,uint256)"),
+);
+// keccak256(TransferBatch(address,address,address,uint256[],uint256[]))
+const TRANSFER_BATCH_TOPIC = keccak256(
+	toBytes("TransferBatch(address,address,address,uint256[],uint256[])"),
 );
 
 interface LoggerLike {
@@ -138,23 +152,130 @@ function assertJobMatchesWorkerFunder(
 	}
 }
 
-function observeReceiptBurn(
-	receipt: TransactionReceipt,
-	protocol: PolymarketProtocol,
+function hasErc1155OutgoingMatch(
+	logs: TransactionReceipt["logs"],
+	contractAddress: `0x${string}`,
+	funderLower: string,
+	allowedToLower: readonly string[],
+	yesId: bigint,
+	noId: bigint,
 ): boolean {
-	for (const log of receipt.logs) {
+	const expectedContract = contractAddress.toLowerCase();
+	let sawYes = false;
+	let sawNo = false;
+	for (const log of logs) {
+		if (log.address.toLowerCase() !== expectedContract) continue;
 		const topic0 = log.topics[0]?.toLowerCase();
-		if (protocol === "pm_v2") {
-			if (
-				log.address.toLowerCase() ===
-					POLYGON_POLYMARKET_POSITION_MANAGER.toLowerCase() &&
-				topic0 === TRANSFER_SINGLE_TOPIC
-			) {
-				return true;
-			}
-		} else if (topic0 === POSITIONS_MERGE_TOPIC) {
-			return true;
+		if (topic0 !== TRANSFER_SINGLE_TOPIC && topic0 !== TRANSFER_BATCH_TOPIC) {
+			continue;
 		}
+		try {
+			const decoded = decodeEventLog({
+				abi: erc1155TransferEventsAbi,
+				data: log.data,
+				topics: log.topics,
+			});
+			if (decoded.args.from.toLowerCase() !== funderLower) continue;
+			if (!allowedToLower.includes(decoded.args.to.toLowerCase())) continue;
+			if (decoded.eventName === "TransferSingle") {
+				if (decoded.args.value > 0n) {
+					if (decoded.args.id === yesId) sawYes = true;
+					if (decoded.args.id === noId) sawNo = true;
+				}
+			} else {
+				const { ids, values } = decoded.args;
+				for (let i = 0; i < Math.min(ids.length, values.length); i++) {
+					if ((values[i] ?? 0n) <= 0n) continue;
+					if (ids[i] === yesId) sawYes = true;
+					if (ids[i] === noId) sawNo = true;
+				}
+			}
+		} catch {
+			// Skip unrelated or malformed log shapes.
+		}
+	}
+	return sawYes && sawNo;
+}
+
+/**
+ * Strictly verify that a receipt actually burned THIS `(funder, conditionId)`
+ * merge pair on the expected ledger contract (wia-e5c76103 blocker #2).
+ */
+export function observeReceiptBurn(
+	receipt: TransactionReceipt,
+	job: Pick<
+		MergeJob,
+		| "protocol"
+		| "flavor"
+		| "funderAddress"
+		| "conditionId"
+		| "yesPositionId"
+		| "noPositionId"
+	>,
+): boolean {
+	const funderLower = job.funderAddress.toLowerCase();
+	const conditionLower = job.conditionId.toLowerCase();
+	let yesId: bigint;
+	let noId: bigint;
+	try {
+		yesId = BigInt(job.yesPositionId);
+		noId = BigInt(job.noPositionId);
+	} catch {
+		return false;
+	}
+
+	if (job.protocol === "pm_v2") {
+		return hasErc1155OutgoingMatch(
+			receipt.logs,
+			POLYGON_POLYMARKET_POSITION_MANAGER,
+			funderLower,
+			[zeroAddress.toLowerCase()],
+			yesId,
+			noId,
+		);
+	}
+
+	const ctfLower = POLYGON_CONDITIONAL_TOKENS.toLowerCase();
+	const negRiskLower = POLYGON_NEG_RISK_ADAPTER.toLowerCase();
+	let matchedPositionsMerge = false;
+	let matchedAdapterStakeholder = false;
+	for (const log of receipt.logs) {
+		if (log.address.toLowerCase() !== ctfLower) continue;
+		if (log.topics[0]?.toLowerCase() !== POSITIONS_MERGE_TOPIC) continue;
+		if (log.topics[3]?.toLowerCase() !== conditionLower) continue;
+		try {
+			const decoded = decodeEventLog({
+				abi: polymarketCtfEventsAbi,
+				eventName: "PositionsMerge",
+				data: log.data,
+				topics: log.topics,
+			});
+			if (decoded.args.conditionId.toLowerCase() !== conditionLower) continue;
+			if (decoded.args.amount <= 0n) continue;
+			const stakeholder = decoded.args.stakeholder.toLowerCase();
+			if (stakeholder === funderLower) {
+				matchedPositionsMerge = true;
+			} else if (
+				job.flavor === "ctf-neg-risk" &&
+				stakeholder === negRiskLower
+			) {
+				matchedAdapterStakeholder = true;
+			}
+		} catch {
+			// Skip malformed log shapes.
+		}
+	}
+
+	if (matchedPositionsMerge) return true;
+	if (matchedAdapterStakeholder) {
+		return hasErc1155OutgoingMatch(
+			receipt.logs,
+			POLYGON_CONDITIONAL_TOKENS,
+			funderLower,
+			[zeroAddress.toLowerCase(), negRiskLower],
+			yesId,
+			noId,
+		);
 	}
 	return false;
 }
@@ -527,6 +648,7 @@ export class MergeWorker {
 					jobId: job.id,
 					errorClass: "transient_exhausted",
 					error: msg,
+					incrementAttemptCount: true,
 				});
 			} else {
 				await this.deps.mergeJobs.markTransientFailure({
@@ -553,7 +675,16 @@ export class MergeWorker {
 
 		const receipt = await this.waitForSubmittedReceipt(txHash);
 		const burnObserved =
-			receipt !== null ? observeReceiptBurn(receipt, decision.protocol) : false;
+			receipt !== null
+				? observeReceiptBurn(receipt, {
+						protocol: decision.protocol,
+						flavor: decision.flavor,
+						funderAddress: job.funderAddress,
+						conditionId: job.conditionId,
+						yesPositionId: job.yesPositionId,
+						noPositionId: job.noPositionId,
+					})
+				: false;
 		await this.deps.mergeJobs.markSubmitted({
 			jobId: job.id,
 			txHash,
@@ -625,10 +756,74 @@ export class MergeWorker {
 				}
 			}
 
+			// Recover `submittedAtBlock: null` rows without wedging or confirming pre-finality (wia-e5c76103 blocker #1).
+			if (job.submittedAtBlock === null) {
+				if (receipt === null) {
+					const submittedAtMs = job.submittedAt?.getTime() ?? null;
+					const ageMs = submittedAtMs === null ? 0 : Date.now() - submittedAtMs;
+					if (ageMs >= STALE_NULL_RECEIPT_TIMEOUT_MS) {
+						await this.deps.mergeJobs.markAbandoned({
+							jobId: job.id,
+							errorClass: "transient_exhausted",
+							error: "merge receipt unavailable past 30m finality timeout",
+						});
+						this.deps.logger.error(
+							{
+								event: "poly.ctf.merge.reaper_abandoned",
+								job_id: job.id,
+								condition_id: job.conditionId,
+								funder: job.funderAddress,
+								worker_funder: workerFunder,
+								protocol: job.protocol,
+								flavor: job.flavor,
+								tx_hash: txHash ?? null,
+								reason: "receipt_unavailable_timeout",
+							},
+							"merge-worker: abandoned submitted job after null receipt timeout",
+						);
+					} else {
+						this.deps.logger.warn(
+							{
+								event: "poly.ctf.merge.reaper_receipt_pending",
+								job_id: job.id,
+								condition_id: job.conditionId,
+								funder: job.funderAddress,
+								worker_funder: workerFunder,
+								tx_hash: txHash ?? null,
+							},
+							"merge-worker: receipt unavailable for submittedAtBlock=null job; deferring",
+						);
+					}
+					continue;
+				}
+
+				const backfilledBurn = observeReceiptBurn(receipt, job);
+				await this.deps.mergeJobs.backfillSubmittedAtBlock({
+					jobId: job.id,
+					submittedAtBlock: receipt.blockNumber,
+					receiptBurnObserved: backfilledBurn,
+				});
+				if (headBlock - receipt.blockNumber < this.deps.finalityBlocks) {
+					this.deps.logger.info(
+						{
+							event: "poly.ctf.merge.reaper_backfilled_deferred",
+							job_id: job.id,
+							condition_id: job.conditionId,
+							funder: job.funderAddress,
+							worker_funder: workerFunder,
+							tx_hash: txHash ?? null,
+							submitted_at_block: receipt.blockNumber.toString(),
+						},
+						"merge-worker: backfilled submittedAtBlock; waiting for finality depth",
+					);
+					continue;
+				}
+			}
+
 			const confirmedObserved =
 				receipt !== null &&
 				receipt.status === "success" &&
-				observeReceiptBurn(receipt, job.protocol);
+				observeReceiptBurn(receipt, job);
 			const txSucceeded =
 				receipt === null ? null : receipt.status === "success";
 

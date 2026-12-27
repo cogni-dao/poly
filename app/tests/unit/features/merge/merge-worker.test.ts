@@ -21,17 +21,28 @@ import {
 	POLYGON_NEG_RISK_ADAPTER,
 	POLYGON_POLYMARKET_POSITION_MANAGER,
 	POLYGON_PUSD,
+	polymarketCtfEventsAbi,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import type {
-	Account,
-	PublicClient,
-	TransactionReceipt,
-	WalletClient,
+import {
+	type Account,
+	encodeAbiParameters,
+	encodeEventTopics,
+	type Log,
+	type PublicClient,
+	parseAbi,
+	parseAbiParameters,
+	type TransactionReceipt,
+	type WalletClient,
+	zeroAddress,
 } from "viem";
 import { describe, expect, it, vi } from "vitest";
 
 import type { MergeJob } from "@/core";
-import { type MergeDispatchInput, MergeWorker } from "@/features/merge";
+import {
+	type MergeDispatchInput,
+	MergeWorker,
+	observeReceiptBurn,
+} from "@/features/merge";
 import type { MergeJobsPort } from "@/ports";
 
 const FUNDER = "0x1111111111111111111111111111111111111111" as const;
@@ -105,6 +116,7 @@ function makeHarness(options: {
 		claimNextPending: vi.fn(async () => options.job ?? null),
 		claimReaperCandidates: vi.fn(async () => options.reaperCandidates ?? []),
 		markSubmitted: vi.fn(async () => {}),
+		backfillSubmittedAtBlock: vi.fn(async () => {}),
 		markConfirmed: vi.fn(async () => {}),
 		markSkipped: vi.fn(async () => {}),
 		markTransientFailure: vi.fn(async () => {}),
@@ -357,5 +369,459 @@ describe("MergeWorker", () => {
 				worker_funder: FUNDER,
 			}),
 		);
+	});
+
+	it("handles submittedAtBlock=null deferral, finalized backfill, and null-receipt timeout", async () => {
+		const pmSingleLog = makeTransferSingleLog({
+			address: POLYGON_POLYMARKET_POSITION_MANAGER,
+			from: FUNDER,
+			to: zeroAddress,
+			id: BigInt(PM_YES_ID),
+			value: 25_000_000n,
+		});
+		const pmSingleLogNo = makeTransferSingleLog({
+			address: POLYGON_POLYMARKET_POSITION_MANAGER,
+			from: FUNDER,
+			to: zeroAddress,
+			id: BigInt(PM_NO_ID),
+			value: 25_000_000n,
+		});
+		const nullBlockJob = makeJob({
+			status: "submitted",
+			submittedAtBlock: null,
+			submittedAt: new Date(),
+			txHashes: [`0x${"ef".repeat(32)}`],
+		});
+
+		// Shallow receipt (110 - 108 = 2 < finality 5) -> backfill & defer
+		const hShallow = makeHarness({
+			job: null,
+			reaperCandidates: [nullBlockJob],
+			receipt: {
+				blockNumber: 108n,
+				status: "success",
+				logs: [pmSingleLog, pmSingleLogNo],
+			} as unknown as TransactionReceipt,
+		});
+		await hShallow.worker.tick();
+		expect(hShallow.mergeJobs.backfillSubmittedAtBlock).toHaveBeenCalledWith({
+			jobId: "job-1",
+			submittedAtBlock: 108n,
+			receiptBurnObserved: true,
+		});
+		expect(hShallow.mergeJobs.markConfirmed).not.toHaveBeenCalled();
+		expect(hShallow.mergeJobs.markAbandoned).not.toHaveBeenCalled();
+
+		// Finalized receipt (110 - 100 = 10 >= 5) -> backfill & confirm
+		const hFinal = makeHarness({
+			job: null,
+			reaperCandidates: [nullBlockJob],
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: [pmSingleLog, pmSingleLogNo],
+			} as unknown as TransactionReceipt,
+		});
+		await hFinal.worker.tick();
+		expect(hFinal.mergeJobs.backfillSubmittedAtBlock).toHaveBeenCalledWith({
+			jobId: "job-1",
+			submittedAtBlock: 100n,
+			receiptBurnObserved: true,
+		});
+		expect(hFinal.mergeJobs.markConfirmed).toHaveBeenCalledTimes(1);
+
+		// Missing receipt < 30m -> defer; > 30m -> abandon
+		const hNullFresh = makeHarness({
+			job: null,
+			reaperCandidates: [nullBlockJob],
+		});
+		(
+			hNullFresh as unknown as {
+				worker: {
+					deps: {
+						publicClient: { getTransactionReceipt: () => Promise<null> };
+					};
+				};
+			}
+		).worker.deps.publicClient.getTransactionReceipt = vi.fn(async () => null);
+		await hNullFresh.worker.tick();
+		expect(hNullFresh.mergeJobs.markAbandoned).not.toHaveBeenCalled();
+
+		const hNullOld = makeHarness({
+			job: null,
+			reaperCandidates: [
+				makeJob({
+					status: "submitted",
+					submittedAtBlock: null,
+					submittedAt: new Date(Date.now() - 31 * 60_000),
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+		});
+		(
+			hNullOld as unknown as {
+				worker: {
+					deps: {
+						publicClient: { getTransactionReceipt: () => Promise<null> };
+					};
+				};
+			}
+		).worker.deps.publicClient.getTransactionReceipt = vi.fn(async () => null);
+		await hNullOld.worker.tick();
+		expect(hNullOld.mergeJobs.markAbandoned).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: "job-1",
+				errorClass: "transient_exhausted",
+			}),
+		);
+	});
+
+	it("abandons reverted tx, remainingMatched>0 without burn, transient exhaustion, and ledger mismatch", async () => {
+		// Reverted tx at finality
+		const hReverted = makeHarness({
+			job: null,
+			reaperCandidates: [
+				makeJob({
+					status: "submitted",
+					submittedAtBlock: 100n,
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+			receipt: {
+				blockNumber: 100n,
+				status: "reverted",
+				logs: [],
+			} as unknown as TransactionReceipt,
+		});
+		await hReverted.worker.tick();
+		expect(hReverted.mergeJobs.markAbandoned).toHaveBeenCalledWith({
+			jobId: "job-1",
+			errorClass: "malformed",
+			error: "merge tx reverted before finality",
+		});
+
+		// No valid burn + remainingMatched > 0
+		const hUnburned = makeHarness({
+			job: null,
+			reaperCandidates: [
+				makeJob({
+					status: "submitted",
+					submittedAtBlock: 100n,
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+			yesBalance: 10_000_000n,
+			noBalance: 10_000_000n,
+		});
+		await hUnburned.worker.tick();
+		expect(hUnburned.mergeJobs.markAbandoned).toHaveBeenCalledWith({
+			jobId: "job-1",
+			errorClass: "malformed",
+			error: "merge finality check saw no burn confirmation",
+		});
+
+		// Transient failure retry vs 3rd-attempt exhaustion (with incrementAttemptCount: true)
+		const hRetry = makeHarness({ job: makeJob({ attemptCount: 0 }) });
+		hRetry.mergePosition.mockRejectedValueOnce(new Error("rpc blip"));
+		await hRetry.worker.tick();
+		expect(hRetry.mergeJobs.markTransientFailure).toHaveBeenCalledWith({
+			jobId: "job-1",
+			error: "rpc blip",
+		});
+
+		const hExhausted = makeHarness({ job: makeJob({ attemptCount: 2 }) });
+		hExhausted.mergePosition.mockRejectedValueOnce(new Error("rpc blip 3"));
+		await hExhausted.worker.tick();
+		expect(hExhausted.mergeJobs.markAbandoned).toHaveBeenCalledWith({
+			jobId: "job-1",
+			errorClass: "transient_exhausted",
+			error: "rpc blip 3",
+			incrementAttemptCount: true,
+		});
+
+		// Position-ID layout mismatch -> abandoned before any balance read or broadcast
+		const hMismatch = makeHarness({
+			job: makeJob({
+				protocol: "pm_v2",
+				yesPositionId: CTF_YES_ID,
+				noPositionId: CTF_NO_ID,
+			}),
+		});
+		await hMismatch.worker.tick();
+		expect(hMismatch.readContract).not.toHaveBeenCalled();
+		expect(hMismatch.mergePosition).not.toHaveBeenCalled();
+		expect(hMismatch.mergeJobs.markAbandoned).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: "job-1",
+				errorClass: "malformed",
+			}),
+		);
+	});
+});
+
+const erc1155Abi = parseAbi([
+	"event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
+	"event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
+]);
+
+function makeTransferSingleLog(args: {
+	address: `0x${string}`;
+	from: `0x${string}`;
+	to: `0x${string}`;
+	id: bigint;
+	value: bigint;
+}): Log {
+	return {
+		address: args.address,
+		topics: encodeEventTopics({
+			abi: erc1155Abi,
+			eventName: "TransferSingle",
+			args: { operator: args.from, from: args.from, to: args.to },
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256, uint256"), [
+			args.id,
+			args.value,
+		]),
+	} as Log;
+}
+
+function makeTransferBatchLog(args: {
+	address: `0x${string}`;
+	from: `0x${string}`;
+	to: `0x${string}`;
+	ids: bigint[];
+	values: bigint[];
+}): Log {
+	return {
+		address: args.address,
+		topics: encodeEventTopics({
+			abi: erc1155Abi,
+			eventName: "TransferBatch",
+			args: { operator: args.from, from: args.from, to: args.to },
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256[], uint256[]"), [
+			args.ids,
+			args.values,
+		]),
+	} as Log;
+}
+
+function makePositionsMergeLog(args: {
+	address: `0x${string}`;
+	stakeholder: `0x${string}`;
+	conditionId: `0x${string}`;
+	amount: bigint;
+}): Log {
+	return {
+		address: args.address,
+		topics: encodeEventTopics({
+			abi: polymarketCtfEventsAbi,
+			eventName: "PositionsMerge",
+			args: {
+				stakeholder: args.stakeholder,
+				parentCollectionId: `0x${"00".repeat(32)}`,
+				conditionId: args.conditionId,
+			},
+		}),
+		data: encodeAbiParameters(
+			parseAbiParameters("address, uint256[], uint256"),
+			[POLYGON_PUSD, [1n, 2n], args.amount],
+		),
+	} as Log;
+}
+
+describe("observeReceiptBurn", () => {
+	const pmJob = makeJob();
+	const ctfStdJob = makeJob({
+		protocol: "ctf",
+		flavor: "ctf-standard",
+		conditionId: CTF_CID,
+		yesPositionId: CTF_YES_ID,
+		noPositionId: CTF_NO_ID,
+	});
+	const ctfNegJob = makeJob({
+		...ctfStdJob,
+		flavor: "ctf-neg-risk",
+	});
+	const asReceipt = (logs: Log[]): TransactionReceipt =>
+		({ logs }) as unknown as TransactionReceipt;
+
+	it("accepts valid pm_v2 TransferSingle and TransferBatch burns for funder + pair", () => {
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makeTransferSingleLog({
+						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						from: FUNDER,
+						to: zeroAddress,
+						id: BigInt(PM_YES_ID),
+						value: 20n,
+					}),
+					makeTransferSingleLog({
+						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						from: FUNDER,
+						to: zeroAddress,
+						id: BigInt(PM_NO_ID),
+						value: 20n,
+					}),
+				]),
+				pmJob,
+			),
+		).toBe(true);
+
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makeTransferBatchLog({
+						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						from: FUNDER,
+						to: zeroAddress,
+						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
+						values: [20n, 20n],
+					}),
+				]),
+				pmJob,
+			),
+		).toBe(true);
+	});
+
+	it("rejects pm_v2 wrong contract, non-burn destination, wrong funder, and single-leg burn", () => {
+		const validNo = makeTransferSingleLog({
+			address: POLYGON_POLYMARKET_POSITION_MANAGER,
+			from: FUNDER,
+			to: zeroAddress,
+			id: BigInt(PM_NO_ID),
+			value: 20n,
+		});
+		// Wrong contract
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makeTransferBatchLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						from: FUNDER,
+						to: zeroAddress,
+						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
+						values: [20n, 20n],
+					}),
+				]),
+				pmJob,
+			),
+		).toBe(false);
+		// Non-burn (to !== 0x0)
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makeTransferBatchLog({
+						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						from: FUNDER,
+						to: OTHER_FUNDER,
+						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
+						values: [20n, 20n],
+					}),
+				]),
+				pmJob,
+			),
+		).toBe(false);
+		// Wrong from !== funder
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makeTransferBatchLog({
+						address: POLYGON_POLYMARKET_POSITION_MANAGER,
+						from: OTHER_FUNDER,
+						to: zeroAddress,
+						ids: [BigInt(PM_YES_ID), BigInt(PM_NO_ID)],
+						values: [20n, 20n],
+					}),
+				]),
+				pmJob,
+			),
+		).toBe(false);
+		// Only one leg burned
+		expect(observeReceiptBurn(asReceipt([validNo]), pmJob)).toBe(false);
+	});
+
+	it("validates CTF PositionsMerge contract, conditionId, and stakeholder (incl. neg-risk adapter)", () => {
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						conditionId: CTF_CID,
+						amount: 20n,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(true);
+		// Wrong contract
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makePositionsMergeLog({
+						address: POLYGON_NEG_RISK_ADAPTER,
+						stakeholder: FUNDER,
+						conditionId: CTF_CID,
+						amount: 20n,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		// Wrong conditionId
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						conditionId: PM_V2_CID,
+						amount: 20n,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		// Wrong stakeholder
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: OTHER_FUNDER,
+						conditionId: CTF_CID,
+						amount: 20n,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		// Neg-risk adapter stakeholder requires matching outgoing funder transfer
+		const adapterMerge = makePositionsMergeLog({
+			address: POLYGON_CONDITIONAL_TOKENS,
+			stakeholder: POLYGON_NEG_RISK_ADAPTER,
+			conditionId: CTF_CID,
+			amount: 20n,
+		});
+		expect(observeReceiptBurn(asReceipt([adapterMerge]), ctfNegJob)).toBe(
+			false,
+		);
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					adapterMerge,
+					makeTransferBatchLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						from: FUNDER,
+						to: POLYGON_NEG_RISK_ADAPTER,
+						ids: [BigInt(CTF_YES_ID), BigInt(CTF_NO_ID)],
+						values: [20n, 20n],
+					}),
+				]),
+				ctfNegJob,
+			),
+		).toBe(true);
 	});
 });
