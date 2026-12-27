@@ -16,6 +16,12 @@
  */
 
 import {
+	REWARDS_PRESELECT_V3_CONFIG,
+	type RewardsPreselectConfig,
+	type RewardsPreselectSeed,
+	selectRewardsSeedsToEnrich,
+} from "./rules/preselect-seeds";
+import {
 	REWARDS_RANKER_CONFIG,
 	REWARDS_RANKER_VERSION,
 	type RewardsRankerConfig,
@@ -25,6 +31,12 @@ import {
 } from "./rules/rank-rewards";
 
 export const REWARDS_RANKER_V2_VERSION = "rewards-ranker/v2";
+export const REWARDS_RANKER_V3_VERSION = "rewards-ranker/v3";
+
+export interface RewardsRankerVersionConfig extends RewardsRankerConfig {
+	/** Optional pure pre-enrichment seed selection rules (`rewards-ranker/v3+`). */
+	readonly preselect?: RewardsPreselectConfig | undefined;
+}
 
 /**
  * Append-only calibration (`task.1791071361`): evaluates jump toxicity over the
@@ -39,11 +51,23 @@ export const REWARDS_RANKER_V2_CONFIG: RewardsRankerConfig = Object.freeze({
 	adverseWeight: 0.25,
 });
 
+/**
+ * Append-only selector version (`task.1791071363`, `MOVE_THEN_CHANGE`): same
+ * ranking parameters as `v2`, adding versioned pre-enrichment seed selection
+ * moved out of `rewards-universe-source.ts`.
+ */
+export const REWARDS_RANKER_V3_CONFIG: RewardsRankerVersionConfig =
+	Object.freeze({
+		...REWARDS_RANKER_V2_CONFIG,
+		preselect: REWARDS_PRESELECT_V3_CONFIG,
+	});
+
 export const REWARDS_RANKER_VERSIONS: Readonly<
-	Record<string, RewardsRankerConfig>
+	Record<string, RewardsRankerVersionConfig>
 > = Object.freeze({
 	[REWARDS_RANKER_VERSION]: REWARDS_RANKER_CONFIG,
 	[REWARDS_RANKER_V2_VERSION]: REWARDS_RANKER_V2_CONFIG,
+	[REWARDS_RANKER_V3_VERSION]: REWARDS_RANKER_V3_CONFIG,
 });
 
 export const REWARDS_RANKER_ABSENT_VERSION = REWARDS_RANKER_VERSION;
@@ -51,7 +75,7 @@ export const REWARDS_RANKER_LATEST_VERSION = REWARDS_RANKER_V2_VERSION;
 
 export interface RewardsRankerVersion {
 	readonly id: string;
-	readonly config: RewardsRankerConfig;
+	readonly config: RewardsRankerVersionConfig;
 }
 
 /** Resolve a version string using `Object.hasOwn` so prototype keys fail closed as `null`. */
@@ -73,4 +97,21 @@ export function rankRewardsAtVersion(
 		...rankRewardsMarkets(request, version.config),
 		version: version.id,
 	};
+}
+
+/** Pre-select raw seeds using the version's pure `preselect` config (defaults to v3). */
+export function selectRewardsSeedsAtVersion<T extends RewardsPreselectSeed>(
+	version: RewardsRankerVersion,
+	seeds: readonly T[],
+	options: {
+		readonly maxEnrich: number;
+		readonly nowMs: number;
+		readonly samplingOnlyIds?: ReadonlySet<string> | undefined;
+	},
+): T[] {
+	return selectRewardsSeedsToEnrich(
+		seeds,
+		options,
+		version.config.preselect ?? REWARDS_PRESELECT_V3_CONFIG,
+	);
 }

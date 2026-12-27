@@ -24,7 +24,7 @@ import type { MarketMakerSlateSnapshot } from "./lane/slate";
 import { createMakerControlFence } from "./maker-control";
 import { MAKER_CONTROL_READ_TIMEOUT_MS } from "./maker-control-store";
 import { recoverMakerOrders, recoveryErrorCode } from "./maker-stop-recovery";
-import { MARKET_MAKER_PLANNER_DIGEST } from "./planner-digest";
+import { plannerDigestForPolicy } from "./planner-digest";
 
 export type MakerRuntimeControl = {
 	billingAccountId: string;
@@ -343,7 +343,7 @@ export function startMakerControlRuntime(deps: {
 	const observe = (
 		row: Pick<
 			MakerRuntimeControl,
-			"billingAccountId" | "environment" | "algorithmId"
+			"billingAccountId" | "environment" | "algorithmId" | "config"
 		>,
 		value: {
 			observedRevision: number;
@@ -363,7 +363,10 @@ export function startMakerControlRuntime(deps: {
 							...value,
 							leaderEpoch: deps.leaderEpoch,
 							buildSha: deps.buildSha,
-							plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+							plannerDigest: plannerDigestForPolicy(
+								(row.config as { config?: unknown } | null)?.config ??
+									row.config,
+							),
 						},
 					),
 				).then(() => {
@@ -685,7 +688,10 @@ export function startMakerControlRuntime(deps: {
 							observedAt,
 							leaderEpoch: deps.leaderEpoch,
 							buildSha,
-							plannerDigest: MARKET_MAKER_PLANNER_DIGEST,
+							plannerDigest: plannerDigestForPolicy(
+								(row.config as { config?: unknown } | null)?.config ??
+									row.config,
+							),
 						},
 					})),
 				),

@@ -18,9 +18,11 @@ import {
 } from "@/adapters/server/market-data/rewards-universe-source";
 import {
 	REWARDS_RANKER_ABSENT_VERSION,
+	REWARDS_RANKER_V3_VERSION,
 	type RewardsRankerVersion,
 	rankRewardsAtVersion,
 	resolveRewardsRankerVersion,
+	selectRewardsSeedsAtVersion,
 } from "@/features/algorithms/selectors";
 import {
 	createRewardsScannerService,
@@ -35,9 +37,19 @@ export const POLY_REWARDS_SCANNER_SERVICE_KEY = "poly.rewards.scanner-service";
 
 export function getRewardsScannerService(): RewardsScannerService {
 	const log = makeLogger({ component: "rewards-scanner" });
+	const preselectVersion = resolveRewardsRankerVersion(
+		REWARDS_RANKER_V3_VERSION,
+	);
+	if (!preselectVersion) {
+		throw new Error("rewards-scanner: rewards-ranker/v3 unavailable");
+	}
 	const universe: RewardsUniverseSource = processSingleton(
 		POLY_REWARDS_UNIVERSE_SOURCE_KEY,
-		() => createRewardsUniverseSource(),
+		() =>
+			createRewardsUniverseSource({
+				selectSeeds: (seeds, options) =>
+					selectRewardsSeedsAtVersion(preselectVersion, seeds, options),
+			}),
 	);
 
 	return processSingleton(POLY_REWARDS_SCANNER_SERVICE_KEY, () =>

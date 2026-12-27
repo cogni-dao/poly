@@ -17,11 +17,11 @@ import {
 	isSportsMarket,
 	type RawRewardSeed,
 	resolveEffectiveEndDateMs,
-	selectSeedsToEnrich,
 } from "@/adapters/server/market-data/rewards-universe-source";
 import {
 	rankRewardsAtVersion,
 	resolveRewardsRankerVersion,
+	selectRewardsSeedsToEnrich as selectSeedsToEnrich,
 } from "@/features/algorithms/selectors";
 import {
 	createRewardsScannerService,
@@ -254,7 +254,10 @@ describe("createRewardsUniverseSource deterministic merge and hydration", () => 
 			throw new Error(`unexpected url: ${url}`);
 		});
 
-		const source = createRewardsUniverseSource({ fetchFn });
+		const source = createRewardsUniverseSource({
+			fetchFn,
+			selectSeeds: (seeds, opts) => selectSeedsToEnrich(seeds, opts),
+		});
 		const res = await source.read();
 
 		const shared = res.candidates.find((c) => c.conditionId === "0xshared");
@@ -518,6 +521,7 @@ describe("true local station weather clock (dayEndUtcMs)", () => {
 		const res = await createRewardsUniverseSource({
 			fetchFn,
 			now: () => Date.parse("2026-12-27T04:00:00.000Z"),
+			selectSeeds: (seeds, opts) => selectSeedsToEnrich(seeds, opts),
 		}).read();
 		const bj = res.candidates.find((c) => c.conditionId === "0xbeijing");
 		const mia = res.candidates.find(
@@ -588,6 +592,7 @@ describe("true local station weather clock (dayEndUtcMs)", () => {
 		const res = await createRewardsUniverseSource({
 			fetchFn,
 			now: () => Date.parse("2026-12-27T11:30:00.000Z"),
+			selectSeeds: (seeds, opts) => selectSeedsToEnrich(seeds, opts),
 		}).read();
 		expect(
 			requestedUrls.some(

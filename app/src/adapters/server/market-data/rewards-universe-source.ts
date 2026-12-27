@@ -38,13 +38,6 @@ const DEFAULT_TIMEOUT_MS = 6_000;
 const DEFAULT_MAX_ENRICH = 72;
 const DEFAULT_CONCURRENCY = 4;
 const GAMMA_HYDRATE_CHUNK_SIZE = 20;
-const PREFILTER_MIN_MID = 0.08;
-const PREFILTER_MAX_MID = 0.92;
-const PREFILTER_SPREAD_BUFFER_USD = 0.005;
-// Intentionally 0.5h looser than rank-rewards.ts minHoursToExpiry (2h);
-// update this constant first if a future ranker version lowers below 1.5h.
-const PREFILTER_MIN_HOURS_TO_EXPIRY = 1.5;
-const NON_WEATHER_RESERVE_SLOTS = 8;
 
 const SPORTS_PREFIXES = [
 	"nba-",
@@ -219,122 +212,31 @@ export interface RawRewardSeed {
 	readonly liquidityUsd: number | null;
 }
 
-function compareSeedsByScore(a: RawRewardSeed, b: RawRewardSeed): number {
-	const ra = a.dailyRateUsd / Math.max(a.minSizeShares, 10);
-	const rb = b.dailyRateUsd / Math.max(b.minSizeShares, 10);
-	if (rb !== ra) return rb - ra;
-	return a.conditionId < b.conditionId
-		? -1
-		: a.conditionId > b.conditionId
-			? 1
-			: 0;
-}
-
-function roundRobinByEvent(seeds: readonly RawRewardSeed[]): RawRewardSeed[] {
-	const sorted = seeds.slice().sort(compareSeedsByScore);
-	const byEvent = new Map<string, RawRewardSeed[]>();
-	for (const seed of sorted) {
-		const key = seed.eventSlug.trim().toLowerCase();
-		let group = byEvent.get(key);
-		if (!group) {
-			group = [];
-			byEvent.set(key, group);
-		}
-		group.push(seed);
-	}
-	const groups = [...byEvent.values()];
-	const result: RawRewardSeed[] = [];
-	for (let round = 0; ; round += 1) {
-		let added = false;
-		for (const group of groups) {
-			const item = group[round];
-			if (item) {
-				result.push(item);
-				added = true;
-			}
-		}
-		if (!added) break;
-	}
-	return result;
-}
-
-export function selectSeedsToEnrich(
+export type RewardsSeedSelector = (
 	seeds: readonly RawRewardSeed[],
 	options: {
 		readonly maxEnrich: number;
 		readonly nowMs: number;
-		readonly samplingOnlyIds?: ReadonlySet<string>;
+		readonly samplingOnlyIds?: ReadonlySet<string> | undefined;
 	},
+) => RawRewardSeed[];
+
+function defaultPassThroughSeeds(
+	seeds: readonly RawRewardSeed[],
+	options: { readonly maxEnrich: number },
 ): RawRewardSeed[] {
 	const cap = Math.max(0, Math.floor(options.maxEnrich));
 	if (cap === 0) return [];
-	const minExpiryMs = PREFILTER_MIN_HOURS_TO_EXPIRY * 3_600_000;
-	const weatherSeeds: RawRewardSeed[] = [];
-	const otherSeeds: RawRewardSeed[] = [];
-
-	for (const seed of seeds) {
-		if (seed.isSports || seed.minSizeShares > 100 || seed.dailyRateUsd < 5) {
-			continue;
-		}
-		// Unhydrated sampling-only weather seeds carry Gamma's placeholder 12:00Z
-		// endDateMs before condition_ids hydration resolves station-local dayEndUtcMs.
-		const exemptSamplingWeatherExpiry =
-			options.samplingOnlyIds?.has(seed.conditionId) === true &&
-			seed.category === "weather_daily";
-		if (
-			!exemptSamplingWeatherExpiry &&
-			seed.endDateMs !== null &&
-			Number.isFinite(seed.endDateMs) &&
-			seed.endDateMs - options.nowMs < minExpiryMs
-		) {
-			continue;
-		}
-		const bb = seed.gammaBestBid;
-		const ba = seed.gammaBestAsk;
-		if (
-			typeof bb === "number" &&
-			typeof ba === "number" &&
-			Number.isFinite(bb) &&
-			Number.isFinite(ba) &&
-			bb > 0 &&
-			ba < 1 &&
-			ba > bb
-		) {
-			const mid = (bb + ba) / 2;
-			const halfSpread = (ba - bb) / 2;
-			if (
-				mid < PREFILTER_MIN_MID ||
-				mid > PREFILTER_MAX_MID ||
-				halfSpread >= seed.maxSpreadCents / 100 + PREFILTER_SPREAD_BUFFER_USD
-			) {
-				continue;
-			}
-		}
-		if (seed.category === "weather_daily") {
-			weatherSeeds.push(seed);
-		} else {
-			otherSeeds.push(seed);
-		}
-	}
-
-	const weatherRR = roundRobinByEvent(weatherSeeds);
-	const otherRR = roundRobinByEvent(otherSeeds);
-	const reserveOther = Math.min(
-		otherRR.length,
-		Math.min(NON_WEATHER_RESERVE_SLOTS, Math.floor(cap / 6)),
-	);
-	const weatherTake = Math.min(
-		weatherRR.length,
-		Math.max(0, cap - reserveOther),
-	);
-	const selectedWeather = weatherRR.slice(0, weatherTake);
-	const reservedOther = otherRR.slice(0, reserveOther);
-	const remaining = Math.max(
-		0,
-		cap - selectedWeather.length - reservedOther.length,
-	);
-	const backfillOther = otherRR.slice(reserveOther, reserveOther + remaining);
-	return [...selectedWeather, ...reservedOther, ...backfillOther];
+	return seeds
+		.slice()
+		.sort((a, b) =>
+			a.conditionId < b.conditionId
+				? -1
+				: a.conditionId > b.conditionId
+					? 1
+					: 0,
+		)
+		.slice(0, cap);
 }
 
 function toFiniteNumber(
@@ -483,6 +385,8 @@ export interface RewardsUniverseSourceOptions {
 	readonly maxEnrichMarkets?: number;
 	readonly concurrency?: number;
 	readonly now?: () => number;
+	/** Pure selector injected from `selectors/rewards-ranker` v3 (`bootstrap/rewards-scanner.ts`). */
+	readonly selectSeeds?: RewardsSeedSelector | undefined;
 }
 
 export function createRewardsUniverseSource(
@@ -496,6 +400,7 @@ export function createRewardsUniverseSource(
 	const maxEnrich = options.maxEnrichMarkets ?? DEFAULT_MAX_ENRICH;
 	const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
 	const now = options.now ?? Date.now;
+	const selectSeeds = options.selectSeeds ?? defaultPassThroughSeeds;
 
 	function parseGammaMarketSeed(
 		raw: unknown,
@@ -753,11 +658,9 @@ export function createRewardsUniverseSource(
 				}
 			}
 
-			// Pre-filter blown spreads, tails, and near-expiry pools (fail-open when
-			// optional Gamma top-of-book is absent), then round-robin by eventSlug
-			// with a bounded non-weather reserve.
+			// Pre-selection rules live in the injected pure selector (`rewards-ranker/v3`).
 			const nowMs = now();
-			let toEnrich = selectSeedsToEnrich([...seeds.values()], {
+			let toEnrich = selectSeeds([...seeds.values()], {
 				maxEnrich,
 				nowMs,
 				samplingOnlyIds,

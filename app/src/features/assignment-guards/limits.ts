@@ -123,6 +123,10 @@ export function measureAssignmentRisk(input: {
 	readonly night: readonly AlgorithmExposureRow[];
 	readonly total: readonly AlgorithmExposureRow[];
 	readonly marks: readonly AssignmentMarketMark[];
+	/** Optional verified Liquidity Rewards income since `risk_start` (default 0, `ABSENT_IS_OLD`, task.1791071363). */
+	readonly rewardsIncomeUsd?: number | undefined;
+	/** Optional verified Liquidity Rewards income since `nightStartMs` (default 0, `ABSENT_IS_OLD`). */
+	readonly nightRewardsIncomeUsd?: number | undefined;
 }): AssignmentRiskReading {
 	const marks = new Map(
 		input.marks.map((mark) => [mark.conditionId.toLowerCase(), mark]),
@@ -134,8 +138,20 @@ export function measureAssignmentRisk(input: {
 			if (price === null && count) unmarkedShares += row.executed_shares;
 			return sum + row.executed_usdc - row.executed_shares * (price ?? 0);
 		}, 0);
-	const totalLossUsd = loss(input.total, true);
-	const nightLossUsd = loss(input.night, false);
+	const totalRewardsUsd =
+		typeof input.rewardsIncomeUsd === "number" &&
+		Number.isFinite(input.rewardsIncomeUsd) &&
+		input.rewardsIncomeUsd > 0
+			? input.rewardsIncomeUsd
+			: 0;
+	const nightRewardsUsd =
+		typeof input.nightRewardsIncomeUsd === "number" &&
+		Number.isFinite(input.nightRewardsIncomeUsd) &&
+		input.nightRewardsIncomeUsd > 0
+			? input.nightRewardsIncomeUsd
+			: 0;
+	const totalLossUsd = loss(input.total, true) - totalRewardsUsd;
+	const nightLossUsd = loss(input.night, false) - nightRewardsUsd;
 	const openCostUsd = input.total.reduce((sum, row) => {
 		const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
 		return mark?.closed === true ? sum : sum + row.executed_usdc;

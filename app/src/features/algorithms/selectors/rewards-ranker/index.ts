@@ -14,6 +14,14 @@
 export const REWARDS_RANKER_SELECTOR_ID = "rewards-ranker";
 
 export {
+	compareRewardsSeedsByScore,
+	REWARDS_PRESELECT_V3_CONFIG,
+	type RewardsPreselectConfig,
+	type RewardsPreselectSeed,
+	roundRobinRewardsSeedsByEvent,
+	selectRewardsSeedsToEnrich,
+} from "./rules/preselect-seeds";
+export {
 	computeAnonymousPoolScoreProxy,
 	computeJumpRiskSummary,
 	computeQuadraticDistanceFactor,
@@ -40,8 +48,12 @@ export {
 	REWARDS_RANKER_LATEST_VERSION,
 	REWARDS_RANKER_V2_CONFIG,
 	REWARDS_RANKER_V2_VERSION,
+	REWARDS_RANKER_V3_CONFIG,
+	REWARDS_RANKER_V3_VERSION,
 	REWARDS_RANKER_VERSIONS,
 	type RewardsRankerVersion,
+	type RewardsRankerVersionConfig,
 	rankRewardsAtVersion,
 	resolveRewardsRankerVersion,
+	selectRewardsSeedsAtVersion,
 } from "./versions";

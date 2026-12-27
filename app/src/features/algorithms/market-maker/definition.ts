@@ -32,14 +32,41 @@ import {
 	planTwoSidedQuotes,
 } from "./planner/plan";
 import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
+import {
+	joinMarketMakerRewardsInput,
+	MARKET_MAKER_REWARDS_REASON_CLASSES,
+	type MarketMakerRewardsConfig,
+	type MarketMakerRewardsFactsV2,
+	type MarketMakerRewardsInput,
+	type MarketMakerRewardsRunFactsV2,
+	planRewardsOverlay,
+	splitMarketMakerRewardsInput,
+} from "./rewards-overlay";
+
+const MarketMakerRewardsBandSchema = z
+	.object({
+		quoteOffsetFraction: z.number().gt(0).lt(0.95).default(0.35),
+		maxQuoteOffsetCents: z.number().positive().max(25).default(1.5),
+		staleBookMs: z.number().int().min(5_000).max(120_000).default(45_000),
+		requoteTicks: z.number().int().min(1).max(10).default(2),
+		minHoursToExpiry: z.number().positive().max(72).default(2),
+		skewEnabled: z.boolean().optional(),
+	})
+	.strict();
+
+const MarketMakerWeatherFloorSchema = z
+	.object({
+		enabled: z.boolean().default(true),
+	})
+	.strict();
 
 export const MarketMakerConfigSchema = z
 	.object({
 		observationSlots: z.number().int().min(1).max(50).optional(),
 		lookaheadMs: z.number().int().min(60_000).max(86_400_000).optional(),
 		firstEntryWindowMs: z.number().int().min(1_000).max(60_000).optional(),
-		// Lane-only entry phase (task.1791071225); absent = start-of-game entry.
-		entryPhase: z.literal("live").optional(),
+		// Lane-only entry phase (task.1791071225, task.1791071363); absent = start-of-game entry.
+		entryPhase: z.enum(["live", "always_open_until_expiry"]).optional(),
 		// Lane-only game-read hold (bug.5275): 1 keeps the last good game read across one
 		// failed poll; absent or 0 = today's behaviour. Other values are rejected here.
 		gameMissedPollsHeld: z.union([z.literal(0), z.literal(1)]).optional(),
@@ -70,6 +97,10 @@ export const MarketMakerConfigSchema = z
 		takerHedgeBandShares: z.number().min(0).max(10_000).optional(),
 		// Hedge-cap basis (bug.5273); absent = whole-token VWAP.
 		hedgeCapBasis: z.literal("unmatched").optional(),
+		// Opt-in Liquidity Rewards overlay (task.1791071363); absent = unchanged sports planner.
+		rewardsBand: MarketMakerRewardsBandSchema.optional(),
+		// Opt-in METAR T_max cancel shield (task.1791071363); observations stay input facts.
+		weatherFloor: MarketMakerWeatherFloorSchema.optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -124,6 +155,31 @@ export const MarketMakerConfigSchema = z
 			});
 		}
 		if (
+			cfg.rewardsBand !== undefined &&
+			(cfg.engineVersion !== "v2" ||
+				cfg.hedgeCapBasis !== "unmatched" ||
+				cfg.maxHedgePairSum === undefined)
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["rewardsBand"],
+				message:
+					'rewardsBand requires engineVersion "v2", hedgeCapBasis "unmatched", and maxHedgePairSum',
+			});
+		}
+		if (
+			cfg.weatherFloor !== undefined &&
+			cfg.rewardsBand === undefined &&
+			cfg.entryPhase !== "always_open_until_expiry"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["weatherFloor"],
+				message:
+					'weatherFloor requires rewardsBand or entryPhase "always_open_until_expiry"',
+			});
+		}
+		if (
 			cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
 			cfg.minFairPrice >= cfg.maxFairPrice
@@ -156,11 +212,41 @@ function marketMakerInputParser(
 }
 
 function marketMakerDecision(
-	input: MarketMakerInput,
-	config: MarketMakerConfig,
+	input: MarketMakerRewardsInput,
+	config: MarketMakerRewardsConfig,
 ): CanonicalAlgorithmDecision {
-	const plan: MarketMakerPlan = planTwoSidedQuotes(input, config);
 	const marketId = `prediction-market:polymarket:${input.conditionId}`;
+	if (config.rewardsBand !== undefined) {
+		const rewardsPlan = planRewardsOverlay(input, config);
+		return {
+			status:
+				rewardsPlan.status === "blocked"
+					? "blocked"
+					: rewardsPlan.intents.length > 0 || rewardsPlan.cancels.length > 0
+						? "ready"
+						: "skipped",
+			reason: rewardsPlan.reason,
+			orders: rewardsPlan.intents.map((quote) => ({
+				market_id: marketId,
+				condition_id: input.conditionId,
+				token_id: quote.tokenId,
+				outcome: quote.outcome,
+				side: "BUY" as const,
+				size_usdc: quote.sizeUsdc,
+				shares: quote.shares,
+				limit_price: quote.limitPrice,
+				position_branch: "rewards_maker",
+			})),
+			cancellations: rewardsPlan.cancels.map((cancel) => ({
+				order_id: cancel.orderId,
+				reason: cancel.reason,
+				condition_id: input.conditionId,
+				token_id: cancel.tokenId,
+			})),
+			diagnostics: { source_plan: rewardsPlan },
+		};
+	}
+	const plan: MarketMakerPlan = planTwoSidedQuotes(input, config);
 	return {
 		status:
 			plan.status === "blocked"
@@ -220,18 +306,31 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		MarketMakerConfigSchema as z.ZodType<MarketMakerConfig>,
 	),
 	decide: marketMakerDecision,
-	reasonClasses: MARKET_MAKER_REASON_CLASSES,
+	reasonClasses: Object.freeze({
+		...MARKET_MAKER_REASON_CLASSES,
+		...MARKET_MAKER_REWARDS_REASON_CLASSES,
+	}),
 	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
 		projectMarketMakerTrace(input, (raw) => {
 			const parsed = MarketMakerConfigSchema.safeParse(raw);
 			return parsed.success ? (parsed.data as MarketMakerConfig) : null;
 		}),
-	splitInput: splitMarketMakerInput,
+	splitInput(input: MarketMakerRewardsInput) {
+		return input.rewards !== undefined ||
+			input.externalSignals !== undefined ||
+			input.endDateMs !== undefined
+			? splitMarketMakerRewardsInput(input)
+			: splitMarketMakerInput(input);
+	},
 	joinInput(facts: unknown, runFacts: unknown) {
-		return joinMarketMakerInput(
-			facts as Parameters<typeof joinMarketMakerInput>[0],
-			runFacts as Parameters<typeof joinMarketMakerInput>[1],
-		);
+		const f = facts as MarketMakerRewardsFactsV2;
+		const r = runFacts as MarketMakerRewardsRunFactsV2;
+		return f.rewards !== undefined ||
+			f.weatherFloor !== undefined ||
+			r.endDateMs !== undefined ||
+			r.weatherObservedAtMs !== undefined
+			? joinMarketMakerRewardsInput(f, r)
+			: joinMarketMakerInput(f, r);
 	},
 });
 
