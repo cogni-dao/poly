@@ -1173,6 +1173,7 @@ function createContainer(): Container {
 		resolveExecutionMode: executionVenueResolver,
 	});
 	const redeemPipelines = new Map<string, RedeemPipelineHandles>();
+	const mergePipelines = new Map<string, { stop: () => void }>();
 
 	// The paper venue's read side — executor position seam + the NAV the mirror's
 	// position_gap denominator needs. Shared with the wallet-refresh and
@@ -2614,6 +2615,55 @@ function createContainer(): Container {
 				}
 			})();
 		}
+
+		// task.1791071364 — CTF + pm_v2 matched-share merge recycling (default OFF).
+		if (env.POLYGON_RPC_URL && env.POLY_CTF_MERGE_MODE !== "off") {
+			const polygonRpcUrl = env.POLYGON_RPC_URL;
+			const mergeMode = env.POLY_CTF_MERGE_MODE;
+			const allowPmV2 = env.POLY_CTF_MERGE_ALLOW_PM_V2 === "true";
+			void (async () => {
+				try {
+					const walletPort = getPolyTraderWalletAdapter(log);
+					const { startMergePipelines } = await import("./merge-pipeline");
+					const map = await asCaller(
+						"merge-pipelines",
+						startMergePipelines,
+					)({
+						serviceDb,
+						walletPort,
+						polygonRpcUrl,
+						mode: mergeMode,
+						allowPmV2,
+						log,
+					});
+					if (epoch !== _jobsEpoch) {
+						for (const handles of map.values()) {
+							try {
+								handles.stop();
+							} catch {
+								// Best-effort.
+							}
+						}
+						return;
+					}
+					for (const [accountId, handles] of map) {
+						mergePipelines.set(accountId, handles);
+					}
+				} catch (err) {
+					if (err instanceof WalletAdapterUnconfiguredError) {
+						log.info(
+							{ missing: err.message },
+							"merge pipeline not started (PRIVY_USER_WALLETS_* or POLY_WALLET_AEAD_* missing)",
+						);
+					} else {
+						log.error(
+							{ err: err instanceof Error ? err.message : String(err) },
+							"merge pipeline boot failed — continuing without autonomous merges",
+						);
+					}
+				}
+			})();
+		}
 		// task.1791071054 / task.1791071091 — DB-driven, default-disabled
 		// market-maker control runtime. Leader only. Starts unconditionally so
 		// disabled accounts and legacy orders can always confirm STOPPED; quoting
@@ -3690,6 +3740,14 @@ function createContainer(): Container {
 			}
 		}
 		redeemPipelines.clear();
+		for (const handles of mergePipelines.values()) {
+			try {
+				handles.stop();
+			} catch {
+				// Best-effort.
+			}
+		}
+		mergePipelines.clear();
 	};
 	_stopBackgroundJobs = stopBackgroundJobs;
 

@@ -43,5 +43,6 @@ export const POLYGON_NEG_RISK_ADAPTER =
  */
 export const polymarketNegRiskAdapterAbi = parseAbi([
   "function redeemPositions(bytes32 conditionId, uint256[] amounts) external",
+  "function mergePositions(bytes32 conditionId, uint256 amount) external",
   "event PayoutRedemption(address indexed redeemer, bytes32 indexed conditionId, uint256[] amounts, uint256 payout)",
 ]);

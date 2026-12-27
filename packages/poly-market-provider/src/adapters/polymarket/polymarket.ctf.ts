@@ -37,6 +37,14 @@ export const polymarketCtfRedeemAbi = parseAbi([
   "function balanceOf(address account, uint256 id) view returns (uint256)",
 ]);
 
+/** CTF merge + pre-submit safety read ABIs (task.1791071364). Selector `0x9e7212ad`. */
+export const polymarketCtfMergeAbi = parseAbi([
+  "function mergePositions(address collateralToken, bytes32 parentCollectionId, bytes32 conditionId, uint256[] partition, uint256 amount) external",
+  "function balanceOf(address account, uint256 id) view returns (uint256)",
+  "function payoutDenominator(bytes32 conditionId) view returns (uint256)",
+  "function isApprovedForAll(address owner, address operator) view returns (bool)",
+]);
+
 /** View functions used to derive a position's collateralToken vintage from
  * its on-chain positionId. `getCollectionId` does BN254 ECC math on chain
  * (we can't replicate it cheaply off-chain); `getPositionId` is a plain
@@ -65,6 +73,7 @@ export const polymarketCtfPositionIdAbi = parseAbi([
 export const polymarketCtfEventsAbi = parseAbi([
   "event ConditionResolution(bytes32 indexed conditionId, address indexed oracle, bytes32 indexed questionId, uint256 outcomeSlotCount, uint256[] payoutNumerators)",
   "event PayoutRedemption(address indexed redeemer, address indexed collateralToken, bytes32 indexed parentCollectionId, bytes32 conditionId, uint256[] indexSets, uint256 payout)",
+  "event PositionsMerge(address indexed stakeholder, address collateralToken, bytes32 indexed parentCollectionId, bytes32 indexed conditionId, uint256[] partition, uint256 amount)",
   "event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
 ]);
 

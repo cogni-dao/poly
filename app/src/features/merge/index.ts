@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `features/merge`
+ * Purpose: Barrel export for the CTF / Protocol V2 merge worker.
+ * Scope: Re-exports only.
+ * Side-effects: none
+ * Links: work/items/task.1791071364
+ * @public
+ */
+
+export {
+	type MergeDispatchInput,
+	MergeWorker,
+	type MergeWorkerDeps,
+} from "./merge-worker";

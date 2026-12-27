@@ -24,6 +24,7 @@ export * from "./db-storage-samples";
 export * from "./position-gap";
 export * from "./identity";
 export * from "./market-delta";
+export * from "./poly-merge-jobs";
 export * from "./poly-redeem-jobs";
 export * from "./profile";
 export * from "./refs";

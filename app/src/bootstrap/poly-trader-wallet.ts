@@ -14,12 +14,19 @@
  * @internal
  */
 
+import {
+  mergeTargetFor,
+  POLYGON_POLYMARKET_ROUTER,
+} from "@cogni/poly-market-provider/adapters/polymarket";
+import type { MergeDispatchInput } from "@/features/merge";
 import { polyWalletConnections } from "@cogni/poly-db-schema";
 import type { PolyClobApiKeyCreds } from "@cogni/poly-wallet";
 import {
   createSecureClient,
+  ctfMergePositionsCall,
   forkEnvironmentConfig,
   production,
+  routerMergeCall,
   type Signer,
   type TransactionHandle,
 } from "@polymarket/client";
@@ -195,7 +202,7 @@ const COLLATERAL_OFFRAMP_UNWRAP_ABI = parseAbi([
   "function unwrap(address asset, address to, uint256 amount)",
 ]);
 
-async function completeGaslessWorkflow(
+export async function completeGaslessWorkflow(
   workflow: Awaited<ReturnType<typeof prepareGaslessTransaction>>,
   signer: Signer
 ): Promise<TransactionHandle> {
@@ -462,6 +469,82 @@ export function createOfficialDepositWalletNativeTransferFactory({
         },
       ],
       metadata: "Recover native POL from Deposit Wallet",
+    });
+    const handle = await completeGaslessWorkflow(workflow, polySigner);
+    const outcome = await handle.wait();
+    return outcome.transactionHash;
+  };
+}
+
+/**
+ * Gasless Deposit Wallet merge executor (`prepareGaslessTransaction` +
+ * `routerMergeCall` / `ctfMergePositionsCall`, task.1791071364).
+ *
+ * Why explicit call builders instead of `depositClient.mergePositions`:
+ * `@polymarket/client@0.11.0`'s `depositClient.mergePositions` *does* branch on
+ * `protocol === "ctf"`, but hardcodes `collateralToken = pUSD` (skipping V1
+ * USDC.e collateral) and bypasses Poly's `ledgerFromPositionId`/protocol
+ * resolver and `decideMerge` safety guards (`wia-f6078375` guardrail #1).
+ */
+export function createOfficialDepositWalletMergeFactory({
+  polygonRpcUrl,
+}: {
+  polygonRpcUrl: string;
+}) {
+  return async (
+    signer: LocalAccount,
+    clobCreds: PolyClobApiKeyCreds,
+    input: MergeDispatchInput
+  ): Promise<`0x${string}`> => {
+    const { depositClient, polySigner } =
+      await createOfficialDepositWalletClient({
+        signer,
+        clobCreds,
+        polygonRpcUrl,
+      });
+    if (
+      depositClient.account.wallet.toLowerCase() !==
+      input.expectedFunderAddress.toLowerCase()
+    ) {
+      throw new Error("Deposit Wallet address does not match persisted funder");
+    }
+    const toEvmAddress = (
+      value: `0x${string}`
+    ): Parameters<typeof ctfMergePositionsCall>[0] => {
+      if (!/^0x[0-9a-fA-F]{40}$/.test(value)) {
+        throw new Error(`Invalid EVM address for merge: ${value}`);
+      }
+      return value as Parameters<typeof ctfMergePositionsCall>[0];
+    };
+    const toConditionId = (
+      value: `0x${string}`
+    ): Parameters<typeof ctfMergePositionsCall>[2] => {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(value)) {
+        throw new Error(`Invalid conditionId for merge: ${value}`);
+      }
+      return value as Parameters<typeof ctfMergePositionsCall>[2];
+    };
+    const call =
+      input.protocol === "pm_v2"
+        ? routerMergeCall(
+            toEvmAddress(POLYGON_POLYMARKET_ROUTER),
+            toConditionId(input.conditionId),
+            input.amountAtomic
+          )
+        : ctfMergePositionsCall(
+            toEvmAddress(
+              mergeTargetFor("ctf", input.flavor === "ctf-neg-risk")
+            ),
+            toEvmAddress(input.collateralToken),
+            toConditionId(input.conditionId),
+            input.amountAtomic
+          );
+    const workflow = await prepareGaslessTransaction(depositClient, {
+      calls: [call],
+      metadata:
+        input.protocol === "pm_v2"
+          ? "Merge matched pm_v2 positions via Router"
+          : "Merge matched CTF positions",
     });
     const handle = await completeGaslessWorkflow(workflow, polySigner);
     const outcome = await handle.wait();
