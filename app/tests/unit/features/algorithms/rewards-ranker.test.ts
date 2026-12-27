@@ -14,6 +14,10 @@ import {
 	computeJumpRiskSummary,
 	computeQuadraticDistanceFactor,
 	REWARDS_RANKER_ABSENT_VERSION,
+	REWARDS_RANKER_CONFIG,
+	REWARDS_RANKER_LATEST_VERSION,
+	REWARDS_RANKER_V2_CONFIG,
+	REWARDS_RANKER_V2_VERSION,
 	REWARDS_RANKER_VERSION,
 	type RewardsCandidateInput,
 	rankRewardsAtVersion,
@@ -23,7 +27,10 @@ import {
 
 const BASE_NOW = 1_800_000_000_000;
 
-function makeCalmSeries(basePrice = 0.5, count = 480): { tsMs: number; price: number }[] {
+function makeCalmSeries(
+	basePrice = 0.5,
+	count = 480,
+): { tsMs: number; price: number }[] {
 	// 8 hours of 1-minute gentle +/- 0.5¢ oscillation (max jump 1¢, 0 jumps >=3¢).
 	return Array.from({ length: count }, (_, i) => ({
 		tsMs: BASE_NOW - (count - i) * 60_000,
@@ -240,12 +247,169 @@ describe("rewards-ranker/v1", () => {
 			expect(res.scoringSlotCapUsd).toBe(50);
 			expect(Number.isFinite(res.scoringSlotCapUsd)).toBe(true);
 			expect(res.ranked).toHaveLength(1);
-			expect(
-				Number.isFinite(res.ranked[0]?.metrics.modeledSharesPerSide),
-			).toBe(true);
-			expect(
-				Number.isFinite(res.ranked[0]?.metrics.grossDailyRewardUsd),
-			).toBe(true);
+			expect(Number.isFinite(res.ranked[0]?.metrics.modeledSharesPerSide)).toBe(
+				true,
+			);
+			expect(Number.isFinite(res.ranked[0]?.metrics.grossDailyRewardUsd)).toBe(
+				true,
+			);
 		}
+	});
+});
+
+describe("rewards-ranker/v2 (append-only recent 6h jump window + adverseWeight 0.25)", () => {
+	it("keeps v1 frozen, absent pin on v1, and stamps version id via rankRewardsAtVersion", () => {
+		expect(REWARDS_RANKER_ABSENT_VERSION).toBe("rewards-ranker/v1");
+		expect(REWARDS_RANKER_LATEST_VERSION).toBe("rewards-ranker/v2");
+		expect(Object.hasOwn(REWARDS_RANKER_CONFIG, "jumpLookbackHours")).toBe(
+			false,
+		);
+		expect(REWARDS_RANKER_CONFIG.adverseWeight).toBe(1);
+		expect(REWARDS_RANKER_V2_CONFIG.jumpLookbackHours).toBe(6);
+		expect(REWARDS_RANKER_V2_CONFIG.adverseWeight).toBe(0.25);
+
+		const v1 = resolveRewardsRankerVersion(undefined);
+		const v2 = resolveRewardsRankerVersion(REWARDS_RANKER_V2_VERSION);
+		if (!v1 || !v2) throw new Error("expected v1 and v2 versions");
+		expect(v1.id).toBe(REWARDS_RANKER_VERSION);
+		expect(v2.id).toBe(REWARDS_RANKER_V2_VERSION);
+
+		const calm = makeCandidate();
+		expect(
+			rankRewardsAtVersion(v1, { markets: [calm], nowMs: BASE_NOW }).version,
+		).toBe("rewards-ranker/v1");
+		expect(
+			rankRewardsAtVersion(v2, { markets: [calm], nowMs: BASE_NOW }).version,
+		).toBe("rewards-ranker/v2");
+	});
+
+	it("ignores 18h-old 25c opening jump when last 6h are calm while v1 rejects it as jump_toxic", () => {
+		const pts: { tsMs: number; price: number }[] = [];
+		// 18-24h ago: 25c opening bootstrap jump
+		for (let i = 0; i < 60; i += 1) {
+			pts.push({
+				tsMs: BASE_NOW - 20 * 3_600_000 + i * 60_000,
+				price: i < 30 ? 0.35 : 0.6,
+			});
+		}
+		// Last 6h: calm +/- 0.5c oscillation
+		for (let i = 0; i <= 360; i += 1) {
+			pts.push({
+				tsMs: BASE_NOW - (360 - i) * 60_000,
+				price: 0.5 + (i % 2 === 0 ? -0.005 : 0.005),
+			});
+		}
+		const cand = makeCandidate({ priceHistory: pts });
+		const v1 = resolveRewardsRankerVersion("rewards-ranker/v1");
+		const v2 = resolveRewardsRankerVersion("rewards-ranker/v2");
+		if (!v1 || !v2) throw new Error("expected v1 and v2");
+
+		const r1 = rankRewardsAtVersion(v1, { markets: [cand], nowMs: BASE_NOW });
+		const r2 = rankRewardsAtVersion(v2, { markets: [cand], nowMs: BASE_NOW });
+		expect(r1.ranked).toHaveLength(0);
+		expect(r1.excludedByReason.jump_toxic).toBe(1);
+		expect(r2.ranked).toHaveLength(1);
+		expect(r2.ranked[0]?.metrics.max1mJumpCents).toBe(1);
+		expect(r2.ranked[0]?.metrics.jumps3cPerDay).toBe(0);
+	});
+
+	it("still rejects recent 14c jumps, enforces 3-jump/6h burst cap, and filters tsMs > nowMs", () => {
+		const v2 = resolveRewardsRankerVersion("rewards-ranker/v2");
+		if (!v2) throw new Error("expected v2");
+
+		// 14c jump inside last 6h must still be rejected.
+		const recentBomb = makeCandidate({
+			conditionId: "0xrecent",
+			priceHistory: [
+				{ tsMs: BASE_NOW - 5 * 3_600_000, price: 0.5 },
+				{ tsMs: BASE_NOW - 4 * 3_600_000, price: 0.64 },
+				{ tsMs: BASE_NOW, price: 0.64 },
+			],
+		});
+		const bombRes = rankRewardsAtVersion(v2, {
+			markets: [recentBomb],
+			nowMs: BASE_NOW,
+		});
+		expect(bombRes.ranked).toHaveLength(0);
+		expect(bombRes.excludedByReason.jump_toxic).toBe(1);
+
+		// 3 jumps of 3c inside 6h -> 3 / 0.25 = 12/day (passes); 4 jumps -> 16/day (fails).
+		const makeBurst = (jumpCount: number) => {
+			const arr: { tsMs: number; price: number }[] = [
+				{ tsMs: BASE_NOW - 5 * 3_600_000, price: 0.5 },
+			];
+			for (let i = 1; i <= jumpCount; i += 1) {
+				arr.push({
+					tsMs: BASE_NOW - 5 * 3_600_000 + i * 60_000,
+					price: i % 2 === 1 ? 0.53 : 0.5,
+				});
+			}
+			// Future jump after nowMs must be ignored by the 6h window.
+			arr.push({ tsMs: BASE_NOW + 60_000, price: 0.9 });
+			return arr;
+		};
+		const pass3 = rankRewardsAtVersion(v2, {
+			markets: [
+				makeCandidate({ conditionId: "0xburst3", priceHistory: makeBurst(3) }),
+			],
+			nowMs: BASE_NOW,
+		});
+		expect(pass3.ranked).toHaveLength(1);
+		expect(pass3.ranked[0]?.metrics.jumps3cPerDay).toBe(12);
+		expect(pass3.ranked[0]?.metrics.max1mJumpCents).toBe(3);
+
+		const fail4 = rankRewardsAtVersion(v2, {
+			markets: [
+				makeCandidate({ conditionId: "0xburst4", priceHistory: makeBurst(4) }),
+			],
+			nowMs: BASE_NOW,
+		});
+		expect(fail4.ranked).toHaveLength(0);
+		expect(fail4.excludedByReason.jump_toxic).toBe(1);
+	});
+
+	it("falls back to full series fail-closed on <2 points in 6h and applies adverseWeight 0.25 to net only", () => {
+		const v2 = resolveRewardsRankerVersion("rewards-ranker/v2");
+		if (!v2) throw new Error("expected v2");
+
+		// Only 1 point inside last 6h, plus an older 25c jump -> fallback catches bomb.
+		const sparse = makeCandidate({
+			conditionId: "0xsparse",
+			priceHistory: [
+				{ tsMs: BASE_NOW - 20 * 3_600_000, price: 0.4 },
+				{ tsMs: BASE_NOW - 19 * 3_600_000, price: 0.65 },
+				{ tsMs: BASE_NOW - 1 * 3_600_000, price: 0.5 },
+			],
+		});
+		const sparseRes = rankRewardsAtVersion(v2, {
+			markets: [sparse],
+			nowMs: BASE_NOW,
+		});
+		expect(sparseRes.ranked).toHaveLength(0);
+		expect(sparseRes.excludedByReason.jump_toxic).toBe(1);
+
+		// Single 6c jump inside 6h: raw jumpAdverseCostUsd reflects 4x extrapolation,
+		// while netExpectedDailyUsd deducts 0.25x (canceling the 4x floor -> exact 1-jump cost).
+		const singleJump = makeCandidate({
+			conditionId: "0xsingle",
+			priceHistory: [
+				{ tsMs: BASE_NOW - 5 * 3_600_000, price: 0.5 },
+				{ tsMs: BASE_NOW - 4 * 3_600_000, price: 0.56 },
+				{ tsMs: BASE_NOW, price: 0.56 },
+			],
+		});
+		const r2 = rankRewardsAtVersion(v2, {
+			markets: [singleJump],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 25,
+		});
+		expect(r2.ranked).toHaveLength(1);
+		const m = r2.ranked[0]?.metrics;
+		if (!m || m.jumpAdverseCostUsd === null)
+			throw new Error("expected jump metrics");
+		expect(m.netExpectedDailyUsd).toBeCloseTo(
+			m.grossDailyRewardUsd - 0.25 * m.jumpAdverseCostUsd,
+			4,
+		);
 	});
 });

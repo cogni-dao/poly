@@ -115,6 +115,8 @@ export interface RewardsRankerConfig {
 	readonly maxMarketsPerEvent: number;
 	/** Require price history to clear the jump-toxicity screen (`true` in v1). */
 	readonly requirePriceHistory: boolean;
+	/** Optional recent lookback window (hours) for jump risk; absent uses full series. */
+	readonly jumpLookbackHours?: number | null | undefined;
 }
 
 export const REWARDS_RANKER_CONFIG: RewardsRankerConfig = Object.freeze({
@@ -228,7 +230,11 @@ export function computeAnonymousPoolScoreProxy(
 	mid: number,
 	maxSpreadUsd: number,
 	inBoostBand: boolean,
-): { readonly qBid: number; readonly qAsk: number; readonly poolProxy: number } {
+): {
+	readonly qBid: number;
+	readonly qAsk: number;
+	readonly poolProxy: number;
+} {
 	let qBid = 0;
 	let qAsk = 0;
 	for (const level of bids) {
@@ -246,9 +252,7 @@ export function computeAnonymousPoolScoreProxy(
 		if (w > 0) qAsk += w * level.size;
 	}
 	const minQ = Math.min(qBid, qAsk);
-	const poolProxy = inBoostBand
-		? minQ + Math.abs(qBid - qAsk) / 3
-		: minQ;
+	const poolProxy = inBoostBand ? minQ + Math.abs(qBid - qAsk) / 3 : minQ;
 	return { qBid, qAsk, poolProxy };
 }
 
@@ -258,14 +262,23 @@ export interface JumpRiskSummary {
 	readonly jumpAdverseCostUsd: number | null;
 }
 
+export interface JumpLookbackWindow {
+	readonly nowMs: number;
+	readonly lookbackHours: number;
+}
+
 /**
  * Computes conservative 1-minute jump-toxicity statistics from historical midpoint
- * points. Returns nulls when fewer than 2 valid points exist (never fabricates 0).
+ * points. When `lookbackWindow` is finite and positive, restricts evaluation to
+ * `[nowMs - lookbackHours, nowMs]` (falling back to full `valid` only when `< 2`
+ * points fall inside the window). Returns nulls when fewer than 2 valid points
+ * exist (never fabricates 0).
  */
 export function computeJumpRiskSummary(
 	priceHistory: readonly RewardsPricePoint[],
 	quoteOffsetUsd: number,
 	sharesPerSide: number,
+	lookbackWindow?: JumpLookbackWindow,
 ): JumpRiskSummary {
 	const valid = priceHistory
 		.filter(
@@ -286,13 +299,30 @@ export function computeJumpRiskSummary(
 		};
 	}
 
+	let series = valid;
+	if (
+		lookbackWindow !== undefined &&
+		Number.isFinite(lookbackWindow.nowMs) &&
+		Number.isFinite(lookbackWindow.lookbackHours) &&
+		lookbackWindow.lookbackHours > 0
+	) {
+		const cutoffMs =
+			lookbackWindow.nowMs - lookbackWindow.lookbackHours * 3_600_000;
+		const windowed = valid.filter(
+			(pt) => pt.tsMs >= cutoffMs && pt.tsMs <= lookbackWindow.nowMs,
+		);
+		if (windowed.length >= 2) {
+			series = windowed;
+		}
+	}
+
 	let maxStepUsd = 0;
 	let jumps3c = 0;
 	let exceedSumUsd = 0;
 
-	for (let i = 1; i < valid.length; i += 1) {
-		const prev = valid[i - 1] as RewardsPricePoint;
-		const curr = valid[i] as RewardsPricePoint;
+	for (let i = 1; i < series.length; i += 1) {
+		const prev = series[i - 1] as RewardsPricePoint;
+		const curr = series[i] as RewardsPricePoint;
 		const stepUsd = Math.abs(curr.price - prev.price);
 		if (stepUsd > maxStepUsd) maxStepUsd = stepUsd;
 		if (stepUsd >= 0.03 - 1e-9) jumps3c += 1;
@@ -301,8 +331,8 @@ export function computeJumpRiskSummary(
 		}
 	}
 
-	const firstTs = (valid[0] as RewardsPricePoint).tsMs;
-	const lastTs = (valid[valid.length - 1] as RewardsPricePoint).tsMs;
+	const firstTs = (series[0] as RewardsPricePoint).tsMs;
+	const lastTs = (series[series.length - 1] as RewardsPricePoint).tsMs;
 	const spanDays = Math.max(0.25, (lastTs - firstTs) / 86_400_000);
 
 	return {
@@ -392,13 +422,21 @@ export function rankRewardsMarkets(
 
 		let bestBid = -Infinity;
 		for (const level of candidate.bids) {
-			if (Number.isFinite(level.price) && level.size > 0 && level.price > bestBid) {
+			if (
+				Number.isFinite(level.price) &&
+				level.size > 0 &&
+				level.price > bestBid
+			) {
 				bestBid = level.price;
 			}
 		}
 		let bestAsk = Infinity;
 		for (const level of candidate.asks) {
-			if (Number.isFinite(level.price) && level.size > 0 && level.price < bestAsk) {
+			if (
+				Number.isFinite(level.price) &&
+				level.size > 0 &&
+				level.price < bestAsk
+			) {
 				bestAsk = level.price;
 			}
 		}
@@ -429,7 +467,10 @@ export function rankRewardsMarkets(
 
 		const quoteOffsetUsd = Math.max(
 			halfSpreadUsd,
-			Math.min(config.maxTargetOffsetUsd, config.targetOffsetFraction * maxSpreadUsd),
+			Math.min(
+				config.maxTargetOffsetUsd,
+				config.targetOffsetFraction * maxSpreadUsd,
+			),
 		);
 		if (quoteOffsetUsd >= maxSpreadUsd) {
 			excluded.spread_exceeds_max_spread += 1;
@@ -474,10 +515,17 @@ export function rankRewardsMarkets(
 			continue;
 		}
 
+		const lookbackWindow =
+			typeof config.jumpLookbackHours === "number" &&
+			Number.isFinite(config.jumpLookbackHours) &&
+			config.jumpLookbackHours > 0
+				? { nowMs: request.nowMs, lookbackHours: config.jumpLookbackHours }
+				: undefined;
 		const jump = computeJumpRiskSummary(
 			candidate.priceHistory,
 			quoteOffsetUsd,
 			modeledSharesPerSide,
+			lookbackWindow,
 		);
 		if (
 			config.requirePriceHistory &&
