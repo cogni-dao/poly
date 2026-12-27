@@ -5,16 +5,17 @@
  * CLI: `scripts/quant/calibrate-backtest-accuracy.ts`
  * Purpose: Compare one completed hosted backtest run (`?include=markets`) against
  *   public Polymarket Data API v2 activity (`TRADE` fills by `condition_id`,
- *   `REWARD` payouts by wallet x UTC window `[windowStart, windowEnd)`) and
- *   optionally publish the row via admin `POST /api/v1/poly/backtest/calibrations`.
- *   Note: `--publish` requires an **admin** bearer token in `COGNI_NODE_API_KEY`.
+ *   `REWARD` payouts by wallet x UTC window `[windowStart, windowEnd)`).
+ *   - Default (without `--publish`): local read-only dry-run preview.
+ *   - With `--publish`: sends only untrusted trigger references to
+ *     `POST /api/v1/poly/backtest/calibrations` using a normal `poly.backtest:run`
+ *     bearer in `COGNI_NODE_API_KEY`; the server computes and persists all metrics.
  * Usage:
  *   pnpm exec tsx scripts/quant/calibrate-backtest-accuracy.ts \
  *     --origin https://poly.cognidao.org --run-id <uuid> \
  *     --wallet 0x... --algorithm-id poly.market-maker.two-sided \
- *     --cohort-id calib-v1 --policy-hash sha256:... \
  *     --window-start 2026-12-21T00:00:00Z --window-end 2026-12-26T00:00:00Z \
- *     [--arm-index 0] [--include-rewards-window] [--publish]
+ *     [--cohort-id calib-v1] [--arm-index 0] [--include-rewards-window] [--publish]
  */
 
 import {
@@ -25,7 +26,7 @@ import {
 } from "./backtest-accuracy-lib";
 
 const DATA_API_V2_ACTIVITY_URL = "https://data-api.polymarket.com/v2/activity";
-const PAGE_LIMIT = 500;
+const PAGE_LIMIT = 1_000;
 const MAX_PAGES = 10;
 const FETCH_TIMEOUT_MS = 15_000;
 const ISO_TS_RE =
@@ -36,17 +37,12 @@ interface CliArgs {
 	runId: string;
 	wallet: string;
 	algorithmId: "poly.market-maker.two-sided" | "poly.rewards-maker";
-	cohortId: string;
-	calibrationId?: string;
-	policyHash: string;
-	plannerDigest?: string;
-	configHash?: string;
+	cohortId?: string;
 	windowStart: string;
 	windowEnd: string;
 	armIndex: number;
 	includeRewardsWindow: boolean;
 	publish: boolean;
-	stalePolicy: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -73,25 +69,20 @@ function parseArgs(argv: string[]): CliArgs {
 		throw new Error(`invalid --algorithm-id: ${alg}`);
 	}
 	const armIndex = Number(map.get("--arm-index") ?? "0");
-	if (!Number.isInteger(armIndex) || armIndex < 0) {
-		throw new Error("invalid --arm-index");
+	if (!Number.isInteger(armIndex) || armIndex < 0 || armIndex > 19) {
+		throw new Error("invalid --arm-index (expected integer 0..19)");
 	}
 	return {
 		origin: req("--origin").replace(/\/$/, ""),
-		runId: req("--run-id"),
-		wallet: req("--wallet").toLowerCase(),
+		runId: req("--run-id").trim().toLowerCase(),
+		wallet: req("--wallet").trim().toLowerCase(),
 		algorithmId: alg,
-		cohortId: req("--cohort-id"),
-		calibrationId: map.get("--calibration-id"),
-		policyHash: req("--policy-hash"),
-		plannerDigest: map.get("--planner-digest"),
-		configHash: map.get("--config-hash"),
+		cohortId: map.get("--cohort-id"),
 		windowStart: req("--window-start"),
 		windowEnd: req("--window-end"),
 		armIndex,
 		includeRewardsWindow: flags.has("--include-rewards-window"),
 		publish: flags.has("--publish"),
-		stalePolicy: flags.has("--stale-policy"),
 	};
 }
 
@@ -118,7 +109,11 @@ async function fetchAllActivityUnfiltered(
 	}
 	const startMs = Date.parse(windowStart);
 	const endMs = Date.parse(windowEnd);
-	if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+	if (
+		!Number.isFinite(startMs) ||
+		!Number.isFinite(endMs) ||
+		endMs <= startMs
+	) {
 		throw new Error("invalid calibration window bounds");
 	}
 	const startSec = Math.max(0, Math.floor(startMs / 1_000));
@@ -137,6 +132,7 @@ async function fetchAllActivityUnfiltered(
 		url.searchParams.set("start", String(startSec));
 		url.searchParams.set("end", String(endSec));
 		url.searchParams.set("limit", String(PAGE_LIMIT));
+		url.searchParams.set("exclude_deposits_withdrawals", "false");
 		if (cursor !== null) url.searchParams.set("cursor", cursor);
 
 		const res = await fetch(url.toString(), {
@@ -159,17 +155,17 @@ async function fetchAllActivityUnfiltered(
 			nextCursor !== null &&
 			(typeof nextCursor !== "string" || nextCursor.length === 0)
 		) {
-			throw new Error("data-api v2 activity invalid next_cursor");
+			throw new Error("invalid data-api v2 activity cursor");
 		}
 		if (hasMore !== (nextCursor !== null)) {
-			throw new Error("data-api v2 activity inconsistent pagination state");
+			throw new Error("inconsistent data-api v2 activity pagination");
 		}
 
 		const batchKeys: string[] = [];
 		for (const row of body.data) {
 			const rowWallet = String(row.proxy_wallet ?? "").toLowerCase();
 			if (rowWallet !== wallet) {
-				throw new Error("data-api v2 activity proxy_wallet mismatch");
+				throw new Error("data-api v2 activity wallet mismatch");
 			}
 			const serialized = JSON.stringify(row);
 			if (seenRows.has(serialized)) {
@@ -196,6 +192,37 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	const apiKey = process.env.COGNI_NODE_API_KEY;
 	if (!apiKey) throw new Error("COGNI_NODE_API_KEY is required");
+
+	if (args.publish) {
+		const requestBody = {
+			backtestRunId: args.runId,
+			armIndex: args.armIndex,
+			wallet: args.wallet,
+			algorithmId: args.algorithmId,
+			...(args.cohortId ? { cohortId: args.cohortId } : {}),
+			windowStart: args.windowStart,
+			windowEnd: args.windowEnd,
+			includeRewardsWindow: args.includeRewardsWindow,
+		};
+		const pubRes = await fetch(
+			`${args.origin}/api/v1/poly/backtest/calibrations`,
+			{
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${apiKey}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify(requestBody),
+				signal: AbortSignal.timeout(90_000),
+			},
+		);
+		const text = await pubRes.text();
+		if (!pubRes.ok) {
+			throw new Error(`publish failed HTTP ${pubRes.status}: ${text}`);
+		}
+		console.log(text);
+		return;
+	}
 
 	const runRes = await fetch(
 		`${args.origin}/api/v1/poly/backtest/${encodeURIComponent(args.runId)}?include=markets`,
@@ -270,66 +297,25 @@ async function main(): Promise<void> {
 		includeRewardsWindow: args.includeRewardsWindow,
 	});
 
-	const nowIso = new Date().toISOString();
-	const safeCohort =
-		args.cohortId.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 104) || "calib";
-	const calibrationId =
-		args.calibrationId ??
-		`${safeCohort}:${args.runId.slice(0, 8)}:${nowIso.replace(/[^0-9]/g, "").slice(0, 14)}`;
-
-	const payload = {
-		calibrationId,
-		algorithmId: args.algorithmId,
-		cohortId: args.cohortId,
-		cohortSha256: metrics.cohortSha256,
-		backtestRunId: args.runId,
-		armSpec: arm.spec ?? null,
-		armHash: arm.hash ?? null,
-		commitSha: runJson.summary?.commitSha || null,
-		policyHash: args.policyHash,
-		plannerDigest: args.plannerDigest ?? null,
-		configHash: args.configHash ?? null,
-		evaluatedAt: nowIso,
-		windowStart: args.windowStart,
-		windowEnd: args.windowEnd,
-		overlapMarkets: metrics.overlapMarkets,
-		liveSettledMarkets: metrics.liveSettledMarkets,
-		liveFills: metrics.liveFills,
-		backtestFills: metrics.backtestFills,
-		liveCostUsdc: metrics.liveCostUsdc,
-		backtestCostUsdc: metrics.backtestCostUsdc,
-		liveEdgePct: metrics.liveEdgePct,
-		backtestEdgePct: metrics.backtestEdgePct,
-		edgeBiasPct: metrics.edgeBiasPct,
-		edgeWmaePct: metrics.edgeWmaePct,
-		fillRatio: metrics.fillRatio,
-		liveRewardsUsdc: metrics.liveRewardsUsdc,
-		modeledRewardsUsdc: metrics.modeledRewardsUsdc,
-		rewardsRatio: metrics.rewardsRatio,
-		stalePolicy: args.stalePolicy,
-	};
-
-	console.log(JSON.stringify(payload, null, 2));
-
-	if (args.publish) {
-		const pubRes = await fetch(
-			`${args.origin}/api/v1/poly/backtest/calibrations`,
+	console.log(
+		JSON.stringify(
 			{
-				method: "POST",
-				headers: {
-					Authorization: `Bearer ${apiKey}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(payload),
-				signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+				mode: "dry_run",
+				backtestRunId: args.runId,
+				armIndex: args.armIndex,
+				armSpec: arm.spec ?? null,
+				armHash: arm.hash ?? null,
+				commitSha: runJson.summary?.commitSha || null,
+				algorithmId: args.algorithmId,
+				wallet: args.wallet,
+				windowStart: args.windowStart,
+				windowEnd: args.windowEnd,
+				...metrics,
 			},
-		);
-		const text = await pubRes.text();
-		if (!pubRes.ok) {
-			throw new Error(`publish failed HTTP ${pubRes.status}: ${text}`);
-		}
-		console.log(`PUBLISHED HTTP ${pubRes.status}`);
-	}
+			null,
+			2,
+		),
+	);
 }
 
 main().catch((err: unknown) => {

@@ -4,18 +4,21 @@
 /**
  * Module: `@features/backtest/calibration-contract`
  * Purpose: Strict Zod wire contracts for `POST/GET /api/v1/poly/backtest/calibrations`
- *   (task.1791071327, Rev 3 design).
- * Scope: Pure validation schemas only. Zero I/O.
+ *   (task.1791071327, updated in task.1791071375 for server-computed writes).
+ * Scope: Pure validation schemas and deterministic ID/hash helpers only. Zero I/O.
  * Invariants:
- *   - SERVER_STAMPED_ENVIRONMENT: `.strict()` rejects caller-supplied `environment`.
+ *   - SERVER_COMPUTED_ONLY: `BacktestCalibrationComputeRequestSchema` is `.strict()` and
+ *     rejects `stalePolicy`, `calibrationId`, `environment`, provenance hashes, and all
+ *     metric numbers so callers cannot forge or squat KPI rows.
  *   - FINITE_NUMBERS_ONLY: all numeric fields require `.finite()` (never NaN/Inf).
- *   - CROSS_FIELD_CONSISTENCY: `windowEnd >= windowStart`,
- *     `overlapMarkets <= liveSettledMarkets`, and `edgeBiasPct` matches
+ *   - CROSS_FIELD_CONSISTENCY: `windowEnd >= windowStart` (compute request requires `>` and
+ *     `<= 90 d`), `overlapMarkets <= liveSettledMarkets`, and `edgeBiasPct` matches
  *     `backtestEdgePct - liveEdgePct` (null iff either edge is null).
  * @public
  */
 
 import { z } from "zod";
+import { BacktestRunIdSchema, canonicalJson, sha256Hex } from "./contract";
 
 export const CALIBRATION_ALGORITHM_IDS = [
 	"poly.market-maker.two-sided",
@@ -64,7 +67,7 @@ export const BacktestCalibrationInputSchema = z
 		cohortId: z.string().min(1).max(128),
 		cohortSha256: Sha256PrefixedSchema,
 		backtestRunId: z.string().min(1).max(128).nullable().optional(),
-		armSpec: z.string().min(1).max(512).nullable().optional(),
+		armSpec: z.string().min(1).max(2048).nullable().optional(),
 		armHash: z.string().min(1).max(128).nullable().optional(),
 		commitSha: z
 			.string()
@@ -183,3 +186,131 @@ export type BacktestCalibrationRecord = z.infer<
 export const BacktestCalibrationListResponseSchema = z.object({
 	calibrations: z.array(BacktestCalibrationRecordSchema),
 });
+
+export const CALIBRATION_MAX_WINDOW_DAYS = 90;
+const WALLET_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const COHORT_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Untrusted trigger payload for `POST /api/v1/poly/backtest/calibrations`.
+ * Server derives `calibrationId`, `stalePolicy`, `cohortSha256`, `policyHash`,
+ * `plannerDigest`, `configHash`, `commitSha`, `armSpec`, `armHash`, `evaluatedAt`,
+ * `environment`, and all metrics from immutable backtest outputs + Polymarket Data API v2.
+ */
+export const BacktestCalibrationComputeRequestSchema = z
+	.strictObject({
+		backtestRunId: BacktestRunIdSchema,
+		armIndex: z.number().int().min(0).max(19).optional().default(0),
+		wallet: z
+			.string()
+			.regex(WALLET_ADDRESS_RE, "wallet must be a 0x-prefixed 20-byte address"),
+		algorithmId: CalibrationAlgorithmIdSchema,
+		cohortId: z
+			.string()
+			.regex(COHORT_ID_RE, "cohortId must match [A-Za-z0-9._:-]{1,128}")
+			.optional(),
+		windowStart: IsoTimestampSchema,
+		windowEnd: IsoTimestampSchema,
+		includeRewardsWindow: z.boolean().optional().default(false),
+	})
+	.superRefine((val, ctx) => {
+		const startMs = Date.parse(val.windowStart);
+		const endMs = Date.parse(val.windowEnd);
+		if (!Number.isFinite(startMs) || startMs < 0) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["windowStart"],
+				message: "windowStart must be at or after Unix epoch",
+			});
+			return;
+		}
+		if (!Number.isFinite(endMs) || endMs <= startMs) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["windowEnd"],
+				message: "windowEnd must be strictly after windowStart",
+			});
+			return;
+		}
+		if (endMs - startMs > CALIBRATION_MAX_WINDOW_DAYS * 86_400_000) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["windowEnd"],
+				message: `calibration window cannot exceed ${CALIBRATION_MAX_WINDOW_DAYS} days`,
+			});
+		}
+		if (val.includeRewardsWindow && val.algorithmId !== "poly.rewards-maker") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["includeRewardsWindow"],
+				message:
+					"includeRewardsWindow is only supported for poly.rewards-maker",
+			});
+		}
+	});
+
+export type BacktestCalibrationComputeRequest = z.infer<
+	typeof BacktestCalibrationComputeRequestSchema
+>;
+
+/**
+ * Deterministic `cal:<64 lowercase hex>` identifier (`68` chars, safe against `+HH:MM` offsets).
+ * Omits `cohortId` so the first valid write claims the canonical slot and duplicates return `409`.
+ */
+export function deriveDeterministicCalibrationId(args: {
+	readonly algorithmId: CalibrationAlgorithmId;
+	readonly armIndex: number;
+	readonly backtestRunId: string;
+	readonly includeRewardsWindow: boolean;
+	readonly wallet: string;
+	readonly windowStart: string;
+	readonly windowEnd: string;
+}): string {
+	const digest = sha256Hex(
+		canonicalJson({
+			algorithmId: args.algorithmId,
+			armIndex: args.armIndex,
+			backtestRunId: args.backtestRunId.trim().toLowerCase(),
+			includeRewardsWindow: args.includeRewardsWindow,
+			wallet: args.wallet.trim().toLowerCase(),
+			windowEnd: new Date(Date.parse(args.windowEnd)).toISOString(),
+			windowStart: new Date(Date.parse(args.windowStart)).toISOString(),
+		}),
+	);
+	return `cal:${digest}`;
+}
+
+export function deriveDefaultCohortId(args: {
+	readonly algorithmId: CalibrationAlgorithmId;
+	readonly windowStart: string;
+	readonly windowEnd: string;
+}): string {
+	const startDate = new Date(Date.parse(args.windowStart))
+		.toISOString()
+		.slice(0, 10);
+	const endDate = new Date(Date.parse(args.windowEnd))
+		.toISOString()
+		.slice(0, 10);
+	return `${args.algorithmId}:${startDate}_${endDate}`;
+}
+
+/**
+ * Stable policy hash across weekly rolling runs of the same strategy, arm, and commit.
+ * Intentionally excludes per-run `manifestSha256` (recorded separately in `plannerDigest`).
+ */
+export function computeCalibrationPolicyHash(args: {
+	readonly algorithmId: CalibrationAlgorithmId;
+	readonly armHash: string | null;
+	readonly armSpec: string | null;
+	readonly commitSha: string | null;
+}): string {
+	const digest = sha256Hex(
+		canonicalJson({
+			algorithmId: args.algorithmId,
+			armHash: args.armHash,
+			armSpec: args.armSpec,
+			commitSha: args.commitSha,
+		}),
+	);
+	return `sha256:${digest}`;
+}
