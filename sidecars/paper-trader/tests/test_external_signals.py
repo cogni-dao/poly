@@ -240,3 +240,33 @@ def test_chunked_cold_fetch_partial_failure_and_warm_key_pruning() -> None:
     res4 = asyncio.run(mgr.poll_once(src))
     assert res4["cold_keys"] == 1
     assert any("hours=30" in u and icaos[0] in u for u in call_log)
+
+
+def test_feed_pressure_guard_uses_pending_method() -> None:
+    class _BusyFeed:
+        def __init__(self, q: int) -> None:
+            self._q = q
+
+        def pending(self) -> int:
+            return self._q
+
+    slate = _FakeSlate(
+        [
+            {
+                "condition_id": "0x" + "2" * 64,
+                "meta": {"resolution_source": "https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-27T08:00:00Z"},
+            }
+        ]
+    )
+    recorder = _FakeRecorder()
+    src = ext.AwcMetarSignalSource()
+    mgr = ext.ExternalSignalManager(
+        sources=[src],
+        slate=slate,
+        recorder=recorder,
+        feed=_BusyFeed(ext.BACKOFF_PENDING + 1),
+        client_factory=lambda: (_ for _ in ()).throw(AssertionError("should not fetch under pressure")),
+    )
+    res = asyncio.run(mgr.poll_once(src))
+    assert res.get("skipped_pressure") is True
+    assert mgr.status()["sources"]["awc_metar:metar_obs"]["skipped_pressure"] == 1

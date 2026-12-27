@@ -365,12 +365,15 @@ class ExternalSignalManager:
         return f"{source.name}:{source.signal_type}"
 
     def _feed_under_pressure(self) -> bool:
-        if self._feed is None or not hasattr(self._feed, "health"):
+        if self._feed is None or not hasattr(self._feed, "pending"):
             return False
         try:
-            health = self._feed.health()
-            pending = health.get("pending", 0) if isinstance(health, Mapping) else 0
-            return isinstance(pending, (int, float)) and pending > BACKOFF_PENDING
+            pending = self._feed.pending()
+            return (
+                not isinstance(pending, bool)
+                and isinstance(pending, (int, float))
+                and pending > BACKOFF_PENDING
+            )
         except Exception:  # noqa: BLE001
             return False
 
@@ -405,9 +408,11 @@ class ExternalSignalManager:
         state.active_count = len(active)
         state.warm_count = len(state.warm_keys)
         if not active:
+            state.next_poll_mono = self._mono() + float(source.poll_seconds)
             return {"active_keys": 0, "emitted": 0, "deduped": 0, "cold_keys": 0}
         if self._feed_under_pressure():
             state.skipped_pressure += 1
+            state.next_poll_mono = self._mono() + min(15.0, float(source.poll_seconds))
             return {"active_keys": len(active), "emitted": 0, "deduped": 0, "skipped_pressure": True}
 
         cold_keys = active_set - state.warm_keys
