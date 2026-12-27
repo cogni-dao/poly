@@ -2125,6 +2125,39 @@ except Exception:
 ' "$CATALOG_META_JSON")"
 fi
 
+EXTERNAL_SIGNAL_COUNTS_JSON="null"
+if [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+  EXTERNAL_SIGNAL_COUNTS_JSON="$(python3 -I -c '
+import json, os, sys
+FORBIDDEN = {"__proto__", "constructor", "prototype"}
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        meta_obj = json.load(fh)
+    ext = meta_obj.get("externalSignals") if isinstance(meta_obj, dict) else None
+    if isinstance(ext, dict) and ext:
+        counts = {}
+        for stream_key, entity_map in ext.items():
+            if not isinstance(stream_key, str) or not (1 <= len(stream_key) <= 128) or stream_key in FORBIDDEN:
+                continue
+            if not isinstance(entity_map, dict):
+                continue
+            total = 0
+            for events in entity_map.values():
+                if isinstance(events, list):
+                    total += len(events)
+            if total > 0:
+                counts[stream_key] = total
+            if len(counts) >= 64:
+                break
+        print(json.dumps(counts) if counts else "null")
+    else:
+        print("null")
+except Exception:
+    print("null")
+' "$CATALOG_META_JSON")"
+fi
+
 if [ ! -f "$CATALOG_ARMS_FILE" ]; then
   printf 'null\n' > "$CATALOG_ARMS_FILE"
 fi
@@ -2145,6 +2178,7 @@ jq -nc \
   --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
   --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
   --argjson rewardsParamSourceCounts "$REWARDS_PARAM_SOURCE_COUNTS_JSON" \
+  --argjson externalSignalCounts "$EXTERNAL_SIGNAL_COUNTS_JSON" \
   --argjson waves "$waves" \
   --argjson maxWaveBytes "$max_wave_bytes" \
   --argjson convertPeakKb "$CONVERT_PEAK_KB" \
@@ -2210,7 +2244,7 @@ jq -nc \
     replaySeconds: $replaySeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
-  } + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end)' > "$tmp_summary"
+  } + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end) + (if $externalSignalCounts != null then {externalSignalCounts: $externalSignalCounts} else {} end)' > "$tmp_summary"
 mv "$tmp_summary" "$SUMMARY_FILE"
 
 write_status "done" "done"

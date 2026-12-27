@@ -568,6 +568,29 @@ export const BacktestSummarySchema = z.object({
 			unavailable: z.number().int().nonnegative(),
 		})
 		.optional(),
+	externalSignalCounts: z
+		.unknown()
+		.refine(
+			(val) =>
+				val === undefined ||
+				(typeof val === "object" &&
+					val !== null &&
+					!Array.isArray(val) &&
+					Object.keys(val).every((k) => !FORBIDDEN_REASON_KEYS.has(k))),
+			{ message: "externalSignalCounts contains a forbidden key" },
+		)
+		.pipe(
+			z
+				.record(
+					z.string().min(1).max(128),
+					z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+				)
+				.refine((rec) => Object.keys(rec).length <= 64, {
+					message: "externalSignalCounts must have at most 64 entries",
+				})
+				.optional(),
+		)
+		.optional(),
 	waves: z.number().int().nonnegative(),
 	maxWaveBytes: z.number().int().nonnegative(),
 	convertPeakKb: z.number().int().nonnegative().nullable(),
