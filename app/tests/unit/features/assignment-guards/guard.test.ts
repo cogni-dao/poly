@@ -15,6 +15,7 @@ import {
 	type AssignmentGuardContext,
 	type AssignmentRiskReading,
 	createAssignmentRiskGuard,
+	createAssignmentRiskReader,
 	GUARD_UNREADABLE_HALT_AFTER,
 	guardNightStartMs,
 } from "@/features/assignment-guards";
@@ -165,5 +166,127 @@ describe("assignment guard (story.5046)", () => {
 		expect(guard.readFailed(new Error("x"), ctx(NOW, false))).toEqual({
 			kind: "refuse",
 		});
+	});
+});
+
+describe("assignment risk reader rewards income offset (task.1791071340)", () => {
+	const WALLET = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
+	const COND =
+		"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	const exposureRow = {
+		market_id: `prediction-market:polymarket:${COND}`,
+		executed_usdc: 40,
+		executed_shares: 20,
+		order_count: 1,
+		token_id: "12345",
+	};
+
+	const baseDeps = () => ({
+		limits: LIMITS,
+		algorithmId: "poly.rewards-maker",
+		now: () => NOW,
+		exposureWindows: vi.fn(async () => ({
+			total: [exposureRow],
+			night: [exposureRow],
+		})),
+		readMarks: vi.fn(async () => [
+			{
+				conditionId: COND,
+				closed: false,
+				tokens: [{ tokenId: "12345" }],
+				outcomePrices: [0.5],
+			},
+		]),
+	});
+
+	it("preserves ABSENT_IS_OLD when readRewardsIncome is omitted", async () => {
+		const read = createAssignmentRiskReader(baseDeps());
+		const r = await read();
+		expect(r.totalLossUsd).toBeCloseTo(30, 6);
+		expect(r.nightLossUsd).toBeCloseTo(30, 6);
+		expect(r.openCostUsd).toBeCloseTo(40, 6);
+	});
+
+	it("subtracts verified rewards from totalLossUsd and nightLossUsd without altering openCostUsd", async () => {
+		const readRewardsIncome = vi.fn(async () => ({
+			totalUsd: 12.5,
+			nightUsd: 4,
+			complete: true,
+		}));
+		const onRewardsIncomeError = vi.fn();
+		const read = createAssignmentRiskReader({
+			...baseDeps(),
+			walletAddress: WALLET.toUpperCase().replace("0X", "0x"),
+			readRewardsIncome,
+			onRewardsIncomeError,
+		});
+		const r = await read();
+		expect(readRewardsIncome).toHaveBeenCalledWith(
+			expect.objectContaining({
+				algorithm_id: "poly.rewards-maker",
+				wallet_address: WALLET,
+			}),
+		);
+		expect(r.totalLossUsd).toBeCloseTo(17.5, 6);
+		expect(r.nightLossUsd).toBeCloseTo(26, 6);
+		expect(r.openCostUsd).toBeCloseTo(40, 6);
+		expect(onRewardsIncomeError).not.toHaveBeenCalled();
+	});
+
+	it("stays silent on zero-row wallets (no warning noise) and credits 0", async () => {
+		const onRewardsIncomeError = vi.fn();
+		const read = createAssignmentRiskReader({
+			...baseDeps(),
+			walletAddress: WALLET,
+			readRewardsIncome: async () => ({
+				totalUsd: 0,
+				nightUsd: 0,
+				complete: true,
+			}),
+			onRewardsIncomeError,
+		});
+		const r = await read();
+		expect(r.totalLossUsd).toBeCloseTo(30, 6);
+		expect(r.nightLossUsd).toBeCloseTo(30, 6);
+		expect(onRewardsIncomeError).not.toHaveBeenCalled();
+	});
+
+	it("conservatively credits 0 on throw, incomplete, NaN, or negative rewards", async () => {
+		for (const impl of [
+			async () => {
+				throw new Error("db_timeout");
+			},
+			async () => ({ totalUsd: 10, nightUsd: 5, complete: false }),
+			async () => ({ totalUsd: Number.NaN, nightUsd: 0, complete: true }),
+			async () => ({ totalUsd: -5, nightUsd: 2, complete: true }),
+		]) {
+			const onRewardsIncomeError = vi.fn();
+			const read = createAssignmentRiskReader({
+				...baseDeps(),
+				walletAddress: WALLET,
+				readRewardsIncome: impl,
+				onRewardsIncomeError,
+			});
+			const r = await read();
+			expect(r.totalLossUsd).toBeCloseTo(30, 6);
+			expect(r.nightLossUsd).toBeCloseTo(30, 6);
+			expect(r.openCostUsd).toBeCloseTo(40, 6);
+		}
+	});
+
+	it("skips readRewardsIncome when walletAddress is missing or invalid", async () => {
+		const readRewardsIncome = vi.fn(async () => ({
+			totalUsd: 20,
+			nightUsd: 20,
+			complete: true,
+		}));
+		const read = createAssignmentRiskReader({
+			...baseDeps(),
+			walletAddress: "not-a-wallet",
+			readRewardsIncome,
+		});
+		const r = await read();
+		expect(readRewardsIncome).not.toHaveBeenCalled();
+		expect(r.totalLossUsd).toBeCloseTo(30, 6);
 	});
 });

@@ -10,6 +10,11 @@
  * Invariants:
  *   - ONE_EXPOSURE_READ — both exposure windows come from one ledger read per
  *     call (bug.5281), then the marks are read in one batch.
+ *   - ABSENT_IS_OLD — when `readRewardsIncome` is omitted, no income offset is
+ *     passed to `measureAssignmentRisk` (defaults to `0`).
+ *   - CONSERVATIVE_INCOME_CREDIT — a failing, incomplete, non-finite, negative,
+ *     or invalid-wallet rewards income read credits `0` and never triggers the
+ *     ledger/mark unreadable halt.
  * Side-effects: IO through the injected ports.
  * Links: https://poly.cognidao.org/knowledge/algorithm-assignment-allocation-gate
  * @public
@@ -25,11 +30,22 @@ import {
 	measureAssignmentRisk,
 } from "./limits";
 
+const LOWERCASE_WALLET_PATTERN = /^0x[0-9a-f]{40}$/;
+
+export interface AssignmentRewardsIncomeReading {
+	readonly totalUsd: number;
+	readonly nightUsd: number;
+	/** Optional completeness flag; false conservatively credits `0`. */
+	readonly complete?: boolean;
+}
+
 export interface AssignmentRiskReaderDeps {
 	readonly limits: AssignmentGuardLimits;
 	readonly algorithmId: string;
 	/** Optional Slice B cutover safeguard: include open/unsettled `poly.rewards-maker` exposure. */
 	readonly includeRewardsMakerOpen?: boolean;
+	/** Lowercased funder/wallet address scoped to this executor (`NO_ENV_FORK`). */
+	readonly walletAddress?: string | undefined;
 	/** The quoting tenant's two-window ledger read (`TenantOrderLedger.algorithmExposureWindows`). */
 	readonly exposureWindows: (args: {
 		algorithm_id: string;
@@ -41,7 +57,25 @@ export interface AssignmentRiskReaderDeps {
 	readonly readMarks: (
 		conditionIds: readonly string[],
 	) => Promise<readonly AssignmentMarketMark[]>;
+	/**
+	 * Optional DB-only read of verified Liquidity Rewards income unambiguously
+	 * attributed to `(algorithm_id, wallet_address)`. Never calls HTTP upstream.
+	 */
+	readonly readRewardsIncome?: (args: {
+		algorithm_id: string;
+		wallet_address: string;
+		since: Date;
+		night_since: Date;
+	}) => Promise<AssignmentRewardsIncomeReading | null>;
+	/** Optional hook invoked only when `readRewardsIncome` fails or returns invalid data. */
+	readonly onRewardsIncomeError?: (error: unknown) => void;
 	readonly now?: () => number;
+}
+
+function sanitizePositiveUsd(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? value
+		: 0;
 }
 
 /** Read both exposure windows in one ledger read per call, then batch the marks. */
@@ -54,10 +88,12 @@ export function createAssignmentRiskReader(
 			guardNightStartMs(now()),
 			deps.limits.startMs,
 		);
+		const since = new Date(deps.limits.startMs);
+		const nightSince = new Date(nightStartMs);
 		const { night, total } = await deps.exposureWindows({
 			algorithm_id: deps.algorithmId,
-			since: new Date(deps.limits.startMs),
-			night_since: new Date(nightStartMs),
+			since,
+			night_since: nightSince,
 			...(deps.includeRewardsMakerOpen
 				? { include_rewards_maker_open: true }
 				: {}),
@@ -67,6 +103,51 @@ export function createAssignmentRiskReader(
 		];
 		const marks =
 			conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
-		return measureAssignmentRisk({ nightStartMs, night, total, marks });
+
+		if (!deps.readRewardsIncome) {
+			return measureAssignmentRisk({ nightStartMs, night, total, marks });
+		}
+
+		const walletAddress = deps.walletAddress?.toLowerCase();
+		if (!walletAddress || !LOWERCASE_WALLET_PATTERN.test(walletAddress)) {
+			return measureAssignmentRisk({ nightStartMs, night, total, marks });
+		}
+
+		let rewardsIncomeUsd = 0;
+		let nightRewardsIncomeUsd = 0;
+		try {
+			const income = await deps.readRewardsIncome({
+				algorithm_id: deps.algorithmId,
+				wallet_address: walletAddress,
+				since,
+				night_since: nightSince,
+			});
+			if (income !== null && income.complete !== false) {
+				if (
+					!Number.isFinite(income.totalUsd) ||
+					income.totalUsd < 0 ||
+					!Number.isFinite(income.nightUsd) ||
+					income.nightUsd < 0
+				) {
+					deps.onRewardsIncomeError?.(
+						new Error("rewards_income_invalid_reading"),
+					);
+				} else {
+					rewardsIncomeUsd = sanitizePositiveUsd(income.totalUsd);
+					nightRewardsIncomeUsd = sanitizePositiveUsd(income.nightUsd);
+				}
+			}
+		} catch (error) {
+			deps.onRewardsIncomeError?.(error);
+		}
+
+		return measureAssignmentRisk({
+			nightStartMs,
+			night,
+			total,
+			marks,
+			rewardsIncomeUsd,
+			nightRewardsIncomeUsd,
+		});
 	};
 }

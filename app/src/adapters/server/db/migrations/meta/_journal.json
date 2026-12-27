@@ -974,6 +974,13 @@
       "when": 1798354351309,
       "tag": "0139_poly_backtest_calibrations",
       "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "7",
+      "when": 1798362871563,
+      "tag": "0140_poly_wallet_rewards_payouts",
+      "breakpoints": true
     }
   ]
 }
