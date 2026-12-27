@@ -2722,6 +2722,7 @@ function createContainer(): Container {
 					metarFeedModule,
 					metarParserModule,
 					ledgerTypesModule,
+					rewardsIncomeModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -2742,6 +2743,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/metar-weather-feed"),
 					import("@/adapters/server/market-data/metar-weather-parser"),
 					import("@/features/trading/order-ledger.types"),
+					import("@/bootstrap/assignment-rewards-income"),
 				]);
 				if (!current()) return;
 				// task.1791071173 — ONE Gamma client and ONE sports-universe source
@@ -3128,6 +3130,14 @@ function createContainer(): Container {
 									limits: guardLimits,
 									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
 									...(isRewardsUniverse ? { includeRewardsMakerOpen: true } : {}),
+									...(isRewardsUniverse
+										? rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
+												sql: serviceDb.$client,
+												billingAccountId,
+												walletAddress: executor.funderAddress,
+												logger: providerLog,
+											})
+										: {}),
 									exposureWindows: timedMarketMakerRiskExposure(
 										(args) =>
 											orderLedger.readMakerAlgorithmExposureWindows
@@ -3377,6 +3387,7 @@ function createContainer(): Container {
 					gammaModule,
 					paperModule,
 					contractsModule,
+					rewardsIncomeModule,
 				] = await Promise.all([
 					import("@/features/algorithms/rewards-maker/runtime"),
 					import("@/bootstrap/jobs/rewards-maker-quote.job"),
@@ -3386,6 +3397,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/gamma-live-game"),
 					import("@/features/paper-accounts"),
 					import("@cogni/poly-node-contracts"),
+					import("@/bootstrap/assignment-rewards-income"),
 				]);
 				if (!current()) return;
 				const scanner = rewardsScannerModule.getRewardsScannerService();
@@ -3487,13 +3499,17 @@ function createContainer(): Container {
 								...policy.risk,
 								startMs: control.riskStart.getTime(),
 							};
-							let lastRewardsIncomeWarnMs = 0;
 							const guard = guardModule.createAssignmentRiskGuard({
 								limits: guardLimits,
 								read: guardModule.createAssignmentRiskReader({
 									limits: guardLimits,
 									algorithmId: contractsModule.REWARDS_MAKER_ALGORITHM_ID,
-									walletAddress: executor.funderAddress.toLowerCase(),
+									...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
+										sql: serviceDb.$client,
+										billingAccountId,
+										walletAddress: executor.funderAddress,
+										logger: providerLog,
+									}),
 									exposureWindows: (args) =>
 										orderLedger.readMakerAlgorithmExposureWindows
 											? orderLedger.readMakerAlgorithmExposureWindows({
@@ -3509,47 +3525,6 @@ function createContainer(): Container {
 													.algorithmExposureWindows(args),
 									readMarks: (conditionIds) =>
 										gamma.readMarkets(conditionIds),
-									readRewardsIncome: async ({
-										algorithm_id,
-										wallet_address,
-										since,
-										night_since,
-									}) => {
-										const { readAttributedRewardsIncome } = await import(
-											"@/adapters/server/db/wallet-rewards-payouts"
-										);
-										const income = await readAttributedRewardsIncome(
-											serviceDb.$client,
-											{
-												billingAccountId,
-												walletAddress: wallet_address,
-												algorithmId: algorithm_id,
-												since,
-												nightSince: night_since,
-											},
-										);
-										return {
-											totalUsd: income.totalUsd,
-											nightUsd: income.nightUsd,
-											complete: true,
-										};
-									},
-									onRewardsIncomeError: (error) => {
-										const nowMs = Date.now();
-										if (nowMs - lastRewardsIncomeWarnMs < 10 * 60_000) return;
-										lastRewardsIncomeWarnMs = nowMs;
-										providerLog.warn(
-											{
-												event: "poly.assignment_guard.rewards_income_failed",
-												billing_account_id: billingAccountId,
-												err:
-													error instanceof Error
-														? error.message
-														: String(error),
-											},
-											"rewards income read failed; conservatively crediting 0",
-										);
-									},
 								}),
 							});
 							const assignmentId = `rewards-maker:${deployEnvironment}`;
