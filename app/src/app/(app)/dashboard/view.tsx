@@ -63,6 +63,7 @@ import { OperatorWalletChartsRow } from "./_components/OperatorWalletChartsRow";
 import { TradingWalletCard } from "./_components/TradingWalletCard";
 import { DashboardCacheBoundary } from "./_hooks/DashboardCacheBoundary";
 import { DashboardPrincipalProvider } from "./_hooks/useDashboardPrincipal";
+import { FocusedAlgorithmProvider } from "./_hooks/useFocusedAlgorithm";
 import {
   invalidateWalletDashboardSnapshot,
   WALLET_DASHBOARD_QUERY_KEY,
@@ -311,6 +312,7 @@ export function DashboardView({
       {/* Independent algorithm controls + live markets, positions, and maker activity.
           The boundary paints the last saved reads first, so a reload or a phone
           resume shows the dashboard at once while the live reads refresh it. */}
+      <FocusedAlgorithmProvider>
       <AlgorithmControlsPanel principalId={principalId} />
       <DashboardCacheBoundary
         principalId={principalId}
@@ -343,6 +345,7 @@ export function DashboardView({
           <MakerActivityCard />
         </DashboardPrincipalProvider>
       </DashboardCacheBoundary>
+      </FocusedAlgorithmProvider>
 
       {/* Two-column section: Agents + Work (demoted below the trading cards) */}
       <div className="grid gap-6 lg:grid-cols-2 [&>*]:min-w-0">

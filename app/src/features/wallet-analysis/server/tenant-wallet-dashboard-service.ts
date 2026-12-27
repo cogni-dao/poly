@@ -22,6 +22,7 @@ import {
 import { buildEconomicPositionProjectionQuery, type EconomicPositionReadDiagnostics, readEconomicPositionProjection } from "./economic-position-read-model";
 import { captureEconomicProjectionPlan, type EconomicProjectionPlanProbe } from "./economic-projection-plan";
 import {
+  DEFAULT_MAKER_ALGORITHM_IDS,
   MAKER_CONDITION_STATS_MAX_CONDITIONS,
   readMakerConditionStats,
   readMakerRestingConditionIds,
@@ -692,13 +693,15 @@ export async function readTenantWalletDashboardIn(
     const slateConditionIds = await readMakerSlateConditionIds(
       savepoint,
       input.billingAccountId,
-      input.environment
+      input.environment,
+      DEFAULT_MAKER_ALGORITHM_IDS
     );
     // bug.5209: resting-order conditions first so the cap never drops an open order.
     const restingConditionIds = await readMakerRestingConditionIds(
       savepoint,
       input.billingAccountId,
-      makerStatsMode
+      makerStatsMode,
+      DEFAULT_MAKER_ALGORITHM_IDS
     );
     const conditionIds = selectMakerStatsConditionIds({
       restingConditionIds,
@@ -710,6 +713,7 @@ export async function readTenantWalletDashboardIn(
       billingAccountId: input.billingAccountId,
       mode: makerStatsMode,
       conditionIds,
+      algorithmIds: DEFAULT_MAKER_ALGORITHM_IDS,
     });
   });
   if (!makerStatsRead.ok) {

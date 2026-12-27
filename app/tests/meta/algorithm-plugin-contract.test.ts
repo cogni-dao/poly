@@ -12,6 +12,7 @@
  * @internal
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -344,6 +345,201 @@ function findLayerViolations(
 		}
 	}
 	return violations;
+}
+
+function computeGitTreeSha1Digest(dirs: readonly string[]): string {
+	const seen = new Set<string>();
+	const entries = dirs.flatMap((dir) =>
+		readdirSync(dir).map((name) => {
+			const file = path.join(dir, name);
+			const stat = statSync(file);
+			if (!stat.isFile()) {
+				throw new Error(`digest dir must stay flat: ${file}`);
+			}
+			if (seen.has(name)) {
+				throw new Error(`duplicate digest file name: ${name}`);
+			}
+			seen.add(name);
+			const data = readFileSync(file);
+			const blob = createHash("sha1")
+				.update(Buffer.concat([Buffer.from(`blob ${data.length}\0`), data]))
+				.digest();
+			const mode = stat.mode & 0o111 ? "100755" : "100644";
+			return {
+				name,
+				bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), blob]),
+			};
+		}),
+	);
+	entries.sort((a, b) =>
+		Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)),
+	);
+	const body = Buffer.concat(entries.map((entry) => entry.bytes));
+	return createHash("sha1")
+		.update(Buffer.concat([Buffer.from(`tree ${body.length}\0`), body]))
+		.digest("hex");
+}
+
+function computeSha256ContentDigest(
+	entries: ReadonlyArray<{ name: string; data: Buffer }>,
+): string {
+	const seen = new Set<string>();
+	const sorted = [...entries].sort((a, b) =>
+		Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)),
+	);
+	const hash = createHash("sha256");
+	for (const entry of sorted) {
+		if (seen.has(entry.name)) {
+			throw new Error(`duplicate digest file name: ${entry.name}`);
+		}
+		seen.add(entry.name);
+		hash.update(entry.name, "utf8");
+		hash.update("\0");
+		hash.update(entry.data);
+		hash.update("\0");
+	}
+	return `sha256:${hash.digest("hex")}`;
+}
+
+function readFlatDirBuffers(
+	dirs: readonly string[],
+): Array<{ name: string; data: Buffer }> {
+	return dirs.flatMap((dir) =>
+		readdirSync(dir).map((name) => {
+			const file = path.join(dir, name);
+			const stat = statSync(file);
+			if (!stat.isFile()) {
+				throw new Error(`digest dir must stay flat: ${file}`);
+			}
+			return { name, data: readFileSync(file) };
+		}),
+	);
+}
+
+function extractExportedPlannerDigests(
+	fileName: string,
+	source: string,
+): Array<{ name: string; literalValue: string | null }> {
+	const sf = ts.createSourceFile(
+		fileName,
+		source,
+		ts.ScriptTarget.Latest,
+		true,
+		fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+	);
+	const found: Array<{ name: string; literalValue: string | null }> = [];
+	for (const stmt of sf.statements) {
+		if (!ts.isVariableStatement(stmt)) continue;
+		const isExported = stmt.modifiers?.some(
+			(m) => m.kind === ts.SyntaxKind.ExportKeyword,
+		);
+		if (!isExported) continue;
+		for (const decl of stmt.declarationList.declarations) {
+			if (!ts.isIdentifier(decl.name)) continue;
+			if (!/PLANNER_DIGEST$/.test(decl.name.text)) continue;
+			const init = decl.initializer;
+			const unwrapped =
+				init && ts.isAsExpression(init) ? init.expression : init;
+			const literalValue =
+				unwrapped &&
+				(ts.isStringLiteral(unwrapped) ||
+					ts.isNoSubstitutionTemplateLiteral(unwrapped))
+					? unwrapped.text
+					: null;
+			found.push({ name: decl.name.text, literalValue });
+		}
+	}
+	return found;
+}
+
+const ENV_FORK_MODE_IDENTIFIERS = new Set([
+	"executionMode",
+	"venue",
+	"venueKind",
+	"resolvedVenue",
+	"mode",
+]);
+const ENV_FORK_EQUALITY_OPERATORS = new Set([
+	ts.SyntaxKind.EqualsEqualsEqualsToken,
+	ts.SyntaxKind.ExclamationEqualsEqualsToken,
+	ts.SyntaxKind.EqualsEqualsToken,
+	ts.SyntaxKind.ExclamationEqualsToken,
+]);
+const ENV_FORK_LITERALS = new Set(["paper", "live"]);
+
+function unwrapModeIdentifier(node: ts.Expression): string | null {
+	if (ts.isIdentifier(node)) return node.text;
+	if (ts.isPropertyAccessExpression(node)) return node.name.text;
+	return null;
+}
+
+function findEnvForkViolations(
+	fileName: string,
+	source: string,
+): { modeForks: string[]; envReads: string[] } {
+	const sf = ts.createSourceFile(
+		fileName,
+		source,
+		ts.ScriptTarget.Latest,
+		true,
+		fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+	);
+	const modeForks: string[] = [];
+	const envReads: string[] = [];
+	const lineOf = (node: ts.Node) =>
+		sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+	function visit(node: ts.Node) {
+		if (
+			ts.isBinaryExpression(node) &&
+			ENV_FORK_EQUALITY_OPERATORS.has(node.operatorToken.kind)
+		) {
+			const leftLit =
+				ts.isStringLiteral(node.left) && ENV_FORK_LITERALS.has(node.left.text)
+					? node.left.text
+					: null;
+			const rightLit =
+				ts.isStringLiteral(node.right) && ENV_FORK_LITERALS.has(node.right.text)
+					? node.right.text
+					: null;
+			const leftName = unwrapModeIdentifier(node.left);
+			const rightName = unwrapModeIdentifier(node.right);
+			if (
+				(rightLit && leftName && ENV_FORK_MODE_IDENTIFIERS.has(leftName)) ||
+				(leftLit && rightName && ENV_FORK_MODE_IDENTIFIERS.has(rightName))
+			) {
+				modeForks.push(`L${lineOf(node)}: ${node.getText(sf)}`);
+			}
+		} else if (
+			ts.isPropertyAccessExpression(node) &&
+			(node.name.text === "NODE_ENV" || node.name.text === "DEPLOY_ENVIRONMENT")
+		) {
+			envReads.push(`L${lineOf(node)}: ${node.getText(sf)}`);
+		} else if (
+			ts.isElementAccessExpression(node) &&
+			ts.isStringLiteral(node.argumentExpression) &&
+			(node.argumentExpression.text === "NODE_ENV" ||
+				node.argumentExpression.text === "DEPLOY_ENVIRONMENT")
+		) {
+			envReads.push(`L${lineOf(node)}: ${node.getText(sf)}`);
+		} else if (
+			ts.isIdentifier(node) &&
+			(node.text === "NODE_ENV" || node.text === "DEPLOY_ENVIRONMENT")
+		) {
+			const p = node.parent;
+			const isPropertyName =
+				(ts.isPropertyAccessExpression(p) && p.name === node) ||
+				(ts.isPropertySignature(p) && p.name === node) ||
+				(ts.isPropertyAssignment(p) && p.name === node);
+			if (!isPropertyName) {
+				envReads.push(`L${lineOf(node)}: ${node.text}`);
+			}
+		}
+		ts.forEachChild(node, visit);
+	}
+
+	visit(sf);
+	return { modeForks, envReads };
 }
 
 describe("Poly algorithm plugin layout and AST enforcement", () => {
@@ -714,6 +910,179 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 					}
 				}
 			}
+		}
+	});
+
+	it("requires every exported *PLANNER_DIGEST to be a real file-content digest, never static literals (task.1791071362)", () => {
+		// Synthetic checks: mutation sensitivity and rejection of hashCanonical({...}).
+		const baseEntries = [
+			{ name: "plan.ts", data: Buffer.from("export const a = 1;\n") },
+			{ name: "rank.ts", data: Buffer.from("export const b = 2;\n") },
+		];
+		const mutatedEntries = [
+			{ name: "plan.ts", data: Buffer.from("export const a = 2;\n") },
+			{ name: "rank.ts", data: Buffer.from("export const b = 2;\n") },
+		];
+		const d1 = computeSha256ContentDigest(baseEntries);
+		const d2 = computeSha256ContentDigest(mutatedEntries);
+		expect(d1).toMatch(/^sha256:[a-f0-9]{64}$/);
+		expect(d2).not.toBe(d1);
+		expect(
+			extractExportedPlannerDigests(
+				"runtime.ts",
+				'export const FOO_PLANNER_DIGEST = hashCanonical({ id: "x" });',
+			),
+		).toEqual([{ name: "FOO_PLANNER_DIGEST", literalValue: null }]);
+
+		const manifest: Record<
+			string,
+			{
+				exportName: string;
+				file: string;
+				compute: () => string;
+				pattern: RegExp;
+			}
+		> = {
+			"market-maker": {
+				exportName: "MARKET_MAKER_PLANNER_DIGEST",
+				file: path.join(
+					ALGORITHMS_DIR,
+					"market-maker/runtime/planner-digest.ts",
+				),
+				// Preserves existing 40-char git tree SHA-1 pinned by live calibration windows.
+				compute: () =>
+					computeGitTreeSha1Digest([
+						path.join(ALGORITHMS_DIR, "market-maker/planner"),
+						path.join(SELECTORS_DIR, "market-ranker/rules"),
+					]),
+				pattern: /^[a-f0-9]{40}$/,
+			},
+			"rewards-maker": {
+				exportName: "REWARDS_MAKER_PLANNER_DIGEST",
+				file: path.join(
+					ALGORITHMS_DIR,
+					"rewards-maker/runtime/planner-digest.ts",
+				),
+				compute: () =>
+					computeSha256ContentDigest(
+						readFlatDirBuffers([
+							path.join(ALGORITHMS_DIR, "rewards-maker/planner"),
+							path.join(SELECTORS_DIR, "rewards-ranker/rules"),
+						]),
+					),
+				pattern: /^sha256:[a-f0-9]{64}$/,
+			},
+		};
+
+		for (const family of ALGORITHM_FAMILY_IDS) {
+			const runtimeDir = path.join(ALGORITHMS_DIR, family, "runtime");
+			const discovered: Array<{
+				file: string;
+				name: string;
+				literalValue: string | null;
+			}> = [];
+			for (const file of walkTsFiles(runtimeDir)) {
+				const src = readFileSync(file, "utf8");
+				for (const item of extractExportedPlannerDigests(file, src)) {
+					discovered.push({ file, ...item });
+				}
+			}
+			const spec = manifest[family];
+			if (!spec) {
+				expect(
+					discovered,
+					`${family} exports an unregistered *PLANNER_DIGEST`,
+				).toEqual([]);
+				continue;
+			}
+			const match = discovered.find(
+				(item) => item.file === spec.file && item.name === spec.exportName,
+			);
+			expect(
+				match,
+				`Expected ${spec.exportName} literal export in ${path.relative(APP_ROOT, spec.file)}`,
+			).toBeDefined();
+			expect(match?.literalValue).not.toBeNull();
+			expect(match?.literalValue).toMatch(spec.pattern);
+			expect(match?.literalValue).toBe(spec.compute());
+			expect(discovered).toHaveLength(1);
+		}
+	});
+
+	it("enforces NO_ENV_FORK in planners/selectors and ratchets bug.5259 baseline in runtimes/quote jobs (task.1791071362)", () => {
+		// Synthetic checks: catches mode/venue/env forks, ignores sports lifecyclePhase/admissionStage.
+		expect(
+			findEnvForkViolations(
+				"sample.ts",
+				[
+					'if (executionMode === "paper") {}',
+					'if (deps.mode !== "live") {}',
+					'if (venueKind === "paper") {}',
+					'if (resolvedVenue === "live") {}',
+					"const e = process.env.NODE_ENV;",
+					"const d = env.DEPLOY_ENVIRONMENT;",
+					'if (lifecyclePhase === "live") {}',
+					'if (admissionStage === "live") {}',
+					'if (entryPhase === "live") {}',
+					'if (stage === "live") {}',
+				].join("\n"),
+			),
+		).toEqual({
+			modeForks: [
+				'L1: executionMode === "paper"',
+				'L2: deps.mode !== "live"',
+				'L3: venueKind === "paper"',
+				'L4: resolvedVenue === "live"',
+			],
+			envReads: ["L5: process.env.NODE_ENV", "L6: env.DEPLOY_ENVIRONMENT"],
+		});
+
+		const zeroAllowlistFiles = [
+			...ALGORITHM_FAMILY_IDS.flatMap((family) =>
+				walkTsFiles(path.join(ALGORITHMS_DIR, family, "planner")),
+			),
+			...walkTsFiles(SELECTORS_DIR),
+		];
+		for (const file of zeroAllowlistFiles) {
+			const rel = path.relative(APP_ROOT, file);
+			const result = findEnvForkViolations(file, readFileSync(file, "utf8"));
+			expect(result.modeForks, `${rel} mode/venue fork`).toEqual([]);
+			expect(result.envReads, `${rel} env read`).toEqual([]);
+		}
+
+		// bug.5259 ratcheting baseline at origin/main efe58f34d.
+		const baselineModeForkCounts: Record<string, number> = {
+			"src/features/algorithms/market-maker/runtime/lane/lane.ts": 1,
+			"src/features/algorithms/market-maker/runtime/maker-control-runtime.ts": 3,
+			"src/features/algorithms/market-maker/runtime/maker-stop-recovery.ts": 4,
+			"src/features/algorithms/rewards-maker/runtime/control-runtime.ts": 6,
+			"src/bootstrap/jobs/market-maker-quote.job.ts": 1,
+			"src/bootstrap/jobs/rewards-maker-quote.job.ts": 1,
+			"src/bootstrap/jobs/market-maker-sources.ts": 1,
+		};
+		const jobsDir = path.join(BOOTSTRAP_DIR, "jobs");
+		const quoteJobFiles = readdirSync(jobsDir)
+			.filter(
+				(name) =>
+					/-quote.*\.ts$/.test(name) || name === "market-maker-sources.ts",
+			)
+			.sort()
+			.map((name) => path.join(jobsDir, name));
+		const ratchetedFiles = [
+			...ALGORITHM_FAMILY_IDS.flatMap((family) =>
+				walkTsFiles(path.join(ALGORITHMS_DIR, family, "runtime")),
+			),
+			...quoteJobFiles,
+		];
+		for (const file of ratchetedFiles) {
+			const rel = path.relative(APP_ROOT, file);
+			const result = findEnvForkViolations(file, readFileSync(file, "utf8"));
+			expect(result.envReads, `${rel} env read`).toEqual([]);
+			const allowed = baselineModeForkCounts[rel] ?? 0;
+			expect(
+				result.modeForks.length,
+				`${rel} exceeded bug.5259 mode/venue fork baseline (${allowed}): ${result.modeForks.join(", ")}`,
+			).toBeLessThanOrEqual(allowed);
 		}
 	});
 

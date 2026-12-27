@@ -1467,4 +1467,122 @@ describe("MakerActivityCard", () => {
 		const stalledBadge = await screen.findByText(/Stalled · 20m ago/);
 		expect(stalledBadge.className).toContain("text-destructive");
 	});
+
+	it("tracks ?algo= focus in MakerActivityCard instead of hardcoding market-maker (task.1791071362)", async () => {
+		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
+		const fetchMock = vi.fn(async () => {
+			return new Response(
+				JSON.stringify({
+					billing_account_id: "acct-1",
+					mode: "paper",
+					outcome: "all",
+					target_id: null,
+					since: null,
+					until: null,
+					captured_at: "2026-12-27T00:00:00.000Z",
+					limit: 20,
+					attempts: [],
+					next_cursor: null,
+					truncated: false,
+					freshness: {
+						most_recent_attempt_at: null,
+						staleness_seconds: null,
+						status: "never_attempted",
+					},
+					completeness: {
+						complete: true,
+						truncated: false,
+						attempts_missing_ledger_row: 0,
+						attempts_missing_mark: 0,
+						spine: "poly_copy_trade_decisions",
+					},
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		renderWithQuery(<MakerActivityCard />);
+
+		await waitFor(() => {
+			expect(fetchMock).toHaveBeenCalledWith(
+				"/api/v1/poly/copy-trade/attempts?limit=20&algorithm_id=poly.rewards-maker&outcome=all",
+				expect.any(Object),
+			);
+		});
+		expect(screen.getByText("Rewards maker Activity")).toBeInTheDocument();
+	});
+
+	it("displays live codeVersion (or Unavailable when absent) instead of hardcoded v0 · Rewards (task.1791071362)", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.includes("/api/v1/poly/wallet/grants")) {
+					return new Response(
+						JSON.stringify({ connected: false, grant: null }),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				if (url.includes("/api/v1/poly/account/algorithms")) {
+					return new Response(
+						JSON.stringify({
+							billing_account_id: "acct-1",
+							environment: "production",
+							evaluatedAt: "2026-12-27T00:00:00.000Z",
+							complete: true,
+							algorithms: [
+								{
+									assignmentId: "rewards-maker:production",
+									algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+									codeVersion: "rewards-maker/v2",
+									desiredEnabled: false,
+									revision: 1,
+									configStatus: "available",
+									effectiveConfig: {
+										market: {
+											kind: "rewards_ranked_universe",
+											version: "rewards-ranker/v1",
+											liveSlots: 3,
+											paperSlots: 0,
+										},
+										config: {
+											sizeShares: 10,
+											marketCapUsd: 25,
+											minMid: 0.15,
+											maxMid: 0.85,
+											maxSpreadCents: 6,
+											offsetFromMidCents: 1,
+											minHoursToExpiry: 2,
+											weatherFloorBufferC: 1,
+											maxWeatherBookAgeSec: 900,
+										},
+										maxMarkets: 3,
+										risk: {
+											nightLossStopUsd: 25,
+											lossBudgetUsd: 100,
+											maxOpenCostUsd: 150,
+										},
+									},
+									riskStartMs: 1_700_000_000_000,
+									stopStatus: "confirmed",
+									stopObservedAt: "2026-12-27T00:00:00.000Z",
+									observation: null,
+								},
+							],
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					);
+				}
+				return new Response("Not found", { status: 404 });
+			}),
+		);
+
+		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
+		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
+		expect(
+			screen.getByRole("status", { name: "Algorithm version" }),
+		).toHaveTextContent("rewards-maker/v2");
+		expect(screen.queryByText("v0 · Rewards")).not.toBeInTheDocument();
+	});
 });

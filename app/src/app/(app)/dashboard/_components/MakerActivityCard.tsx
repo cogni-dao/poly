@@ -16,10 +16,9 @@
 
 "use client";
 
-import {
-	MARKET_MAKER_ALGORITHM_ID,
-	type PolyAccountRecentAttemptsQuery,
-	type PolyCopyTradeAttempt,
+import type {
+	PolyAccountRecentAttemptsQuery,
+	PolyCopyTradeAttempt,
 } from "@cogni/poly-node-contracts";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactElement, useEffect, useState } from "react";
@@ -44,12 +43,16 @@ import {
 } from "../_api/fetchAccountAlgorithms";
 import { fetchCopyTradeAttempts } from "../_api/fetchCopyTradeAttempts";
 import { useDashboardPrincipal } from "../_hooks/useDashboardPrincipal";
+import {
+	algorithmFocusLabel,
+	resolveFocusedAlgorithmId,
+	useFocusedAlgorithm,
+} from "../_hooks/useFocusedAlgorithm";
 import { deriveAlgorithmState } from "./AlgorithmControlsPanel";
 import { summarizeLedgerError } from "./summarizeLedgerError";
 
 const REFETCH_MS = 15_000;
 const ROW_LIMIT = 20;
-const MAKER_ID = "poly.market-maker.two-sided" as const;
 
 type OutcomeFilter = PolyAccountRecentAttemptsQuery["outcome"];
 
@@ -151,6 +154,7 @@ export function MakerActivityCard({
 } = {}): ReactElement {
 	const contextPrincipalId = useDashboardPrincipal();
 	const resolvedPrincipalId = principalId ?? contextPrincipalId;
+	const { focusedAlgorithmId } = useFocusedAlgorithm();
 	const [outcome, setOutcome] = useState<OutcomeFilter>("all");
 	const [nowMs, setNowMs] = useState<number | null>(null);
 	const [mountClientMs, setMountClientMs] = useState<number | null>(null);
@@ -175,22 +179,26 @@ export function MakerActivityCard({
 		else url.searchParams.set("maker", value);
 		window.history.replaceState(null, "", url.toString());
 	}
-	const { data, isLoading, isError, error } = useQuery({
-		queryKey: ["poly-maker-activity", outcome, ROW_LIMIT],
-		queryFn: () =>
-			fetchCopyTradeAttempts({
-				limit: ROW_LIMIT,
-				algorithm_id: MAKER_ID,
-				outcome,
-			}),
-		refetchInterval: REFETCH_MS,
-	});
 	const algorithmsInventory = useQuery({
 		...accountAlgorithmsQueryOptions(resolvedPrincipalId ?? "anonymous"),
 		enabled: Boolean(resolvedPrincipalId),
 	});
+	const activeAlgorithmId = resolveFocusedAlgorithmId(
+		algorithmsInventory.data?.algorithms,
+		focusedAlgorithmId,
+	);
+	const { data, isLoading, isError, error } = useQuery({
+		queryKey: ["poly-maker-activity", activeAlgorithmId, outcome, ROW_LIMIT],
+		queryFn: () =>
+			fetchCopyTradeAttempts({
+				limit: ROW_LIMIT,
+				algorithm_id: activeAlgorithmId,
+				outcome,
+			}),
+		refetchInterval: REFETCH_MS,
+	});
 	const maker = algorithmsInventory.data?.algorithms.find(
-		(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
+		(item) => item.algorithmId === activeAlgorithmId,
 	);
 	const freshUntilMs = maker?.observation?.freshUntil
 		? Date.parse(maker.observation.freshUntil)
@@ -284,7 +292,7 @@ export function MakerActivityCard({
 			<CardHeader className="flex flex-col gap-2 px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
 				<div className="flex flex-wrap items-center gap-3">
 					<CardTitle className="font-semibold text-muted-foreground text-xs uppercase tracking-wider">
-						Maker Activity
+						{algorithmFocusLabel(activeAlgorithmId)} Activity
 					</CardTitle>
 					{errorCount > 0 ? (
 						<span className="font-medium text-destructive text-xs">
@@ -351,7 +359,9 @@ export function MakerActivityCard({
 							<TableHeader>
 								<TableRow>
 									<TableHead>Market</TableHead>
-									<TableHead className="hidden sm:table-cell">Outcome</TableHead>
+									<TableHead className="hidden sm:table-cell">
+										Outcome
+									</TableHead>
 									<TableHead>Detail</TableHead>
 									<TableHead className="hidden sm:table-cell">When</TableHead>
 								</TableRow>
@@ -377,7 +387,9 @@ export function MakerActivityCard({
 														{r.outcome_label}
 													</span>
 												) : null}
-												<span className={outcomeClass(r)}>{outcomeLabel(r)}</span>
+												<span className={outcomeClass(r)}>
+													{outcomeLabel(r)}
+												</span>
 												<time
 													dateTime={r.decided_at}
 													suppressHydrationWarning

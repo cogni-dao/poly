@@ -14,6 +14,7 @@
 
 import { createHash } from "node:crypto";
 import {
+	REWARDS_MAKER_ALGORITHM_ID,
 	type WalletExecutionMakerConditionStats,
 	WalletExecutionMakerConditionStatsSchema,
 	type WalletExecutionPosition,
@@ -22,6 +23,8 @@ import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
 import {
+	buildMakerLatestDecisionsQuery,
+	DEFAULT_MAKER_ALGORITHM_IDS,
 	MAKER_ALGORITHM_ID,
 	MAKER_CONDITION_STATS_MAX_CONDITIONS,
 	MAKER_DECISIONS_TAPE_SCAN_LIMIT,
@@ -239,6 +242,7 @@ describe("maker-condition-stats-read", () => {
 		expect(queryA?.params).toContain(ACCOUNT_ID);
 		expect(queryA?.params).toContain("live");
 		expect(queryA?.params).toContain(MAKER_ALGORITHM_ID);
+		expect(queryA?.params).toContain(REWARDS_MAKER_ALGORITHM_ID);
 		expect(queryA?.params).toContain(
 			createHash("md5").update(CID_A).digest("hex"),
 		);
@@ -246,6 +250,7 @@ describe("maker-condition-stats-read", () => {
 		expect(queryB?.sql).not.toContain("LATERAL");
 		expect(queryB?.sql).not.toContain("unnest");
 		expect(queryB?.sql).toContain("recent_maker_decisions AS MATERIALIZED");
+		expect(queryB?.sql).toContain("UNION ALL");
 		expect(queryB?.sql).toContain("d.algorithm_id IS NOT NULL");
 		expect(queryB?.sql).toContain("DISTINCT ON (condition_id)");
 		expect(queryB?.sql).toContain("prediction-market:polymarket:");
@@ -256,11 +261,18 @@ describe("maker-condition-stats-read", () => {
 			"ORDER BY condition_id ASC, decided_at DESC NULLS FIRST, id DESC NULLS FIRST",
 		);
 		expect(queryB?.sql).toContain(
-			"left(COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail'), 240)",
+			"COALESCE(d.intent->'plan'->>'status', d.intent->>'status') AS plan_status",
+		);
+		expect(queryB?.sql).toContain(
+			"left(COALESCE(d.intent->'plan'->>'detail', d.intent->>'detail', d.reason), 240)",
+		);
+		expect(queryB?.sql).toContain(
+			"COALESCE(d.intent->'plan'->'quotes', d.intent->'orders') AS plan_quotes",
 		);
 		expect(queryB?.params).toContain(ACCOUNT_ID);
 		expect(queryB?.params).toContain("live");
 		expect(queryB?.params).toContain(MAKER_ALGORITHM_ID);
+		expect(queryB?.params).toContain(REWARDS_MAKER_ALGORITHM_ID);
 		expect(queryB?.params).toContain(MAKER_DECISIONS_TAPE_SCAN_LIMIT);
 		expect(queryB?.sql).not.toContain("run_facts");
 		expect(queryB?.sql).not.toContain("book_quality");
@@ -343,7 +355,121 @@ describe("maker-condition-stats-read", () => {
 			ACCOUNT_ID,
 			"production",
 			MAKER_ALGORITHM_ID,
+			REWARDS_MAKER_ALGORITHM_ID,
+			DEFAULT_MAKER_ALGORITHM_IDS.length,
 		]);
+	});
+
+	it("parameterizes reads across >=2 families, dedupes slate algorithmIds before LIMIT, handles empty list and top-level rewards intent (task.1791071362)", async () => {
+		let calls = 0;
+		const noopDb = {
+			execute: async () => {
+				calls += 1;
+				return [];
+			},
+		};
+		expect(
+			await readMakerSlateConditionIds(noopDb, ACCOUNT_ID, "production", []),
+		).toEqual([]);
+		expect(
+			await readMakerRestingConditionIds(noopDb, ACCOUNT_ID, "paper", []),
+		).toEqual([]);
+		expect(
+			(
+				await readMakerConditionStats({
+					db: noopDb,
+					billingAccountId: ACCOUNT_ID,
+					mode: "paper",
+					conditionIds: [CID_A],
+					algorithmIds: [],
+				})
+			).size,
+		).toBe(0);
+		expect(calls).toBe(0);
+
+		const captured: Array<{ sql: string; params: unknown[] }> = [];
+		const slateIds = await readMakerSlateConditionIds(
+			{
+				execute: async (query: SQL) => {
+					captured.push(compileSql(query));
+					return [
+						{ slate: { items: [{ conditionId: CID_A }] } },
+						{ slate: { items: [{ conditionId: CID_B }] } },
+					];
+				},
+			},
+			ACCOUNT_ID,
+			"production",
+			[MAKER_ALGORITHM_ID, REWARDS_MAKER_ALGORITHM_ID, MAKER_ALGORITHM_ID, " "],
+		);
+		expect(slateIds).toEqual([CID_A, CID_B]);
+		expect(captured[0]?.sql).toContain("LIMIT $5");
+		expect(captured[0]?.params).toEqual([
+			ACCOUNT_ID,
+			"production",
+			MAKER_ALGORITHM_ID,
+			REWARDS_MAKER_ALGORITHM_ID,
+			2,
+		]);
+
+		const singleAlgoSql = compileSql(
+			buildMakerLatestDecisionsQuery({
+				billingAccountId: ACCOUNT_ID,
+				mode: "paper",
+				conditionIds: [CID_A],
+				algorithmIds: [MAKER_ALGORITHM_ID],
+			}),
+		);
+		expect(singleAlgoSql.sql).not.toContain("UNION ALL");
+		expect(singleAlgoSql.params).toContain(MAKER_ALGORITHM_ID);
+		expect(singleAlgoSql.params).not.toContain(REWARDS_MAKER_ALGORITHM_ID);
+
+		const rewardsStats = await readMakerConditionStats({
+			db: {
+				execute: async (query: SQL) => {
+					const { sql } = compileSql(query);
+					if (sql.includes("poly_copy_trade_fills")) return [];
+					return [
+						{
+							condition_id: CID_A,
+							outcome: "placed",
+							reason: "quote_active",
+							decided_at: "2026-12-27T05:00:00.000Z",
+							plan_status: "ready",
+							plan_detail: "quote_active",
+							plan_quotes: [
+								{
+									token_id: "901",
+									outcome: "YES",
+									side: "BUY",
+									limit_price: 0.44,
+									shares: 10,
+								},
+							],
+						},
+					];
+				},
+			},
+			billingAccountId: ACCOUNT_ID,
+			mode: "paper",
+			conditionIds: [CID_A],
+			algorithmIds: [REWARDS_MAKER_ALGORITHM_ID],
+		});
+		expect(rewardsStats.get(CID_A)).toMatchObject({
+			conditionId: CID_A,
+			latestDecisionOutcome: "placed",
+			latestPlanStatus: "ready",
+			plannedQuotes: [
+				{
+					tokenId: "901",
+					outcome: "YES",
+					side: "BUY",
+					limitPrice: 0.44,
+					shares: 10,
+					openOrdersCount: 0,
+				},
+			],
+		});
 	});
 });
 
@@ -532,6 +658,11 @@ describe("maker-ledger-snapshot-read condition_stats reuse", () => {
 					];
 				}
 				if (sql.includes("recent_maker_decisions AS MATERIALIZED")) {
+					expect(sql).not.toContain("UNION ALL");
+					expect(compileSql(query).params).toContain(MAKER_ALGORITHM_ID);
+					expect(compileSql(query).params).not.toContain(
+						REWARDS_MAKER_ALGORITHM_ID,
+					);
 					return [
 						{
 							condition_id: CID_A,
@@ -913,26 +1044,53 @@ describe("market-exposure-service live+realized P/L, closedAt, and makerStats", 
 	});
 
 	it("closed legs read only complete lifetime P/L; a partial proof stays null (bug.5195)", async () => {
-		const closed = position({ status: "closed", closedAt: "2026-10-02T15:30:00.000Z" });
-		const fact = (economicsCoverage: string, lifetimePnlUsdc: number | null): ComparisonEconomicFact => ({
-			mode: "live", conditionId: CID_A, tokenId: "101", heldShares: 0, currentValueUsdc: 0,
-			remainingBasisUsdc: 4, unrealizedPnlUsdc: -4, realizedPnlUsdc: 1.5, lifetimePnlUsdc,
-			inventoryCoverage: "complete", economicsCoverage,
+		const closed = position({
+			status: "closed",
+			closedAt: "2026-10-02T15:30:00.000Z",
+		});
+		const fact = (
+			economicsCoverage: string,
+			lifetimePnlUsdc: number | null,
+		): ComparisonEconomicFact => ({
+			mode: "live",
+			conditionId: CID_A,
+			tokenId: "101",
+			heldShares: 0,
+			currentValueUsdc: 0,
+			remainingBasisUsdc: 4,
+			unrealizedPnlUsdc: -4,
+			realizedPnlUsdc: 1.5,
+			lifetimePnlUsdc,
+			inventoryCoverage: "complete",
+			economicsCoverage,
 		});
 		const read = async (economicFact: ComparisonEconomicFact) =>
-			(await buildBoundedMarketExposureGroups({
-				db: emptyExposureDb({ [CID_A]: { tokenId: "101", eventSlug: "match-a" } }),
-				billingAccountId: ACCOUNT_ID, walletAddress: OUR_WALLET, mode: "live",
-				livePositions: [], closedPositions: [closed], positionFacts: [economicFact],
-			})).groups[0];
+			(
+				await buildBoundedMarketExposureGroups({
+					db: emptyExposureDb({
+						[CID_A]: { tokenId: "101", eventSlug: "match-a" },
+					}),
+					billingAccountId: ACCOUNT_ID,
+					walletAddress: OUR_WALLET,
+					mode: "live",
+					livePositions: [],
+					closedPositions: [closed],
+					positionFacts: [economicFact],
+				})
+			).groups[0];
 		// The old unrealized + realized fallback would have reported -2.5 here.
 		const partial = await read(fact("partial", null));
-		const partialOwn = partial?.lines[0]?.participants.find((p) => p.side === "our_wallet");
+		const partialOwn = partial?.lines[0]?.participants.find(
+			(p) => p.side === "our_wallet",
+		);
 		expect(partialOwn?.net.pnlUsdc).toBeNull();
 		expect(partial?.lines[0]?.pnlUsd).toBeNull();
 		expect(partial?.pnlUsd).toBeNull();
 		const complete = await read(fact("complete", -7.588889));
-		expect(complete?.lines[0]?.participants.find((p) => p.side === "our_wallet")?.net.pnlUsdc).toBe(-7.59);
+		expect(
+			complete?.lines[0]?.participants.find((p) => p.side === "our_wallet")?.net
+				.pnlUsdc,
+		).toBe(-7.59);
 		expect(complete?.pnlUsd).toBe(-7.59);
 	});
 
@@ -1330,7 +1488,9 @@ describe("bug.5209 resting-first stats input", () => {
 			}),
 		});
 
-		expect(statsInputs[0]).toEqual(expect.arrayContaining([CID_RESTING, CID_A]));
+		expect(statsInputs[0]).toEqual(
+			expect.arrayContaining([CID_RESTING, CID_A]),
+		);
 		const stats = dashboard.execution.maker_condition_stats ?? [];
 		expect(stats[0]).toMatchObject({
 			conditionId: CID_RESTING,
@@ -1338,7 +1498,9 @@ describe("bug.5209 resting-first stats input", () => {
 			eventSlug: "cbb-iowast-msrst",
 			marketTitle: "Iowa State vs Missouri State",
 		});
-		expect(WalletExecutionMakerConditionStatsSchema.parse(stats[0])).toBeTruthy();
+		expect(
+			WalletExecutionMakerConditionStatsSchema.parse(stats[0]),
+		).toBeTruthy();
 	});
 });
 

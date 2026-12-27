@@ -165,6 +165,7 @@ export async function getMakerLedgerSnapshotForAccount(
 			0,
 			MAKER_CONDITION_STATS_MAX_CONDITIONS,
 		),
+		algorithmIds: [MAKER_ALGORITHM_ID],
 	});
 	let outcomes: PolyAccountMakerLedgerSnapshotResponse["outcomes"] = [];
 	if (distinctConditions.length > 0) {

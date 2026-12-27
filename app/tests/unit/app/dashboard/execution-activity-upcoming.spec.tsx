@@ -563,7 +563,7 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 		).toBeInTheDocument();
 	});
 
-	it("shows dual-slate switcher when both market-maker and rewards-maker publish slates", () => {
+	it("follows ?algo= focus instead of rendering a bespoke dual-slate toggle (task.1791071362)", async () => {
 		state.algorithmsOverride = [
 			{
 				algorithmId: "poly.market-maker.two-sided",
@@ -621,16 +621,52 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 			},
 		];
 
-		render(<ExecutionActivityCard principalId="acct-1" />);
+		window.history.replaceState(null, "", "/dashboard");
+		const { unmount } = render(<ExecutionActivityCard principalId="acct-1" />);
 
 		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
 		expect(screen.getByText("BOS vs NYK Moneyline")).toBeInTheDocument();
+		// Bespoke 2-button slate toggle is removed (task.1791071362); focus follows ?algo=.
+		expect(
+			screen.queryByRole("button", { name: "Rewards maker" }),
+		).not.toBeInTheDocument();
+		unmount();
 
-		fireEvent.click(screen.getByRole("button", { name: "Rewards maker" }));
-		expect(screen.getByText("rewards-ranker/v1")).toBeInTheDocument();
+		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
+		render(<ExecutionActivityCard principalId="acct-1" />);
+		expect(await screen.findByText("rewards-ranker/v1")).toBeInTheDocument();
 		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
+		window.history.replaceState(null, "", "/");
+	});
 
-		fireEvent.click(screen.getByRole("button", { name: "Market maker" }));
-		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
+	it("shows explicit empty-slate notice when focused algorithm has no slate observation (task.1791071362)", async () => {
+		state.algorithmsOverride = [
+			{
+				algorithmId: "poly.market-maker.two-sided",
+				desiredEnabled: true,
+				effectiveConfig: null,
+				observation: {
+					slate: {
+						changedAt: "2026-12-26T16:00:00.000Z",
+						selectorVersion: "market-ranker/v1.9",
+						counts: { candidates: 10, eligible: 2, prepared: 0, active: 1 },
+						items: [],
+					},
+				},
+			},
+			{
+				algorithmId: "poly.rewards-maker",
+				desiredEnabled: false,
+				effectiveConfig: null,
+				observation: null,
+			},
+		];
+		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
+		render(<ExecutionActivityCard principalId="acct-1" />);
+		expect(
+			await screen.findByText("No slate observation for Rewards maker."),
+		).toBeInTheDocument();
+		expect(screen.queryByText("market-ranker/v1.9")).not.toBeInTheDocument();
+		window.history.replaceState(null, "", "/");
 	});
 });
