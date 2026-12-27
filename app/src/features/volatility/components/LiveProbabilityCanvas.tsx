@@ -953,7 +953,7 @@ export function LiveProbabilityCanvas({
 				isMultiMode,
 				accountTraceMode,
 			);
-			const padTop = 20;
+			const padTop = 24;
 			const padBottom = 26;
 			const plotW = Math.max(40, width - padLeft - padRight);
 			const plotH = Math.max(
@@ -3070,7 +3070,7 @@ export function LiveProbabilityCanvas({
 				className={cn("block h-full w-full touch-pan-y", cursorClass)}
 			/>
 			{isAccountTrace || viewportUi.isZoomed ? (
-				<div className="pointer-events-auto absolute top-1 right-2 z-20 flex items-center gap-1">
+				<div className="pointer-events-auto absolute top-0 left-2 z-20 flex items-center gap-1 sm:right-1.5 sm:left-auto">
 					{viewportUi.isZoomed ? (
 						<button
 							type="button"
