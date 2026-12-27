@@ -33,7 +33,7 @@ import type {
 	PolyTraderSigningContext,
 	PolyTraderWalletPort,
 } from "@cogni/poly-wallet";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import type { Logger } from "pino";
 import {
 	type Account,
@@ -252,6 +252,7 @@ export async function startMergePipelines(
 					mergeMode: polyAccountSettlementControls.mergeMode,
 					mergeAllowPmV2: polyAccountSettlementControls.mergeAllowPmV2,
 					mergeMinShares: polyAccountSettlementControls.mergeMinShares,
+					updatedAt: polyAccountSettlementControls.updatedAt,
 				})
 				.from(polyAccountSettlementControls)
 				.where(
@@ -273,7 +274,35 @@ export async function startMergePipelines(
 				mergeMode: row.mergeMode as AccountMergePolicy["mergeMode"],
 				allowPmV2: Boolean(row.mergeAllowPmV2),
 				minMergeShares: Number(row.mergeMinShares),
+				updatedAtMs: row.updatedAt.getTime(),
 			};
+		};
+
+		const readRecentlySkippedConditions = async (params: {
+			readonly conditionIds: readonly string[];
+			readonly isDryRun: boolean;
+			readonly sinceMs: number;
+		}): Promise<Set<string>> => {
+			const uniqueConds = [
+				...new Set(
+					params.conditionIds.map((c) => c.trim().toLowerCase()).filter(Boolean),
+				),
+			];
+			if (uniqueConds.length === 0) return new Set();
+			const rows = await deps.serviceDb
+				.select({ conditionId: polyMergeJobs.conditionId })
+				.from(polyMergeJobs)
+				.where(
+					and(
+						eq(polyMergeJobs.billingAccountId, billingAccountId),
+						eq(polyMergeJobs.funderAddress, funderLower),
+						inArray(polyMergeJobs.conditionId, uniqueConds),
+						eq(polyMergeJobs.status, "skipped"),
+						eq(polyMergeJobs.dryRun, params.isDryRun),
+						gte(polyMergeJobs.updatedAt, new Date(params.sinceMs)),
+					),
+				);
+			return new Set(rows.map((r) => r.conditionId.toLowerCase()));
 		};
 
 		const hasFreshAccountSync = async (): Promise<boolean> => {
@@ -378,6 +407,7 @@ export async function startMergePipelines(
 							billingAccountId,
 							conditionIds,
 						),
+					readRecentlySkippedConditions,
 					getConditionMetadata: (conditionId) =>
 						clobClient.getConditionMetadata(conditionId),
 					mergeJobs,

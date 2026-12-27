@@ -146,6 +146,8 @@ export interface AccountMergePolicy {
 	readonly mergeMode: MergePipelineMode;
 	readonly allowPmV2: boolean;
 	readonly minMergeShares: number;
+	/** Optional policy row `updated_at` epoch ms; resets skip cooldown immediately on policy edit. */
+	readonly updatedAtMs?: number;
 }
 
 export interface MergeWorkerDeps {

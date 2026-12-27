@@ -28,7 +28,10 @@ import {
 	POLYGON_PUSD,
 	POLYGON_USDC_E,
 } from "@cogni/poly-market-provider/adapters/polymarket";
-import { MERGE_CENT_STEP_ATOMIC } from "@cogni/poly-market-provider/policy";
+import {
+	MERGE_CENT_STEP_ATOMIC,
+	MERGE_DEFAULT_SAFETY_BUFFER_ATOMIC,
+} from "@cogni/poly-market-provider/policy";
 import {
 	applyConfirmedMergesFifo,
 	type ConfirmedMergeJob,
@@ -36,6 +39,9 @@ import {
 } from "@/features/trading/merge-lot-reduction";
 import type { MergeJobsPort } from "@/ports";
 import type { AccountMergePolicy } from "./merge-worker";
+
+/** Cooldown before re-enqueueing a condition that terminated as `skipped` (prevents 60s permanent row churn). */
+export const MERGE_SKIP_COOLDOWN_MS = 15 * 60_000;
 
 const CONDITION_ID_HEX_RE = /^0x[a-f0-9]{64}$/;
 const BYTES31_RIGHT_PADDED_RE = /^0x[a-f0-9]{62}00$/;
@@ -56,6 +62,12 @@ interface LoggerLike {
 	warn: (obj: object, msg?: string) => void;
 }
 
+export interface ReadRecentlySkippedParams {
+	readonly conditionIds: readonly string[];
+	readonly isDryRun: boolean;
+	readonly sinceMs: number;
+}
+
 export interface EnqueueMatchedPairsDeps {
 	readonly billingAccountId: string;
 	readonly funderAddress: `0x${string}`;
@@ -64,10 +76,14 @@ export interface EnqueueMatchedPairsDeps {
 	readonly readConfirmedMerges: (
 		conditionIds: readonly string[],
 	) => Promise<ReadonlyMap<string, readonly ConfirmedMergeJob[]>>;
+	readonly readRecentlySkippedConditions?: (
+		params: ReadRecentlySkippedParams,
+	) => Promise<ReadonlySet<string>>;
 	readonly getConditionMetadata: (
 		conditionId: string,
 	) => Promise<ClobConditionMetadataResult>;
 	readonly mergeJobs: Pick<MergeJobsPort, "enqueue">;
+	readonly nowMs?: () => number;
 	readonly onEnqueued?: () => void;
 	readonly logger: LoggerLike;
 }
@@ -189,18 +205,53 @@ export async function enqueueMatchedPairsForAccount(
 		};
 	}
 
-	const confirmedByCond = await deps.readConfirmedMerges(candidateConds);
+	const isDryRun = policy.mergeMode !== "live";
+	const nowMs = (deps.nowMs ?? Date.now)();
+	const cooldownFloorMs = nowMs - MERGE_SKIP_COOLDOWN_MS;
+	const sinceMs =
+		policy.updatedAtMs !== undefined && Number.isFinite(policy.updatedAtMs)
+			? Math.max(cooldownFloorMs, policy.updatedAtMs)
+			: cooldownFloorMs;
+
+	const [confirmedByCond, recentlySkipped] = await Promise.all([
+		deps.readConfirmedMerges(candidateConds),
+		deps.readRecentlySkippedConditions
+			? deps.readRecentlySkippedConditions({
+					conditionIds: candidateConds,
+					isDryRun,
+					sinceMs,
+				})
+			: Promise.resolve(new Set<string>()),
+	]);
+	const minMergeSharesAtomic =
+		BigInt(Math.max(1, Math.floor(policy.minMergeShares))) * 1_000_000n;
 	const funderLower = deps.funderAddress.toLowerCase() as `0x${string}`;
 	let enqueued = 0;
 	let alreadyActive = 0;
 	let skipped = 0;
 
 	for (const cond of candidateConds) {
+		if (recentlySkipped.has(cond)) {
+			skipped += 1;
+			continue;
+		}
 		const byToken = lotsByCondAndToken.get(cond);
 		if (!byToken) continue;
-		for (const lots of byToken.values()) lots.sort(compareLotOrder);
+		let minOpenLotCreatedAtMs = Number.POSITIVE_INFINITY;
+		for (const lots of byToken.values()) {
+			lots.sort(compareLotOrder);
+			for (const lot of lots) {
+				if (lot.createdAtMs < minOpenLotCreatedAtMs) {
+					minOpenLotCreatedAtMs = lot.createdAtMs;
+				}
+			}
+		}
 
-		const jobs = confirmedByCond.get(cond) ?? [];
+		// Parity with order-ledger.ts: confirmed merges from an earlier closed
+		// lifecycle must never subtract from newly opened lots on the same condition.
+		const jobs = (confirmedByCond.get(cond) ?? []).filter(
+			(j) => j.confirmedAtMs >= minOpenLotCreatedAtMs,
+		);
 		const reduced =
 			jobs.length > 0
 				? applyConfirmedMergesFifo({ lotsByToken: byToken, jobs })
@@ -226,7 +277,16 @@ export async function enqueueMatchedPairsForAccount(
 		}
 
 		const matchedShares = Math.min(t0.shares, t1.shares);
-		if (matchedShares < policy.minMergeShares) {
+		// Align minimum check with decideMerge's 0.10-share safety buffer and cent-floor
+		// so pairs in [min, min + 0.10) do not churn into below_min_merge_shares skips.
+		const matchedAtomic = BigInt(Math.floor(matchedShares * 1_000_000));
+		const afterBufferAtomic =
+			matchedAtomic > MERGE_DEFAULT_SAFETY_BUFFER_ATOMIC
+				? matchedAtomic - MERGE_DEFAULT_SAFETY_BUFFER_ATOMIC
+				: 0n;
+		const mergeableAfterBuffer =
+			(afterBufferAtomic / MERGE_CENT_STEP_ATOMIC) * MERGE_CENT_STEP_ATOMIC;
+		if (mergeableAfterBuffer < minMergeSharesAtomic) {
 			skipped += 1;
 			continue;
 		}
@@ -256,6 +316,15 @@ export async function enqueueMatchedPairsForAccount(
 
 		if (protocol === "pm_v2") {
 			if (!BYTES31_RIGHT_PADDED_RE.test(cond)) {
+				skipped += 1;
+				continue;
+			}
+			// Fail-fast parity with observePmV2MergeBurn (Ids.sol:computePositionId).
+			const cidPrefix = BigInt(cond) >> 8n;
+			if (
+				BigInt(t0.tokenId) >> 8n !== cidPrefix ||
+				BigInt(t1.tokenId) >> 8n !== cidPrefix
+			) {
 				skipped += 1;
 				continue;
 			}
@@ -304,7 +373,7 @@ export async function enqueueMatchedPairsForAccount(
 			collateralToken,
 			mergeAmountAtomic: amountAtomic.toString(),
 			expectedUsdcAtomic: amountAtomic.toString(),
-			dryRun: policy.mergeMode !== "live",
+			dryRun: isDryRun,
 		});
 
 		if (result.alreadyActive) {
