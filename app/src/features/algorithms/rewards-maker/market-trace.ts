@@ -113,15 +113,27 @@ function buildFallbackSeriesFromMarkers(
 	return out;
 }
 
+function unwrapRewardsMakerConfig(
+	effectiveConfig: Record<string, unknown> | null,
+	parseConfig: (raw: unknown) => RewardsMakerConfig | null,
+): RewardsMakerConfig | null {
+	if (!effectiveConfig) return null;
+	const direct = parseConfig(effectiveConfig);
+	if (direct !== null) return direct;
+	const nested = effectiveConfig.config;
+	if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+		return parseConfig(nested);
+	}
+	return null;
+}
+
 export function projectRewardsMakerTrace(
 	input: AlgorithmMarketTraceInput,
 	parseConfig: (raw: unknown) => RewardsMakerConfig | null,
 ): AlgorithmMarketTrace {
 	const [tokenA, tokenB] = input.tokenIds;
 	const [outcomeA, outcomeB] = input.outcomes;
-	const config = input.effectiveConfig
-		? parseConfig(input.effectiveConfig)
-		: null;
+	const config = unwrapRewardsMakerConfig(input.effectiveConfig, parseConfig);
 	const fillsTruncated = input.fillsTruncated === true;
 	const tradesTruncated = input.tradesTruncated === true;
 	const restingOrdersTruncated = input.restingOrdersTruncated === true;

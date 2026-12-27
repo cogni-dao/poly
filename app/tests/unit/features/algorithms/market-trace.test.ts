@@ -7,6 +7,7 @@ import {
 	computeAlgorithmTraceDigests,
 	computeTrackingPnlAtPrice,
 	dedupeDesiredQuotesAgainstResting,
+	formatPositionDirectionSummary,
 	formatTraceUtcAxis,
 	projectAlgorithmMarketTrace,
 	renderAlgorithmMarketTraceSvg,
@@ -761,6 +762,81 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 				],
 			}),
 		).toEqual([]);
+	});
+
+	it("renders live non-zero Tracking P&L in SVG when priceSeries ends before fills and unwraps rewards-maker policy envelope", () => {
+		const trace = projectAlgorithmMarketTrace(
+			baseInput({
+				algorithmId: "poly.rewards-maker",
+				effectiveConfig: {
+					market: { kind: "event" },
+					config: {
+						quoteOffsetFraction: 0.35,
+						maxQuoteOffsetCents: 1.5,
+						sizeShares: 20,
+						marketCapUsd: 50,
+						maxInventorySkewShares: 20,
+						requoteTicks: 1,
+						staleBookMs: 45_000,
+						minMid: 0.27,
+						maxMid: 0.73,
+						minHoursToExpiry: 1.5,
+					},
+					maxMarkets: 6,
+				},
+				priceSeries: [
+					{ tsMs: 1_766_700_000_000, mid: 0.4 },
+					{ tsMs: 1_766_700_060_000, mid: 0.42 },
+				],
+				fills: [
+					{
+						id: "f-late",
+						tsMs: 1_766_703_600_000,
+						tokenId: TOKEN_A,
+						side: "BUY",
+						price: 0.4,
+						shares: 10,
+						role: "maker",
+						orderId: "o-late",
+						feeUsdc: 0,
+					},
+				],
+			}),
+		);
+		expect(trace.summary.configAvailable).toBe(true);
+		expect(trace.currentMidA).toBeCloseTo(0.42, 4);
+		const svg = renderAlgorithmMarketTraceSvg(trace);
+		expect(svg).toContain("+$0.20");
+		const svgLive = renderAlgorithmMarketTraceSvg({
+			...trace,
+			currentMidA: 0.65,
+			windowEndMs: 1_766_707_200_000,
+		});
+		expect(svgLive).toContain("+$2.50");
+		expect(svgLive).toContain('text-anchor="end">BE 40¢</text>');
+
+		const lossSummary = formatPositionDirectionSummary(
+			{
+				tsMs: 1_000,
+				sharesA: 10,
+				sharesB: 6,
+				costUsdcA: 8,
+				costUsdcB: 5,
+				realizedPnlUsdc: 0,
+				feesUsdc: 0,
+				feesComplete: true,
+				basisComplete: true,
+				matchedShares: 6,
+				netDeltaShares: 4,
+				preferredDirection: "up",
+				breakevenProbA: 1.75,
+				pnlAtYesWinUsdc: -3,
+				pnlAtNoWinUsdc: -7,
+			},
+			"Yes",
+			"No",
+		);
+		expect(lossSummary).toContain("Always -");
 	});
 
 	it("escapes XML special characters in SVG text and formats UTC axis labels purely", () => {

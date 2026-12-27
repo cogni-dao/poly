@@ -766,7 +766,8 @@ export function MarketTraceLens({
 						.filter((sib) => sib.isHeldOrQuoted)
 						.map((sib) => {
 							const active =
-								viewMode === "line" && sib.conditionId === normalizedCid;
+								(viewMode === "line" || lens === "svg") &&
+								sib.conditionId === normalizedCid;
 							return (
 								<button
 									key={sib.conditionId}
@@ -846,7 +847,7 @@ export function MarketTraceLens({
 			{showBottomStrip ? (
 				<div className="border-white/[0.06] border-t bg-[#090c11] px-4 py-2 text-xs">
 					<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-						<div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+						<div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
 							{displayedPnlUsd !== null && displayedPnlUsd !== undefined ? (
 								<span
 									className={

@@ -703,16 +703,21 @@ describe("getActiveMarketTraceForAccount", () => {
 						desired_enabled: 1,
 						updated_at: "2026-12-27T04:00:00.000Z",
 						config: {
-							quoteOffsetFraction: 0.35,
-							maxQuoteOffsetCents: 1.5,
-							sizeShares: 20,
-							marketCapUsd: 50,
-							maxInventorySkewShares: 20,
-							requoteTicks: 1,
-							staleBookMs: 45_000,
-							minMid: 0.27,
-							maxMid: 0.73,
-							minHoursToExpiry: 1.5,
+							market: { kind: "event", slugs: ["tokyo"] },
+							config: {
+								quoteOffsetFraction: 0.35,
+								maxQuoteOffsetCents: 1.5,
+								sizeShares: 20,
+								marketCapUsd: 50,
+								maxInventorySkewShares: 20,
+								requoteTicks: 1,
+								staleBookMs: 45_000,
+								minMid: 0.27,
+								maxMid: 0.73,
+								minHoursToExpiry: 1.5,
+							},
+							maxMarkets: 6,
+							risk: { maxOrderUsdc: 15 },
 						},
 					},
 				];
@@ -774,6 +779,7 @@ describe("getActiveMarketTraceForAccount", () => {
 		);
 		expect(res).not.toBeNull();
 		expect(res?.response.trace.algorithmId).toBe("poly.rewards-maker");
+		expect(res?.response.trace.summary.configAvailable).toBe(true);
 		expect(res?.response.trace.exitMechanism).toBe(
 			"paired_opposite_buy_to_settlement",
 		);

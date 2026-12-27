@@ -300,6 +300,9 @@ export function LiveProbabilityCanvas({
 	const displayMidRef = useRef<number>(liveMid);
 	const midVelocityRef = useRef<number>(0);
 	const hoverXRef = useRef<number | null>(null);
+	const renderedSpanRef = useRef<{ firstTs: number; lastTs: number } | null>(
+		null,
+	);
 	const [hoverInfo, setHoverInfo] = useState<{
 		x: number;
 		y: number;
@@ -797,6 +800,7 @@ export function LiveProbabilityCanvas({
 				firstTs + 1_000,
 				effectivePoints[effectivePoints.length - 1]?.tsMs ?? nowWallMs,
 			);
+			renderedSpanRef.current = { firstTs, lastTs };
 			const spanMs = lastTs - firstTs;
 			const xForTs = (tsMs: number) =>
 				padLeft + ((tsMs - firstTs) / spanMs) * histW;
@@ -1510,11 +1514,11 @@ export function LiveProbabilityCanvas({
 		}
 		hoverXRef.current = x;
 		const frac = (x - padLeft) / histW;
-		const firstTs = points[0]?.tsMs ?? Date.now();
-		const lastTs = Math.max(
-			firstTs + 1_000,
-			points[points.length - 1]?.tsMs ?? Date.now(),
-		);
+		const firstTs =
+			renderedSpanRef.current?.firstTs ?? points[0]?.tsMs ?? Date.now();
+		const lastTs =
+			renderedSpanRef.current?.lastTs ??
+			Math.max(firstTs + 1_000, points[points.length - 1]?.tsMs ?? Date.now());
 		const targetTs = firstTs + frac * (lastTs - firstTs);
 		let best = points[0] as CanvasProbabilityPoint;
 		let bestDist = Math.abs(best.tsMs - targetTs);
@@ -1539,7 +1543,7 @@ export function LiveProbabilityCanvas({
 							(activeStep.preferredDirection === "down" &&
 								activeStep.breakevenProbA > 1)
 						? "Always +"
-						: null
+						: "Always -"
 				: null;
 		setHoverInfo({
 			x,
@@ -1581,7 +1585,7 @@ export function LiveProbabilityCanvas({
 			/>
 			{hoverInfo ? (
 				<div
-					className="pointer-events-none absolute z-10 min-w-40 rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
+					className="pointer-events-none absolute z-10 min-w-40 max-w-[calc(100%-16px)] rounded-lg border border-white/15 bg-[#121926]/95 px-2.5 py-1.5 text-slate-100 text-xs shadow-2xl backdrop-blur"
 					style={{
 						left: Math.min(
 							Math.max(8, hoverInfo.x + 12),
@@ -1671,7 +1675,7 @@ export function LiveProbabilityCanvas({
 								hoverInfo.trackingPnlUsd !== undefined) ? (
 								<div className="mt-1.5 space-y-0.5 border-white/10 border-t pt-1 font-mono text-[10px] tabular-nums">
 									{hoverInfo.positionSummary ? (
-										<div className="text-slate-300">
+										<div className="break-words text-slate-300">
 											{hoverInfo.positionSummary}
 										</div>
 									) : null}

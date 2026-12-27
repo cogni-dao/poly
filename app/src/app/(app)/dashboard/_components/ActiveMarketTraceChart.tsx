@@ -96,9 +96,16 @@ export function ActiveMarketTraceChart({
 			120,
 			width - TRACE_SVG_LAYOUT.padLeft - TRACE_SVG_LAYOUT.padRight,
 		);
+		const hasPnlSubpane = (trace.positionTimeline?.length ?? 0) > 0;
+		const pnlSubpaneH = hasPnlSubpane ? TRACE_SVG_LAYOUT.pnlSubpaneHeight : 0;
+		const pnlGap = hasPnlSubpane ? TRACE_SVG_LAYOUT.pnlSubpaneGap : 0;
 		const plotH = Math.max(
 			100,
-			height - TRACE_SVG_LAYOUT.padTop - TRACE_SVG_LAYOUT.padBottom,
+			height -
+				TRACE_SVG_LAYOUT.padTop -
+				TRACE_SVG_LAYOUT.padBottom -
+				pnlSubpaneH -
+				pnlGap,
 		);
 		const histW = totalPlotW * TRACE_SVG_LAYOUT.historyFraction;
 		const nowX = TRACE_SVG_LAYOUT.padLeft + histW;

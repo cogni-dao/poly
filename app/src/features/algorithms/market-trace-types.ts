@@ -276,4 +276,6 @@ export const TRACE_SVG_LAYOUT = {
 	padBottom: 38,
 	padRight: 186,
 	historyFraction: 0.72,
+	pnlSubpaneHeight: 48,
+	pnlSubpaneGap: 10,
 } as const;

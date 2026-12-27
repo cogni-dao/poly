@@ -344,11 +344,10 @@ export function formatPositionDirectionSummary(
 		step.breakevenProbA <= 1
 			? ` · BE ${formatCents(step.breakevenProbA)}`
 			: step.breakevenProbA !== null
-				? step.preferredDirection === "up" && step.breakevenProbA < 0
+				? (step.preferredDirection === "up" && step.breakevenProbA < 0) ||
+					(step.preferredDirection === "down" && step.breakevenProbA > 1)
 					? " · Always +"
-					: step.preferredDirection === "down" && step.breakevenProbA > 1
-						? " · Always +"
-						: ""
+					: " · Always -"
 				: "";
 	return `+${netStr} ${netSide}${pairs}${be} · Wants ${shortA} ${arrow}`;
 }

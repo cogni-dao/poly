@@ -239,8 +239,8 @@ export function renderAlgorithmMarketTraceSvg(
 	const padRight = TRACE_SVG_LAYOUT.padRight;
 	const timeline = trace.positionTimeline ?? [];
 	const hasPnlSubpane = timeline.length > 0;
-	const pnlSubpaneH = hasPnlSubpane ? 48 : 0;
-	const pnlGap = hasPnlSubpane ? 10 : 0;
+	const pnlSubpaneH = hasPnlSubpane ? TRACE_SVG_LAYOUT.pnlSubpaneHeight : 0;
+	const pnlGap = hasPnlSubpane ? TRACE_SVG_LAYOUT.pnlSubpaneGap : 0;
 	const totalPlotW = Math.max(120, width - padLeft - padRight);
 	const plotH = Math.max(
 		100,
@@ -355,9 +355,9 @@ export function renderAlgorithmMarketTraceSvg(
 				parts.push(
 					`<line x1="${fmt(x1)}" y1="${fmt(yBe)}" x2="${fmt(nowX)}" y2="${fmt(yLive)}" stroke="${diagColor}" stroke-width="1.1" stroke-dasharray="4 3"/>`,
 				);
-				// Right-edge compact BE badge inside future margin when space allows
+				// Compact BE badge inside the history box (right-aligned to NOW) so it never crowds future standing rails
 				parts.push(
-					`<text x="${fmt(nowX + 6)}" y="${fmt(Math.max(padTop + 10, Math.min(padTop + plotH - 6, yBe - 3)))}" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="600">BE ${escapeXml(formatCentsTag(rawBe))}</text>`,
+					`<text x="${fmt(nowX - 6)}" y="${fmt(Math.max(padTop + 10, Math.min(padTop + plotH - 6, yBe - 3)))}" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="600" text-anchor="end">BE ${escapeXml(formatCentsTag(rawBe))}</text>`,
 				);
 			}
 		}
@@ -730,12 +730,27 @@ export function renderAlgorithmMarketTraceSvg(
 				pnl: computeTrackingPnlAtPrice(step, pt.mid),
 			});
 		}
-		if (pPts.length === 0 && trace.currentMidA !== null) {
-			const lastStep = timeline[timeline.length - 1];
-			if (lastStep) {
-				const liveVal = computeTrackingPnlAtPrice(lastStep, trace.currentMidA);
+		const lastPriceTs =
+			trace.priceSeries.length > 0
+				? (trace.priceSeries[trace.priceSeries.length - 1]?.tsMs ?? -Infinity)
+				: -Infinity;
+		const lastStep = timeline[timeline.length - 1];
+		if (lastStep && trace.currentMidA !== null) {
+			const liveVal = computeTrackingPnlAtPrice(lastStep, trace.currentMidA);
+			if (pPts.length === 0) {
 				pPts.push({ x: xForTs(lastStep.tsMs), y: 0, pnl: liveVal });
 				pPts.push({ x: nowX, y: 0, pnl: liveVal });
+			} else if (lastPriceTs < lastStep.tsMs) {
+				const stepX = xForTs(lastStep.tsMs);
+				pPts.push({ x: stepX, y: 0, pnl: liveVal });
+				if (Math.abs(nowX - stepX) >= 0.5) {
+					pPts.push({ x: nowX, y: 0, pnl: liveVal });
+				}
+			} else {
+				const prevX = pPts[pPts.length - 1]?.x ?? padLeft;
+				if (Math.abs(nowX - prevX) >= 0.5 || pPts.length === 1) {
+					pPts.push({ x: nowX, y: 0, pnl: liveVal });
+				}
 			}
 		}
 		const maxAbs = Math.max(1, ...pPts.map((p) => Math.abs(p.pnl)));
