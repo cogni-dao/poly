@@ -154,7 +154,7 @@ export const rewardsMakerDefinition: AlgorithmDefinition<
 	RewardsMakerConfig
 > = Object.freeze({
 	algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-	codeVersion: "rewards-maker/v1",
+	codeVersion: "rewards-maker/v2",
 	inputContractVersion: REWARDS_MAKER_INPUT_CONTRACT_V2,
 	configSchemaVersion: "rewards-maker-config-v1",
 	nativeTrigger: "book_change",

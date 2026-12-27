@@ -289,6 +289,20 @@ export function planRewardsMakerQuotes(args: {
 		};
 	}
 
+	let yesShares = 0;
+	let noShares = 0;
+	let heldCostUsd = 0;
+	for (const h of input.holdings) {
+		if (h.tokenId === input.yesTokenId) {
+			yesShares += h.shares;
+			heldCostUsd += h.costUsdc;
+		} else if (h.tokenId === input.noTokenId) {
+			noShares += h.shares;
+			heldCostUsd += h.costUsdc;
+		}
+	}
+
+	const netYes = yesShares - noShares;
 	const yesMid = (input.yesBook.bestBid + input.yesBook.bestAsk) / 2;
 	const noMid = 1 - yesMid;
 	const halfSpread = (input.yesBook.bestAsk - input.yesBook.bestBid) / 2;
@@ -335,6 +349,52 @@ export function planRewardsMakerQuotes(args: {
 		tick,
 	);
 
+	// Bounded cent-invariant Avellaneda-Stoikov inventory skew (rewards-maker/v2):
+	// retreat the heavy leg by 1-2c (capped at 2c per Barzykin anti-skew-sniffer rule)
+	// and advance the hedge leg by 1c while respecting book, mid, band, and sub-unit bounds.
+	let skewSteps = 0;
+	if (Math.abs(netYes) > EPS) {
+		const skewUnit = Math.max(tick, floorTick(0.01, tick));
+		skewSteps = Math.min(
+			2,
+			Math.max(
+				1,
+				Math.floor(Math.abs(netYes) / Math.max(1, config.sizeShares)),
+			),
+		);
+		if (netYes > 0) {
+			const shiftedYes =
+				Math.round((yesBid - skewSteps * skewUnit) * scale) / scale;
+			if (shiftedYes > 0 && yesMid - shiftedYes < maxSpreadUsd - EPS) {
+				yesBid = shiftedYes;
+			}
+			const shiftedNo = Math.round((noBid + skewUnit) * scale) / scale;
+			if (
+				shiftedNo < input.noBook.bestAsk - EPS &&
+				noMid - shiftedNo > EPS &&
+				noMid - shiftedNo < maxSpreadUsd - EPS &&
+				yesBid + shiftedNo <= 1 - tick + EPS
+			) {
+				noBid = shiftedNo;
+			}
+		} else {
+			const shiftedNo =
+				Math.round((noBid - skewSteps * skewUnit) * scale) / scale;
+			if (shiftedNo > 0 && noMid - shiftedNo < maxSpreadUsd - EPS) {
+				noBid = shiftedNo;
+			}
+			const shiftedYes = Math.round((yesBid + skewUnit) * scale) / scale;
+			if (
+				shiftedYes < input.yesBook.bestAsk - EPS &&
+				yesMid - shiftedYes > EPS &&
+				yesMid - shiftedYes < maxSpreadUsd - EPS &&
+				shiftedYes + noBid <= 1 - tick + EPS
+			) {
+				yesBid = shiftedYes;
+			}
+		}
+	}
+
 	// Tie-break when yesBid + noBid > 1 - tick: step down the tighter-distance leg
 	// (tie: NO first, alternating by tick) until strictly sub-unit, keeping both legs
 	// symmetric to maximize min(Q_one, Q_two) inside maxSpreadUsd.
@@ -373,21 +433,6 @@ export function planRewardsMakerQuotes(args: {
 			diagnostics: { yesBid, noBid, yesMid, maxSpreadUsd },
 		};
 	}
-
-	let yesShares = 0;
-	let noShares = 0;
-	let heldCostUsd = 0;
-	for (const h of input.holdings) {
-		if (h.tokenId === input.yesTokenId) {
-			yesShares += h.shares;
-			heldCostUsd += h.costUsdc;
-		} else if (h.tokenId === input.noTokenId) {
-			noShares += h.shares;
-			heldCostUsd += h.costUsdc;
-		}
-	}
-
-	const netYes = yesShares - noShares;
 	const quoteYes = netYes < config.maxInventorySkewShares - EPS;
 	const quoteNo = -netYes < config.maxInventorySkewShares - EPS;
 	const isSkewed = quoteYes !== quoteNo;
@@ -504,7 +549,14 @@ export function planRewardsMakerQuotes(args: {
 			reason: "quote_hold",
 			orders: [],
 			cancellations: [],
-			diagnostics: { yesBid, noBid, shares, heldTokens: heldTokens.size },
+			diagnostics: {
+				yesBid,
+				noBid,
+				shares,
+				heldTokens: heldTokens.size,
+				netYes,
+				skewSteps,
+			},
 		};
 	}
 
@@ -513,6 +565,14 @@ export function planRewardsMakerQuotes(args: {
 		reason: isSkewed ? "inventory_skew_single_side" : "quote_active",
 		orders,
 		cancellations,
-		diagnostics: { yesBid, noBid, shares, yesMid, offsetUsd: targetOffsetUsd },
+		diagnostics: {
+			yesBid,
+			noBid,
+			shares,
+			yesMid,
+			offsetUsd: targetOffsetUsd,
+			netYes,
+			skewSteps,
+		},
 	};
 }
