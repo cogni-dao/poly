@@ -133,11 +133,15 @@ export function useMarketPriceHistory({
 		gcTime: 5 * 60_000,
 		retry: 1,
 		refetchOnWindowFocus: false,
+		// Keep previous points only when switching timeframes on the same tokenId (ONE_SNAPSHOT).
+		placeholderData: (prev, prevQuery) =>
+			prevQuery?.queryKey[3] === tokenId ? prev : undefined,
 	});
 
 	return {
 		points: query.data ?? [],
 		isLoading: query.isLoading,
+		isFetching: query.isFetching,
 	};
 }
 

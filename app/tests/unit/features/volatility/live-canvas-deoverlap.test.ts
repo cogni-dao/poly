@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import { describe, expect, it } from "vitest";
-import { deoverlapRightLabels } from "@/features/volatility/components/LiveProbabilityCanvas";
+import {
+	clusterFillMarkers,
+	deoverlapRightLabels,
+} from "@/features/volatility/components/LiveProbabilityCanvas";
 
 describe("deoverlapRightLabels", () => {
 	it("returns empty and single-item arrays cleanly inside bounds", () => {
@@ -110,5 +113,50 @@ describe("deoverlapRightLabels", () => {
 			20,
 		);
 		expect(crowded.map((i) => i.labelY)).toEqual([100, 110, 120, 130, 140]);
+	});
+});
+
+describe("clusterFillMarkers", () => {
+	it("collapses overlapping fills within radius and keeps distinct fills separate", () => {
+		const markers = [
+			{
+				id: "f1",
+				tsMs: 1_000,
+				side: "BUY" as const,
+				nativePrice: 0.4,
+				chartProbA: 0.4,
+				shares: 5,
+				kind: "long_entry",
+			},
+			{
+				id: "f2",
+				tsMs: 1_002,
+				side: "BUY" as const,
+				nativePrice: 0.402,
+				chartProbA: 0.402,
+				shares: 10,
+				kind: "long_entry",
+			},
+			{
+				id: "f3",
+				tsMs: 1_050,
+				side: "SELL" as const,
+				nativePrice: 0.55,
+				chartProbA: 0.55,
+				shares: 5,
+				kind: "long_exit",
+			},
+		];
+		const clusters = clusterFillMarkers(
+			markers,
+			(ts) => ts - 1_000,
+			(p) => (1 - p) * 200,
+			6,
+		);
+		expect(clusters).toHaveLength(2);
+		expect(clusters[0]?.count).toBe(2);
+		expect(clusters[0]?.representative.id).toBe("f2");
+		expect(clusters[1]?.count).toBe(1);
+		expect(clusters[1]?.representative.id).toBe("f3");
 	});
 });

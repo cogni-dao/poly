@@ -28,16 +28,11 @@ import type {
 	AlgorithmTraceLine,
 	AlgorithmTraceMarker,
 	AlgorithmTracePricePoint,
-	AlgorithmTraceZone,
 } from "../market-trace-types";
 import type { LateSettleConfig } from "./planner/plan";
 
 function round4(value: number): number {
 	return Math.round(value * 10_000) / 10_000;
-}
-
-function round2(value: number): number {
-	return Math.round(value * 100) / 100;
 }
 
 function formatCents(prob: number): string {
@@ -184,7 +179,6 @@ export function projectLateSettleTrace(
 		);
 
 	const lines: AlgorithmTraceLine[] = [];
-	const zones: AlgorithmTraceZone[] = [];
 
 	const positionTimeline = replayPositionTimeline({
 		fills,
@@ -196,47 +190,6 @@ export function projectLateSettleTrace(
 		positionTimeline.length > 0
 			? (positionTimeline[positionTimeline.length - 1] ?? null)
 			: null;
-
-	if (positionTimeline.length === 0 && vwapA !== null) {
-		lines.push({
-			id: "vwap:a",
-			kind: "vwap_a",
-			side: "BUY",
-			tokenId: tokenA,
-			nativePrice: vwapA,
-			chartProbA: vwapA,
-			shares: sharesA,
-			label: `VWAP ${outcomeA} ${formatCents(vwapA)}`,
-			sublabel: sharesA !== null ? `${sharesA.toFixed(1)} sh` : null,
-			tone: "sky",
-			style: "dotted",
-			extendsFuture: false,
-		});
-		zones.push({
-			id: "zone:settlement",
-			kind: "settlement_profit",
-			minProbA: vwapA,
-			maxProbA: 1,
-			scope: "future",
-			tone: "emerald",
-			label: `Settle $1.00 (+${round2((1 - vwapA) * 100).toFixed(1)}¢/sh)`,
-		});
-	}
-
-	lines.push({
-		id: "target:settlement",
-		kind: "settlement_target",
-		side: null,
-		tokenId: tokenA,
-		nativePrice: 1,
-		chartProbA: 1,
-		shares: sharesA,
-		label: "SETTLE $1.00",
-		sublabel: "hold_to_settlement",
-		tone: "emerald",
-		style: "dashed",
-		extendsFuture: true,
-	});
 
 	for (const order of restingOrders) {
 		const isSecondary = order.tokenId === tokenB;
@@ -325,7 +278,7 @@ export function projectLateSettleTrace(
 		priceSeries,
 		markers,
 		lines,
-		zones,
+		zones: [],
 		positionTimeline,
 		summary: {
 			configAvailable: config !== null,

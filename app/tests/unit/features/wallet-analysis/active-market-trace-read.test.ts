@@ -288,7 +288,7 @@ describe("getActiveMarketTraceForAccount", () => {
 		expect(first).not.toBeNull();
 		expect(second).not.toBeNull();
 		expect(first?.response.trace_digest).toBe(second?.response.trace_digest);
-		expect(first?.response.image.sha256).toBe(second?.response.image.sha256);
+		expect(first?.response.image?.sha256).toBe(second?.response.image?.sha256);
 		expect(first?.response.trace.dataQuality.fillSource).toBe("mixed");
 		expect(first?.response.trace.dataQuality.priceSeriesSource).toBe(
 			"market_price_history",
@@ -707,8 +707,18 @@ describe("getActiveMarketTraceForAccount", () => {
 		);
 		expect(r1?.response.market.event_slug).toBe("cbb-prov-vill-2026-12-22");
 		expect(r1?.response.trace_digest).toBe(r2?.response.trace_digest);
-		expect(r1?.response.image.sha256).toBe(r2?.response.image.sha256);
-		expect(r1?.response.image.svg).toContain("<svg");
+		expect(r1?.response.image?.sha256).toBe(r2?.response.image?.sha256);
+		expect(r1?.response.image?.svg).toContain("<svg");
+
+		const noSvg = await getActiveMarketTraceForAccount(
+			runSlateOnly("2026-12-26T06:04:59.000Z").tx,
+			ACCOUNT_ID,
+			{ condition_id: CONDITION_ID, include_svg: "false" },
+			"candidate-a",
+		);
+		expect(noSvg).not.toBeNull();
+		expect(noSvg?.response.image).toBeUndefined();
+		expect(noSvg?.response.trace_digest).toBe(r1?.response.trace_digest);
 		expect(
 			m1.seen.some((q) => q.includes("FROM poly_algorithm_observations")),
 		).toBe(true);

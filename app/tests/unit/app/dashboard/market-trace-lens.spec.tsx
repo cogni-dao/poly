@@ -24,6 +24,13 @@ vi.mock("@/app/(app)/dashboard/_api/fetchActiveMarketTrace", () => ({
 	fetchActiveMarketTrace: (...args: unknown[]) => mockFetchTrace(...args),
 }));
 
+const mockUseMarketPriceHistory = vi.fn(() => ({
+	points: [],
+	isLoading: false,
+	isFetching: false,
+}));
+const mockCanvasProps = vi.fn();
+
 vi.mock("@/features/volatility", () => ({
 	AnimatedNumber: ({
 		value,
@@ -32,12 +39,15 @@ vi.mock("@/features/volatility", () => ({
 		value: number;
 		format: (v: number) => string;
 	}) => <span>{format(value)}</span>,
-	LiveProbabilityCanvas: () => <div data-testid="mock-canvas" />,
+	LiveProbabilityCanvas: (props: Record<string, unknown>) => {
+		mockCanvasProps(props);
+		return <div data-testid="mock-canvas" />;
+	},
 	mergeSeriesPoints: () => [],
 	shortOutcomeLabel: (s: string) => s,
 	useClobMarketIdentity: () => ({ identity: null }),
 	useClobMarketIdentities: () => ({}),
-	useMarketPriceHistory: () => ({ points: [], isLoading: false }),
+	useMarketPriceHistory: (args: unknown) => mockUseMarketPriceHistory(args),
 	useMultiMarketPriceHistory: () => ({ pointsById: {}, isLoading: false }),
 	usePolymarketLiveFeed: () => ({
 		wsStatus: "offline",
@@ -340,6 +350,123 @@ describe("MarketTraceLens multi-line event and per-line P&L isolation", () => {
 			/>,
 		);
 		expect(screen.queryByRole("button", { name: "All lines" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "SVG" })).toBeNull();
 		expect(screen.getByText("+$2.00 P/L")).toBeTruthy();
+	});
+
+	it("uses account-trace preset, filters to resting_order only, and extracts explicit Yes tokenId synchronously", async () => {
+		mockUseMarketPriceHistory.mockClear();
+		mockCanvasProps.mockClear();
+		const res = makeTraceResponse(CID_SOLO);
+		res.trace.lines = [
+			{
+				id: "rest:1",
+				kind: "resting_order",
+				side: "BUY",
+				tokenId: "1001",
+				nativePrice: 0.41,
+				chartProbA: 0.41,
+				shares: 20,
+				label: "Bid Yes 41¢ · 20 sh",
+				sublabel: "open",
+				tone: "emerald",
+				style: "solid",
+				extendsFuture: true,
+			},
+			{
+				id: "desired:1",
+				kind: "desired_quote",
+				side: "BUY",
+				tokenId: "1001",
+				nativePrice: 0.4,
+				chartProbA: 0.4,
+				shares: 20,
+				label: "Plan Bid Yes 40¢ · 20 sh",
+				sublabel: "latest decision",
+				tone: "sky",
+				style: "dashed",
+				extendsFuture: true,
+			},
+			{
+				id: "target:hedge",
+				kind: "desired_hedge_target",
+				side: "BUY",
+				tokenId: "1001",
+				nativePrice: 0.41,
+				chartProbA: 0.41,
+				shares: 20,
+				label: "TARGET HEDGE",
+				sublabel: "whole_token_vwap",
+				tone: "emerald",
+				style: "dashed",
+				extendsFuture: true,
+			},
+		] as never;
+		mockFetchTrace.mockResolvedValueOnce(res);
+
+		const soloRow: MarketsTableRowGroup = {
+			groupKey: "solo-yes",
+			eventTitle: "Solo Yes Market",
+			eventSlug: "solo-yes",
+			status: "live",
+			ourEntryValueUsdc: 10,
+			ourValueUsdc: 12,
+			pnlUsd: 2,
+			targetEntryValueUsdc: null,
+			targetValueUsdc: null,
+			lines: [
+				{
+					conditionId: CID_SOLO,
+					marketTitle: "Solo Yes Market",
+					marketSlug: "solo-yes",
+					status: "live",
+					pnlUsd: 2,
+					ourEntryValueUsdc: 10,
+					ourValueUsdc: 12,
+					targetEntryValueUsdc: null,
+					targetValueUsdc: null,
+					participants: [
+						{
+							primary: { tokenId: "tok-no", outcome: "No" },
+							hedge: { tokenId: "tok-yes", outcome: "Yes" },
+							legs: [
+								{ tokenId: "tok-no", outcome: "No" },
+								{ tokenId: "tok-yes", outcome: "Yes" },
+							],
+						},
+					],
+				} as never,
+			],
+		};
+
+		wrap(
+			<MarketTraceLens
+				principalId="p1"
+				conditionId={CID_SOLO}
+				row={soloRow}
+				selectionScope="line"
+			/>,
+		);
+
+		// Synchronous fetch MUST pick explicit `Yes` leg ("tok-yes"), NOT cost-basis `primary` ("tok-no")!
+		expect(mockUseMarketPriceHistory).toHaveBeenCalledWith(
+			expect.objectContaining({ tokenId: "tok-yes" }),
+		);
+		expect(screen.queryByRole("button", { name: /^SVG$/i })).toBeNull();
+		expect(screen.queryByRole("button", { name: /^Live$/ })).toBeNull();
+		expect(screen.getByRole("button", { name: /^LIVE$/ })).toBeTruthy();
+
+		await waitFor(() => {
+			const last = mockCanvasProps.mock.calls.at(-1)?.[0] as
+				| {
+						layoutPreset?: string;
+						algoOverlay?: { lines?: Array<{ kind: string }> } | null;
+				  }
+				| undefined;
+			expect(last?.layoutPreset).toBe("account-trace");
+			expect(last?.algoOverlay?.lines?.map((l) => l.kind)).toEqual([
+				"resting_order",
+			]);
+		});
 	});
 });
