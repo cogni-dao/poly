@@ -21,9 +21,14 @@
  *     `isMarketResolved` (CLOB `closed` / Gamma `resolutionStatus === 'resolved'`
  *     / `poly_market_outcomes`); never calls `NegRiskModule.getResult` or CTF
  *     `payoutDenominator` on `pm_v2`.
- *   - NOTE (pre-live gate): verify `PositionManager` burn events and whether
- *     `NegRiskAdapter.mergePositions` emits CTF `PositionsMerge` (`0x6f13ca62`)
- *     with `stakeholder = NegRiskAdapter` before flipping `live`.
+ *   - PM_V2_TWO_HOP_BURN: `observeReceiptBurn` verifies `Router.merge`
+ *     two-hop burns (`funder -> module -> 0x0` on `PositionManager` with
+ *     `operator` checks), module `PositionsMerged` (`0xf233f7be`), router
+ *     `RouterPositionsMerged` (`0x8eb905ea`), and `pUSD` mint `Transfer` at
+ *     exact `expectedAmount` (bug.5359).
+ *   - NOTE (pre-live gate): verify whether `NegRiskAdapter.mergePositions`
+ *     emits CTF `PositionsMerge` (`0x6f13ca62`) with
+ *     `stakeholder = NegRiskAdapter` before flipping CTF neg-risk `live`.
  * Side-effects: IO (Polygon RPC reads/writes, Postgres job updates).
  * Links: work/items/task.1791071364, https://poly.cognidao.org/knowledge/poly-protocol-v2-adoption
  * @public
@@ -33,8 +38,12 @@ import {
 	ledgerFromPositionId,
 	POLYGON_CONDITIONAL_TOKENS,
 	POLYGON_NEG_RISK_ADAPTER,
+	POLYGON_POLYMARKET_BINARY_MODULE,
+	POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
+	POLYGON_POLYMARKET_NEG_RISK_MODULE,
 	POLYGON_POLYMARKET_POSITION_MANAGER,
 	POLYGON_POLYMARKET_ROUTER,
+	POLYGON_PUSD,
 	POLYMARKET_PROTOCOLS,
 	type PolymarketProtocol,
 	polymarketCtfEventsAbi,
@@ -77,6 +86,20 @@ const erc1155TransferEventsAbi = parseAbi([
 	"event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
 ]);
 
+const pmV2MergeEventsAbi = parseAbi([
+	"event RouterPositionsMerged(address indexed initiator, bytes31 indexed conditionId, uint256 amount)",
+	"event PositionsMerged(address indexed initiator, bytes31 indexed conditionId, address indexed recipient, uint256 amount)",
+	"event Transfer(address indexed from, address indexed to, uint256 value)",
+]);
+
+const BYTES31_RIGHT_PADDED_HEX = /^0x[0-9a-f]{62}00$/;
+
+const PM_V2_MODULES_BY_ID: ReadonlyMap<bigint, `0x${string}`> = new Map([
+	[1n, POLYGON_POLYMARKET_BINARY_MODULE.toLowerCase() as `0x${string}`],
+	[2n, POLYGON_POLYMARKET_NEG_RISK_MODULE.toLowerCase() as `0x${string}`],
+	[3n, POLYGON_POLYMARKET_COMBINATORIAL_MODULE.toLowerCase() as `0x${string}`],
+]);
+
 // keccak256(PositionsMerge(address,address,bytes32,bytes32,uint256[],uint256))
 const POSITIONS_MERGE_TOPIC = keccak256(
 	toBytes("PositionsMerge(address,address,bytes32,bytes32,uint256[],uint256)"),
@@ -88,6 +111,18 @@ const TRANSFER_SINGLE_TOPIC = keccak256(
 // keccak256(TransferBatch(address,address,address,uint256[],uint256[]))
 const TRANSFER_BATCH_TOPIC = keccak256(
 	toBytes("TransferBatch(address,address,address,uint256[],uint256[])"),
+);
+// keccak256(RouterPositionsMerged(address,bytes31,uint256)) -> 0x8eb905ea...
+const ROUTER_POSITIONS_MERGED_TOPIC = keccak256(
+	toBytes("RouterPositionsMerged(address,bytes31,uint256)"),
+);
+// keccak256(PositionsMerged(address,bytes31,address,uint256)) -> 0xf233f7be...
+const POSITIONS_MERGED_TOPIC = keccak256(
+	toBytes("PositionsMerged(address,bytes31,address,uint256)"),
+);
+// keccak256(Transfer(address,address,uint256)) -> 0xddf252ad...
+const ERC20_TRANSFER_TOPIC = keccak256(
+	toBytes("Transfer(address,address,uint256)"),
 );
 
 interface LoggerLike {
@@ -159,11 +194,18 @@ function hasErc1155OutgoingMatch(
 	allowedToLower: readonly string[],
 	yesId: bigint,
 	noId: bigint,
+	matchOptions?: {
+		readonly operatorLower?: string;
+		readonly exactAmount?: bigint;
+	},
 ): boolean {
 	const expectedContract = contractAddress.toLowerCase();
+	const expectedOperator = matchOptions?.operatorLower;
+	const exactAmount = matchOptions?.exactAmount;
 	let sawYes = false;
 	let sawNo = false;
 	for (const log of logs) {
+		if (log.removed) continue;
 		if (log.address.toLowerCase() !== expectedContract) continue;
 		const topic0 = log.topics[0]?.toLowerCase();
 		if (topic0 !== TRANSFER_SINGLE_TOPIC && topic0 !== TRANSFER_BATCH_TOPIC) {
@@ -175,17 +217,31 @@ function hasErc1155OutgoingMatch(
 				data: log.data,
 				topics: log.topics,
 			});
+			if (
+				expectedOperator !== undefined &&
+				decoded.args.operator.toLowerCase() !== expectedOperator
+			) {
+				continue;
+			}
 			if (decoded.args.from.toLowerCase() !== funderLower) continue;
 			if (!allowedToLower.includes(decoded.args.to.toLowerCase())) continue;
 			if (decoded.eventName === "TransferSingle") {
-				if (decoded.args.value > 0n) {
+				const matchesValue =
+					exactAmount !== undefined
+						? decoded.args.value === exactAmount
+						: decoded.args.value > 0n;
+				if (matchesValue) {
 					if (decoded.args.id === yesId) sawYes = true;
 					if (decoded.args.id === noId) sawNo = true;
 				}
 			} else {
 				const { ids, values } = decoded.args;
-				for (let i = 0; i < Math.min(ids.length, values.length); i++) {
-					if ((values[i] ?? 0n) <= 0n) continue;
+				if (ids.length !== values.length) continue;
+				for (let i = 0; i < ids.length; i++) {
+					const val = values[i] ?? 0n;
+					const matchesValue =
+						exactAmount !== undefined ? val === exactAmount : val > 0n;
+					if (!matchesValue) continue;
 					if (ids[i] === yesId) sawYes = true;
 					if (ids[i] === noId) sawNo = true;
 				}
@@ -198,8 +254,142 @@ function hasErc1155OutgoingMatch(
 }
 
 /**
+ * Verify all 5 on-chain proofs of a `pm_v2` `Router.merge(bytes31,uint256)`
+ * receipt (bug.5359; `Polymarket/polymarket-v2-external` `Router.sol`,
+ * `BaseModule.sol`, `CombinatorialModule.sol`, `PositionManager.sol`,
+ * `Ids.sol:computePositionId`).
+ */
+function observePmV2MergeBurn(
+	logs: TransactionReceipt["logs"],
+	params: {
+		readonly funderLower: string;
+		readonly conditionLower: string;
+		readonly yesId: bigint;
+		readonly noId: bigint;
+		readonly expectedAmount: bigint;
+	},
+): boolean {
+	const { funderLower, conditionLower, yesId, noId, expectedAmount } = params;
+	if (expectedAmount <= 0n) return false;
+	if (!BYTES31_RIGHT_PADDED_HEX.test(conditionLower)) return false;
+	if (yesId === noId) return false;
+
+	const cidBigInt = BigInt(conditionLower);
+	const moduleLower = PM_V2_MODULES_BY_ID.get(cidBigInt >> 248n);
+	if (moduleLower === undefined) return false;
+	const cidPrefix = cidBigInt >> 8n;
+	if (yesId >> 8n !== cidPrefix || noId >> 8n !== cidPrefix) return false;
+
+	const routerLower = POLYGON_POLYMARKET_ROUTER.toLowerCase();
+	const zeroLower = zeroAddress.toLowerCase();
+	const pusdLower = POLYGON_PUSD.toLowerCase();
+	const expectedCid31 = conditionLower.slice(0, 64);
+
+	// 1. Hop 1: PositionManager funder -> module (operator = Router).
+	if (
+		!hasErc1155OutgoingMatch(
+			logs,
+			POLYGON_POLYMARKET_POSITION_MANAGER,
+			funderLower,
+			[moduleLower],
+			yesId,
+			noId,
+			{ operatorLower: routerLower, exactAmount: expectedAmount },
+		)
+	) {
+		return false;
+	}
+
+	// 2. Hop 2: PositionManager module -> 0x0 (operator = module).
+	if (
+		!hasErc1155OutgoingMatch(
+			logs,
+			POLYGON_POLYMARKET_POSITION_MANAGER,
+			moduleLower,
+			[zeroLower],
+			yesId,
+			noId,
+			{ operatorLower: moduleLower, exactAmount: expectedAmount },
+		)
+	) {
+		return false;
+	}
+
+	// 3-5. Module PositionsMerged, Router RouterPositionsMerged, and pUSD mint.
+	let sawModuleMerge = false;
+	let sawRouterMerge = false;
+	let sawPusdMint = false;
+	for (const log of logs) {
+		if (log.removed) continue;
+		const addr = log.address.toLowerCase();
+		const topic0 = log.topics[0]?.toLowerCase();
+		if (addr === moduleLower && topic0 === POSITIONS_MERGED_TOPIC) {
+			try {
+				const decoded = decodeEventLog({
+					abi: pmV2MergeEventsAbi,
+					eventName: "PositionsMerged",
+					data: log.data,
+					topics: log.topics,
+				});
+				if (
+					decoded.args.initiator.toLowerCase() === routerLower &&
+					decoded.args.conditionId.toLowerCase() === expectedCid31 &&
+					decoded.args.recipient.toLowerCase() === funderLower &&
+					decoded.args.amount === expectedAmount
+				) {
+					sawModuleMerge = true;
+				}
+			} catch {
+				// Skip malformed log shapes.
+			}
+		} else if (
+			addr === routerLower &&
+			topic0 === ROUTER_POSITIONS_MERGED_TOPIC
+		) {
+			try {
+				const decoded = decodeEventLog({
+					abi: pmV2MergeEventsAbi,
+					eventName: "RouterPositionsMerged",
+					data: log.data,
+					topics: log.topics,
+				});
+				if (
+					decoded.args.initiator.toLowerCase() === funderLower &&
+					decoded.args.conditionId.toLowerCase() === expectedCid31 &&
+					decoded.args.amount === expectedAmount
+				) {
+					sawRouterMerge = true;
+				}
+			} catch {
+				// Skip malformed log shapes.
+			}
+		} else if (addr === pusdLower && topic0 === ERC20_TRANSFER_TOPIC) {
+			try {
+				const decoded = decodeEventLog({
+					abi: pmV2MergeEventsAbi,
+					eventName: "Transfer",
+					data: log.data,
+					topics: log.topics,
+				});
+				if (
+					decoded.args.from.toLowerCase() === zeroLower &&
+					decoded.args.to.toLowerCase() === funderLower &&
+					decoded.args.value === expectedAmount
+				) {
+					sawPusdMint = true;
+				}
+			} catch {
+				// Skip malformed log shapes.
+			}
+		}
+	}
+
+	return sawModuleMerge && sawRouterMerge && sawPusdMint;
+}
+
+/**
  * Strictly verify that a receipt actually burned THIS `(funder, conditionId)`
- * merge pair on the expected ledger contract (wia-e5c76103 blocker #2).
+ * merge pair on the expected ledger contract (wia-e5c76103 blocker #2, bug.5359).
  */
 export function observeReceiptBurn(
 	receipt: TransactionReceipt,
@@ -211,6 +401,7 @@ export function observeReceiptBurn(
 		| "conditionId"
 		| "yesPositionId"
 		| "noPositionId"
+		| "mergeAmountAtomic"
 	>,
 ): boolean {
 	const funderLower = job.funderAddress.toLowerCase();
@@ -225,14 +416,19 @@ export function observeReceiptBurn(
 	}
 
 	if (job.protocol === "pm_v2") {
-		return hasErc1155OutgoingMatch(
-			receipt.logs,
-			POLYGON_POLYMARKET_POSITION_MANAGER,
+		let expectedAmount: bigint;
+		try {
+			expectedAmount = BigInt(job.mergeAmountAtomic);
+		} catch {
+			return false;
+		}
+		return observePmV2MergeBurn(receipt.logs, {
 			funderLower,
-			[zeroAddress.toLowerCase()],
+			conditionLower,
 			yesId,
 			noId,
-		);
+			expectedAmount,
+		});
 	}
 
 	const ctfLower = POLYGON_CONDITIONAL_TOKENS.toLowerCase();
@@ -683,6 +879,7 @@ export class MergeWorker {
 						conditionId: job.conditionId,
 						yesPositionId: job.yesPositionId,
 						noPositionId: job.noPositionId,
+						mergeAmountAtomic: decision.amountAtomic.toString(),
 					})
 				: false;
 		await this.deps.mergeJobs.markSubmitted({
