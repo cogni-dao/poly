@@ -28,11 +28,14 @@ import {
 export interface AssignmentRiskReaderDeps {
 	readonly limits: AssignmentGuardLimits;
 	readonly algorithmId: string;
+	/** Optional Slice B cutover safeguard: include open/unsettled `poly.rewards-maker` exposure. */
+	readonly includeRewardsMakerOpen?: boolean;
 	/** The quoting tenant's two-window ledger read (`TenantOrderLedger.algorithmExposureWindows`). */
 	readonly exposureWindows: (args: {
 		algorithm_id: string;
 		since: Date;
 		night_since: Date;
+		include_rewards_maker_open?: boolean;
 	}) => Promise<AlgorithmExposureWindows>;
 	/** Gamma rows of these conditions, open and closed. */
 	readonly readMarks: (
@@ -55,6 +58,9 @@ export function createAssignmentRiskReader(
 			algorithm_id: deps.algorithmId,
 			since: new Date(deps.limits.startMs),
 			night_since: new Date(nightStartMs),
+			...(deps.includeRewardsMakerOpen
+				? { include_rewards_maker_open: true }
+				: {}),
 		});
 		const conditionIds = [
 			...new Set(total.map((row) => conditionIdOfMarketId(row.market_id))),

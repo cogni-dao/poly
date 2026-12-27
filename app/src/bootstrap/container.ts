@@ -2674,6 +2674,12 @@ function createContainer(): Container {
 					guardModule,
 					cancelTelemetryModule,
 					metadataModule,
+					rewardsSelectorsModule,
+					rewardsScannerModule,
+					restBookTopModule,
+					metarFeedModule,
+					metarParserModule,
+					ledgerTypesModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -2688,6 +2694,12 @@ function createContainer(): Container {
 					import(
 						"@/features/wallet-analysis/server/poly-market-metadata-service"
 					),
+					import("@/features/algorithms/selectors"),
+					import("@/bootstrap/rewards-scanner"),
+					import("@/bootstrap/jobs/rest-book-top"),
+					import("@/adapters/server/market-data/metar-weather-feed"),
+					import("@/adapters/server/market-data/metar-weather-parser"),
+					import("@/features/trading/order-ledger.types"),
 				]);
 				if (!current()) return;
 				// task.1791071173 — ONE Gamma client and ONE sports-universe source
@@ -2781,6 +2793,15 @@ function createContainer(): Container {
 						if (
 							policy.market.kind === "ranked_universe" &&
 							!resolveMarketRankerVersion(policy.market.version)
+						) {
+							skip(laneLabel, "config_invalid");
+							return;
+						}
+						if (
+							policy.market.kind === "rewards_ranked_universe" &&
+							!rewardsSelectorsModule.resolveRewardsRankerVersion(
+								policy.market.version,
+							)
 						) {
 							skip(laneLabel, "config_invalid");
 							return;
@@ -2889,10 +2910,134 @@ function createContainer(): Container {
 							await marketSources.close();
 							return;
 						}
-							const laneHandle = asCaller(
-								"market-maker-lane",
-								laneModule.startMarketMakerLane,
-							)({
+						const isRewardsUniverse =
+							resolvedLane.market.kind === "rewards_ranked_universe";
+						const metarFeed = isRewardsUniverse
+							? metarFeedModule.createMetarWeatherFeed({
+									logger: providerLog,
+									now: Date.now,
+								})
+							: null;
+						const mapRewardsCandidate = (
+							c: import("@cogni/poly-node-contracts").PolyRewardsCandidatesResponse["candidates"][number],
+						): import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket => ({
+							conditionId: c.conditionId,
+							eventId: null,
+							eventSlug: c.eventSlug,
+							marketSlug: c.marketSlug,
+							tokens: [
+								{ tokenId: c.tokenIds[0], outcome: c.outcomes[0] },
+								{ tokenId: c.tokenIds[1], outcome: c.outcomes[1] },
+							],
+							sportsMarketType: null,
+							// Scanner omits closed/acceptingOrders (filtered earlier by ranker);
+							// `rewards-facts-feed.ts` verifies live `acceptingOrders` via `readMetadata`.
+							acceptingOrders: true,
+							closed: false,
+							endDate: c.endDateIso,
+							state: null,
+							volumeUsd: c.volume24hUsd,
+							liquidityUsd: c.liquidityUsd,
+							bestBid: c.bestBid,
+							bestAsk: c.bestAsk,
+							rewardsMeta: {
+								maxSpreadCents: c.metrics.maxSpreadCents,
+								minSizeShares: c.metrics.minSizeShares,
+							},
+							resolutionSource: c.resolutionSource ?? null,
+							groupItemTitle: c.groupItemTitle ?? null,
+							question: c.question,
+						});
+						const readRewardsCandidatesUniverse = async () => {
+							const market = resolvedLane.market;
+							if (market.kind !== "rewards_ranked_universe") {
+								return {
+									markets: [],
+									truncatedByType: {},
+									pageCapRows: null,
+								};
+							}
+							const outcome = await rewardsScannerModule
+								.getRewardsScannerService()
+								.getCandidates({
+									version: market.version,
+									slotCapUsd:
+										market.scoringSlotCapUsd ??
+										resolvedLane.config.marketCapUsd,
+									limit: 50,
+								});
+							if (!outcome.ok) {
+								providerLog.warn(
+									{
+										lane: resolvedLane.lane,
+										error: outcome.error,
+										warnings:
+											"warnings" in outcome ? outcome.warnings : undefined,
+									},
+									"rewards scanner universe unavailable",
+								);
+								return {
+									markets: [],
+									truncatedByType: { [outcome.error]: 1 },
+									pageCapRows: null,
+								};
+							}
+							const degraded = outcome.snapshot.status === "degraded";
+							return {
+								markets: outcome.snapshot.candidates.map(mapRewardsCandidate),
+								truncatedByType: degraded ? { rewards_degraded: 1 } : {},
+								pageCapRows: null,
+							};
+						};
+						const rehydrateRewardsMarket = async (conditionId: string) => {
+							const market = resolvedLane.market;
+							if (market.kind !== "rewards_ranked_universe") return null;
+							const outcome = await rewardsScannerModule
+								.getRewardsScannerService()
+								.getCandidates({
+									version: market.version,
+									slotCapUsd:
+										market.scoringSlotCapUsd ??
+										resolvedLane.config.marketCapUsd,
+									limit: 50,
+								});
+							if (outcome.ok) {
+								const match = outcome.snapshot.candidates.find(
+									(c) =>
+										c.conditionId.toLowerCase() === conditionId.toLowerCase(),
+								);
+								if (match) return mapRewardsCandidate(match);
+							}
+							const gammaRow = await readGammaMarket(conditionId).catch(
+								() => null,
+							);
+							if (!gammaRow) return null;
+							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds.
+							return { ...gammaRow, rewardsMeta: null };
+						};
+						const readExcludedConditions = isRewardsUniverse
+							? () =>
+									orderLedger.readOpenAlgorithmConditions
+										? orderLedger.readOpenAlgorithmConditions({
+												billing_account_id: billingAccountId,
+												created_by_user_id: createdByUserId,
+												algorithm_id:
+													ledgerTypesModule.REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+											})
+										: orderLedger
+												.forTenant({
+													billing_account_id: billingAccountId,
+													created_by_user_id: createdByUserId,
+												})
+												.openAlgorithmConditions({
+													algorithm_id:
+														ledgerTypesModule.REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+												})
+							: undefined;
+						const laneHandle = asCaller(
+							"market-maker-lane",
+							laneModule.startMarketMakerLane,
+						)({
 							restoreEntries,
 							entryJournal: {
 								scope,
@@ -2912,11 +3057,7 @@ function createContainer(): Container {
 							// task.1791071173 — through the process-wide shared source.
 							listUniverse: (window) =>
 								resolvedLane.market.kind === "rewards_ranked_universe"
-									? Promise.resolve({
-											markets: [],
-											truncatedByType: {},
-											pageCapRows: null,
-										})
+									? readRewardsCandidatesUniverse()
 									: resolvedLane.market.kind === "ranked_universe" ||
 											resolvedLane.market.kind === "condition"
 										? sportsUniverse.read(window)
@@ -2924,6 +3065,8 @@ function createContainer(): Container {
 												window,
 												resolvedLane.market.kind,
 											),
+							...(readExcludedConditions ? { readExcludedConditions } : {}),
+							...(isRewardsUniverse ? { rehydrateRewardsMarket } : {}),
 							listGameMarkets: (window) =>
 								resolvedLane.market.kind === "ranked_universe"
 									? sportsUniverse.read(window).then((read) => read.markets)
@@ -2940,6 +3083,7 @@ function createContainer(): Container {
 								read: guardModule.createAssignmentRiskReader({
 									limits: guardLimits,
 									algorithmId: SELF_MANAGED_QUOTE_ALGORITHM_ID,
+									...(isRewardsUniverse ? { includeRewardsMakerOpen: true } : {}),
 									exposureWindows: timedMarketMakerRiskExposure(
 										(args) =>
 											orderLedger.readMakerAlgorithmExposureWindows
@@ -2986,8 +3130,33 @@ function createContainer(): Container {
 							}),
 							readConditionTokens: async (conditionId) =>
 								(await readGammaMarket(conditionId))?.tokens ?? null,
-							createFeed: (assignment) =>
-								feedModule.createMarketMakerFactsFeed({
+							createFeed: (assignment, market) =>
+								isRewardsUniverse
+									? feedModule.createRewardsFactsFeed({
+											assignment,
+											rewardsMeta: market?.rewardsMeta ?? null,
+											endDateMs: market?.endDate
+												? Date.parse(market.endDate)
+												: null,
+											resolutionSource: market?.resolutionSource ?? null,
+											groupItemTitle: market?.groupItemTitle ?? null,
+											question: market?.question ?? null,
+											books: marketSources.books,
+											readRestBookTop: (tokenId) =>
+												restBookTopModule.fetchRestBookTop(
+													tokenId,
+													providerLog,
+												),
+											readMetadata: marketSources.readMetadata,
+											weatherFloorPort: metarFeed,
+											parseWeatherSpec: (input) =>
+												metarParserModule.parseWeatherMarketSpec({
+													resolutionSource: input.resolutionSource ?? null,
+													groupItemTitle: input.groupItemTitle ?? null,
+													question: input.question ?? null,
+												}),
+										})
+									: feedModule.createMarketMakerFactsFeed({
 									assignment,
 									books: marketSources.books,
 									readMetadata: marketSources.readMetadata,
@@ -3095,11 +3264,12 @@ function createContainer(): Container {
 						const stopLane = async (mode?: "handover") => {
 							await laneHandle.stop(mode);
 							await marketSources.close();
+							metarFeed?.close();
 						};
 						try {
 							await laneHandle.recoveryReady;
 						} catch (error) {
-							await laneHandle.stop();
+							await stopLane();
 							throw error;
 						}
 						if (!current()) {

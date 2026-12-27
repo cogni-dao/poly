@@ -879,4 +879,52 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 		});
 		expect(cutover?.total.map((r) => r.token_id)).toEqual(["301"]);
 	});
+
+	it("includes partial-then-canceled rewards-maker fills, excludes zero-fill cancels, and reads normalized openAlgorithmConditions (task.1791071367)", async () => {
+		const h = await harness();
+		const rewardsTarget = randomUUID();
+		await h.seed({
+			status: "canceled",
+			ageMinutes: 90,
+			target: rewardsTarget,
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+			token: "401",
+			shares: "6",
+			price: "0.45",
+		});
+		await h.seed({
+			status: "canceled",
+			ageMinutes: 90,
+			target: rewardsTarget,
+			algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+			token: "402",
+			shares: "0",
+			price: "0.45",
+		});
+		const since = new Date(Date.now() - 30 * 60_000);
+		const nightSince = new Date(Date.now() - 15 * 60_000);
+		const cutover = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+			include_rewards_maker_open: true,
+		});
+		expect(cutover.total.map((r) => r.token_id)).toEqual(["401"]);
+
+		const excluded = await h.tenant.openAlgorithmConditions({
+			algorithm_id: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+		});
+		expect(
+			excluded.has(
+				h.market.replace(/^prediction-market:polymarket:/, "").toLowerCase(),
+			),
+		).toBe(true);
+
+		const readExcluded = await h.ledger.readOpenAlgorithmConditions?.({
+			billing_account_id: h.account,
+			created_by_user_id: h.userId,
+			algorithm_id: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+		});
+		expect(readExcluded).toEqual(excluded);
+	});
 });

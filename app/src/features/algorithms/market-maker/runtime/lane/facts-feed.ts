@@ -141,6 +141,15 @@ export interface MarketMakerGameMarket {
 	readonly requiresLivePeriod?: boolean;
 	/** True only on opening-live phases eligible for fresh session entry. */
 	readonly openingLive?: boolean;
+	/** Optional rewards metadata for `rewards_ranked_universe` markets (`task.1791071367`). */
+	readonly rewardsMeta?: {
+		readonly maxSpreadCents: number;
+		readonly minSizeShares: number;
+	} | null;
+	/** Optional market metadata used by METAR weather-floor spec parsing (`task.1791071367`). */
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
+	readonly question?: string | null;
 }
 
 function normalizeScore(score: string | null | undefined): string | null {

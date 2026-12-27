@@ -13,6 +13,7 @@ export * from "./lane/entry-journal";
 export * from "./lane/facts-feed";
 export * from "./lane/game-read-stats";
 export * from "./lane/lane";
+export * from "./lane/rewards-facts-feed";
 export * from "./lane/slate";
 export * from "./maker-control";
 export * from "./maker-control-runtime";
