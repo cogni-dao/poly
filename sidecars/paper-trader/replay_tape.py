@@ -238,14 +238,18 @@ class Replay:
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 
-def _live_totals(fills: list[dict[str, Any]]) -> dict[str, float]:
+def _live_totals(fills: list[dict[str, Any]]) -> dict[str, Optional[float]]:
     qty = sum(f["last_qty"] for f in fills)
-    notional = sum(f["last_qty"] * f["last_px"] for f in fills)
+    if qty == 0:
+        return {"qty": 0.0, "avg_px": 0.0, "fee": 0.0, "rebate": 0.0}
+    has_missing_px = any(f.get("last_px") is None for f in fills)
+    has_missing_fee = any(f.get("commission") is None for f in fills)
+    notional = sum(f["last_qty"] * f["last_px"] for f in fills) if not has_missing_px else None
     return {
         "qty": qty,
-        "avg_px": notional / qty if qty else 0.0,
-        "fee": sum(max(f["commission"], 0.0) for f in fills),
-        "rebate": sum(max(-f["commission"], 0.0) for f in fills),
+        "avg_px": (notional / qty) if notional is not None else None,
+        "fee": sum(max(f["commission"], 0.0) for f in fills) if not has_missing_fee else None,
+        "rebate": sum(max(-f["commission"], 0.0) for f in fills) if not has_missing_fee else None,
     }
 
 
@@ -281,30 +285,17 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
             "agree": False,
             "cause": None,
         }
-        if po is None:
-            row["cause"] = f"replay_refused:{rec['error']}"
-            if rec["error"] and rec["error"].startswith("account_faulted"):
-                row["cause"] = "account_faulted"
-        else:
-            r = _replay_totals(po)
-            row["replay"] = r
-            if not _close(live["qty"], r["qty"]):
-                row["cause"] = "qty_mismatch"
-            elif live["qty"] > 0 and not _close(live["avg_px"], r["avg_px"]):
-                row["cause"] = "price_mismatch"
-            elif live["qty"] > 0 and not _close(live["fee"], r["fee"]):
-                row["cause"] = "fee_mismatch"
-            elif live["qty"] > 0 and not _close(live["rebate"], r["rebate"]):
-                row["cause"] = "rebate_mismatch"
-            else:
-                row["agree"] = True
+        agree, cause, r = _cause_for_order(live, po, rec["error"])
+        row["replay"] = r
+        row["agree"] = agree
+        row["cause"] = cause
         if row["cause"]:
             causes[row["cause"].split(":")[0] if row["cause"].startswith("replay_refused") else row["cause"]] += 1
         rows.append(row)
     rows.sort(key=lambda r: (r["t_ns"], r["order_id"]))
 
-    live_filled = [r for r in rows if r["live"]["qty"] > 0]
-    replay_only = [r for r in rows if r["live"]["qty"] == 0 and r["replay"] and r["replay"]["qty"] > 0]
+    live_filled = [r for r in rows if (r["live"]["qty"] or 0.0) > 0]
+    replay_only = [r for r in rows if (r["live"]["qty"] or 0.0) == 0 and r["replay"] and r["replay"]["qty"] > 0]
     refused_live = replay.refused
     # Agree only when the replay refused with a venue refusal of the live code's class. A
     # replay that could not run the order (token off the tape, no balance, faulted account)
@@ -324,7 +315,10 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
             continue  # an order the replay did not run: not part of the comparison
         label = rec["account"][:8]
         for f in fills:
-            h = hours[label][_hour(f["ts_ns"])]
+            ts_ns = f.get("ts_ns")
+            if ts_ns is None:
+                continue
+            h = hours[label][_hour(ts_ns)]
             h["live_fills"] += 1
     for rec in replay.orders.values():
         po = rec["po"]
@@ -370,20 +364,28 @@ def score(replay: Replay, fills_by_order: dict[tuple[str, str], list[dict[str, A
     }
 
 
-def _cause_for_order(live: dict[str, float], po: Any, error: Optional[str]) -> tuple[bool, Optional[str], Optional[dict[str, float]]]:
+def _cause_for_order(live: dict[str, Optional[float]], po: Any, error: Optional[str]) -> tuple[bool, Optional[str], Optional[dict[str, float]]]:
     if po is None:
         if error and error.startswith("account_faulted"):
             return False, "account_faulted", None
         return False, f"replay_refused:{error}", None
     r = _replay_totals(po)
-    if not _close(live["qty"], r["qty"]):
+    live_qty = live["qty"] or 0.0
+    if not _close(live_qty, r["qty"]):
         return False, "qty_mismatch", r
-    if live["qty"] > 0 and not _close(live["avg_px"], r["avg_px"]):
-        return False, "price_mismatch", r
-    if live["qty"] > 0 and not _close(live["fee"], r["fee"]):
-        return False, "fee_mismatch", r
-    if live["qty"] > 0 and not _close(live["rebate"], r["rebate"]):
-        return False, "rebate_mismatch", r
+    if live_qty > 0:
+        if live["avg_px"] is None:
+            return False, "price_unknown", r
+        if not _close(live["avg_px"], r["avg_px"]):
+            return False, "price_mismatch", r
+        if live["fee"] is None:
+            return False, "fee_unknown", r
+        if not _close(live["fee"], r["fee"]):
+            return False, "fee_mismatch", r
+        if live["rebate"] is None:
+            return False, "rebate_unknown", r
+        if not _close(live["rebate"], r["rebate"]):
+            return False, "rebate_mismatch", r
     return True, None, r
 
 
@@ -527,6 +529,8 @@ def _validate_run_flags(
         raise ValueError("--dual-bounds requires --records-jsonl")
     if dual_bounds and queue_position is False:
         raise ValueError("--dual-bounds cannot be combined with --queue-position false")
+    if dual_bounds:
+        return True
     return pe.parse_queue_position(os.environ) if queue_position is None else bool(queue_position)
 
 
@@ -633,18 +637,30 @@ def load_live_orders_jsonl(path: Path) -> list[dict[str, Any]]:
         seen_ids.add(oid)
         if _opt_str(obj.get("observed_at"), "observed_at") is None:
             raise ValueError(f"live_orders line {lineno}: observed_at is required")
-        if _opt_str(obj.get("condition_id"), "condition_id") is None:
-            raise ValueError(f"live_orders line {lineno}: condition_id is required")
-        if _opt_str(obj.get("token_id"), "token_id") is None:
-            raise ValueError(f"live_orders line {lineno}: token_id is required")
-        side = obj.get("side")
-        if side not in ("BUY", "SELL"):
-            raise ValueError(f"live_orders line {lineno}: side must be 'BUY' or 'SELL'")
-        _opt_pos_float(obj.get("limit_price"), f"live_orders line {lineno}: limit_price")
-        _opt_pos_float(obj.get("size_shares"), f"live_orders line {lineno}: size_shares")
         excl = _opt_str(obj.get("exclusion_reason"), "exclusion_reason")
         if excl is not None and excl not in _ALLOWED_EXCLUSIONS:
             raise ValueError(f"live_orders line {lineno}: invalid exclusion_reason {excl!r}")
+        cond = _opt_str(obj.get("condition_id"), f"live_orders line {lineno}: condition_id")
+        tok = _opt_str(obj.get("token_id"), f"live_orders line {lineno}: token_id")
+        side = obj.get("side")
+        raw_price = obj.get("limit_price")
+        raw_shares = obj.get("size_shares")
+        if excl is None:
+            if cond is None:
+                raise ValueError(f"live_orders line {lineno}: condition_id is required")
+            if tok is None:
+                raise ValueError(f"live_orders line {lineno}: token_id is required")
+            if side not in ("BUY", "SELL"):
+                raise ValueError(f"live_orders line {lineno}: side must be 'BUY' or 'SELL'")
+            _opt_pos_float(raw_price, f"live_orders line {lineno}: limit_price")
+            _opt_pos_float(raw_shares, f"live_orders line {lineno}: size_shares")
+        else:
+            if side is not None and side not in ("BUY", "SELL"):
+                raise ValueError(f"live_orders line {lineno}: side must be 'BUY', 'SELL', or null")
+            if raw_price is not None:
+                _opt_pos_float(raw_price, f"live_orders line {lineno}: limit_price")
+            if raw_shares is not None:
+                _opt_pos_float(raw_shares, f"live_orders line {lineno}: size_shares")
         rows.append(obj)
     return rows
 
@@ -730,16 +746,45 @@ def _build_live_commands(
             }
         )
         boot_key_by_oid[oid] = (boot, oid)
-        live_qty = row.get("live_filled_shares")
-        if isinstance(live_qty, (int, float)) and not isinstance(live_qty, bool) and live_qty > 0:
-            fills_by_order[(boot, oid)].append(
-                {
-                    "ts_ns": t_ns,
-                    "last_qty": float(live_qty),
-                    "last_px": price,
-                    "commission": float(row.get("live_fee_usdc") or 0.0),
-                }
-            )
+        raw_fills = row.get("live_fills")
+        if isinstance(raw_fills, list) and len(raw_fills) > 0:
+            for fill in raw_fills:
+                if not isinstance(fill, dict):
+                    continue
+                fq = fill.get("qty")
+                if isinstance(fq, bool) or not isinstance(fq, (int, float)) or not math.isfinite(fq) or fq <= 0:
+                    continue
+                fp = fill.get("price")
+                last_px = float(fp) if (isinstance(fp, (int, float)) and not isinstance(fp, bool) and math.isfinite(fp) and fp > 0) else None
+                ff = fill.get("fee_usdc")
+                commission = float(ff) if (isinstance(ff, (int, float)) and not isinstance(ff, bool) and math.isfinite(ff)) else None
+                ft_ms = fill.get("ts_ms")
+                ts_ns = int(ft_ms) * 1_000_000 if (isinstance(ft_ms, int) and not isinstance(ft_ms, bool)) else None
+                fills_by_order[(boot, oid)].append(
+                    {
+                        "ts_ns": ts_ns,
+                        "last_qty": float(fq),
+                        "last_px": last_px,
+                        "commission": commission,
+                    }
+                )
+        else:
+            live_qty = row.get("live_filled_shares")
+            if isinstance(live_qty, (int, float)) and not isinstance(live_qty, bool) and math.isfinite(live_qty) and live_qty > 0:
+                avg_px_raw = row.get("live_avg_price")
+                last_px = float(avg_px_raw) if (isinstance(avg_px_raw, (int, float)) and not isinstance(avg_px_raw, bool) and math.isfinite(avg_px_raw) and avg_px_raw > 0) else None
+                fee_raw = row.get("live_fee_usdc")
+                commission = float(fee_raw) if (isinstance(fee_raw, (int, float)) and not isinstance(fee_raw, bool) and math.isfinite(fee_raw)) else None
+                fill_ts_ms = row.get("live_fill_ts_ms")
+                ts_ns = int(fill_ts_ms) * 1_000_000 if (isinstance(fill_ts_ms, int) and not isinstance(fill_ts_ms, bool)) else None
+                fills_by_order[(boot, oid)].append(
+                    {
+                        "ts_ns": ts_ns,
+                        "last_qty": float(live_qty),
+                        "last_px": last_px,
+                        "commission": commission,
+                    }
+                )
         cancel_ms = row.get("cancel_ms")
         if isinstance(cancel_ms, int) and not isinstance(cancel_ms, bool):
             c_ns = cancel_ms * 1_000_000
@@ -804,7 +849,15 @@ def per_order_records_for_live(
         if excl is None and key is not None and rec is None:
             # Skipped in Replay.run because token had no raw_book yet on tape.
             excl = "no_tape"
-        elif excl is None and rec is not None and po is None and error in ("token_not_on_tape", "paper_book_unavailable"):
+        elif (
+            excl is None
+            and rec is not None
+            and po is None
+            and (
+                error == "token_not_on_tape"
+                or (error is not None and error.startswith("paper_book_unavailable"))
+            )
+        ):
             excl = "no_tape"
         elif excl is None and rec is not None:
             live_tot = _live_totals(fills_by_order.get(key, []))
@@ -835,11 +888,11 @@ def per_order_records_for_live(
                 "boot": key[0] if key is not None else None,
                 "t_ns": t_ns,
                 "observed_at": row["observed_at"],
-                "condition_id": row["condition_id"],
-                "token_id": row["token_id"],
-                "side": row["side"],
-                "limit_price": float(row["limit_price"]),
-                "size_shares": float(row["size_shares"]),
+                "condition_id": row.get("condition_id"),
+                "token_id": row.get("token_id"),
+                "side": row.get("side"),
+                "limit_price": float(row["limit_price"]) if row.get("limit_price") is not None else None,
+                "size_shares": float(row["size_shares"]) if row.get("size_shares") is not None else None,
                 "placed_ms": row.get("placed_ms"),
                 "cancel_ms": row.get("cancel_ms"),
                 "algorithm_id": alg,
@@ -985,10 +1038,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("--replay-balance-usdc is only valid with --live-orders-jsonl", file=sys.stderr)
         return 2
     try:
-        qp = pe.parse_queue_position(os.environ) if args.queue_position is None else (args.queue_position == "true")
+        env_qp = pe.parse_queue_position(os.environ) if args.queue_position is None else (args.queue_position == "true")
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    qp = True if args.dual_bounds else env_qp
     logging.getLogger("poly-paper-sidecar").setLevel(logging.ERROR)  # engine fill and gap logs are noise here
     opts = json.loads(os.environ[args.storage_options_env]) if args.storage_options_env else {}
     roots: list[str] = []

@@ -64,6 +64,14 @@ export interface OwnTradeInput {
 	readonly shares: number;
 	readonly fee_usdc: number | null;
 	readonly order_complete: boolean;
+	readonly match_time?: string | null;
+}
+
+export interface ExportLiveFillRecord {
+	readonly ts_ms: number | null;
+	readonly qty: number;
+	readonly price: number;
+	readonly fee_usdc: number | null;
 }
 
 /**
@@ -97,11 +105,11 @@ export interface ExportLiveOrderRecord {
 	readonly order_id: string;
 	readonly client_order_id: string | null;
 	readonly observed_at: string;
-	readonly condition_id: string;
-	readonly token_id: string;
-	readonly side: "BUY" | "SELL";
-	readonly limit_price: number;
-	readonly size_shares: number;
+	readonly condition_id: string | null;
+	readonly token_id: string | null;
+	readonly side: "BUY" | "SELL" | null;
+	readonly limit_price: number | null;
+	readonly size_shares: number | null;
 	readonly placed_ms: number | null;
 	readonly cancel_ms: number | null;
 	readonly algorithm_id: string | null;
@@ -112,6 +120,8 @@ export interface ExportLiveOrderRecord {
 	readonly live_filled_shares: number | null;
 	readonly live_fill_count: number | null;
 	readonly live_fee_usdc: number | null;
+	readonly live_avg_price: number | null;
+	readonly live_fills: readonly ExportLiveFillRecord[] | null;
 	readonly live_markout_30s: number | null;
 	readonly order_class: "take" | "rest";
 	readonly exclusion_reason: LiveReplayExclusionReason | null;
@@ -164,9 +174,6 @@ function resolveLineage(
 		}
 		if (alg !== null && nonEmpty(rec.algorithm_id) !== alg) return false;
 		if (nonEmpty(rec.order_id) === order.order_id) {
-			if (directEntryHash !== null && rec.entry_config_hash !== directEntryHash) {
-				return false;
-			}
 			return true;
 		}
 		const cond = nonEmpty(order.condition_id)?.toLowerCase() ?? null;
@@ -180,9 +187,6 @@ function resolveLineage(
 			!isFiniteInt(rec.valid_to_ms) ||
 			rec.valid_from_ms > rec.valid_to_ms
 		) {
-			return false;
-		}
-		if (directEntryHash !== null && rec.entry_config_hash !== directEntryHash) {
 			return false;
 		}
 		return placedMs >= rec.valid_from_ms && placedMs <= rec.valid_to_ms;
@@ -218,12 +222,27 @@ function resolveLineage(
 			config_hash: null,
 		};
 	}
+	const winnerHash = nonEmpty(winner.entry_config_hash);
+	if (directEntryHash !== null && winnerHash !== directEntryHash) {
+		// Conflicting entry_config_hash between order and journal — fail closed.
+		return {
+			algorithm_id: null,
+			planner_digest: null,
+			config_hash: null,
+		};
+	}
 	return {
 		algorithm_id: nonEmpty(winner.algorithm_id),
 		planner_digest: nonEmpty(winner.planner_digest),
-		config_hash: nonEmpty(winner.entry_config_hash),
+		config_hash: winnerHash,
 	};
 }
+
+const ZERO_FILL_ALLOWED_NULL_LEDGER_STATUSES = new Set([
+	"canceled",
+	"open",
+	"pending",
+]);
 
 function summarizeOwnTrades(
 	order: LifecycleOrderInput,
@@ -233,101 +252,115 @@ function summarizeOwnTrades(
 	readonly filledShares: number | null;
 	readonly fillCount: number | null;
 	readonly feeUsdc: number | null;
+	readonly avgPrice: number | null;
+	readonly fills: readonly ExportLiveFillRecord[] | null;
 } {
+	const emptyUnknown = {
+		incomplete: true,
+		filledShares: null,
+		fillCount: null,
+		feeUsdc: null,
+		avgPrice: null,
+		fills: null,
+	};
 	const ledger = order.ledger_filled_shares;
 	if (ledger === null) {
-		if (trades.length === 0) {
+		if (
+			trades.length === 0 &&
+			ZERO_FILL_ALLOWED_NULL_LEDGER_STATUSES.has(order.status)
+		) {
 			return {
 				incomplete: false,
 				filledShares: 0,
 				fillCount: 0,
 				feeUsdc: 0,
+				avgPrice: null,
+				fills: [],
 			};
 		}
-		return {
-			incomplete: true,
-			filledShares: null,
-			fillCount: null,
-			feeUsdc: null,
-		};
+		return emptyUnknown;
 	}
 	if (!Number.isFinite(ledger) || ledger < 0) {
-		return {
-			incomplete: true,
-			filledShares: null,
-			fillCount: null,
-			feeUsdc: null,
-		};
+		return emptyUnknown;
 	}
 	if (ledger === 0) {
 		if (trades.some((t) => t.shares > 0)) {
-			return {
-				incomplete: true,
-				filledShares: null,
-				fillCount: null,
-				feeUsdc: null,
-			};
+			return emptyUnknown;
 		}
 		return {
 			incomplete: false,
 			filledShares: 0,
 			fillCount: 0,
 			feeUsdc: 0,
+			avgPrice: null,
+			fills: [],
 		};
 	}
 	if (trades.length === 0 || trades.some((t) => !t.order_complete)) {
-		return {
-			incomplete: true,
-			filledShares: null,
-			fillCount: null,
-			feeUsdc: null,
-		};
+		return emptyUnknown;
 	}
 	let sumShares = 0;
+	let sumNotional = 0;
 	let sumFees = 0;
 	let feeUnknown = false;
+	const fills: ExportLiveFillRecord[] = [];
 	for (const t of trades) {
-		if (!Number.isFinite(t.shares) || t.shares < 0) {
-			return {
-				incomplete: true,
-				filledShares: null,
-				fillCount: null,
-				feeUsdc: null,
-			};
+		if (
+			!Number.isFinite(t.shares) ||
+			t.shares < 0 ||
+			!Number.isFinite(t.price) ||
+			t.price <= 0
+		) {
+			return emptyUnknown;
 		}
 		sumShares += t.shares;
-		if (t.fee_usdc === null || !Number.isFinite(t.fee_usdc)) {
+		sumNotional += t.shares * t.price;
+		const parsedFee =
+			t.fee_usdc !== null && Number.isFinite(t.fee_usdc) ? t.fee_usdc : null;
+		if (parsedFee === null) {
 			feeUnknown = true;
 		} else {
-			sumFees += t.fee_usdc;
+			sumFees += parsedFee;
 		}
+		const matchMsRaw =
+			typeof t.match_time === "string" ? Date.parse(t.match_time) : Number.NaN;
+		fills.push({
+			ts_ms: Number.isFinite(matchMsRaw) ? Math.floor(matchMsRaw) : null,
+			qty: t.shares,
+			price: t.price,
+			fee_usdc: parsedFee,
+		});
 	}
 	if (Math.abs(sumShares - ledger) > SHARE_TOL) {
-		return {
-			incomplete: true,
-			filledShares: null,
-			fillCount: null,
-			feeUsdc: null,
-		};
+		return emptyUnknown;
 	}
 	return {
 		incomplete: false,
 		filledShares: Math.round(sumShares * 1e8) / 1e8,
 		fillCount: trades.length,
 		feeUsdc: feeUnknown ? null : Math.round(sumFees * 1e6) / 1e6,
+		avgPrice: sumShares > 0 ? Math.round((sumNotional / sumShares) * 1e8) / 1e8 : null,
+		fills,
 	};
 }
 
 function checkTapeWindow(
-	tokenId: string,
+	tokenId: string | null,
 	placedMs: number | null,
 	cancelMs: number | null,
 	tapeWindows: Readonly<Record<string, TapeWindowInput>> | undefined,
 ): { readonly reason: "no_tape" | "tape_gap" | null; readonly gapFree: boolean } {
 	if (!tapeWindows) return { reason: null, gapFree: true };
+	if (tokenId === null || placedMs === null) {
+		return { reason: "no_tape", gapFree: false };
+	}
 	const win = tapeWindows[tokenId];
-	if (!win || placedMs === null) return { reason: "no_tape", gapFree: false };
-	if (placedMs < win.start_ms || placedMs > win.end_ms) {
+	if (!win) return { reason: "no_tape", gapFree: false };
+	if (
+		placedMs < win.start_ms ||
+		placedMs > win.end_ms ||
+		(cancelMs !== null && cancelMs > win.end_ms)
+	) {
 		return { reason: "no_tape", gapFree: false };
 	}
 	const endMs = cancelMs ?? win.end_ms;
@@ -371,9 +404,11 @@ export function exportLiveOrdersForReplay(args: {
 		if (seenIds.has(oid)) throw new Error(`duplicate order_id: ${oid}`);
 		seenIds.add(oid);
 
-		const cond = nonEmpty(order.condition_id) ?? "";
-		const tok = nonEmpty(order.token_id) ?? "";
+		const cond = nonEmpty(order.condition_id);
+		const tok = nonEmpty(order.token_id);
 		const side = order.side === "BUY" || order.side === "SELL" ? order.side : null;
+		const limitPrice = isFinitePositive(order.limit_price) ? order.limit_price : null;
+		const sizeShares = isFinitePositive(order.size_shares) ? order.size_shares : null;
 		const parsedPlaced = Date.parse(order.observed_at);
 		const placedMs = Number.isFinite(parsedPlaced) ? Math.floor(parsedPlaced) : null;
 		const rawCancel = cancelByOrder.get(oid) ?? null;
@@ -397,8 +432,8 @@ export function exportLiveOrdersForReplay(args: {
 			exclusionReason = "no_tape";
 		} else if (
 			placedMs === null ||
-			!isFinitePositive(order.limit_price) ||
-			!isFinitePositive(order.size_shares)
+			limitPrice === null ||
+			sizeShares === null
 		) {
 			exclusionReason = "no_receipt_times";
 		} else if (
@@ -407,6 +442,8 @@ export function exportLiveOrdersForReplay(args: {
 			order.status === "pending"
 		) {
 			exclusionReason = "open_at_end";
+		} else if (order.status === "error") {
+			exclusionReason = "fill_incomplete";
 		} else if (order.status === "canceled" && cancelMs === null) {
 			exclusionReason = "cancel_unanchored";
 		} else if (trades.incomplete) {
@@ -424,9 +461,9 @@ export function exportLiveOrdersForReplay(args: {
 			observed_at: order.observed_at,
 			condition_id: cond,
 			token_id: tok,
-			side: side ?? "BUY",
-			limit_price: isFinitePositive(order.limit_price) ? order.limit_price : 0,
-			size_shares: isFinitePositive(order.size_shares) ? order.size_shares : 0,
+			side,
+			limit_price: limitPrice,
+			size_shares: sizeShares,
 			placed_ms: placedMs,
 			cancel_ms: cancelMs,
 			algorithm_id: lineage.algorithm_id,
@@ -437,6 +474,8 @@ export function exportLiveOrdersForReplay(args: {
 			live_filled_shares: trades.filledShares,
 			live_fill_count: trades.fillCount,
 			live_fee_usdc: trades.feeUsdc,
+			live_avg_price: trades.avgPrice,
+			live_fills: trades.fills,
 			live_markout_30s: null,
 			order_class: order.placement === "market_fok" ? "take" : "rest",
 			exclusion_reason: exclusionReason,

@@ -41,6 +41,7 @@ describe("exportLiveOrdersForReplay", () => {
 					shares: 10,
 					fee_usdc: 0,
 					order_complete: true,
+					match_time: "2026-12-25T10:01:00.000Z",
 				},
 			],
 			entryJournal: [
@@ -71,9 +72,115 @@ describe("exportLiveOrdersForReplay", () => {
 			live_filled_shares: 10,
 			live_fill_count: 1,
 			live_fee_usdc: 0,
+			live_avg_price: 0.45,
+			live_fills: [
+				{
+					ts_ms: Date.parse("2026-12-25T10:01:00.000Z"),
+					qty: 10,
+					price: 0.45,
+					fee_usdc: 0,
+				},
+			],
 			order_class: "rest",
 			exclusion_reason: null,
 		});
+	});
+
+	it("keeps null geometry honest and rejects conflicting entry_config_hash, null-ledger filled/error, and cancel past tape end", () => {
+		const res = exportLiveOrdersForReplay({
+			lifecycleOrders: [
+				{
+					...BASE_ORDER,
+					order_id: "ord-missing-geom",
+					condition_id: null,
+					token_id: null,
+					side: null,
+					limit_price: null,
+					size_shares: null,
+					ledger_filled_shares: 0,
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-hash-conflict",
+					ledger_filled_shares: 0,
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-null-filled",
+					status: "filled",
+					ledger_filled_shares: null,
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-error",
+					status: "error",
+					ledger_filled_shares: null,
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-null-canceled",
+					status: "canceled",
+					ledger_filled_shares: null,
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-cancel-past-end",
+					status: "canceled",
+					ledger_filled_shares: 0,
+				},
+			],
+			ownTrades: [],
+			entryJournal: [
+				{
+					condition_id: BASE_ORDER.condition_id,
+					algorithm_id: "poly.market-maker.two-sided",
+					planner_digest: "pd-1",
+					entry_config_hash: "sha256:entry-real",
+					valid_from_ms: T0,
+					valid_to_ms: T1,
+				},
+				{
+					order_id: "ord-missing-geom",
+					algorithm_id: "poly.market-maker.two-sided",
+					planner_digest: "pd-1",
+					entry_config_hash: "sha256:entry-real",
+					scope: "order",
+				},
+				{
+					order_id: "ord-hash-conflict",
+					algorithm_id: "poly.market-maker.two-sided",
+					planner_digest: "pd-1",
+					entry_config_hash: "sha256:entry-other",
+					scope: "order",
+				},
+			],
+			cancelAnchors: [
+				{ order_id: "ord-null-canceled", cancel_ms: T0 + 605_000 },
+				{ order_id: "ord-cancel-past-end", cancel_ms: T1 + 5_000 },
+			],
+			tapeWindows: {
+				"111": { start_ms: T0, end_ms: T1 },
+			},
+		});
+		const byId = new Map(res.records.map((r) => [r.order_id, r]));
+		const mg = byId.get("ord-missing-geom");
+		expect(mg?.condition_id).toBeNull();
+		expect(mg?.token_id).toBeNull();
+		expect(mg?.side).toBeNull();
+		expect(mg?.limit_price).toBeNull();
+		expect(mg?.size_shares).toBeNull();
+		expect(mg?.exclusion_reason).toBe("no_tape");
+		expect(byId.get("ord-hash-conflict")?.exclusion_reason).toBe(
+			"version_unjournaled",
+		);
+		expect(byId.get("ord-null-filled")?.exclusion_reason).toBe(
+			"fill_incomplete",
+		);
+		expect(byId.get("ord-null-filled")?.live_filled_shares).toBeNull();
+		expect(byId.get("ord-error")?.exclusion_reason).toBe("fill_incomplete");
+		expect(byId.get("ord-null-canceled")?.exclusion_reason).toBeNull();
+		expect(byId.get("ord-null-canceled")?.live_filled_shares).toBe(0);
+		expect(byId.get("ord-cancel-past-end")?.exclusion_reason).toBe("no_tape");
 	});
 
 	it("never substitutes decision_config_hash or observation-only/ambiguous planner_digest", () => {
