@@ -124,10 +124,10 @@ function extractShortLabel(
 ): string {
 	const title = rawTitle?.trim() ?? "";
 	const betweenMatch = title.match(
-		/between\s+(-?\d+)\s*°([CF])\s+and\s+(-?\d+)\s*°[CF]/i,
+		/between\s+(-?\d+)(?:\s*°[CF])?\s+and\s+(-?\d+)\s*°([CF])/i,
 	);
 	if (betweenMatch?.[1] && betweenMatch[2] && betweenMatch[3]) {
-		return `${betweenMatch[1]}-${betweenMatch[3]}°${betweenMatch[2].toUpperCase()}`;
+		return `${betweenMatch[1]}-${betweenMatch[2]}°${betweenMatch[3].toUpperCase()}`;
 	}
 	const rangeMatch = title.match(/(-?\d+)\s*[-–]\s*(-?\d+)\s*°([CF])/i);
 	if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {
@@ -348,9 +348,17 @@ export function MarketTraceLens({
 			? rawEventSlug.trim()
 			: null;
 	const eventCacheKey = `${principalId}:${rowGroupKey || distinctEventSlug || normalizedCid || "none"}`;
-	if (traceData?.event_siblings && traceData.event_siblings.length > 0) {
-		lastServerSiblingsRef.current.set(eventCacheKey, traceData.event_siblings);
-	}
+	useEffect(() => {
+		const sibs = traceData?.event_siblings;
+		if (!sibs || sibs.length === 0) return;
+		const cache = lastServerSiblingsRef.current;
+		cache.delete(eventCacheKey);
+		cache.set(eventCacheKey, sibs);
+		if (cache.size > 24) {
+			const oldest = cache.keys().next().value;
+			if (oldest !== undefined) cache.delete(oldest);
+		}
+	}, [eventCacheKey, traceData?.event_siblings]);
 	const cachedServerSiblings =
 		traceData?.event_siblings && traceData.event_siblings.length > 0
 			? traceData.event_siblings

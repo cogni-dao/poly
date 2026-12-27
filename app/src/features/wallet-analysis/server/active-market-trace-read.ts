@@ -358,10 +358,10 @@ function shortSiblingLabel(args: {
 	}
 	const title = args.marketTitle?.trim() ?? "";
 	const betweenMatch = title.match(
-		/between\s+(-?\d+)\s*°([CF])\s+and\s+(-?\d+)\s*°[CF]/i,
+		/between\s+(-?\d+)(?:\s*°[CF])?\s+and\s+(-?\d+)\s*°([CF])/i,
 	);
 	if (betweenMatch?.[1] && betweenMatch[2] && betweenMatch[3]) {
-		return `${betweenMatch[1]}-${betweenMatch[3]}°${betweenMatch[2].toUpperCase()}`;
+		return `${betweenMatch[1]}-${betweenMatch[2]}°${betweenMatch[3].toUpperCase()}`;
 	}
 	const rangeMatch = title.match(/(-?\d+)\s*[-–]\s*(-?\d+)\s*°([CF])/i);
 	if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {

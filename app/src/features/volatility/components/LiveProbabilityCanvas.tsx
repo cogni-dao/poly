@@ -1053,7 +1053,7 @@ export function LiveProbabilityCanvas({
 					dragRef.current.mode === "zoom-x"
 				) {
 					ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
-					ctx.fillRect(padLeft, padTop + plotH, plotW, padBottom);
+					ctx.fillRect(padLeft, height - padBottom, plotW, padBottom);
 				}
 
 				// Horizontal dashed grid + dynamic % ticks (inside right plot edge so right margin belongs strictly to series labels)
@@ -1394,7 +1394,7 @@ export function LiveProbabilityCanvas({
 				dragRef.current.mode === "zoom-x"
 			) {
 				ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
-				ctx.fillRect(padLeft, padTop + plotH, histW, padBottom);
+				ctx.fillRect(padLeft, height - padBottom, histW, padBottom);
 			}
 
 			// Future standing/target lane backdrop
@@ -1875,10 +1875,24 @@ export function LiveProbabilityCanvas({
 								Math.min(padTop + plotH - 10, yBeLine - 9),
 							);
 							if (Math.abs(sLy - ly) < 17) {
+								const preferAbove = yBeLine <= yPrimary;
+								const firstTry = Math.max(
+									padTop + 10,
+									Math.min(
+										padTop + plotH - 10,
+										preferAbove ? ly - 17 : ly + 17,
+									),
+								);
 								sLy =
-									yBeLine <= yPrimary
-										? Math.max(padTop + 10, ly - 17)
-										: Math.min(padTop + plotH - 10, ly + 17);
+									Math.abs(firstTry - ly) >= 17
+										? firstTry
+										: Math.max(
+												padTop + 10,
+												Math.min(
+													padTop + plotH - 10,
+													preferAbove ? ly + 17 : ly - 17,
+												),
+											);
 							}
 							const sX = Math.max(
 								padLeft + 4,
@@ -2699,7 +2713,7 @@ export function LiveProbabilityCanvas({
 			return "y";
 		}
 		if (
-			y > layout.padTop + layout.plotH &&
+			y >= layout.height - layout.padBottom &&
 			y <= layout.height &&
 			x >= layout.padLeft &&
 			x <= (layout.isMultiMode ? layout.rightEdgeX : layout.nowX)
@@ -3049,6 +3063,7 @@ export function LiveProbabilityCanvas({
 				onPointerMove={handlePointerMove}
 				onPointerUp={handlePointerUp}
 				onPointerCancel={handlePointerUp}
+				onLostPointerCapture={handlePointerUp}
 				onPointerLeave={handlePointerLeave}
 				onDoubleClick={handleDoubleClick}
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
