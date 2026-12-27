@@ -90,7 +90,12 @@ export function createAssignmentRiskReader(
 		);
 		const since = new Date(deps.limits.startMs);
 		const nightSince = new Date(nightStartMs);
-		const { night, total } = await deps.exposureWindows({
+		const {
+			night,
+			total,
+			merged_realized_loss_usd,
+			night_merged_realized_loss_usd,
+		} = await deps.exposureWindows({
 			algorithm_id: deps.algorithmId,
 			since,
 			night_since: nightSince,
@@ -98,6 +103,14 @@ export function createAssignmentRiskReader(
 				? { include_rewards_maker_open: true }
 				: {}),
 		});
+		const mergedLossFields = {
+			...(merged_realized_loss_usd !== undefined
+				? { mergedRealizedLossUsd: merged_realized_loss_usd }
+				: {}),
+			...(night_merged_realized_loss_usd !== undefined
+				? { nightMergedRealizedLossUsd: night_merged_realized_loss_usd }
+				: {}),
+		};
 		const conditionIds = [
 			...new Set(total.map((row) => conditionIdOfMarketId(row.market_id))),
 		];
@@ -105,12 +118,24 @@ export function createAssignmentRiskReader(
 			conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
 
 		if (!deps.readRewardsIncome) {
-			return measureAssignmentRisk({ nightStartMs, night, total, marks });
+			return measureAssignmentRisk({
+				nightStartMs,
+				night,
+				total,
+				marks,
+				...mergedLossFields,
+			});
 		}
 
 		const walletAddress = deps.walletAddress?.toLowerCase();
 		if (!walletAddress || !LOWERCASE_WALLET_PATTERN.test(walletAddress)) {
-			return measureAssignmentRisk({ nightStartMs, night, total, marks });
+			return measureAssignmentRisk({
+				nightStartMs,
+				night,
+				total,
+				marks,
+				...mergedLossFields,
+			});
 		}
 
 		let rewardsIncomeUsd = 0;
@@ -146,6 +171,7 @@ export function createAssignmentRiskReader(
 			night,
 			total,
 			marks,
+			...mergedLossFields,
 			rewardsIncomeUsd,
 			nightRewardsIncomeUsd,
 		});

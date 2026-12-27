@@ -127,6 +127,10 @@ export function measureAssignmentRisk(input: {
 	readonly rewardsIncomeUsd?: number | undefined;
 	/** Optional verified Liquidity Rewards income since `nightStartMs` (default 0, `ABSENT_IS_OLD`). */
 	readonly nightRewardsIncomeUsd?: number | undefined;
+	/** Optional signed realized loss from confirmed non-dry-run merges since `risk_start` (positive = loss, negative = profit; default 0, task.1791071372). */
+	readonly mergedRealizedLossUsd?: number | undefined;
+	/** Optional signed realized loss from confirmed non-dry-run merges since `nightStartMs` (default 0). */
+	readonly nightMergedRealizedLossUsd?: number | undefined;
 }): AssignmentRiskReading {
 	const marks = new Map(
 		input.marks.map((mark) => [mark.conditionId.toLowerCase(), mark]),
@@ -150,8 +154,20 @@ export function measureAssignmentRisk(input: {
 		input.nightRewardsIncomeUsd > 0
 			? input.nightRewardsIncomeUsd
 			: 0;
-	const totalLossUsd = loss(input.total, true) - totalRewardsUsd;
-	const nightLossUsd = loss(input.night, false) - nightRewardsUsd;
+	const totalMergedLossUsd =
+		typeof input.mergedRealizedLossUsd === "number" &&
+		Number.isFinite(input.mergedRealizedLossUsd)
+			? input.mergedRealizedLossUsd
+			: 0;
+	const nightMergedLossUsd =
+		typeof input.nightMergedRealizedLossUsd === "number" &&
+		Number.isFinite(input.nightMergedRealizedLossUsd)
+			? input.nightMergedRealizedLossUsd
+			: 0;
+	const totalLossUsd =
+		loss(input.total, true) + totalMergedLossUsd - totalRewardsUsd;
+	const nightLossUsd =
+		loss(input.night, false) + nightMergedLossUsd - nightRewardsUsd;
 	const openCostUsd = input.total.reduce((sum, row) => {
 		const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
 		return mark?.closed === true ? sum : sum + row.executed_usdc;

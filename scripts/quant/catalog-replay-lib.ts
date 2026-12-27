@@ -40,6 +40,10 @@ import {
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import type { RewardsBookLevel } from "../../app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards";
 import {
+	HEDGE_LOT_SUM_TOLERANCE,
+	retireMergedLotsFifo,
+} from "../../app/src/features/trading/merge-lot-reduction";
+import {
 	createMetarWeatherTimeline,
 	type ExternalSignalMap,
 } from "./external-signals";
@@ -621,6 +625,13 @@ export interface CatalogArmSpec {
 	readonly accountId?: string;
 }
 
+export interface MergeSimOptions {
+	readonly enabled: boolean;
+	readonly minMergeShares: number;
+	readonly safetyBufferShares: number;
+	readonly gasUsdPerMerge: number;
+}
+
 export interface CatalogReplayOptions {
 	readonly cycleMs: number;
 	readonly startingBalanceUsdc: number;
@@ -633,6 +644,8 @@ export interface CatalogReplayOptions {
 	readonly useBatchedIpc?: boolean;
 	/** Target algorithm family (defaults to `poly.market-maker.two-sided`). */
 	readonly algorithmId?: CatalogAlgorithmId;
+	/** Opt-in Arm 3 TS-only slot-cap recycling simulation (default disabled, task.1791071372). */
+	readonly mergeSim?: MergeSimOptions;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -675,6 +688,12 @@ export interface CatalogArmResult {
 	readonly modeledGrossRewardsUsdc?: number | null;
 	readonly scoringMinutes?: number;
 	readonly quotedMinutes?: number;
+	/** Optional Arm 3 simulated merge metrics (omitted when mergeSim is disabled, task.1791071372). */
+	readonly simulatedMergesCount?: number;
+	readonly simulatedMergedPairs?: number;
+	readonly simulatedMergeCostRetiredUsdc?: number;
+	readonly simulatedMergeGasUsdc?: number;
+	readonly simulatedRecycledUsdc?: number;
 	/** Internal per-UTC-day gross rewards map for cross-shard cliff merging (never serialized). */
 	readonly dailyGrossRewardsByUtcDay?: Readonly<Record<string, number>>;
 }
@@ -1179,6 +1198,43 @@ export function mergeCatalogReplayReports(
 			};
 		}
 
+		const hasSimMerge = armShards.some(
+			(a) => a.simulatedMergesCount !== undefined,
+		);
+		const simMergeFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "simulatedMergesCount"
+				| "simulatedMergedPairs"
+				| "simulatedMergeCostRetiredUsdc"
+				| "simulatedMergeGasUsdc"
+				| "simulatedRecycledUsdc"
+			>
+		> = hasSimMerge
+			? {
+					simulatedMergesCount: armShards.reduce(
+						(acc, a) => acc + (a.simulatedMergesCount ?? 0),
+						0,
+					),
+					simulatedMergedPairs: armShards.reduce(
+						(acc, a) => acc + (a.simulatedMergedPairs ?? 0),
+						0,
+					),
+					simulatedMergeCostRetiredUsdc: armShards.reduce(
+						(acc, a) => acc + (a.simulatedMergeCostRetiredUsdc ?? 0),
+						0,
+					),
+					simulatedMergeGasUsdc: armShards.reduce(
+						(acc, a) => acc + (a.simulatedMergeGasUsdc ?? 0),
+						0,
+					),
+					simulatedRecycledUsdc: armShards.reduce(
+						(acc, a) => acc + (a.simulatedRecycledUsdc ?? 0),
+						0,
+					),
+				}
+			: {};
+
 		mergedArms.push({
 			accountId: ref.accountId,
 			spec: ref.spec,
@@ -1200,6 +1256,7 @@ export function mergeCatalogReplayReports(
 			unpricedMarkets,
 			eventNets,
 			...rewardsFields,
+			...simMergeFields,
 		});
 	}
 
@@ -1341,6 +1398,14 @@ interface RawFill {
 	queueAheadAtPlacement: number;
 }
 
+interface MarketMergeTotals {
+	count: number;
+	mergedPairs: number;
+	proceedsUsdc: number;
+	costRetiredUsdc: number;
+	gasUsdc: number;
+}
+
 interface ArmState {
 	readonly accountId: string;
 	readonly spec: string;
@@ -1353,6 +1418,7 @@ interface ArmState {
 	fillCursor: number;
 	ownOrders: TrackedOrder[];
 	holdings: Map<string, HoldingState>;
+	mergesByMarket: Map<string, MarketMergeTotals>;
 	lastFillAt: Map<string, number>;
 	seenOrderTotals: Map<string, OrderFillTotals>;
 	fills: RawFill[];
@@ -1499,6 +1565,29 @@ function detailCode(err: CatalogHttpError): string {
 	return `http_${err.status}`;
 }
 
+/** Pure lot-sum integrity check matching `plan.ts:1001-1007` for Arm 3 merge simulation. */
+export function isMergeLotsIntegrityOk(h: {
+	readonly shares: number;
+	readonly lots: readonly {
+		readonly shares: number;
+		readonly costUsdc: number;
+	}[];
+}): boolean {
+	let sum = 0;
+	for (const lot of h.lots) {
+		if (
+			!(lot.shares > 0) ||
+			!Number.isFinite(lot.shares) ||
+			!Number.isFinite(lot.costUsdc) ||
+			lot.costUsdc < 0
+		) {
+			return false;
+		}
+		sum += lot.shares;
+	}
+	return Math.abs(sum - h.shares) <= HEDGE_LOT_SUM_TOLERANCE * h.shares;
+}
+
 export async function runCatalogReplay(
 	client: CatalogReplayClient,
 	meta: CatalogReplayMeta,
@@ -1521,6 +1610,33 @@ export async function runCatalogReplay(
 		!Number.isFinite(options.startingBalanceUsdc)
 	) {
 		throw new Error("startingBalanceUsdc must be a positive finite number");
+	}
+	const mergeSim = options.mergeSim?.enabled ? options.mergeSim : null;
+	if (mergeSim) {
+		if (
+			!(mergeSim.minMergeShares > 0) ||
+			!Number.isFinite(mergeSim.minMergeShares)
+		) {
+			throw new Error(
+				"mergeSim.minMergeShares must be a positive finite number",
+			);
+		}
+		if (
+			!(mergeSim.safetyBufferShares >= 0) ||
+			!Number.isFinite(mergeSim.safetyBufferShares)
+		) {
+			throw new Error(
+				"mergeSim.safetyBufferShares must be a non-negative finite number",
+			);
+		}
+		if (
+			!(mergeSim.gasUsdPerMerge >= 0) ||
+			!Number.isFinite(mergeSim.gasUsdPerMerge)
+		) {
+			throw new Error(
+				"mergeSim.gasUsdPerMerge must be a non-negative finite number",
+			);
+		}
 	}
 
 	const markets = sortMarkets(meta.markets);
@@ -1580,6 +1696,7 @@ export async function runCatalogReplay(
 		fillCursor: 0,
 		ownOrders: [],
 		holdings: new Map(),
+		mergesByMarket: new Map(),
 		lastFillAt: new Map(),
 		seenOrderTotals: new Map(),
 		fills: [],
@@ -2321,6 +2438,51 @@ export async function runCatalogReplay(
 				await syncArm(arm, nowMs);
 			}
 			if (arm.faulted || arm.gapUnknown) continue;
+
+			// Opt-in Arm 3 TS-only slot-cap recycling simulation (task.1791071372).
+			if (mergeSim) {
+				for (const m of markets) {
+					const yesH = arm.holdings.get(m.tokens[0].tokenId);
+					const noH = arm.holdings.get(m.tokens[1].tokenId);
+					if (!yesH || !noH) continue;
+					if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
+						continue;
+					const matched = Math.min(yesH.shares, noH.shares);
+					const mergeable =
+						Math.floor((matched - mergeSim.safetyBufferShares) * 100) / 100;
+					if (!(mergeable >= mergeSim.minMergeShares)) continue;
+
+					const yesRet = retireMergedLotsFifo(yesH.lots, mergeable);
+					const noRet = retireMergedLotsFifo(noH.lots, mergeable);
+					const applyRet = (h: HoldingState, remaining: typeof yesH.lots) => {
+						h.lots = remaining;
+						const nextShares = remaining.reduce((s, l) => s + l.shares, 0);
+						h.shares = nextShares <= EPS ? 0 : nextShares;
+						h.costUsdc =
+							h.shares === 0
+								? 0
+								: remaining.reduce((s, l) => s + l.costUsdc, 0);
+					};
+					// Keep HoldingState in arm.holdings even when shares hits 0 so h.feesUsdc/h.rebateUsdc settle.
+					applyRet(yesH, yesRet.remaining);
+					applyRet(noH, noRet.remaining);
+
+					const prev = arm.mergesByMarket.get(m.conditionId) ?? {
+						count: 0,
+						mergedPairs: 0,
+						proceedsUsdc: 0,
+						costRetiredUsdc: 0,
+						gasUsdc: 0,
+					};
+					prev.count += 1;
+					prev.mergedPairs += mergeable;
+					prev.proceedsUsdc += mergeable * 1.0;
+					prev.costRetiredUsdc +=
+						yesRet.retiredCostUsdc + noRet.retiredCostUsdc;
+					prev.gasUsdc += mergeSim.gasUsdPerMerge;
+					arm.mergesByMarket.set(m.conditionId, prev);
+				}
+			}
 
 			// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
 			if (scoreThisCycle && (isRewardsMaker || hasRewardsBand)) {
@@ -3129,13 +3291,14 @@ export async function runCatalogReplay(
 			for (const tok of m.tokens) {
 				const h = arm.holdings.get(tok.tokenId);
 				if (!h) continue;
-				// Accumulate per-market fees/rebates before the EPS share skip so sums reconcile to arm totals.
+				// Accumulate per-market fees/rebates before the EPS share skip so full-merge tokens retain fees in netUsdc.
 				feesUsdc += h.feesUsdc;
 				makerRebateUsdc += h.rebateUsdc;
-				if (h.shares <= EPS) continue;
 				// quant-proof-checklist #5: never net rebates into fill cost, pair cost, or settled PnL.
+				costUsdc += h.feesUsdc;
+				if (h.shares <= EPS) continue;
 				const effectiveCost = h.costUsdc + h.feesUsdc;
-				costUsdc += effectiveCost;
+				costUsdc += h.costUsdc;
 				held.push({
 					tokenId: tok.tokenId,
 					outcome: tok.outcome,
@@ -3188,6 +3351,11 @@ export async function runCatalogReplay(
 				typeof m.liquidityUsd === "number" && Number.isFinite(m.liquidityUsd)
 					? m.liquidityUsd
 					: null;
+			const mm = arm.mergesByMarket.get(m.conditionId);
+			if (mm) {
+				costUsdc += mm.costRetiredUsdc + mm.gasUsdc;
+				valueUsdc += mm.proceedsUsdc;
+			}
 			return {
 				conditionId: m.conditionId,
 				eventSlug: m.eventSlug,
@@ -3259,6 +3427,38 @@ export async function runCatalogReplay(
 			};
 		}
 
+		let simMergeFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "simulatedMergesCount"
+				| "simulatedMergedPairs"
+				| "simulatedMergeCostRetiredUsdc"
+				| "simulatedMergeGasUsdc"
+				| "simulatedRecycledUsdc"
+			>
+		> = {};
+		if (mergeSim) {
+			let count = 0;
+			let mergedPairs = 0;
+			let proceedsUsdc = 0;
+			let costRetiredUsdc = 0;
+			let gasUsdc = 0;
+			for (const mm of arm.mergesByMarket.values()) {
+				count += mm.count;
+				mergedPairs += mm.mergedPairs;
+				proceedsUsdc += mm.proceedsUsdc;
+				costRetiredUsdc += mm.costRetiredUsdc;
+				gasUsdc += mm.gasUsdc;
+			}
+			simMergeFields = {
+				simulatedMergesCount: count,
+				simulatedMergedPairs: mergedPairs,
+				simulatedMergeCostRetiredUsdc: costRetiredUsdc,
+				simulatedMergeGasUsdc: gasUsdc,
+				simulatedRecycledUsdc: proceedsUsdc - gasUsdc,
+			};
+		}
+
 		return {
 			accountId: arm.accountId,
 			spec: arm.spec,
@@ -3270,6 +3470,7 @@ export async function runCatalogReplay(
 			unpricedMarkets,
 			eventNets,
 			...rewardsFields,
+			...simMergeFields,
 		};
 	});
 

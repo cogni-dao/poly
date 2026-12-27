@@ -386,6 +386,14 @@ export const EVENT_NAMES = {
 	// MM-A Liquidity Rewards post-only maker runtime (task.1791071339).
 	POLY_REWARDS_MAKER_CONTROL: "poly.rewards_maker.control",
 	POLY_REWARDS_MAKER_SLATE: "poly.rewards_maker.slate",
+	// P3a PR 2 (task.1791071372): confirmed poly_merge_jobs FIFO cap-release guard warnings.
+	POLY_LEDGER_MERGE_ATTRIBUTION_AMBIGUOUS:
+		"poly.ledger.merge_attribution_ambiguous",
+	POLY_LEDGER_MERGE_EXCEEDS_OPEN_LOTS: "poly.ledger.merge_exceeds_open_lots",
+	POLY_LEDGER_MERGE_PRE_WINDOW_AMBIGUOUS:
+		"poly.ledger.merge_pre_window_ambiguous",
+	POLY_LEDGER_MERGE_RETIRED_COST_ANOMALOUS:
+		"poly.ledger.merge_retired_cost_anomalous",
 	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
 	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
 	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",

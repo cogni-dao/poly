@@ -92,6 +92,17 @@ export {
 	type MakerReadTag,
 } from "./maker-read-gate";
 export {
+	type ApplyConfirmedMergesResult,
+	applyConfirmedMergesFifo,
+	type ConfirmedMergeJob,
+	HEDGE_LOT_SUM_TOLERANCE,
+	MERGE_OVER_SUBTRACTION_WARN_EPS,
+	type MergeableLot,
+	type RetireMergedLotsResult,
+	retireMergedLotsFifo,
+	type TimedMergeableLot,
+} from "./merge-lot-reduction";
+export {
 	createOrderLedger,
 	extractVenueFillRole,
 	mergeVenueFillRole,
