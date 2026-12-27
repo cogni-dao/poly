@@ -134,6 +134,9 @@ export function computeBacktestAccuracyMetrics(args: {
 	const liveByCond = new Map<string, LiveCondAgg>();
 
 	for (const row of args.liveActivities) {
+		if (!Number.isFinite(row.timestamp)) {
+			throw new Error("invalid_live_activity_timestamp");
+		}
 		if (row.timestamp < startSec || row.timestamp >= endSec) continue;
 		const typ = row.type.trim().toUpperCase();
 		if (DISALLOWED_ACTIVITY_TYPES.has(typ)) {
@@ -150,7 +153,7 @@ export function computeBacktestAccuracyMetrics(args: {
 			row.size < 0 ||
 			row.usdc_size < 0
 		) {
-			continue;
+			throw new Error("invalid_live_activity_amounts");
 		}
 		const side = row.side.trim().toUpperCase();
 		if (side !== "BUY" && side !== "SELL") continue;
@@ -217,8 +220,13 @@ export function computeBacktestAccuracyMetrics(args: {
 		let sumRewards = 0;
 		for (const r of args.liveRewards) {
 			if (r.type.trim().toUpperCase() !== "REWARD") continue;
+			if (!Number.isFinite(r.timestamp)) {
+				throw new Error("invalid_live_reward_timestamp");
+			}
 			if (r.timestamp < startSec || r.timestamp >= endSec) continue;
-			if (!Number.isFinite(r.usdc_size) || r.usdc_size < 0) continue;
+			if (!Number.isFinite(r.usdc_size) || r.usdc_size < 0) {
+				throw new Error("invalid_live_reward_amount");
+			}
 			sumRewards += r.usdc_size;
 		}
 		liveRewardsUsdc = round6(sumRewards);

@@ -15,7 +15,7 @@
  *   - ONE_SOURCE_CALL: one `ctx.read`, one indexed lookup returning <= 1 row.
  *   - UNKNOWN_IS_NEVER_ZERO: absent, stale, drifted, under-powered, or null
  *     rows refuse with a stable `detail=`; never emit `0`.
- *   - POLICY_DRIFT_FAIL_CLOSED: `stale_policy === true` OR any supplied
+ *   - POLICY_DRIFT_FAIL_CLOSED: `stale_policy !== false` OR any supplied
  *     `expected_*` hash mismatching `row.*` refuses `detail=stale_policy_cohort`.
  * Links: https://poly.cognidao.org/knowledge/use-backtest, work/items/task.1791071327
  * @public

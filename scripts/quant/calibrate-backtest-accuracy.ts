@@ -72,6 +72,10 @@ function parseArgs(argv: string[]): CliArgs {
 	if (alg !== "poly.market-maker.two-sided" && alg !== "poly.rewards-maker") {
 		throw new Error(`invalid --algorithm-id: ${alg}`);
 	}
+	const armIndex = Number(map.get("--arm-index") ?? "0");
+	if (!Number.isInteger(armIndex) || armIndex < 0) {
+		throw new Error("invalid --arm-index");
+	}
 	return {
 		origin: req("--origin").replace(/\/$/, ""),
 		runId: req("--run-id"),
@@ -84,11 +88,17 @@ function parseArgs(argv: string[]): CliArgs {
 		configHash: map.get("--config-hash"),
 		windowStart: req("--window-start"),
 		windowEnd: req("--window-end"),
-		armIndex: Number(map.get("--arm-index") ?? "0"),
+		armIndex,
 		includeRewardsWindow: flags.has("--include-rewards-window"),
 		publish: flags.has("--publish"),
 		stalePolicy: flags.has("--stale-policy"),
 	};
+}
+
+function parseStrictNumber(v: unknown): number {
+	if (typeof v === "number") return v;
+	if (typeof v === "string" && v.trim() !== "") return Number(v);
+	return Number.NaN;
 }
 
 interface ActivityPage {
@@ -158,7 +168,7 @@ async function fetchAllActivityUnfiltered(
 		const batchKeys: string[] = [];
 		for (const row of body.data) {
 			const rowWallet = String(row.proxy_wallet ?? "").toLowerCase();
-			if (rowWallet && rowWallet !== wallet) {
+			if (rowWallet !== wallet) {
 				throw new Error("data-api v2 activity proxy_wallet mismatch");
 			}
 			const serialized = JSON.stringify(row);
@@ -230,9 +240,9 @@ async function main(): Promise<void> {
 		condition_id: String(r.condition_id ?? ""),
 		token_id: String(r.token_id ?? ""),
 		side: String(r.side ?? ""),
-		size: Number(r.size ?? Number.NaN),
-		usdc_size: Number(r.usdc_size ?? Number.NaN),
-		timestamp: Number(r.timestamp ?? Number.NaN),
+		size: parseStrictNumber(r.size),
+		usdc_size: parseStrictNumber(r.usdc_size),
+		timestamp: parseStrictNumber(r.timestamp),
 	}));
 	const liveRewards: LiveRewardActivityRow[] = args.includeRewardsWindow
 		? rawAll
@@ -244,8 +254,8 @@ async function main(): Promise<void> {
 				)
 				.map((r) => ({
 					type: String(r.type ?? ""),
-					usdc_size: Number(r.usdc_size ?? Number.NaN),
-					timestamp: Number(r.timestamp ?? Number.NaN),
+					usdc_size: parseStrictNumber(r.usdc_size),
+					timestamp: parseStrictNumber(r.timestamp),
 				}))
 		: [];
 
@@ -261,7 +271,8 @@ async function main(): Promise<void> {
 	});
 
 	const nowIso = new Date().toISOString();
-	const safeCohort = args.cohortId.replace(/[^A-Za-z0-9._:-]/g, "-");
+	const safeCohort =
+		args.cohortId.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 104) || "calib";
 	const calibrationId =
 		args.calibrationId ??
 		`${safeCohort}:${args.runId.slice(0, 8)}:${nowIso.replace(/[^0-9]/g, "").slice(0, 14)}`;
@@ -274,7 +285,7 @@ async function main(): Promise<void> {
 		backtestRunId: args.runId,
 		armSpec: arm.spec ?? null,
 		armHash: arm.hash ?? null,
-		commitSha: runJson.summary?.commitSha ?? null,
+		commitSha: runJson.summary?.commitSha || null,
 		policyHash: args.policyHash,
 		plannerDigest: args.plannerDigest ?? null,
 		configHash: args.configHash ?? null,

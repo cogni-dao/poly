@@ -173,5 +173,86 @@ describe("backtest-accuracy-lib", () => {
 				includeRewardsWindow: false,
 			}),
 		).toThrow("unsupported_live_activity_type:SPLIT");
+
+		expect(() =>
+			computeBacktestAccuracyMetrics({
+				algorithmId: "poly.market-maker.two-sided",
+				windowStart: WIN_START,
+				windowEnd: WIN_END,
+				backtestMarkets: [],
+				liveActivities: [
+					{
+						type: "TRADE",
+						condition_id: "0xabc",
+						token_id: "t1",
+						side: "BUY",
+						size: 10,
+						usdc_size: 10,
+						timestamp: Number.NaN,
+					},
+				],
+				liveRewards: [],
+				modeledRewardsUsdc: null,
+				includeRewardsWindow: false,
+			}),
+		).toThrow("invalid_live_activity_timestamp");
+
+		expect(() =>
+			computeBacktestAccuracyMetrics({
+				algorithmId: "poly.rewards-maker",
+				windowStart: WIN_START,
+				windowEnd: WIN_END,
+				backtestMarkets: [],
+				liveActivities: [],
+				liveRewards: [{ type: "REWARD", usdc_size: 1, timestamp: Number.NaN }],
+				modeledRewardsUsdc: null,
+				includeRewardsWindow: true,
+			}),
+		).toThrow("invalid_live_reward_timestamp");
+
+		expect(() =>
+			computeBacktestAccuracyMetrics({
+				algorithmId: "poly.rewards-maker",
+				windowStart: WIN_START,
+				windowEnd: WIN_END,
+				backtestMarkets: [
+					{
+						conditionId: "0xabc",
+						settled: true,
+						winnerTokenId: "t1",
+						fills: 1,
+						costUsdc: 10,
+						netUsdc: 1,
+					},
+				],
+				liveActivities: [
+					{
+						type: "TRADE",
+						condition_id: "0xabc",
+						token_id: "t1",
+						side: "BUY",
+						size: -1,
+						usdc_size: 10,
+						timestamp: IN_WIN,
+					},
+				],
+				liveRewards: [],
+				modeledRewardsUsdc: null,
+				includeRewardsWindow: false,
+			}),
+		).toThrow("invalid_live_activity_amounts");
+
+		expect(() =>
+			computeBacktestAccuracyMetrics({
+				algorithmId: "poly.rewards-maker",
+				windowStart: WIN_START,
+				windowEnd: WIN_END,
+				backtestMarkets: [],
+				liveActivities: [],
+				liveRewards: [{ type: "REWARD", usdc_size: -1, timestamp: IN_WIN }],
+				modeledRewardsUsdc: null,
+				includeRewardsWindow: true,
+			}),
+		).toThrow("invalid_live_reward_amount");
 	});
 });
