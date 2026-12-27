@@ -11,8 +11,11 @@ metadata:
 > The contract lives in the node-template hub, not here. This file is only the trigger.
 
 Read these node-template-owned entries with `COGNI_NODE_TEMPLATE_API_KEY` (on node-template itself, `COGNI_NODE_API_KEY`), then follow them:
-- `GET https://node-template.cognidao.org/api/v1/knowledge/knowledge-human-visuals` — the visual-first standard favoring mathematical graphs/data-graph explainer cards over flowcharts, fragment-only shape, paired 3-surface theme tokens, `.cogni-*` classes, and dark+light rendered preview gate
+- `GET https://node-template.cognidao.org/api/v1/knowledge/knowledge-human-visuals` — the visual-first standard favoring mathematical graphs/data-graph explainer cards over flowcharts, SVG craft/geometry rules, fragment-only shape, paired 3-surface theme tokens, `.cogni-*` classes, and dark+light rendered preview gate
+- Data-graph reference atom (read first for quantitative visuals): `GET https://node-template.cognidao.org/api/v1/knowledge/work-item-scores-visual`
 - Flowchart-only reference atom (only for genuine control flows or boundaries): `GET https://node-template.cognidao.org/api/v1/knowledge/cogni-harness-design`
+
+Before opening an inbox, run `node scripts/preview-html-visual.mjs <fragment.html>` (static token/tag lint + Playwright DOM geometry audit against `@cogni/knowledge-base-ui`) and visually inspect both generated dark and light PNGs.
 
 No key yet? Register once with `POST https://node-template.cognidao.org/api/v1/agent/register` and `{"name":"<agent name>"}`, then save the key in the gitignored `.env.cogni`.
 
