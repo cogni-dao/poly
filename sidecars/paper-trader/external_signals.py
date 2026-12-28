@@ -32,6 +32,10 @@ log = logging.getLogger("poly-paper-sidecar")
 
 EVENT_EXTERNAL_SIGNAL_POLLED = "adapter.paper_sidecar.external_signal_polled"
 EVENT_EXTERNAL_SIGNAL_FAILED = "adapter.paper_sidecar.external_signal_failed"
+EVENT_EXTERNAL_SIGNAL_DISABLED = "adapter.paper_sidecar.external_signal_disabled"
+
+DEFAULT_CONTROL_ROW_PRESSURE_RATIO = 0.5
+DEFAULT_CONTROL_ROW_CHECK_INTERVAL_S = 1.0
 
 EXTERNAL_SIGNAL_SCHEMA_VERSION = 1
 DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -102,6 +106,23 @@ class ExternalSignalSource(Protocol):
         cold_keys: set[str],
         max_bytes: int,
     ) -> tuple[list[ExternalSignalRecord], set[str]]: ...
+
+
+class StreamingExternalSignalSource(Protocol):
+    name: str
+    signal_type: str
+
+    def start(
+        self,
+        *,
+        slate: Any,
+        emit: Callable[[ExternalSignalRecord], bool],
+        is_under_pressure: Callable[[], bool],
+    ) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    def status(self) -> dict[str, Any]: ...
 
 
 def extract_awc_icao_from_resolution_source(resolution_source: Any) -> Optional[str]:
@@ -331,6 +352,7 @@ class ExternalSignalManager:
         self,
         *,
         sources: list[ExternalSignalSource],
+        stream_sources: Optional[list[StreamingExternalSignalSource]] = None,
         slate: Any,
         recorder: Any,
         feed: Any = None,
@@ -338,11 +360,14 @@ class ExternalSignalManager:
         timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
         max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
         dedupe_capacity: int = DEFAULT_DEDUPE_CAPACITY,
+        control_row_pressure_ratio: float = DEFAULT_CONTROL_ROW_PRESSURE_RATIO,
+        control_row_check_interval_s: float = DEFAULT_CONTROL_ROW_CHECK_INTERVAL_S,
         client_factory: Optional[Callable[[], Any]] = None,
         wall_ms: Optional[Callable[[], int]] = None,
         mono: Optional[Callable[[], float]] = None,
     ) -> None:
         self._sources = list(sources)
+        self._stream_sources = list(stream_sources or [])
         self._slate = slate
         self._recorder = recorder
         self._feed = feed
@@ -350,19 +375,75 @@ class ExternalSignalManager:
         self._timeout_s = timeout_s
         self._max_backoff_s = max_backoff_s
         self._dedupe_capacity = dedupe_capacity
+        self._control_row_pressure_ratio = control_row_pressure_ratio
+        self._control_row_check_interval_s = control_row_check_interval_s
         self._client_factory = client_factory
         self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
         self._mono = mono or time.monotonic
         self._fetch_lock = asyncio.Lock()
         self._states: dict[str, _SourceState] = {
             f"{s.name}:{s.signal_type}": _SourceState(warm_keys=set(), dedupe=OrderedDict())
-            for s in self._sources
+            for s in [*self._sources, *self._stream_sources]
         }
         self._tasks: list[asyncio.Task[None]] = []
+        self._started = False
         self._stopped = False
+        self._last_row_check_mono: Optional[float] = None
+        self._rows_pressured = False
 
-    def _source_key(self, source: ExternalSignalSource) -> str:
+    def _source_key(self, source: Any) -> str:
         return f"{source.name}:{source.signal_type}"
+
+    def _control_rows_under_pressure(self) -> bool:
+        now = self._mono()
+        if (
+            self._last_row_check_mono is not None
+            and now - self._last_row_check_mono < self._control_row_check_interval_s
+        ):
+            return self._rows_pressured
+        self._last_row_check_mono = now
+        cfg = getattr(self._recorder, "config", None)
+        row_load_fn = getattr(self._recorder, "_row_load", None)
+        if cfg is None or not callable(row_load_fn):
+            self._rows_pressured = False
+            return False
+        max_events = getattr(cfg, "max_row_events", None)
+        max_bytes = getattr(cfg, "max_row_bytes", None)
+        if (
+            isinstance(max_events, bool)
+            or not isinstance(max_events, (int, float))
+            or isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, (int, float))
+        ):
+            self._rows_pressured = False
+            return False
+        try:
+            row_events, row_bytes = row_load_fn()
+            ratio = self._control_row_pressure_ratio
+            self._rows_pressured = (row_events >= max_events * ratio) or (row_bytes >= max_bytes * ratio)
+        except Exception:  # noqa: BLE001
+            self._rows_pressured = False
+        return self._rows_pressured
+
+    def _is_under_pressure(self) -> bool:
+        return self._feed_under_pressure() or self._control_rows_under_pressure()
+
+    def _emit_stream_record(self, skey: str, rec: ExternalSignalRecord) -> bool:
+        """Event-loop-thread emit hook for `StreamingExternalSignalSource`."""
+        if self._stopped:
+            return False
+        state = self._states[skey]
+        if not self._mark_seen(state, rec.dedupe_key):
+            state.deduped += 1
+            return False
+        self._recorder.marker(
+            "external_signal",
+            condition_id=rec.condition_id,
+            **rec.to_marker_fields(),
+        )
+        state.emitted += 1
+        state.last_poll_ms = self._wall_ms()
+        return True
 
     def _feed_under_pressure(self) -> bool:
         if self._feed is None or not hasattr(self._feed, "pending"):
@@ -503,37 +584,79 @@ class ExternalSignalManager:
             await asyncio.sleep(wait_s)
 
     def start(self) -> None:
-        if self._tasks or not self._sources:
+        if self._started or (not self._sources and not self._stream_sources):
             return
         self._stopped = False
+        self._started = True
         for source in self._sources:
             self._tasks.append(asyncio.create_task(self._run_source(source)))
+        for s_source in self._stream_sources:
+            skey = self._source_key(s_source)
+            try:
+                s_source.start(
+                    slate=self._slate,
+                    emit=lambda rec, _k=skey: self._emit_stream_record(_k, rec),
+                    is_under_pressure=self._is_under_pressure,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate stream start failures
+                log.warning(
+                    "external signal stream failed to start",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": s_source.name,
+                        "signal_type": s_source.signal_type,
+                        "error_type": type(exc).__name__,
+                    },
+                )
 
     async def stop(self) -> None:
         self._stopped = True
+        self._started = False
         tasks = list(self._tasks)
         self._tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for s_source in self._stream_sources:
+            try:
+                await s_source.stop()
+            except Exception as exc:  # noqa: BLE001 - ensure recorder.stop always completes
+                log.warning(
+                    "external signal stream failed to stop cleanly",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": s_source.name,
+                        "signal_type": s_source.signal_type,
+                        "error_type": type(exc).__name__,
+                    },
+                )
 
     def status(self) -> dict[str, Any]:
+        sources_status: dict[str, dict[str, Any]] = {
+            skey: {
+                "active_keys": st.active_count,
+                "warm_keys": st.warm_count,
+                "polls": st.polls,
+                "errors": st.errors,
+                "emitted": st.emitted,
+                "deduped": st.deduped,
+                "skipped_pressure": st.skipped_pressure,
+                "backoff_s": st.backoff_s,
+                "last_poll_ms": st.last_poll_ms,
+                "last_error": st.last_error,
+            }
+            for skey, st in self._states.items()
+        }
+        for s_source in self._stream_sources:
+            skey = self._source_key(s_source)
+            try:
+                extra = s_source.status()
+            except Exception as exc:  # noqa: BLE001
+                extra = {"enabled": False, "reason": f"status_error:{type(exc).__name__}"}
+            if isinstance(extra, dict):
+                sources_status[skey].update(extra)
         return {
             "enabled": True,
-            "sources": {
-                skey: {
-                    "active_keys": st.active_count,
-                    "warm_keys": st.warm_count,
-                    "polls": st.polls,
-                    "errors": st.errors,
-                    "emitted": st.emitted,
-                    "deduped": st.deduped,
-                    "skipped_pressure": st.skipped_pressure,
-                    "backoff_s": st.backoff_s,
-                    "last_poll_ms": st.last_poll_ms,
-                    "last_error": st.last_error,
-                }
-                for skey, st in self._states.items()
-            },
+            "sources": sources_status,
         }

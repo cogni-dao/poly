@@ -25,9 +25,11 @@ RUN pip install --no-cache-dir \
   "uvicorn[standard]>=0.32,<0.33" \
   "pydantic>=2.9,<3" \
   "httpx>=0.27,<1" \
-  "s3fs>=2024.6,<2027"
+  "s3fs>=2024.6,<2027" \
+  "cryptography>=42,<52" \
+  "websockets>=13,<18"
 
-COPY server.py paper_engine.py live_feed.py instrument_loader.py recorder.py slate.py external_signals.py export_tape.py catalog_feed.py replay_tape.py /app/
+COPY server.py paper_engine.py live_feed.py instrument_loader.py recorder.py slate.py external_signals.py kalshi_orderbook.py export_tape.py catalog_feed.py replay_tape.py /app/
 
 ENV PAPER_QUEUE_POSITION=true
 ENV PINO_LOG_LEVEL=info

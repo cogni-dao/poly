@@ -65,6 +65,7 @@ from paper_engine import (
     parse_queue_position,
 )
 import external_signals as external_signals_mod
+import kalshi_orderbook as kalshi_orderbook_mod
 import slate as slate_mod
 from recorder import EVENT_RECORDER_DISABLED, Recorder, process_memory
 
@@ -666,6 +667,7 @@ def create_app(
                 if external_signals_mod.external_signals_enabled(os.environ):
                     the_ext_signals = external_signals_mod.ExternalSignalManager(
                         sources=[external_signals_mod.AwcMetarSignalSource()],
+                        stream_sources=[kalshi_orderbook_mod.KalshiOrderbookSignalSource.from_environ(os.environ)],
                         slate=the_slate,
                         recorder=the_recorder,
                         feed=the_feed,

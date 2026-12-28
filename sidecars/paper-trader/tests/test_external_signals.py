@@ -270,3 +270,115 @@ def test_feed_pressure_guard_uses_pending_method() -> None:
     res = asyncio.run(mgr.poll_once(src))
     assert res.get("skipped_pressure") is True
     assert mgr.status()["sources"]["awc_metar:metar_obs"]["skipped_pressure"] == 1
+
+
+def test_stream_source_lifecycle_control_row_backpressure_and_sports_metadata() -> None:
+    from types import SimpleNamespace
+    import slate as sl
+
+    class _FakeStreamSource:
+        name = "kalshi_orderbook"
+        signal_type = "orderbook_delta"
+
+        def __init__(self) -> None:
+            self.started = False
+            self.stopped = False
+            self.emit_fn: Any = None
+            self.pressure_fn: Any = None
+
+        def start(self, *, slate: Any, emit: Any, is_under_pressure: Any) -> None:
+            self.started = True
+            self.emit_fn = emit
+            self.pressure_fn = is_under_pressure
+
+        async def stop(self) -> None:
+            self.stopped = True
+            raise RuntimeError("isolated_stop_error")
+
+        def status(self) -> dict[str, Any]:
+            return {"enabled": True, "ws_state": "live", "matched_markets": 1}
+
+    clock = {"mono": 10.0}
+    row_state = {"events": 100, "bytes": 1000}
+
+    class _LoadedRecorder(_FakeRecorder):
+        config = SimpleNamespace(max_row_events=20_000, max_row_bytes=8_000_000)
+
+        def _row_load(self) -> tuple[int, int]:
+            return row_state["events"], row_state["bytes"]
+
+    recorder = _LoadedRecorder()
+    stream = _FakeStreamSource()
+    # Stream-only manager (sources=[]) must still start.
+    mgr = ext.ExternalSignalManager(
+        sources=[],
+        stream_sources=[stream],
+        slate=_FakeSlate([]),
+        recorder=recorder,
+        mono=lambda: clock["mono"],
+        wall_ms=lambda: 1798507000000,
+    )
+
+    async def scenario() -> None:
+        mgr.start()
+        assert stream.started is True
+        assert stream.pressure_fn() is False
+
+        rec = ext.ExternalSignalRecord(
+            provider="kalshi_orderbook",
+            signal_type="orderbook_delta",
+            entity_key="0x" + "1" * 64,
+            obs_time_ms=1798506999000,
+            receipt_time_ms=1798507000000,
+            dedupe_key="k:1",
+            payload={"micro_price": 0.51},
+            condition_id="0x" + "1" * 64,
+        )
+        assert stream.emit_fn(rec) is True
+        assert stream.emit_fn(rec) is False  # deduped
+        assert len(recorder.markers) == 1
+
+        # Push control-row bytes >= 50% of 8_000_000 -> cached gate triggers after 1.0s interval.
+        row_state["bytes"] = 4_000_000
+        assert stream.pressure_fn() is False  # cached within 1.0s
+        clock["mono"] += 1.1
+        assert stream.pressure_fn() is True
+
+        st = mgr.status()["sources"]["kalshi_orderbook:orderbook_delta"]
+        assert st["emitted"] == 1
+        assert st["deduped"] == 1
+        assert st["matched_markets"] == 1
+
+        # stop() isolates stream stop exceptions and blocks late emits.
+        await mgr.stop()
+        assert stream.stopped is True
+        assert stream.emit_fn(rec) is False
+
+    asyncio.run(scenario())
+
+    # Enriched Slate.held_sports_metadata() preserves slim event info and pops on release.
+    ev_raw = [
+        {
+            "conditionId": "0x" + "a" * 64,
+            "clobTokenIds": '["101", "102"]',
+            "outcomes": '["Giants", "Lions"]',
+            "gameStartTime": "2026-12-29 01:15:00+00",
+            "sportsMarketType": "moneyline",
+            "closed": False,
+            "active": True,
+            "enableOrderBook": True,
+            "volumeNum": 1000.0,
+            "slug": "nfl-nyg-det-2026-12-29",
+            "question": "Giants vs. Lions",
+            "endDate": "2026-12-29T01:15:00Z",
+            "events": [{"slug": "nfl-nyg-det-2026-12-29", "seriesSlug": "nfl-2026", "title": "Giants vs. Lions", "bloat": "drop"}],
+        }
+    ]
+    slim, page_len = sl._slim_markets_page(json.dumps(ev_raw).encode(), 1798507000.0, sl.SlateConfig())
+    assert page_len == 1
+    assert "bloat" not in slim[0]["events"][0]
+    cands = sl.candidates_from_events([{"markets": slim}], 1798507000.0, sl.SlateConfig())
+    assert len(cands) == 1
+    assert cands[0].event_slug == "nfl-nyg-det-2026-12-29"
+    assert cands[0].series_slug == "nfl-2026"
+    assert cands[0].event_title == "Giants vs. Lions"
