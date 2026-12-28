@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { hashCanonical } from "../../../../app/src/features/algorithms/contract";
 import {
+	POLY_MAKER_REWARDS_CONFIG,
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
 	RN1_V2_REWARDS_REFERENCE_CONFIG,
@@ -81,6 +82,48 @@ describe("scripts/quant/replay-config (task.1791071368)", () => {
 			"RN1_V2_REWARDS,weatherFloor=maybe",
 			"RN1_V2,rewardsBand=unset",
 			"RN1_V2,rewardsBand.skewEnabled=unset",
+		]) {
+			expect(() => resolveReplayConfig(badSpec), badSpec).toThrow();
+		}
+	});
+
+	it("allowlists PR #936 rewardsBand/weatherFloor shield keys with schema validation and immutability (task.1791071401)", () => {
+		const before = structuredClone(POLY_MAKER_REWARDS_CONFIG);
+		const base = resolveReplayConfig("poly-maker-rewards");
+		const updated = resolveReplayConfig(
+			"poly-maker-rewards,rewardsBand.dropCancelEager=true,rewardsBand.maxEventSumProb=1.03,weatherFloor.failClosed=true",
+		);
+		expect(updated.config.rewardsBand?.dropCancelEager).toBe(true);
+		expect(updated.config.rewardsBand?.maxEventSumProb).toBe(1.03);
+		expect(updated.config.weatherFloor?.failClosed).toBe(true);
+		expect(updated.hash).toBe(hashCanonical(updated.config));
+		expect(updated.hash).not.toBe(base.hash);
+		expect(POLY_MAKER_REWARDS_CONFIG).toEqual(before);
+
+		const explicitFalse = resolveReplayConfig(
+			"poly-maker-rewards,rewardsBand.dropCancelEager=false,weatherFloor.failClosed=false",
+		);
+		expect(explicitFalse.config.rewardsBand?.dropCancelEager).toBe(false);
+		expect(explicitFalse.config.weatherFloor?.failClosed).toBe(false);
+
+		const combined = resolveReplayConfig(
+			"poly-maker-core,rewardsBand=default,rewardsBand.dropCancelEager=true,rewardsBand.maxEventSumProb=1.05,weatherFloor=true,weatherFloor.failClosed=true",
+		);
+		expect(combined.config.rewardsBand?.dropCancelEager).toBe(true);
+		expect(combined.config.rewardsBand?.maxEventSumProb).toBe(1.05);
+		expect(combined.config.weatherFloor).toEqual({
+			enabled: true,
+			failClosed: true,
+		});
+
+		for (const badSpec of [
+			"poly-maker-rewards,rewardsBand.dropCancelEager=yes",
+			"poly-maker-rewards,rewardsBand.maxEventSumProb=0",
+			"poly-maker-rewards,rewardsBand.maxEventSumProb=2.01",
+			"poly-maker-rewards,weatherFloor.failClosed=1",
+			"poly-maker-core,weatherFloor.failClosed=true",
+			"poly-maker-rewards,rewardsBand.dropCancelEager=unset",
+			"poly-maker-rewards,weatherFloor.failClosed=unset",
 		]) {
 			expect(() => resolveReplayConfig(badSpec), badSpec).toThrow();
 		}
