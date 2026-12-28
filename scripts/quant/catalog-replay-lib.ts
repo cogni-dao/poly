@@ -1489,7 +1489,7 @@ interface ArmRewardsSelectorState {
 	uniqueAdmitted: Set<string>;
 	totalAdmittedMarketMinutes: number;
 	preselectFiltered: number;
-	excludedByReason: Record<string, number>;
+	excludedByReason: Map<string, number>;
 }
 
 interface ArmState {
@@ -1560,8 +1560,6 @@ export function classifyCatalogMarketForRewards(
 		marketSlug: market.marketSlug,
 		question: market.question,
 		category: market.category,
-		groupItemTitle: market.groupItemTitle,
-		resolutionSource: market.resolutionSource,
 	});
 	if (profile.vertical === "sports") {
 		return { isSports: true, category: "other" };
@@ -1574,6 +1572,15 @@ export function classifyCatalogMarketForRewards(
 	}
 	if (profile.vertical === "crypto_short") {
 		return { isSports: false, category: "crypto" };
+	}
+	if (
+		parseWeatherMarketSpec({
+			resolutionSource: market.resolutionSource,
+			groupItemTitle: market.groupItemTitle,
+			question: market.question,
+		}) !== null
+	) {
+		return { isSports: false, category: "weather_daily" };
 	}
 	const rawCat =
 		typeof market.category === "string"
@@ -1662,16 +1669,13 @@ export function evaluateRewardsSelectorSnapshot(args: {
 		if (pit.takerFeeRate !== null) {
 			feesEnabled = pit.takerFeeRate > 0;
 		} else if (
-			typeof m.takerFeeRate === "number" &&
-			Number.isFinite(m.takerFeeRate)
-		) {
-			feesEnabled = m.takerFeeRate > 0;
-		} else if (
 			typeof m.feeRateBps === "number" &&
 			Number.isFinite(m.feeRateBps) &&
 			m.feeRateBps > 0
 		) {
 			// `feeRateBps` derives from `maker_fee * 10_000`; never map `0` to `false`.
+			// Top-level `m.takerFeeRate` is omitted here because `gamma_fallback_non_pit`
+			// already populates `pit.takerFeeRate` and `marker` rows copy `rm_rows[0]`.
 			feesEnabled = true;
 		}
 		const volume24hUsd =
@@ -2055,7 +2059,7 @@ export async function runCatalogReplay(
 				uniqueAdmitted: new Set<string>(),
 				totalAdmittedMarketMinutes: 0,
 				preselectFiltered: 0,
-				excludedByReason: {},
+				excludedByReason: new Map<string, number>(),
 			};
 		}
 		return {
@@ -2833,6 +2837,7 @@ export async function runCatalogReplay(
 					m.conditionId,
 					m.tokens[0].tokenId,
 				);
+				let pushedLiveNow = false;
 				if (
 					yesBookSnap &&
 					yesBookSnap.bid !== null &&
@@ -2847,6 +2852,7 @@ export async function runCatalogReplay(
 						tsMs: nowMs,
 						price: (yesBookSnap.bid + yesBookSnap.ask) / 2,
 					});
+					pushedLiveNow = true;
 				}
 				while (
 					live.length > 0 &&
@@ -2858,7 +2864,11 @@ export async function runCatalogReplay(
 				const init = initialPriceHistoryByCond.get(m.conditionId);
 				if (init && init.length > 0) {
 					combinedHistoryByCond.set(m.conditionId, [
-						...init.filter((pt) => pt.tsMs >= cutoffMs && pt.tsMs <= nowMs),
+						...init.filter(
+							(pt) =>
+								pt.tsMs >= cutoffMs &&
+								(pushedLiveNow ? pt.tsMs < nowMs : pt.tsMs <= nowMs),
+						),
 						...live,
 					]);
 				} else {
@@ -2902,13 +2912,17 @@ export async function runCatalogReplay(
 					) {
 						continue;
 					}
-					st.excludedByReason[reason] =
-						(st.excludedByReason[reason] ?? 0) + count;
+					st.excludedByReason.set(
+						reason,
+						(st.excludedByReason.get(reason) ?? 0) + count,
+					);
 				}
 				if (evalRes.nonPositiveNetExcluded > 0) {
-					st.excludedByReason.non_positive_net_ev =
-						(st.excludedByReason.non_positive_net_ev ?? 0) +
-						evalRes.nonPositiveNetExcluded;
+					st.excludedByReason.set(
+						"non_positive_net_ev",
+						(st.excludedByReason.get("non_positive_net_ev") ?? 0) +
+							evalRes.nonPositiveNetExcluded,
+					);
 				}
 			}
 		}
@@ -3981,19 +3995,30 @@ export async function runCatalogReplay(
 		const rewardsSelectorFields: Partial<
 			Pick<CatalogArmResult, "rewardsSelector">
 		> = arm.selectorState
-			? {
-					rewardsSelector: {
-						version: arm.selectorState.resolved.id,
-						scoringSlotCapUsd: arm.selectorState.scoringSlotCapUsd,
-						maxMarkets: arm.selectorState.maxMarkets,
-						evaluations: arm.selectorState.evaluations,
-						uniqueAdmittedMarkets: arm.selectorState.uniqueAdmitted.size,
-						totalAdmittedMarketMinutes:
-							arm.selectorState.totalAdmittedMarketMinutes,
-						preselectFiltered: arm.selectorState.preselectFiltered,
-						excludedByReason: { ...arm.selectorState.excludedByReason },
-					},
-				}
+			? (() => {
+					const excludedByReason: Record<string, number> = {};
+					for (const k of [...arm.selectorState.excludedByReason.keys()].sort(
+						cmpStr,
+					)) {
+						if (FORBIDDEN_REASON_KEYS.has(k)) continue;
+						excludedByReason[k] = arm.selectorState.excludedByReason.get(
+							k,
+						) as number;
+					}
+					return {
+						rewardsSelector: {
+							version: arm.selectorState.resolved.id,
+							scoringSlotCapUsd: arm.selectorState.scoringSlotCapUsd,
+							maxMarkets: arm.selectorState.maxMarkets,
+							evaluations: arm.selectorState.evaluations,
+							uniqueAdmittedMarkets: arm.selectorState.uniqueAdmitted.size,
+							totalAdmittedMarketMinutes:
+								arm.selectorState.totalAdmittedMarketMinutes,
+							preselectFiltered: arm.selectorState.preselectFiltered,
+							excludedByReason,
+						},
+					};
+				})()
 			: {};
 
 		return {

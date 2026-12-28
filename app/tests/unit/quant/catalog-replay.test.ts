@@ -4088,6 +4088,21 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 			category: "weather_daily",
 		});
 
+		const weatherViaSource = mkMeta({
+			eventSlug: "nyc-daily-bracket-2026-12-28",
+			marketSlug: "nyc-daily-bracket-2026-12-28",
+			question: "NYC daily bracket 40-41?",
+			sport: null,
+			marketType: null,
+			resolutionSource:
+				"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-29T00:00:00Z",
+			groupItemTitle: "40-41°F",
+		}).markets[0] as CatalogReplayMeta["markets"][0];
+		expect(classifyCatalogMarketForRewards(weatherViaSource)).toEqual({
+			isSports: false,
+			category: "weather_daily",
+		});
+
 		const sportsMkt = mkMeta({
 			eventSlug: "nba-lal-bos-2026-12-20",
 			marketSlug: "nba-lal-bos-2026-12-20",
@@ -4157,7 +4172,30 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 			volumeUsd: 50_000,
 			volume24hUsd: undefined,
 		});
-		const allMkts = [cNullFee, cZeroTaker, cPosBps, cNoVol24h];
+		const cMarkerNoLeak = makeCandidate(
+			`0x${"5".repeat(64)}`,
+			"evt-marker-noleak",
+			{
+				rewardsParamSource: "marker",
+				feeRateBps: 0,
+				// Top-level takerFeeRate simulates rm_rows[0] copied onto marker market metadata;
+				// active marker row at nowMs has takerFeeRate: null so feesEnabled must remain null.
+				takerFeeRate: 0,
+				volume24hUsd: 100,
+				rewardsParamChanges: [
+					{
+						atMs: nowMs - 60_000,
+						dailyRateUsd: 100,
+						maxSpreadCents: 4,
+						minSizeShares: 5,
+						acceptingOrders: true,
+						closed: false,
+						takerFeeRate: null,
+					},
+				],
+			},
+		);
+		const allMkts = [cNullFee, cZeroTaker, cPosBps, cNoVol24h, cMarkerNoLeak];
 		const books: Record<string, typeof baseBook> = {};
 		const booksLower = new Map<string, typeof baseBook>();
 		const histMap = new Map<string, typeof calmHistory>();
@@ -4184,13 +4222,14 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 		);
 		// feeRateBps=0 without takerFeeRate stays null (never mapped to false); takerFeeRate=0 -> false; feeRateBps>0 -> true.
 		expect(byId.get(cNullFee.conditionId)?.feesEnabled).toBeNull();
+		expect(byId.get(cMarkerNoLeak.conditionId)?.feesEnabled).toBeNull();
 		expect(byId.get(cZeroTaker.conditionId)?.feesEnabled).toBe(false);
 		expect(byId.get(cPosBps.conditionId)?.feesEnabled).toBe(true);
 		// Lifetime volumeUsd MUST NOT satisfy v5 volume24hUsd requirement.
 		expect(byId.has(cNoVol24h.conditionId)).toBe(false);
 		expect(evalV5.rankResult.excludedByReason.missing_field).toBe(1);
 
-		// Preselect filtering runs on v3+ (maxEnrich=2 drops 2 of 4 valid seeds) and is skipped on v2.
+		// Preselect filtering runs on v3+ (maxEnrich=2 drops 3 of 5 valid seeds) and is skipped on v2.
 		const v2 = resolveRewardsRankerVersion("rewards-ranker/v2");
 		const v3 = resolveRewardsRankerVersion("rewards-ranker/v3");
 		if (!v2 || !v3) throw new Error("v2 or v3 missing");
@@ -4219,7 +4258,7 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 				maxMarkets: null,
 				maxEnrich: 2,
 			}).preselectFiltered,
-		).toBe(2);
+		).toBe(3);
 	});
 
 	it("replays v2-v5 plus synthetic v6 multi-arm, enforces HELD_PRESERVATION, fetches L2 on clock drift, and merges/serializes safely", async () => {
@@ -4273,7 +4312,11 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 		};
 
 		const stateDepthCalls: Array<number | undefined> = [];
-		const makeClient = (driftClockOnSecond: boolean): CatalogReplayClient => {
+		const canceledOrderIds: string[] = [];
+		const makeClient = (
+			driftClockOnSecond: boolean,
+			clientMarkets: CatalogReplayMeta["markets"] = meta.markets,
+		): CatalogReplayClient => {
 			let nowMs = t0;
 			let step = 0;
 			const openByAcct = new Map<string, PaperOrderReceipt[]>();
@@ -4291,7 +4334,7 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 						epoch: number;
 					}
 				> = {};
-				for (const m of meta.markets) {
+				for (const m of clientMarkets) {
 					const isSkew = m.conditionId === condSkew;
 					const bSize = isSkew ? 600 : 100;
 					const aSize = isSkew ? 10 : 100;
@@ -4403,6 +4446,7 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 					return rec;
 				},
 				async cancel(accountId, orderId) {
+					canceledOrderIds.push(orderId);
 					openByAcct.set(
 						accountId,
 						(openByAcct.get(accountId) ?? []).filter(
@@ -4538,6 +4582,7 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 		);
 
 		// HELD_PRESERVATION: when a held market drops out of selector admission, planner still runs on it while flat markets get selector_excluded + canceled.
+		const condDropFlat = `0x${"e5".repeat(32)}`;
 		const heldMeta: CatalogReplayMeta = {
 			startMs: t0,
 			endMs: t0 + 60_000,
@@ -4565,10 +4610,33 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 						},
 					],
 				}),
+				mkRewMkt(condDropFlat, "evt-drop-flat", 100, {
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: t0,
+							dailyRateUsd: 100,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+						{
+							// At t0 + 60s, condDropFlat drops to 0 with no fills -> must cancel resting order and record selector_excluded.
+							atMs: t0 + 60_000,
+							dailyRateUsd: 0,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+					],
+				}),
 			],
 		};
+		canceledOrderIds.length = 0;
 		const heldReport = await runCatalogReplay(
-			makeClient(false),
+			makeClient(false, heldMeta.markets),
 			heldMeta,
 			[
 				{
@@ -4622,18 +4690,22 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 				useBatchedIpc: false,
 			},
 		);
-		// At step 2, condHeld actually holds 10 filled shares while NOT admitted by v5 (dailyRateUsd=0), so selector_excluded must stay 0.
+		// At step 2, condHeld holds 10 filled shares (preserved, not excluded),
+		// while flat condDropFlat has its resting open order canceled and records selector_excluded === 1.
 		expect(
 			heldReport.arms[0]?.result.fills.some(
 				(f) => f.tokenId === `${condHeld}-y` && f.shares === 10,
 			),
 		).toBe(true);
+		expect(canceledOrderIds.some((id) => id.includes(`${condDropFlat}-`))).toBe(
+			true,
+		);
 		expect(
 			heldReport.arms[0]?.result.refusedByReason.selector_excluded ?? 0,
-		).toBe(0);
+		).toBe(1);
 		expect(
 			heldReport.arms[0]?.rewardsSelector?.totalAdmittedMarketMinutes,
-		).toBe(3); // t0: calm + held (2); t0+60s: calm only (1)
+		).toBe(4); // t0: calm + held + dropFlat (3); t0+60s: calm only (1)
 
 		// Verify scoreThisCycle && !wantL2Band fetches client.state(25) when advance() drifts across a minute boundary.
 		stateDepthCalls.length = 0;
