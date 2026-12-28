@@ -4010,8 +4010,11 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 			"v3",
 			"v4",
 			"v5",
+			"v6",
 			"rewards-ranker-v5",
 			"rewards-ranker/v5",
+			"rewards-ranker-v6",
+			"rewards-ranker/v6",
 		]) {
 			const mmSel = resolveReplayConfig(
 				`poly-maker-rewards,rewardsSelector=${ver},rewardsSelectorSlotCapUsd=60,rewardsSelectorMaxMarkets=5`,
@@ -4040,10 +4043,19 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 			maxMarkets: 3,
 		});
 
+		const rmSelV6 = resolveRewardsMakerReplayConfig(
+			"DEFAULT,rewardsSelector=v6",
+		);
+		expect(rmSelV6.hash).toBe(rmBase.hash);
+		expect(rmSelV6.config).toEqual(rmBase.config);
+		expect(rmSelV6.rewardsSelector).toEqual({
+			versionId: "rewards-ranker/v6",
+		});
+
 		for (const bad of [
 			"poly-maker-rewards,rewardsSelector=5",
 			"poly-maker-rewards,rewardsSelector=unset",
-			"poly-maker-rewards,rewardsSelector=v6",
+			"poly-maker-rewards,rewardsSelector=v99",
 			"poly-maker-rewards,rewardsSelector=__proto__",
 			"poly-maker-rewards,rewardsSelector=constructor",
 			"poly-maker-rewards,rewardsSelector=toString",
@@ -4061,7 +4073,7 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 		for (const badRm of [
 			"DEFAULT,rewardsSelector=5",
 			"DEFAULT,rewardsSelector=unset",
-			"DEFAULT,rewardsSelector=v6",
+			"DEFAULT,rewardsSelector=v99",
 			"DEFAULT,rewardsSelectorSlotCapUsd=50",
 			"DEFAULT,rewardsSelectorMaxMarkets=201",
 		]) {
