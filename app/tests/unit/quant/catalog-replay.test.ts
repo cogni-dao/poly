@@ -30,8 +30,10 @@ import {
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
 	type CatalogStateResponse,
+	classifyCatalogMarketForRewards,
 	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
+	evaluateRewardsSelectorSnapshot,
 	isMergeLotsIntegrityOk,
 	mergeCatalogReplayReports,
 	type PaperBalanceResponse,
@@ -48,9 +50,13 @@ import {
 	pairingStats,
 } from "../../../../scripts/quant/planner-replay-lib";
 import {
+	POLY_MAKER_AT_BB_CONFIG,
+	POLY_MAKER_CORE_CONFIG,
+	POLY_MAKER_REWARDS_CONFIG,
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
 	resolveReplayConfig,
+	resolveRewardsMakerReplayConfig,
 } from "../../../../scripts/quant/replay-config";
 import {
 	type MarketMakerConfig,
@@ -61,6 +67,14 @@ import {
 	v2LegBidTicks,
 } from "../../../src/features/algorithms/market-maker/planner/plan";
 import { MARKET_MAKER_REFERENCE_CONFIG } from "../../../src/features/algorithms/market-maker/presets";
+import {
+	REWARDS_RANKER_V2_CONFIG,
+	REWARDS_RANKER_V3_CONFIG,
+	REWARDS_RANKER_V4_CONFIG,
+	REWARDS_RANKER_V5_CONFIG,
+	type RewardsRankerVersion,
+	resolveRewardsRankerVersion,
+} from "../../../src/features/algorithms/selectors";
 
 const COND = `0x${"ab".repeat(32)}`;
 const TOK_A = "1001";
@@ -3960,5 +3974,872 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 			plannerDigest: "test-digest",
 		});
 		expect(jsonOut.arms[0]?.simulatedRecycledUsdc).toBeCloseTo(19.99, 6);
+	});
+});
+
+describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791071398)", () => {
+	it("resolves canonical poly-maker-* profiles identically to deprecated RN1_V2* aliases and validates rewardsSelector in both resolvers", () => {
+		const pairs: Array<[string, string, string, unknown]> = [
+			["poly-maker-core", "RN1_V2", "0.2.0", POLY_MAKER_CORE_CONFIG],
+			["poly-maker-at-bb", "RN1_V2_AT_BB", "0.2.1", POLY_MAKER_AT_BB_CONFIG],
+			[
+				"poly-maker-rewards",
+				"RN1_V2_REWARDS",
+				"0.3.0",
+				POLY_MAKER_REWARDS_CONFIG,
+			],
+		];
+		for (const [canonical, alias, semver, expectedCfg] of pairs) {
+			const c = resolveReplayConfig(canonical);
+			const a = resolveReplayConfig(alias);
+			expect(c.config).toEqual(expectedCfg);
+			expect(a.config).toEqual(c.config);
+			expect(a.hash).toBe(c.hash);
+			expect(c.profileName).toBe(canonical);
+			expect(a.profileName).toBe(canonical);
+			expect(c.semver).toBe(semver);
+			expect(a.semver).toBe(semver);
+			expect(c.deprecatedAlias).toBeUndefined();
+			expect(a.deprecatedAlias).toBe(alias);
+		}
+
+		// rewardsSelector* strips before .strict() schema and hashCanonical in BOTH resolvers.
+		const mmBase = resolveReplayConfig("poly-maker-rewards");
+		for (const ver of [
+			"v2",
+			"v3",
+			"v4",
+			"v5",
+			"v6",
+			"rewards-ranker-v5",
+			"rewards-ranker/v5",
+			"rewards-ranker-v6",
+			"rewards-ranker/v6",
+		]) {
+			const mmSel = resolveReplayConfig(
+				`poly-maker-rewards,rewardsSelector=${ver},rewardsSelectorSlotCapUsd=60,rewardsSelectorMaxMarkets=5`,
+			);
+			const expectedId =
+				ver.includes("v") && !ver.startsWith("rewards-ranker")
+					? `rewards-ranker/${ver}`
+					: ver.replace("rewards-ranker-v", "rewards-ranker/v");
+			expect(mmSel.hash).toBe(mmBase.hash);
+			expect(mmSel.config).toEqual(mmBase.config);
+			expect(mmSel.rewardsSelector).toEqual({
+				versionId: expectedId,
+				scoringSlotCapUsd: 60,
+				maxMarkets: 5,
+			});
+		}
+		const rmBase = resolveRewardsMakerReplayConfig("DEFAULT");
+		const rmSel = resolveRewardsMakerReplayConfig(
+			"DEFAULT,rewardsSelector=v5,rewardsSelectorSlotCapUsd=50,rewardsSelectorMaxMarkets=3",
+		);
+		expect(rmSel.hash).toBe(rmBase.hash);
+		expect(rmSel.config).toEqual(rmBase.config);
+		expect(rmSel.rewardsSelector).toEqual({
+			versionId: "rewards-ranker/v5",
+			scoringSlotCapUsd: 50,
+			maxMarkets: 3,
+		});
+
+		const rmSelV6 = resolveRewardsMakerReplayConfig(
+			"DEFAULT,rewardsSelector=v6",
+		);
+		expect(rmSelV6.hash).toBe(rmBase.hash);
+		expect(rmSelV6.config).toEqual(rmBase.config);
+		expect(rmSelV6.rewardsSelector).toEqual({
+			versionId: "rewards-ranker/v6",
+		});
+
+		for (const bad of [
+			"poly-maker-rewards,rewardsSelector=5",
+			"poly-maker-rewards,rewardsSelector=unset",
+			"poly-maker-rewards,rewardsSelector=v99",
+			"poly-maker-rewards,rewardsSelector=__proto__",
+			"poly-maker-rewards,rewardsSelector=constructor",
+			"poly-maker-rewards,rewardsSelector=toString",
+			"poly-maker-rewards,rewardsSelectorSlotCapUsd=50",
+			"poly-maker-rewards,rewardsSelectorMaxMarkets=5",
+			"poly-maker-rewards,rewardsSelector=v5,rewardsSelectorMaxMarkets=0",
+			"poly-maker-rewards,rewardsSelector=v5,rewardsSelectorMaxMarkets=201",
+			"poly-maker-rewards,rewardsSelector=v5,rewardsSelectorMaxMarkets=1.5",
+			"poly-maker-rewards,rewardsSelector=v5,rewardsSelectorSlotCapUsd=0",
+			"poly-maker-rewards,rewardsSelector=v5,rewardsSelectorSlotCapUsd=1000001",
+			"poly-maker-core,rewardsSelector=v5",
+		]) {
+			expect(() => resolveReplayConfig(bad), bad).toThrow();
+		}
+		for (const badRm of [
+			"DEFAULT,rewardsSelector=5",
+			"DEFAULT,rewardsSelector=unset",
+			"DEFAULT,rewardsSelector=v99",
+			"DEFAULT,rewardsSelectorSlotCapUsd=50",
+			"DEFAULT,rewardsSelectorMaxMarkets=201",
+		]) {
+			expect(() => resolveRewardsMakerReplayConfig(badRm), badRm).toThrow();
+		}
+		expect(
+			parseArgs(["--config", "poly-maker-rewards", "--rewards-selector", "v5"])
+				.rewardsSelector,
+		).toBe("v5");
+	});
+
+	it("guards classifyCatalogMarketForRewards, feesEnabled, volume24hUsd refusal, and preselectFiltered against catalog_replay_meta.py traps", () => {
+		const weatherTrap = mkMeta({
+			eventSlug: "highest-temperature-in-nyc-on-december-28-2026",
+			marketSlug: "highest-temperature-in-nyc-on-december-28-2026",
+			question: "Will the highest temperature in NYC be 40-41F on Dec 28?",
+			sport: "highest",
+			marketType: "moneyline",
+			resolutionSource: "https://wunderground.com/history/daily/us/ny/KLGA",
+			groupItemTitle: "40-41°F",
+		}).markets[0] as CatalogReplayMeta["markets"][0];
+		expect(classifyCatalogMarketForRewards(weatherTrap)).toEqual({
+			isSports: false,
+			category: "weather_daily",
+		});
+
+		const weatherViaSource = mkMeta({
+			eventSlug: "nyc-daily-bracket-2026-12-28",
+			marketSlug: "nyc-daily-bracket-2026-12-28",
+			question: "NYC daily bracket 40-41?",
+			sport: null,
+			marketType: null,
+			resolutionSource:
+				"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-29T00:00:00Z",
+			groupItemTitle: "40-41°F",
+		}).markets[0] as CatalogReplayMeta["markets"][0];
+		expect(classifyCatalogMarketForRewards(weatherViaSource)).toEqual({
+			isSports: false,
+			category: "weather_daily",
+		});
+
+		const sportsMkt = mkMeta({
+			eventSlug: "nba-lal-bos-2026-12-20",
+			marketSlug: "nba-lal-bos-2026-12-20",
+			question: "Lakers vs. Celtics",
+		}).markets[0] as CatalogReplayMeta["markets"][0];
+		expect(classifyCatalogMarketForRewards(sportsMkt)).toEqual({
+			isSports: true,
+			category: "other",
+		});
+
+		const nowMs = Date.parse("2026-12-27T12:00:00Z");
+		const endDateIso = new Date(nowMs + 48 * 3_600_000).toISOString();
+		const calmHistory = [
+			{ tsMs: nowMs - 3_600_000, price: 0.5 },
+			{ tsMs: nowMs - 1_800_000, price: 0.5 },
+			{ tsMs: nowMs, price: 0.5 },
+		];
+		const baseBook = {
+			bid: 0.49,
+			ask: 0.51,
+			bid_size: 100,
+			ask_size: 100,
+			l2_bids: [{ price: 0.49, size: 100 }],
+			l2_asks: [{ price: 0.51, size: 100 }],
+			epoch: 1,
+		};
+		const makeCandidate = (
+			id: string,
+			slug: string,
+			overrides: Partial<CatalogReplayMeta["markets"][0]>,
+		) =>
+			mkMeta({
+				conditionId: id,
+				eventSlug: slug,
+				marketSlug: slug,
+				question: "Will event occur?",
+				endDateIso,
+				rewardsParamSource: "gamma_fallback_non_pit",
+				rewardsDailyRateUsd: 100,
+				rewardsMaxSpreadCents: 4,
+				rewardsMinSizeShares: 5,
+				liquidityUsd: 5_000,
+				tokens: [
+					{ tokenId: `${id}-y`, outcome: "Yes" },
+					{ tokenId: `${id}-n`, outcome: "No" },
+				],
+				...overrides,
+			}).markets[0] as CatalogReplayMeta["markets"][0];
+		const cNullFee = makeCandidate(`0x${"1".repeat(64)}`, "evt-null-fee", {
+			feeRateBps: 0,
+			takerFeeRate: null,
+			volume24hUsd: 100,
+		});
+		const cZeroTaker = makeCandidate(`0x${"2".repeat(64)}`, "evt-zero-taker", {
+			feeRateBps: 0,
+			takerFeeRate: 0,
+			volume24hUsd: 100,
+		});
+		const cPosBps = makeCandidate(`0x${"3".repeat(64)}`, "evt-pos-bps", {
+			feeRateBps: 100,
+			takerFeeRate: null,
+			volume24hUsd: 100,
+		});
+		const cNoVol24h = makeCandidate(`0x${"4".repeat(64)}`, "evt-no-vol24h", {
+			feeRateBps: 0,
+			takerFeeRate: 0,
+			volumeUsd: 50_000,
+			volume24hUsd: undefined,
+		});
+		const cMarkerNoLeak = makeCandidate(
+			`0x${"5".repeat(64)}`,
+			"evt-marker-noleak",
+			{
+				rewardsParamSource: "marker",
+				feeRateBps: 0,
+				// Top-level takerFeeRate simulates rm_rows[0] copied onto marker market metadata;
+				// active marker row at nowMs has takerFeeRate: null so feesEnabled must remain null.
+				takerFeeRate: 0,
+				volume24hUsd: 100,
+				rewardsParamChanges: [
+					{
+						atMs: nowMs - 60_000,
+						dailyRateUsd: 100,
+						maxSpreadCents: 4,
+						minSizeShares: 5,
+						acceptingOrders: true,
+						closed: false,
+						takerFeeRate: null,
+					},
+				],
+			},
+		);
+		const allMkts = [cNullFee, cZeroTaker, cPosBps, cNoVol24h, cMarkerNoLeak];
+		const books: Record<string, typeof baseBook> = {};
+		const booksLower = new Map<string, typeof baseBook>();
+		const histMap = new Map<string, typeof calmHistory>();
+		for (const m of allMkts) {
+			const key = `${m.conditionId}-${m.tokens[0].tokenId}.POLYMARKET`;
+			books[key] = baseBook;
+			booksLower.set(key.toLowerCase(), baseBook);
+			histMap.set(m.conditionId, calmHistory);
+		}
+		const v5 = resolveRewardsRankerVersion("rewards-ranker/v5");
+		if (!v5) throw new Error("v5 missing");
+		const evalV5 = evaluateRewardsSelectorSnapshot({
+			selectorVersion: v5,
+			markets: allMkts,
+			nowMs,
+			books,
+			booksLower,
+			priceHistoryByCond: histMap,
+			scoringSlotCapUsd: 50,
+			maxMarkets: null,
+		});
+		const byId = new Map(
+			evalV5.rankResult.ranked.map((r) => [r.conditionId, r]),
+		);
+		// feeRateBps=0 without takerFeeRate stays null (never mapped to false); takerFeeRate=0 -> false; feeRateBps>0 -> true.
+		expect(byId.get(cNullFee.conditionId)?.feesEnabled).toBeNull();
+		expect(byId.get(cMarkerNoLeak.conditionId)?.feesEnabled).toBeNull();
+		expect(byId.get(cZeroTaker.conditionId)?.feesEnabled).toBe(false);
+		expect(byId.get(cPosBps.conditionId)?.feesEnabled).toBe(true);
+		// Lifetime volumeUsd MUST NOT satisfy v5 volume24hUsd requirement.
+		expect(byId.has(cNoVol24h.conditionId)).toBe(false);
+		expect(evalV5.rankResult.excludedByReason.missing_field).toBe(1);
+
+		// Preselect filtering runs on v3+ (maxEnrich=2 drops 3 of 5 valid seeds) and is skipped on v2.
+		const v2 = resolveRewardsRankerVersion("rewards-ranker/v2");
+		const v3 = resolveRewardsRankerVersion("rewards-ranker/v3");
+		if (!v2 || !v3) throw new Error("v2 or v3 missing");
+		expect(
+			evaluateRewardsSelectorSnapshot({
+				selectorVersion: v2,
+				markets: allMkts,
+				nowMs,
+				books,
+				booksLower,
+				priceHistoryByCond: histMap,
+				scoringSlotCapUsd: 50,
+				maxMarkets: null,
+				maxEnrich: 2,
+			}).preselectFiltered,
+		).toBe(0);
+		expect(
+			evaluateRewardsSelectorSnapshot({
+				selectorVersion: v3,
+				markets: allMkts,
+				nowMs,
+				books,
+				booksLower,
+				priceHistoryByCond: histMap,
+				scoringSlotCapUsd: 50,
+				maxMarkets: null,
+				maxEnrich: 2,
+			}).preselectFiltered,
+		).toBe(3);
+	});
+
+	it("replays v2-v5 plus synthetic v6 multi-arm, enforces HELD_PRESERVATION, fetches L2 on clock drift, and merges/serializes safely", async () => {
+		const t0 = Date.parse("2026-12-27T12:00:00Z");
+		const endDateIso = new Date(t0 + 48 * 3_600_000).toISOString();
+		const condCalm = `0x${"a1".repeat(32)}`;
+		const condSkew = `0x${"b2".repeat(32)}`;
+		const condHighVol = `0x${"c3".repeat(32)}`;
+		const condHeld = `0x${"d4".repeat(32)}`;
+		const calmHistory = [
+			{ tsMs: t0 - 3_600_000, price: 0.5 },
+			{ tsMs: t0 - 1_800_000, price: 0.5 },
+			{ tsMs: t0, price: 0.5 },
+		];
+		const mkRewMkt = (
+			conditionId: string,
+			slug: string,
+			volume24hUsd: number,
+			extra?: Partial<CatalogReplayMeta["markets"][0]>,
+		) =>
+			mkMeta({
+				conditionId,
+				eventSlug: slug,
+				marketSlug: slug,
+				question: `Event ${slug}?`,
+				endDateIso,
+				gameStartTime: null,
+				rewardsParamSource: "gamma_fallback_non_pit",
+				rewardsDailyRateUsd: 100,
+				rewardsMaxSpreadCents: 4,
+				rewardsMinSizeShares: 5,
+				liquidityUsd: 5_000,
+				takerFeeRate: 0,
+				volume24hUsd,
+				initialPriceHistory: calmHistory,
+				tokens: [
+					{ tokenId: `${conditionId}-y`, outcome: "Yes" },
+					{ tokenId: `${conditionId}-n`, outcome: "No" },
+				],
+				...extra,
+			}).markets[0] as CatalogReplayMeta["markets"][0];
+		const meta: CatalogReplayMeta = {
+			startMs: t0,
+			endMs: t0 + 60_000,
+			markets: [
+				mkRewMkt(condCalm, "evt-calm", 100),
+				mkRewMkt(condSkew, "evt-skew", 100),
+				mkRewMkt(condHighVol, "evt-high-vol", 500_000),
+				mkRewMkt(condHeld, "evt-held", 100),
+			],
+		};
+
+		const stateDepthCalls: Array<number | undefined> = [];
+		const canceledOrderIds: string[] = [];
+		const makeClient = (
+			driftClockOnSecond: boolean,
+			clientMarkets: CatalogReplayMeta["markets"] = meta.markets,
+		): CatalogReplayClient => {
+			let nowMs = t0;
+			let step = 0;
+			const openByAcct = new Map<string, PaperOrderReceipt[]>();
+			const histByAcct = new Map<string, PaperHistoryRow[]>();
+			const buildBooks = (includeL2: boolean) => {
+				const out: Record<
+					string,
+					{
+						bid: number;
+						ask: number;
+						bid_size: number;
+						ask_size: number;
+						l2_bids?: { price: number; size: number }[];
+						l2_asks?: { price: number; size: number }[];
+						epoch: number;
+					}
+				> = {};
+				for (const m of clientMarkets) {
+					const isSkew = m.conditionId === condSkew;
+					const bSize = isSkew ? 600 : 100;
+					const aSize = isSkew ? 10 : 100;
+					out[`${m.conditionId}-${m.tokens[0].tokenId}.POLYMARKET`] = {
+						bid: 0.49,
+						ask: 0.51,
+						bid_size: bSize,
+						ask_size: aSize,
+						...(includeL2
+							? {
+									l2_bids: [{ price: 0.49, size: bSize }],
+									l2_asks: [{ price: 0.51, size: aSize }],
+								}
+							: {}),
+						epoch: 1,
+					};
+					out[`${m.conditionId}-${m.tokens[1].tokenId}.POLYMARKET`] = {
+						bid: 0.49,
+						ask: 0.51,
+						bid_size: 100,
+						ask_size: 100,
+						epoch: 1,
+					};
+				}
+				return out;
+			};
+			return {
+				async advance(untilMs, advOpts) {
+					step += 1;
+					nowMs = driftClockOnSecond && step === 2 ? untilMs + 1_000 : untilMs;
+					// Fill arm-held on condHeld after step 1 so it holds inventory at step 2 when unselected.
+					if (step === 2) {
+						const heldOrd = (openByAcct.get("arm-held") ?? []).find(
+							(o) => o.attributes.tokenId === `${condHeld}-y`,
+						);
+						if (heldOrd) {
+							histByAcct.set("arm-held", [
+								{
+									order_id: heldOrd.order_id,
+									client_order_id: heldOrd.client_order_id,
+									token_id: `${condHeld}-y`,
+									side: "BUY",
+									shares: 10,
+									amount_usd: 4.9,
+									avg_price: 0.49,
+									fees_usdc: 0,
+									maker_rebate_usdc: 0,
+									liquidity: ["MAKER"],
+								},
+							]);
+							openByAcct.set(
+								"arm-held",
+								(openByAcct.get("arm-held") ?? []).filter(
+									(o) => o.order_id !== heldOrd.order_id,
+								),
+							);
+						}
+					}
+					return {
+						now_ns: nowMs * 1_000_000,
+						now_ns_str: `${nowMs}000000`,
+						boot_id: "boot-sel",
+						exhausted: false,
+						instrument_updates: 0,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+						...(advOpts?.includeState
+							? {
+									subscribed: Object.keys(buildBooks(false)),
+									books: buildBooks(Boolean(advOpts.includeL2BandCents)),
+								}
+							: {}),
+					};
+				},
+				async state(l2Depth) {
+					stateDepthCalls.push(l2Depth);
+					const books = buildBooks(l2Depth !== undefined);
+					return {
+						now_ns: nowMs * 1_000_000,
+						now_ns_str: `${nowMs}000000`,
+						boot_id: "boot-sel",
+						exhausted: false,
+						subscribed: Object.keys(books),
+						books,
+					};
+				},
+				async placeMaker(req) {
+					const rec: PaperOrderReceipt = {
+						order_id: `${req.account_id}-${req.token_id}-${step}`,
+						client_order_id: req.client_order_id,
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: new Date(nowMs).toISOString(),
+						bootId: "boot-sel",
+						attributes: {
+							tokenId: req.token_id,
+							price: req.limit_price,
+							originalSize: req.size_usdc / req.limit_price,
+							sizeMatched: 0,
+							side: req.side,
+							outcome: req.outcome,
+						},
+					};
+					openByAcct.set(req.account_id, [
+						...(openByAcct.get(req.account_id) ?? []),
+						rec,
+					]);
+					return rec;
+				},
+				async cancel(accountId, orderId) {
+					canceledOrderIds.push(orderId);
+					openByAcct.set(
+						accountId,
+						(openByAcct.get(accountId) ?? []).filter(
+							(o) => o.order_id !== orderId,
+						),
+					);
+					return true;
+				},
+				async orders(accountId) {
+					return [...(openByAcct.get(accountId) ?? [])];
+				},
+				async history(accountId) {
+					return [...(histByAcct.get(accountId) ?? [])];
+				},
+				async balance() {
+					return {
+						cash: 1_000,
+						free: 1_000,
+						locked: 0,
+						starting_balance: 1_000,
+					};
+				},
+			};
+		};
+
+		const v6Synthetic: RewardsRankerVersion = {
+			id: "rewards-ranker/v6",
+			config: { ...REWARDS_RANKER_V5_CONFIG },
+		};
+		const dynamicV6: RewardsRankerVersion = {
+			id: "rewards-ranker/v6-held-test",
+			config: { ...REWARDS_RANKER_V5_CONFIG },
+		};
+		// Note: runCatalogReplay invokes rankRewardsAtVersion; verify custom v6 exclusion via synthetic rankResult in merge/eval and real version config injection.
+		const resolveSynthetic = (v: string | undefined) => {
+			if (v === "rewards-ranker/v6") return v6Synthetic;
+			if (v === "rewards-ranker/v6-held-test") return dynamicV6;
+			return resolveRewardsRankerVersion(v);
+		};
+		expect(REWARDS_RANKER_V2_CONFIG.adverseWeight).toBe(0.25);
+		expect(REWARDS_RANKER_V3_CONFIG.preselect).toBeDefined();
+		expect(REWARDS_RANKER_V4_CONFIG.maxBookImbalanceRatio).toBe(5);
+
+		const rewCfg = resolveReplayConfig("poly-maker-rewards");
+		const report = await runCatalogReplay(
+			makeClient(false),
+			meta,
+			[
+				{
+					accountId: "arm-none",
+					spec: "poly-maker-rewards",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+				},
+				{
+					accountId: "arm-v2",
+					spec: "poly-maker-rewards,rewardsSelector=v2",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v2" },
+				},
+				{
+					accountId: "arm-v3",
+					spec: "poly-maker-rewards,rewardsSelector=v3",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v3" },
+				},
+				{
+					accountId: "arm-v4",
+					spec: "poly-maker-rewards,rewardsSelector=v4",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v4" },
+				},
+				{
+					accountId: "arm-v5",
+					spec: "poly-maker-rewards,rewardsSelector=v5",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v5" },
+				},
+				{
+					accountId: "arm-v6",
+					spec: "poly-maker-rewards,rewardsSelector=v6",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: {
+						versionId: "rewards-ranker/v6",
+						maxMarkets: 1,
+					},
+				},
+			],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 60_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				resolveRewardsSelector: resolveSynthetic,
+			},
+		);
+		const byAcct = new Map(report.arms.map((a) => [a.accountId, a]));
+		// ABSENT_IS_OLD: unselected arm omits rewardsSelector completely.
+		expect(byAcct.get("arm-none")?.rewardsSelector).toBeUndefined();
+		expect(byAcct.get("arm-v2")?.rewardsSelector?.version).toBe(
+			"rewards-ranker/v2",
+		);
+		expect(
+			byAcct.get("arm-v2")?.rewardsSelector?.excludedByReason.book_imbalanced,
+		).toBeUndefined();
+		expect(byAcct.get("arm-v3")?.rewardsSelector?.version).toBe(
+			"rewards-ranker/v3",
+		);
+		expect(
+			byAcct.get("arm-v4")?.rewardsSelector?.excludedByReason.book_imbalanced,
+		).toBe(2);
+		expect(
+			byAcct.get("arm-v4")?.rewardsSelector?.excludedByReason
+				.turnover_ev_negative,
+		).toBeUndefined();
+		expect(
+			byAcct.get("arm-v5")?.rewardsSelector?.excludedByReason
+				.turnover_ev_negative,
+		).toBe(2);
+		expect(byAcct.get("arm-v5")?.result.refusedByReason.selector_excluded).toBe(
+			4,
+		);
+		expect(byAcct.get("arm-v6")?.rewardsSelector?.version).toBe(
+			"rewards-ranker/v6",
+		);
+		expect(byAcct.get("arm-v6")?.rewardsSelector?.uniqueAdmittedMarkets).toBe(
+			1,
+		);
+
+		// HELD_PRESERVATION: when a held market drops out of selector admission, planner still runs on it while flat markets get selector_excluded + canceled.
+		const condDropFlat = `0x${"e5".repeat(32)}`;
+		const heldMeta: CatalogReplayMeta = {
+			startMs: t0,
+			endMs: t0 + 60_000,
+			markets: [
+				mkRewMkt(condCalm, "evt-calm", 100),
+				mkRewMkt(condHeld, "evt-held", 100, {
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: t0,
+							dailyRateUsd: 100,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+						{
+							// At t0 + 60s, condHeld's daily rate drops to 0 so selector excludes it.
+							atMs: t0 + 60_000,
+							dailyRateUsd: 0,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+					],
+				}),
+				mkRewMkt(condDropFlat, "evt-drop-flat", 100, {
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: t0,
+							dailyRateUsd: 100,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+						{
+							// At t0 + 60s, condDropFlat drops to 0 with no fills -> must cancel resting order and record selector_excluded.
+							atMs: t0 + 60_000,
+							dailyRateUsd: 0,
+							maxSpreadCents: 4,
+							minSizeShares: 5,
+							acceptingOrders: true,
+							closed: false,
+						},
+					],
+				}),
+			],
+		};
+		canceledOrderIds.length = 0;
+		const heldReport = await runCatalogReplay(
+			makeClient(false, heldMeta.markets),
+			heldMeta,
+			[
+				{
+					accountId: "arm-held",
+					spec: "poly-maker-rewards,rewardsSelector=v5",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v5" },
+				},
+			],
+			{
+				gameStateKey: marketMakerGameStateKey,
+				plan(input) {
+					if (input.conditionId === condHeld && input.ownOrders.length === 0) {
+						return {
+							status: "quoted",
+							reason: "quoted",
+							detail: null,
+							quotes: [],
+							intents: [
+								{
+									tokenId: `${condHeld}-y`,
+									outcome: "Yes",
+									level: 0,
+									limitPrice: 0.49,
+									shares: 10,
+									sizeUsdc: 4.9,
+								},
+							],
+							cancels: [],
+							takes: [],
+							diagnostics: { fairA: 0.5 },
+						} as unknown as MarketMakerPlan;
+					}
+					return {
+						status: "refused",
+						reason: "no_game",
+						detail: null,
+						quotes: [],
+						intents: [],
+						cancels: [],
+						takes: [],
+						diagnostics: { fairA: null },
+					} as unknown as MarketMakerPlan;
+				},
+			},
+			{
+				cycleMs: 60_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		// At step 2, condHeld holds 10 filled shares (preserved, not excluded),
+		// while flat condDropFlat has its resting open order canceled and records selector_excluded === 1.
+		expect(
+			heldReport.arms[0]?.result.fills.some(
+				(f) => f.tokenId === `${condHeld}-y` && f.shares === 10,
+			),
+		).toBe(true);
+		expect(canceledOrderIds.some((id) => id.includes(`${condDropFlat}-`))).toBe(
+			true,
+		);
+		expect(
+			heldReport.arms[0]?.result.refusedByReason.selector_excluded ?? 0,
+		).toBe(1);
+		expect(
+			heldReport.arms[0]?.rewardsSelector?.totalAdmittedMarketMinutes,
+		).toBe(4); // t0: calm + held + dropFlat (3); t0+60s: calm only (1)
+
+		// Verify scoreThisCycle && !wantL2Band fetches client.state(25) when advance() drifts across a minute boundary.
+		stateDepthCalls.length = 0;
+		const firstMarket = meta.markets[0];
+		if (!firstMarket) throw new Error("firstMarket missing");
+		await runCatalogReplay(
+			makeClient(true),
+			{
+				...meta,
+				startMs: t0,
+				endMs: t0 + 60_000,
+				markets: [firstMarket],
+			},
+			[
+				{
+					accountId: "arm-drift",
+					spec: "poly-maker-rewards,rewardsSelector=v5",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+					rewardsSelector: { versionId: "rewards-ranker/v5" },
+				},
+			],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 59_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: true,
+			},
+		);
+		expect(stateDepthCalls).toContain(25);
+
+		// Verify mergeCatalogReplayReports sums counts, takes max evaluations, emits maxMarkets warning, preserves custom v6 keys, skips prototype keys.
+		const protoMap = JSON.parse(
+			'{"custom_v6_gate":2,"__proto__":99,"constructor":5,"prototype":3}',
+		) as Record<string, number>;
+		const armV6 = byAcct.get("arm-v6");
+		const armNone = byAcct.get("arm-none");
+		if (!armV6 || !armNone) throw new Error("missing arms");
+		const s0: CatalogReplayReport = {
+			...report,
+			arms: [
+				{
+					...armV6,
+					eventNets: [],
+					result: { ...armV6.result, markets: [] },
+					rewardsSelector: {
+						version: "rewards-ranker/v6",
+						scoringSlotCapUsd: 50,
+						maxMarkets: 1,
+						evaluations: 4,
+						uniqueAdmittedMarkets: 1,
+						totalAdmittedMarketMinutes: 4,
+						preselectFiltered: 2,
+						excludedByReason: protoMap,
+					},
+				},
+				{
+					...armNone,
+					eventNets: [],
+					result: { ...armNone.result, markets: [] },
+				},
+			],
+		};
+		const s1: CatalogReplayReport = {
+			...report,
+			arms: [
+				{
+					...armV6,
+					eventNets: [],
+					result: { ...armV6.result, markets: [] },
+					rewardsSelector: {
+						version: "rewards-ranker/v6",
+						scoringSlotCapUsd: 50,
+						maxMarkets: 1,
+						evaluations: 6,
+						uniqueAdmittedMarkets: 2,
+						totalAdmittedMarketMinutes: 5,
+						preselectFiltered: 1,
+						excludedByReason: { custom_v6_gate: 3, non_positive_net_ev: 1 },
+					},
+				},
+				{
+					...armNone,
+					eventNets: [],
+					result: { ...armNone.result, markets: [] },
+				},
+			],
+		};
+		const merged = mergeCatalogReplayReports([s0, s1], {
+			startingBalanceUsdc: 2_000,
+		});
+		expect(
+			merged.warnings.some((w) =>
+				w.includes("rewardsSelectorMaxMarkets=1 per shard across 2 shards"),
+			),
+		).toBe(true);
+		const mv6 = merged.arms[0]?.rewardsSelector;
+		expect(mv6).toEqual({
+			version: "rewards-ranker/v6",
+			scoringSlotCapUsd: 50,
+			maxMarkets: 1,
+			evaluations: 6,
+			uniqueAdmittedMarkets: 3,
+			totalAdmittedMarketMinutes: 9,
+			preselectFiltered: 3,
+			excludedByReason: { custom_v6_gate: 5, non_positive_net_ev: 1 },
+		});
+		expect(Object.hasOwn(mv6?.excludedByReason ?? {}, "__proto__")).toBe(false);
+		expect(Object.hasOwn(mv6?.excludedByReason ?? {}, "constructor")).toBe(
+			false,
+		);
+		expect(Object.hasOwn(mv6?.excludedByReason ?? {}, "prototype")).toBe(false);
+		expect(merged.arms[1]?.rewardsSelector).toBeUndefined();
+
+		const jsonOut = buildCatalogReplayJson(merged, {
+			queueMode: "queue_position",
+			cycleMs: 60_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: "test-digest",
+		});
+		expect(jsonOut.arms[0]?.rewardsSelector).toEqual(mv6);
+		expect(jsonOut.arms[1]?.rewardsSelector).toBeUndefined();
 	});
 });

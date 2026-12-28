@@ -17,7 +17,7 @@ import {
 	type MarketMakerAssignment,
 	type MarketMakerGameMarket,
 	type MarketMakerMarketFacts,
-	type RewardsEventProbSumResult,
+	type RewardsEventSumProbReading,
 	type RewardsWeatherFloorPort,
 	startMarketMakerLane,
 	toRewardsFallbackMarket,
@@ -432,6 +432,96 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 				weatherStationExpected: true,
 			});
 			fallbackSpecFeed.stop();
+		});
+
+		it("strips eventSumProb fields from facts.rewards, refreshes monotonically, clears on null, keeps on error, and avoids jitter wakes", async () => {
+			let nextPoll: Promise<{
+				eventSumProb: number | null;
+				observedAtMs: number;
+			} | null> = Promise.resolve({
+				eventSumProb: 1.005,
+				observedAtMs: NOW + 1_000,
+			});
+			const readEventSumProb = vi.fn(() => nextPoll);
+			const clearIntervalFn = vi.fn();
+			const wakes: number[] = [];
+
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: {
+					maxSpreadCents: 4,
+					minSizeShares: 5,
+					eventSumProb: 1.005,
+					eventSumProbObservedAtMs: NOW,
+				},
+				eventSumProb: 1.005,
+				eventSumProbObservedAtMs: NOW,
+				readEventSumProb,
+				eventSumProbRefreshMs: 20_000,
+				endDateMs: FUTURE_END,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+				clearInterval:
+					clearIntervalFn as unknown as typeof globalThis.clearInterval,
+			});
+			feed.subscribe((at) => wakes.push(at));
+
+			// facts.rewards MUST stay free of eventSumProb / eventSumProbObservedAtMs.
+			expect(feed.current()?.rewards).toEqual({
+				maxSpreadCents: 4,
+				minSizeShares: 5,
+			});
+
+			// Sub-1e-9 jitter does NOT emit a wake.
+			await feed.refresh();
+			expect(wakes).toEqual([]);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 1_000,
+			);
+
+			// Out-of-order older timestamp is ignored (monotonic guard).
+			nextPoll = Promise.resolve({
+				eventSumProb: 1.09,
+				observedAtMs: NOW + 500,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.005);
+			expect(wakes).toEqual([]);
+
+			// Material change updates state and wakes subscribers.
+			nextPoll = Promise.resolve({
+				eventSumProb: 1.06,
+				observedAtMs: NOW + 2_000,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(wakes).toEqual([NOW + 2_000]);
+
+			// Transport/schema failure (null or reject) preserves last good reading.
+			nextPoll = Promise.resolve(null);
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			nextPoll = Promise.reject(new Error("gamma_down"));
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(wakes).toEqual([NOW + 2_000]);
+
+			// Successful Gamma response with { eventSumProb: null } clears value.
+			nextPoll = Promise.resolve({
+				eventSumProb: null,
+				observedAtMs: NOW + 3_000,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 3_000,
+			);
+			expect(wakes).toEqual([NOW + 2_000, NOW + 3_000]);
+
+			feed.stop();
+			expect(clearIntervalFn).toHaveBeenCalledTimes(3);
 		});
 	});
 
@@ -1354,16 +1444,19 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			await lane.stop();
 		});
 
-		it("wires live readEventSumProb with seed replacement, ordering guard, timer piggyback, and error safety", async () => {
+		it("wires live readEventSumProb with seed replacement, ordering guard, 3rd timer, and error safety", async () => {
 			const timerCallbacks: Array<() => void> = [];
 			const clearIntervalFn = vi.fn();
 			const onUpdate = vi.fn();
-			const pendingResolvers: Array<(res: RewardsEventProbSumResult) => void> =
-				[];
-			let nextBehavior: (() => Promise<RewardsEventProbSumResult>) | undefined;
+			const pendingResolvers: Array<
+				(res: RewardsEventSumProbReading | null) => void
+			> = [];
+			let nextBehavior:
+				| (() => Promise<RewardsEventSumProbReading | null>)
+				| undefined;
 			const readEventSumProb = vi.fn(() => {
 				if (nextBehavior) return nextBehavior();
-				return new Promise<RewardsEventProbSumResult>((resolve) => {
+				return new Promise<RewardsEventSumProbReading | null>((resolve) => {
 					pendingResolvers.push(resolve);
 				});
 			});
@@ -1388,13 +1481,12 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 					clearIntervalFn as unknown as typeof globalThis.clearInterval,
 			});
 			feed.subscribe(onUpdate);
-			expect(timerCallbacks).toHaveLength(2);
+			expect(timerCallbacks).toHaveLength(3);
 
 			// First live read replaces static init seed even if observedAtMs < init timestamp.
 			const refresh1 = feed.refresh();
 			pendingResolvers.shift()?.({
-				ok: true,
-				value: 1.06,
+				eventSumProb: 1.06,
 				observedAtMs: NOW + 100,
 			});
 			await refresh1;
@@ -1478,15 +1570,17 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 
 			// Out-of-order / older live response after a newer one is ignored.
 			nextBehavior = undefined;
-			const metaTimer = timerCallbacks[1];
-			if (!metaTimer) throw new Error("missing metaTimer");
-			metaTimer();
-			metaTimer();
+			const eventSumProbTimer = timerCallbacks[2];
+			if (!eventSumProbTimer) throw new Error("missing eventSumProbTimer");
+			eventSumProbTimer();
+			eventSumProbTimer();
 			const olderReq = pendingResolvers.shift();
 			const newerReq = pendingResolvers.shift();
-			newerReq?.({ ok: true, value: 1.01, observedAtMs: NOW + 300 });
+			newerReq?.({ eventSumProb: 1.01, observedAtMs: NOW + 300 });
 			await Promise.resolve();
-			olderReq?.({ ok: true, value: 1.2, observedAtMs: NOW + 400 });
+			await Promise.resolve();
+			olderReq?.({ eventSumProb: 1.2, observedAtMs: NOW + 400 });
+			await Promise.resolve();
 			await Promise.resolve();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
 			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
@@ -1514,24 +1608,24 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			expect(healthyPlan.status).toBe("quoted");
 			expect(healthyPlan.intents).toHaveLength(2);
 
-			// Throw and { ok: false } never reject refresh() or overwrite cached value.
+			// Throw and null failure never reject refresh() or overwrite cached value.
 			nextBehavior = () => Promise.reject(new Error("gamma_down"));
 			await expect(feed.refresh()).resolves.toBeUndefined();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
 
-			nextBehavior = () => Promise.resolve({ ok: false });
+			nextBehavior = () => Promise.resolve(null);
 			await feed.refresh();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
 
 			// Older observedAtMs on subsequent live read is ignored.
 			nextBehavior = () =>
-				Promise.resolve({ ok: true, value: 1.09, observedAtMs: NOW + 200 });
+				Promise.resolve({ eventSumProb: 1.09, observedAtMs: NOW + 200 });
 			await feed.refresh();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
 
-			// { ok: true, value: null } clears cleanly.
+			// { eventSumProb: null, observedAtMs } clears cleanly.
 			nextBehavior = () =>
-				Promise.resolve({ ok: true, value: null, observedAtMs: NOW + 500 });
+				Promise.resolve({ eventSumProb: null, observedAtMs: NOW + 500 });
 			await feed.refresh();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
 			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
@@ -1543,32 +1637,34 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			await feed.refresh();
 			expect(onUpdate).toHaveBeenCalledTimes(emitCountBeforeDup);
 
-			// Failed newer read ({ ok: false }) must NOT drop a valid older in-flight read.
+			// Failed newer read (null) must NOT drop a valid older in-flight read.
 			nextBehavior = undefined;
-			metaTimer();
-			metaTimer();
+			eventSumProbTimer();
+			eventSumProbTimer();
 			const validOlderReq = pendingResolvers.shift();
 			const failedNewerReq = pendingResolvers.shift();
-			failedNewerReq?.({ ok: false });
+			failedNewerReq?.(null);
+			await Promise.resolve();
 			await Promise.resolve();
 			validOlderReq?.({
-				ok: true,
-				value: 1.07,
+				eventSumProb: 1.07,
 				observedAtMs: NOW + 60_000,
 			});
+			await Promise.resolve();
 			await Promise.resolve();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
 			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
 				NOW + 60_000,
 			);
 
-			// Stopped feed ignores late in-flight read.
+			// Stopped feed ignores late in-flight read and clears all 3 timers.
 			nextBehavior = undefined;
-			metaTimer();
+			eventSumProbTimer();
 			const lateReq = pendingResolvers.shift();
 			feed.stop();
-			expect(clearIntervalFn).toHaveBeenCalledTimes(2);
-			lateReq?.({ ok: true, value: 1.5, observedAtMs: NOW + 999_999 });
+			expect(clearIntervalFn).toHaveBeenCalledTimes(3);
+			lateReq?.({ eventSumProb: 1.5, observedAtMs: NOW + 999_999 });
+			await Promise.resolve();
 			await Promise.resolve();
 			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
 

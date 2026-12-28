@@ -16,6 +16,7 @@ import {
 	computeGammaEventProbSum,
 	createGammaEventProbSumReader,
 	createRewardsUniverseSource,
+	GAMMA_DEAD_TAIL_MAX_ASK,
 	isSportsMarket,
 	ONE_SIDED_TAIL_MAX_SPREAD,
 	type RawRewardSeed,
@@ -1044,8 +1045,8 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 
 		const reader = createGammaEventProbSumReader({
 			fetchFn,
-			ttlMs: 15_000,
-			maxCacheEntries: 2,
+			ttlMs: 20_000,
+			maxEntries: 2,
 			now: () => clock,
 			cacheBust: () => "cb1",
 		});
@@ -1060,43 +1061,42 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 		expect(seenUrls[0]).toContain("slug=nyc-temp");
 		expect(seenUrls[0]).toContain("&_cb=cb1");
 		expect(r1).toEqual({
-			ok: true,
-			value: 1.04,
+			eventSumProb: 1.04,
 			observedAtMs: 1_000_000,
 		});
 		expect(r2).toEqual(r1);
 
 		// TTL hit returns request-start observedAtMs verbatim.
-		clock = 1_014_999;
+		clock = 1_019_999;
 		const hit = await reader.read("nyc-temp");
 		expect(fetchFn).toHaveBeenCalledTimes(1);
-		expect(hit).toEqual({ ok: true, value: 1.04, observedAtMs: 1_000_000 });
+		expect(hit).toEqual({ eventSumProb: 1.04, observedAtMs: 1_000_000 });
 
 		// TTL expiry refetches at exact boundary (clock === startedAtMs + ttlMs).
-		clock = 1_015_000;
+		clock = 1_020_000;
 		const miss = await reader.read("nyc-temp");
 		expect(fetchFn).toHaveBeenCalledTimes(2);
-		expect(miss).toEqual({ ok: true, value: 1.04, observedAtMs: 1_015_000 });
+		expect(miss).toEqual({ eventSumProb: 1.04, observedAtMs: 1_020_000 });
 
-		// { ok: true, value: null } IS cached.
+		// { eventSumProb: null, observedAtMs } IS cached.
 		responseMode = "null";
 		const n1 = await reader.read("null-slug");
-		expect(n1).toEqual({ ok: true, value: null, observedAtMs: 1_015_000 });
+		expect(n1).toEqual({ eventSumProb: null, observedAtMs: 1_020_000 });
 		const n2 = await reader.read("null-slug");
 		expect(n2).toEqual(n1);
 		expect(fetchFn).toHaveBeenCalledTimes(3);
 
-		// { ok: false } (network error / slug mismatch) is NOT cached.
+		// Failures (network error / slug mismatch) return null and are NOT cached.
 		responseMode = "error";
-		expect(await reader.read("err-slug")).toEqual({ ok: false });
-		expect(await reader.read("err-slug")).toEqual({ ok: false });
+		expect(await reader.read("err-slug")).toBeNull();
+		expect(await reader.read("err-slug")).toBeNull();
 		expect(fetchFn).toHaveBeenCalledTimes(5);
 
 		responseMode = "mismatch";
-		expect(await reader.read("wrong-slug")).toEqual({ ok: false });
+		expect(await reader.read("wrong-slug")).toBeNull();
 		expect(fetchFn).toHaveBeenCalledTimes(6);
 
-		// FIFO eviction at maxCacheEntries=2: cache holds ["nyc-temp", "null-slug"]; adding "third-slug" evicts "nyc-temp".
+		// FIFO eviction at maxEntries=2: cache holds ["nyc-temp", "null-slug"]; adding "third-slug" evicts "nyc-temp".
 		responseMode = "valid";
 		await reader.read("third-slug");
 		expect(fetchFn).toHaveBeenCalledTimes(7);
@@ -1106,18 +1106,24 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 		await reader.read("nyc-temp");
 		expect(fetchFn).toHaveBeenCalledTimes(8);
 
-		// Expired-entry sweep runs before FIFO eviction: expire "null-slug" via clock jump, keep fresh entry intact.
-		clock += 10_000;
-		await reader.read("fresh-a"); // clock=1_025_000; "nyc-temp" (1_015_000) & "third-slug" (1_015_000) expire, "null-slug" (1_015_000) expires.
-		const countAfterFreshA = fetchFn.mock.calls.length;
-		await reader.read("fresh-a");
-		expect(fetchFn).toHaveBeenCalledTimes(countAfterFreshA);
+		// Expired-entry sweep runs before FIFO eviction:
+		// "third-slug" & "nyc-temp" were fetched at 1_020_000 (expire at 1_040_000).
+		// Fetch "fresh-sibling" at 1_039_000 (expires at 1_059_000), then at 1_040_000
+		// insert "newest" -> sweep clears expired "nyc-temp" while preserving "fresh-sibling".
+		clock = 1_039_000;
+		await reader.read("fresh-sibling");
+		clock = 1_040_000;
+		await reader.read("newest");
+		const countAfterNewest = fetchFn.mock.calls.length;
+		await reader.read("fresh-sibling");
+		expect(fetchFn).toHaveBeenCalledTimes(countAfterNewest);
 
-		// Slow request finishing after ttlMs is returned but NOT stored in cache; NaN options fall back safely.
+		// Slow request finishing after ttlMs (20_000ms default on NaN fallback) is returned
+		// but NOT stored in cache; NaN options fall back safely.
 		let slowClock = 2_000_000;
 		const slowReader = createGammaEventProbSumReader({
 			fetchFn: vi.fn(async (input: RequestInfo | URL) => {
-				slowClock += 20_000;
+				slowClock += 25_000;
 				const slug = new URL(String(input)).searchParams.get("slug") ?? "";
 				return jsonResponse([
 					{
@@ -1131,21 +1137,19 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 				]);
 			}),
 			ttlMs: Number.NaN,
-			maxCacheEntries: Number.NaN,
+			maxEntries: Number.NaN,
 			now: () => slowClock,
 			cacheBust: () => "cb-slow",
 		});
 		const slow1 = await slowReader.read("slow-event");
 		expect(slow1).toEqual({
-			ok: true,
-			value: 1.02,
+			eventSumProb: 1.02,
 			observedAtMs: 2_000_000,
 		});
 		const slow2 = await slowReader.read("slow-event");
 		expect(slow2).toEqual({
-			ok: true,
-			value: 1.02,
-			observedAtMs: 2_020_000,
+			eventSumProb: 1.02,
+			observedAtMs: 2_025_000,
 		});
 	});
 
@@ -1203,5 +1207,199 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 		expect(res.candidates.some((c) => c.conditionId === "0xsport-keep")).toBe(
 			false,
 		);
+	});
+});
+
+describe("computeGammaEventProbSum & createGammaEventProbSumReader (task.1791071402)", () => {
+	it("computes dead-tail sum with bid=0 strictly when 0 < bestAsk <= GAMMA_DEAD_TAIL_MAX_ASK and rejects blank/non-tail quotes", () => {
+		expect(GAMMA_DEAD_TAIL_MAX_ASK).toBe(0.02);
+		const mk = (
+			conditionId: string,
+			bestBid: number | string | null | undefined,
+			bestAsk: number | string | null | undefined,
+			extra: Record<string, unknown> = {},
+		) => ({
+			conditionId,
+			closed: false,
+			acceptingOrders: true,
+			negRisk: true,
+			bestBid,
+			bestAsk,
+			...extra,
+		});
+
+		// Matches live Gamma Dallas/Warsaw shape: dead tails (bestBid null, bestAsk <= 0.02)
+		const validDeadTail = computeGammaEventProbSum({
+			slug: "highest-temperature-in-dallas-on-december-28-2026",
+			negRisk: true,
+			markets: [
+				mk("0x1", null, 0.002),
+				mk("0x2", undefined, 0.02),
+				mk("0x3", 0.48, 0.5),
+				mk("0x4", 0.49, 0.51),
+			],
+		});
+		expect(validDeadTail).toBeCloseTo(0.001 + 0.01 + 0.49 + 0.5, 10);
+
+		// Overround event sum (> 1.03) is passed through faithfully.
+		const overround = computeGammaEventProbSum({
+			slug: "overround-ev",
+			negRisk: true,
+			markets: [mk("0x1", 0.53, 0.54), mk("0x2", 0.53, 0.54)],
+		});
+		expect(overround).toBeCloseTo(1.07, 10);
+
+		// Non-tail one-sided (bestAsk > 0.02 with bestBid null) fails safe to null.
+		expect(
+			computeGammaEventProbSum({
+				slug: "non-tail-null-bid",
+				negRisk: true,
+				markets: [mk("0x1", null, 0.021), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// Blank-string bestBid must NOT coerce to 0.
+		expect(
+			computeGammaEventProbSum({
+				slug: "blank-bid",
+				negRisk: true,
+				markets: [mk("0x1", "", 0.002), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// Blank-string bestAsk must NOT coerce to 0.
+		expect(
+			computeGammaEventProbSum({
+				slug: "blank-ask",
+				negRisk: true,
+				markets: [mk("0x1", 0.48, "  "), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// acceptingOrders === false or non-negRisk returns null.
+		expect(
+			computeGammaEventProbSum({
+				slug: "not-accepting",
+				negRisk: true,
+				markets: [
+					mk("0x1", 0.48, 0.5, { acceptingOrders: false }),
+					mk("0x2", 0.48, 0.5),
+				],
+			}),
+		).toBeNull();
+		expect(
+			computeGammaEventProbSum({
+				slug: "non-negrisk",
+				negRisk: false,
+				markets: [
+					mk("0x1", 0.48, 0.5, { negRisk: false }),
+					mk("0x2", 0.48, 0.5, { negRisk: false }),
+				],
+			}),
+		).toBeNull();
+	});
+
+	it("coalesces single-flight fetches, preserves original cache timestamp, matches exact slug, ignores failures, and evicts FIFO", async () => {
+		let nowMs = BASE_NOW;
+		const eventBody = (slug: string, bid = 0.5, ask = 0.52) => [
+			{
+				slug: "wrong-slug-first",
+				negRisk: true,
+				markets: [
+					{
+						conditionId: "0xw1",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: 0.9,
+						bestAsk: 0.95,
+					},
+					{
+						conditionId: "0xw2",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: 0.9,
+						bestAsk: 0.95,
+					},
+				],
+			},
+			{
+				slug,
+				negRisk: true,
+				markets: [
+					{
+						conditionId: "0x1",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: null,
+						bestAsk: 0.002,
+					},
+					{
+						conditionId: "0x2",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: bid,
+						bestAsk: ask,
+					},
+				],
+			},
+		];
+
+		let calls = 0;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			calls += 1;
+			const url = String(input);
+			if (url.includes("err-event")) {
+				return new Response("boom", { status: 500 });
+			}
+			if (url.includes("miss-event")) {
+				return jsonResponse([
+					{ slug: "other-event", negRisk: true, markets: [] },
+				]);
+			}
+			await new Promise((r) => setTimeout(r, 10));
+			const match = /slug=([^&]+)/.exec(url);
+			const slug = match?.[1] ? decodeURIComponent(match[1]) : "";
+			return jsonResponse(eventBody(slug));
+		});
+
+		const reader = createGammaEventProbSumReader({
+			fetchFn,
+			ttlMs: 20_000,
+			maxEntries: 2,
+			now: () => nowMs,
+		});
+
+		expect(await reader.read("   ")).toBeNull();
+		expect(calls).toBe(0);
+
+		// Concurrent calls coalesce into one HTTP read.
+		const [r1, r2] = await Promise.all([
+			reader.read("Event-A"),
+			reader.read("  event-a "),
+		]);
+		expect(calls).toBe(1);
+		expect(r1?.eventSumProb).toBeCloseTo(0.001 + 0.51, 10);
+		expect(r1?.observedAtMs).toBe(BASE_NOW);
+		expect(r2).toEqual(r1);
+
+		// Cache hit advances clock but preserves ORIGINAL fetch observedAtMs.
+		nowMs = BASE_NOW + 10_000;
+		const rHit = await reader.read("event-a");
+		expect(calls).toBe(1);
+		expect(rHit?.observedAtMs).toBe(BASE_NOW);
+
+		// Error & slug-miss return null and do NOT cache.
+		expect(await reader.read("err-event")).toBeNull();
+		expect(await reader.read("miss-event")).toBeNull();
+		expect(calls).toBe(3);
+
+		// FIFO eviction at maxEntries=2: adding event-b and event-c evicts event-a.
+		nowMs = BASE_NOW + 11_000;
+		await reader.read("event-b");
+		nowMs = BASE_NOW + 12_000;
+		await reader.read("event-c");
+		const beforeRefetch = calls;
+		await reader.read("event-a");
+		expect(calls).toBe(beforeRefetch + 1);
 	});
 });

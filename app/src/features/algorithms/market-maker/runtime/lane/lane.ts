@@ -545,11 +545,21 @@ export function toRewardsFallbackMarket(
 			(Array.isArray(state.teams) && state.teams.length > 0));
 	return {
 		...gammaRow,
-		closed: gammaRow.closed === true || state?.ended === true,
+		closed:
+			gammaRow.closed === true || state?.ended === true
+				? true
+				: (gammaRow.closed ?? null),
+		isSports:
+			gammaRow.isSports === true || gammaRow.requiresLivePeriod === true
+				? true
+				: (gammaRow.isSports ?? null),
 		sportTag: verifiedSportTag,
 		state: hasSportsState ? state : null,
 		question:
-			gammaRow.question ?? gammaRow.marketTitle ?? gammaRow.eventTitle ?? null,
+			gammaRow.question?.trim() ||
+			gammaRow.marketTitle?.trim() ||
+			gammaRow.eventTitle?.trim() ||
+			null,
 		rewardsMeta: null,
 	};
 }
@@ -2140,7 +2150,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						marketSlug: candidate.marketSlug ?? null,
 						question: candidate.question ?? null,
 						sportTag:
-							candidate.sportTag ??
+							candidate.sportTag?.trim() ||
 							(typeof currentFacts?.sport === "string" &&
 							currentFacts.sport.trim().length > 0
 								? currentFacts.sport.trim()

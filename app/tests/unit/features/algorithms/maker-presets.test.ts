@@ -10,12 +10,23 @@
 import { describe, expect, it } from "vitest";
 import { hashCanonical, MarketMakerConfigSchema } from "@/features/algorithms";
 import {
+	formatPolyMakerLabel,
 	getMarketMakerPreset,
+	getPolyMakerProfile,
 	MARKET_MAKER_PRESETS,
 	MARKET_MAKER_REFERENCE_CONFIG,
 	MARKET_MAKER_REFERENCE_CONFIG_HASH,
 	marketMakerPresetDraft,
+	type POLY_MAKER_DEPRECATED_ALIASES,
+	POLY_MAKER_PROFILES,
+	POLY_MAKER_SEMVER_PATTERN,
+	resolvePolyMakerProfile,
 } from "@/features/algorithms/market-maker";
+import {
+	MARKET_MAKER_PLANNER_DIGEST,
+	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
+} from "@/features/algorithms/market-maker/runtime/planner-digest";
+import { REWARDS_MAKER_PLANNER_DIGEST } from "@/features/algorithms/rewards-maker/runtime/planner-digest";
 
 const BY_ID = Object.fromEntries(
 	MARKET_MAKER_PRESETS.map((preset) => [preset.id, preset]),
@@ -169,5 +180,80 @@ describe("maker preset library (task.1791071126)", () => {
 				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
 			),
 		).toThrow();
+	});
+
+	it("ships explicit semver 1.0.0 on v1 presets and clean poly-maker profiles with read-only aliases (task.1791071398)", () => {
+		for (const preset of MARKET_MAKER_PRESETS) {
+			expect(preset.semver).toBe("1.0.0");
+			expect(preset.semver).toMatch(POLY_MAKER_SEMVER_PATTERN);
+		}
+
+		expect(
+			POLY_MAKER_PROFILES.map((p) => ({
+				id: p.id,
+				name: p.name,
+				semver: p.semver,
+			})),
+		).toEqual([
+			{ id: "poly-maker-core", name: "poly-maker-core", semver: "0.2.0" },
+			{ id: "poly-maker-at-bb", name: "poly-maker-at-bb", semver: "0.2.1" },
+			{ id: "poly-maker-rewards", name: "poly-maker-rewards", semver: "0.3.0" },
+		]);
+
+		for (const profile of POLY_MAKER_PROFILES) {
+			expect(profile.semver).toMatch(POLY_MAKER_SEMVER_PATTERN);
+			for (const labelField of [profile.id, profile.name, profile.title]) {
+				expect(labelField).not.toMatch(/\bRN1\b/i);
+				expect(labelField).not.toMatch(/v?\d+\.\d+/i);
+			}
+			expect(() => MarketMakerConfigSchema.parse(profile.config)).not.toThrow();
+			expect(getPolyMakerProfile(profile.id)).toBe(profile);
+			expect(getPolyMakerProfile(profile.name)).toBe(profile);
+			expect(resolvePolyMakerProfile(profile.id)).toEqual({
+				profile,
+				viaDeprecatedAlias: false,
+			});
+			expect(formatPolyMakerLabel(profile)).toBe(
+				`${profile.name}@${profile.semver}`,
+			);
+			const draft = marketMakerPresetDraft(
+				profile,
+				"x".repeat(20),
+				REFERENCE_ASSIGNMENT_GUARD_LIMITS,
+			);
+			expect(draft.semver).toBe(profile.semver);
+			expect("semver" in draft.config).toBe(false);
+			expect("semver" in draft.config.config).toBe(false);
+			expect(draft.alias).toMatch(/^[a-zA-Z0-9_-]{1,32}$/);
+			expect(draft.arm).toBe(profile.id);
+		}
+
+		const aliasEntries: Array<
+			[keyof typeof POLY_MAKER_DEPRECATED_ALIASES, string]
+		> = [
+			["RN1_V2", "poly-maker-core"],
+			["RN1_V2_AT_BB", "poly-maker-at-bb"],
+			["RN1_V2_REWARDS", "poly-maker-rewards"],
+		];
+		for (const [legacyAlias, canonicalId] of aliasEntries) {
+			expect(getPolyMakerProfile(legacyAlias)).toBeUndefined();
+			const resolved = resolvePolyMakerProfile(legacyAlias);
+			expect(resolved?.viaDeprecatedAlias).toBe(true);
+			expect(resolved?.profile.id).toBe(canonicalId);
+		}
+		for (const badKey of ["__proto__", "constructor", "toString", "unknown"]) {
+			expect(getPolyMakerProfile(badKey)).toBeUndefined();
+			expect(resolvePolyMakerProfile(badKey)).toBeUndefined();
+		}
+
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			"fffc2272a650cf86236268a423902737dba1333d",
+		);
+		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
+			"99d308f61733e2727bebd977c811090006db667b",
+		);
+		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
+			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",
+		);
 	});
 });

@@ -17,7 +17,8 @@
  *     WS book update received while the HTTP request was in flight.
  *   - FAIL_SAFE_WEATHER — unparseable stations or missing weather state yield
  *     `weatherFloor: null`; METAR errors never crash the feed.
- * Side-effects: one WS book subscription, two unref'd refresh timers.
+ * Side-effects: one WS book subscription, two unref'd refresh timers (three
+ *   when `readEventSumProb` is supplied).
  * Links: https://poly.cognidao.org/knowledge/rewards-maker-design,
  *   work/items/task.1791071367
  * @public
@@ -42,7 +43,16 @@ import type {
 export const REWARDS_FACTS_FEED_DEFAULTS = {
 	restBookRefreshMs: 15_000,
 	metadataRefreshMs: 25_000,
+	eventSumProbRefreshMs: 20_000,
 } as const;
+
+export interface RewardsEventSumProbReading {
+	readonly eventSumProb: number | null;
+	readonly observedAtMs: number;
+}
+
+export type RewardsEventSumProbReader =
+	() => Promise<RewardsEventSumProbReading | null>;
 
 export interface RewardsRestBookTop {
 	readonly bestBid: number;
@@ -91,18 +101,6 @@ export type RewardsWeatherExpectationChecker = (input: {
 	readonly question?: string | null | undefined;
 }) => boolean;
 
-export type RewardsEventProbSumResult =
-	| {
-			readonly ok: true;
-			readonly value: number | null;
-			readonly observedAtMs: number;
-	  }
-	| { readonly ok: false };
-
-export type RewardsEventProbSumReader = (
-	eventSlug: string,
-) => Promise<RewardsEventProbSumResult>;
-
 export interface RewardsFactsFeedInit {
 	readonly assignment: MarketMakerAssignment;
 	readonly rewardsMeta: MarketMakerRewardsFacts | null;
@@ -115,7 +113,8 @@ export interface RewardsFactsFeedInit {
 	readonly question?: string | null | undefined;
 	readonly eventSumProb?: number | null | undefined;
 	readonly eventSumProbObservedAtMs?: number | null | undefined;
-	readonly readEventSumProb?: RewardsEventProbSumReader | null | undefined;
+	readonly readEventSumProb?: RewardsEventSumProbReader | null | undefined;
+	readonly eventSumProbRefreshMs?: number | undefined;
 	readonly books: MarketMakerBookSource;
 	readonly readRestBookTop: RewardsRestBookTopReader;
 	readonly readMetadata: MarketMakerMetadataReader;
@@ -151,6 +150,19 @@ export function createRewardsFactsFeed(
 		init.restBookRefreshMs ?? REWARDS_FACTS_FEED_DEFAULTS.restBookRefreshMs;
 	const metadataRefreshMs =
 		init.metadataRefreshMs ?? REWARDS_FACTS_FEED_DEFAULTS.metadataRefreshMs;
+	const eventSumProbRefreshMs =
+		init.eventSumProbRefreshMs ??
+		REWARDS_FACTS_FEED_DEFAULTS.eventSumProbRefreshMs;
+
+	const cleanRewardsMeta: MarketMakerRewardsFacts | null = init.rewardsMeta
+		? {
+				maxSpreadCents: init.rewardsMeta.maxSpreadCents,
+				minSizeShares: init.rewardsMeta.minSizeShares,
+			}
+		: null;
+	let eventSumProb: number | null | undefined = init.eventSumProb;
+	let eventSumProbObservedAtMs: number | null | undefined =
+		init.eventSumProbObservedAtMs;
 
 	const slots: TokenSlotState[] = init.assignment.tokens.map((t) => ({
 		tokenId: t.tokenId,
@@ -163,10 +175,11 @@ export function createRewardsFactsFeed(
 	const slotByToken = new Map(slots.map((s) => [s.tokenId, s]));
 	const listeners = new Set<(observedAtMs: number) => void>();
 	let stopped = false;
-	const eventSlug = init.eventSlug?.trim() ?? "";
-	let eventSumProb: number | null | undefined = init.eventSumProb;
-	let eventSumProbObservedAtMs: number | null | undefined =
-		init.eventSumProbObservedAtMs;
+	const eventSlug = init.eventSlug;
+	const hasValidSlug =
+		eventSlug === undefined ||
+		eventSlug === null ||
+		eventSlug.trim().length > 0;
 	let hasLiveEventSumProb = false;
 	let eventSumProbSeq = 0;
 	let appliedEventSumProbSeq = 0;
@@ -213,21 +226,16 @@ export function createRewardsFactsFeed(
 	};
 
 	const refreshEventSumProb = async () => {
-		if (stopped || !init.readEventSumProb || eventSlug.length === 0) return;
+		if (stopped || !init.readEventSumProb || !hasValidSlug) return;
 		const reqSeq = ++eventSumProbSeq;
-		let res: RewardsEventProbSumResult;
-		try {
-			res = await init.readEventSumProb(eventSlug);
-		} catch {
-			return;
-		}
-		if (stopped || !res.ok) return;
-		if (!Number.isFinite(res.observedAtMs)) return;
+		const result = await init.readEventSumProb().catch(() => null);
+		if (stopped || result === null) return;
+		if (!Number.isFinite(result.observedAtMs)) return;
 		if (
-			res.value !== null &&
-			(typeof res.value !== "number" ||
-				!Number.isFinite(res.value) ||
-				res.value <= 0)
+			result.eventSumProb !== null &&
+			(typeof result.eventSumProb !== "number" ||
+				!Number.isFinite(result.eventSumProb) ||
+				result.eventSumProb <= 0)
 		) {
 			return;
 		}
@@ -235,20 +243,47 @@ export function createRewardsFactsFeed(
 			if (reqSeq <= appliedEventSumProbSeq) return;
 			if (
 				typeof eventSumProbObservedAtMs === "number" &&
-				res.observedAtMs < eventSumProbObservedAtMs
+				result.observedAtMs < eventSumProbObservedAtMs
+			) {
+				return;
+			}
+		} else if (
+			eventSumProbObservedAtMs !== undefined &&
+			eventSumProbObservedAtMs !== null &&
+			result.observedAtMs < eventSumProbObservedAtMs
+		) {
+			// Replace static init seed only if values differ or no seed exists;
+			// allows first live `_cb` read to replace a stale CDN-cached seed while
+			// preserving monotonic rejection of older polls when values already match.
+			if (
+				eventSumProb !== undefined &&
+				eventSumProb !== null &&
+				result.eventSumProb !== null &&
+				Math.abs(result.eventSumProb - eventSumProb) <= 1e-9
 			) {
 				return;
 			}
 		}
-		const unchanged =
-			hasLiveEventSumProb &&
-			res.value === eventSumProb &&
-			res.observedAtMs === eventSumProbObservedAtMs;
+		const prevSum = eventSumProb;
+		const prevObsMs = eventSumProbObservedAtMs;
 		appliedEventSumProbSeq = reqSeq;
 		hasLiveEventSumProb = true;
-		eventSumProb = res.value;
-		eventSumProbObservedAtMs = res.observedAtMs;
-		if (!unchanged) emit(res.observedAtMs);
+		eventSumProb = result.eventSumProb;
+		eventSumProbObservedAtMs = result.observedAtMs;
+		const becameFresh =
+			prevObsMs === undefined ||
+			prevObsMs === null ||
+			result.observedAtMs - prevObsMs > eventSumProbRefreshMs * 1.5;
+		const sumChanged =
+			(prevSum === undefined || prevSum === null) !==
+				(result.eventSumProb === null) ||
+			(prevSum !== undefined &&
+				prevSum !== null &&
+				result.eventSumProb !== null &&
+				Math.abs(result.eventSumProb - prevSum) > 1e-9);
+		if (becameFresh || sumChanged) {
+			emit(result.observedAtMs);
+		}
 	};
 
 	const refreshMetadata = async () => {
@@ -319,18 +354,23 @@ export function createRewardsFactsFeed(
 	(restTimer as { unref?: () => void }).unref?.();
 	const metaTimer = setIntervalFn(() => {
 		void refreshMetadata();
-		void refreshEventSumProb();
 	}, metadataRefreshMs);
 	(metaTimer as { unref?: () => void }).unref?.();
+	const eventSumProbTimer = init.readEventSumProb
+		? setIntervalFn(() => {
+				void refreshEventSumProb();
+			}, eventSumProbRefreshMs)
+		: null;
+	if (eventSumProbTimer !== null) {
+		(eventSumProbTimer as { unref?: () => void }).unref?.();
+	}
 
 	let inFlightRefresh: Promise<void> | null = null;
 	const refresh = (): Promise<void> => {
 		if (inFlightRefresh) return inFlightRefresh;
-		inFlightRefresh = Promise.all([
-			refreshRestBooks(),
-			refreshMetadata(),
-			refreshEventSumProb(),
-		]).then(
+		const tasks: Array<Promise<void>> = [refreshRestBooks(), refreshMetadata()];
+		if (init.readEventSumProb) tasks.push(refreshEventSumProb());
+		inFlightRefresh = Promise.all(tasks).then(
 			() => {
 				inFlightRefresh = null;
 			},
@@ -354,7 +394,7 @@ export function createRewardsFactsFeed(
 					metadata: s.metadata,
 				})),
 				game: null,
-				...(init.rewardsMeta ? { rewards: init.rewardsMeta } : {}),
+				...(cleanRewardsMeta ? { rewards: cleanRewardsMeta } : {}),
 				...(init.endDateMs !== null && Number.isFinite(init.endDateMs)
 					? { endDateMs: init.endDateMs }
 					: {}),
@@ -395,6 +435,7 @@ export function createRewardsFactsFeed(
 			stopped = true;
 			clearIntervalFn(restTimer);
 			clearIntervalFn(metaTimer);
+			if (eventSumProbTimer !== null) clearIntervalFn(eventSumProbTimer);
 			unsubBooks();
 			weatherSub?.stop();
 			listeners.clear();

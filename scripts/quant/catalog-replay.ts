@@ -45,10 +45,12 @@ import {
 	MARKET_MAKER_PLANNER_DIGEST,
 	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
 } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
+import { resolveRewardsRankerVersion } from "../../app/src/features/algorithms/selectors";
 import {
 	armHasRewardsBand,
 	type CatalogAlgorithmId,
 	type CatalogArmResult,
+	type CatalogArmRewardsSelectorSummary,
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
 	computeShardStartingBalanceUsdc,
@@ -61,6 +63,7 @@ import {
 } from "./catalog-replay-lib";
 import { mean, pairedDifference, pairingLine } from "./planner-replay-lib";
 import {
+	normalizeAndResolveRewardsSelectorVersion,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
 } from "./replay-config";
@@ -91,6 +94,7 @@ interface Args {
 	simMergeMinShares: number;
 	simMergeBufferShares: number;
 	simMergeGasUsd: number;
+	rewardsSelector: string | null;
 }
 
 const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
@@ -184,6 +188,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		simMergeMinShares: 20,
 		simMergeBufferShares: 0.1,
 		simMergeGasUsd: 0,
+		rewardsSelector: null,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -223,6 +228,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--sim-merge-buffer-shares")
 			a.simMergeBufferShares = Number(v());
 		else if (k === "--sim-merge-gas-usd") a.simMergeGasUsd = Number(v());
+		else if (k === "--rewards-selector") a.rewardsSelector = v();
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
@@ -282,6 +288,8 @@ export interface CatalogReplayJsonArm {
 	readonly simulatedMergeCostRetiredUsdc?: number;
 	readonly simulatedMergeGasUsdc?: number;
 	readonly simulatedRecycledUsdc?: number;
+	readonly rewardsSelector?: CatalogArmRewardsSelectorSummary;
+	/** Internal per-UTC-day gross rewards map... omitted on wire. */
 	readonly finalBalance: CatalogArmResult["finalBalance"];
 	readonly marketsWithFills: number;
 	readonly settledMarkets: number;
@@ -410,6 +418,9 @@ export function buildCatalogReplayJson(
 					: {}),
 				...(arm.simulatedRecycledUsdc !== undefined
 					? { simulatedRecycledUsdc: arm.simulatedRecycledUsdc }
+					: {}),
+				...(arm.rewardsSelector !== undefined
+					? { rewardsSelector: arm.rewardsSelector }
 					: {}),
 				finalBalance: arm.finalBalance,
 				marketsWithFills: r.markets.filter((m) => m.fills > 0).length,
@@ -612,6 +623,12 @@ function printArm(
 			`  sim-merge ${arm.spec}: merges ${arm.simulatedMergesCount} pairs ${(arm.simulatedMergedPairs ?? 0).toFixed(2)} retired ${(arm.simulatedMergeCostRetiredUsdc ?? 0).toFixed(2)} gas ${(arm.simulatedMergeGasUsdc ?? 0).toFixed(4)} recycled ${(arm.simulatedRecycledUsdc ?? 0).toFixed(2)} USDC`,
 		);
 	}
+	if (arm.rewardsSelector !== undefined) {
+		const rs = arm.rewardsSelector;
+		console.log(
+			`  rewards-selector ${arm.spec}: ${rs.version} slotCap $${rs.scoringSlotCapUsd} maxMarkets ${rs.maxMarkets ?? "unbounded"} | evals ${rs.evaluations} uniqueAdmitted ${rs.uniqueAdmittedMarkets} admittedMin ${rs.totalAdmittedMarketMinutes} preselectFiltered ${rs.preselectFiltered} excluded ${JSON.stringify(rs.excludedByReason)}`,
+		);
+	}
 	console.log(
 		`\nsummary ${arm.spec}: fills ${r.fills.length}; markout 60s mean ${m60.length > 0 ? mean(m60).toFixed(2) : "n/a"} c/sh (n ${m60.length}); 300s mean ${m300.length > 0 ? mean(m300).toFixed(2) : "n/a"} c/sh (n ${m300.length}); markets with fills ${r.markets.filter((m) => m.fills > 0).length}; settled ${settled.length} net ${settledPriced.reduce((a, m) => a + m.netUsdc, 0).toFixed(2)} USDC; unsettled ${r.markets.length - settled.length} (mark, not a result)`,
 	);
@@ -692,12 +709,54 @@ async function main(): Promise<void> {
 		.map((x) => x.trim())
 		.filter((x) => x !== "");
 	const specs = [args.config, ...versusArms];
-	const arms = specs.map((spec) => ({
-		spec,
-		...(isRewardsMaker
-			? resolveRewardsMakerReplayConfig(spec)
-			: resolveReplayConfig(spec)),
-	}));
+	const cliRewardsSelectorVersion =
+		args.rewardsSelector !== null
+			? normalizeAndResolveRewardsSelectorVersion(args.rewardsSelector)
+			: null;
+	const deprecationWarnings: string[] = [];
+	const seenDeprecationAliases = new Set<string>();
+	const arms = specs.map((spec) => {
+		if (isRewardsMaker) {
+			const resolved = resolveRewardsMakerReplayConfig(spec);
+			const rewardsSelector =
+				resolved.rewardsSelector ??
+				(cliRewardsSelectorVersion
+					? { versionId: cliRewardsSelectorVersion }
+					: undefined);
+			return {
+				spec,
+				...resolved,
+				...(rewardsSelector ? { rewardsSelector } : {}),
+			};
+		}
+		const resolved = resolveReplayConfig(spec);
+		if (
+			resolved.deprecatedAlias &&
+			resolved.profileName &&
+			resolved.semver &&
+			!seenDeprecationAliases.has(resolved.deprecatedAlias)
+		) {
+			seenDeprecationAliases.add(resolved.deprecatedAlias);
+			deprecationWarnings.push(
+				`deprecated preset alias "${resolved.deprecatedAlias}" resolved to "${resolved.profileName}@${resolved.semver}" (read-only alias; migrate callers to "${resolved.profileName}")`,
+			);
+		}
+		const rewardsSelector =
+			resolved.rewardsSelector ??
+			(cliRewardsSelectorVersion
+				? { versionId: cliRewardsSelectorVersion }
+				: undefined);
+		if (rewardsSelector && !armHasRewardsBand(resolved.config)) {
+			throw new Error(
+				`arm "${spec}" requires rewardsBand when using --rewards-selector`,
+			);
+		}
+		return {
+			spec,
+			...resolved,
+			...(rewardsSelector ? { rewardsSelector } : {}),
+		};
+	});
 	const anyRewardsBand =
 		!isRewardsMaker && arms.some((a) => armHasRewardsBand(a.config));
 	const allRewardsBand =
@@ -772,7 +831,7 @@ async function main(): Promise<void> {
 
 	try {
 		const shardSpecs: { url: string; meta: CatalogReplayMeta }[] = [];
-		const extraWarnings: string[] = [];
+		const extraWarnings: string[] = [...deprecationWarnings];
 
 		if (hasSingleUrl) {
 			shardSpecs.push({ url: args.sidecarUrl as string, meta });
@@ -1073,6 +1132,24 @@ async function main(): Promise<void> {
 								simulatedMergeCostRetiredUsdc: 0,
 								simulatedMergeGasUsdc: 0,
 								simulatedRecycledUsdc: 0,
+							}
+						: {}),
+					...(arm.rewardsSelector
+						? {
+								rewardsSelector: {
+									version: arm.rewardsSelector.versionId,
+									scoringSlotCapUsd:
+										arm.rewardsSelector.scoringSlotCapUsd ??
+										resolveRewardsRankerVersion(arm.rewardsSelector.versionId)
+											?.config.defaultScoringSlotCapUsd ??
+										50,
+									maxMarkets: arm.rewardsSelector.maxMarkets ?? null,
+									evaluations: 0,
+									uniqueAdmittedMarkets: 0,
+									totalAdmittedMarketMinutes: 0,
+									preselectFiltered: 0,
+									excludedByReason: {},
+								},
 							}
 						: {}),
 				})),

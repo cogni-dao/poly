@@ -1129,6 +1129,110 @@ describe("task.1791071397 opt-in rewards overlay shields", () => {
 		expect(combined.detail).toBe("extreme_odds_hedge_only");
 	});
 
+	it("enforces maxEventSumProb overround hedge-only and staleOwnedRewardsBids at scale=1000", () => {
+		const [baseA, baseB] = baseRewardsInput().tokens;
+		if (!baseA || !baseB) throw new Error("missing base tokens");
+		const cfg = baseRewardsConfig({
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				maxEventSumProb: 1.03,
+			},
+		});
+		const input1k = baseRewardsInput({
+			tokens: [
+				{
+					...baseA,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW - 500,
+					},
+					metadata: {
+						tickSize: 0.001,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						feeRateBps: 0,
+						negRisk: false,
+						acceptingOrders: true,
+						observedAtMs: NOW - 5_000,
+					},
+				},
+				{
+					...baseB,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW - 500,
+					},
+					metadata: {
+						tickSize: 0.001,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						feeRateBps: 0,
+						negRisk: false,
+						acceptingOrders: true,
+						observedAtMs: NOW - 5_000,
+					},
+				},
+			],
+			account: {
+				holdings: [
+					{
+						tokenId: "yes-1",
+						shares: 20,
+						costUsdc: 10.6,
+						lots: [{ shares: 20, costUsdc: 10.6 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+			externalSignals: {
+				weatherFloor: { unit: "C", bracketMaxInclusive: 15, observedHigh: 12 },
+				weatherObservedAtMs: NOW - 1_000,
+				eventSumProb: 1.06,
+				eventSumProbObservedAtMs: NOW - 1_000,
+			},
+			ownOrders: [
+				{
+					orderId: "open-yes-1k",
+					tokenId: "yes-1",
+					level: 1,
+					limitPrice: 0.44,
+					shares: 20,
+				},
+				{
+					orderId: "hedge-no-1k",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.44,
+					shares: 20,
+				},
+			],
+		});
+		const hedgePlan = planRewardsOverlay(input1k, cfg);
+		expect(hedgePlan.status).toBe("quoted");
+		expect(hedgePlan.detail).toBe("event_overround_hedge_only");
+		expect(hedgePlan.quotes.map((q) => q.tokenId)).toEqual(["no-1"]);
+		expect(hedgePlan.cancels.map((c) => c.orderId)).toEqual(["open-yes-1k"]);
+		expect(staleOwnedRewardsBids(input1k, cfg)).toEqual([
+			{
+				orderId: "open-yes-1k",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "stale_bid",
+			},
+		]);
+	});
+
 	it("round-trips all 5 externalSignals keys via split/join and marketMakerDefinition.joinInput", () => {
 		const singleKeyCases = [
 			{ weatherStationExpected: true },

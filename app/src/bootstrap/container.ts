@@ -507,7 +507,7 @@ export const GAMMA_LIVE_GAME_CLIENT_KEY =
 /** task.1791071173 — one shared sports-universe source per process. */
 export const SPORTS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.sports-universe-source";
-/** task.1791071401 — one shared active-slot Gamma eventProbSum reader per process. */
+/** task.1791071401, task.1791071402 — one shared active-slot Gamma eventProbSum reader per process. */
 export const GAMMA_EVENT_PROB_SUM_READER_KEY =
 	"poly.market-data.gamma-event-prob-sum-reader";
 let _decisionWriter: DecisionBatchWriter | null = null;
@@ -2770,12 +2770,12 @@ function createContainer(): Container {
 					metadataModule,
 					rewardsSelectorsModule,
 					rewardsScannerModule,
+					rewardsUniverseModule,
 					restBookTopModule,
 					metarFeedModule,
 					metarParserModule,
 					ledgerTypesModule,
 					rewardsIncomeModule,
-					rewardsUniverseModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -2792,12 +2792,12 @@ function createContainer(): Container {
 					),
 					import("@/features/algorithms/selectors"),
 					import("@/bootstrap/rewards-scanner"),
+					import("@/adapters/server/market-data/rewards-universe-source"),
 					import("@/bootstrap/jobs/rest-book-top"),
 					import("@/adapters/server/market-data/metar-weather-feed"),
 					import("@/adapters/server/market-data/metar-weather-parser"),
 					import("@/features/trading/order-ledger.types"),
 					import("@/bootstrap/assignment-rewards-income"),
-					import("@/adapters/server/market-data/rewards-universe-source"),
 				]);
 				if (!current()) return;
 				// task.1791071173 — ONE Gamma client and ONE sports-universe source
@@ -3018,7 +3018,7 @@ function createContainer(): Container {
 									now: Date.now,
 								})
 							: null;
-						const eventProbSumReader = isRewardsUniverse
+						const gammaEventProbSumReader = isRewardsUniverse
 							? processSingleton(GAMMA_EVENT_PROB_SUM_READER_KEY, () =>
 									rewardsUniverseModule.createGammaEventProbSumReader(),
 								)
@@ -3273,10 +3273,12 @@ function createContainer(): Container {
 											...(market && laneModule.isSportsRewardsMarket(market)
 												? { isSports: true }
 												: {}),
-											...(eventProbSumReader
+											...(gammaEventProbSumReader && market?.eventSlug?.trim()
 												? {
-														readEventSumProb: (slug: string) =>
-															eventProbSumReader.read(slug),
+														readEventSumProb: () =>
+															gammaEventProbSumReader.read(
+																market.eventSlug as string,
+															),
 													}
 												: {}),
 											books: marketSources.books,
