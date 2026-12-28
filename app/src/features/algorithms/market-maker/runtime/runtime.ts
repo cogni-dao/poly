@@ -112,6 +112,7 @@ type MarketMakerCombinedConfig = Omit<
 		| "queueCostCents"
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
+		| "netExposureCap"
 	>;
 
 export type { MarketMakerExternalFairFact };
@@ -183,7 +184,10 @@ export function marketMakerAccountFacts(
 	rows: readonly MarketExposureRow[],
 	ownTargetId: string,
 	observedAtMs: number,
-	options: { readonly hedgeCapBasis?: "unmatched" | undefined } = {},
+	options: {
+		readonly hedgeCapBasis?: "unmatched" | undefined;
+		readonly netExposureCap?: boolean | undefined;
+	} = {},
 ): MarketMakerAccountFacts {
 	const ownRows = rows.filter(
 		(row) =>
@@ -198,7 +202,7 @@ export function marketMakerAccountFacts(
 	// id (empty last). The two sort keys are dropped here, so no stamp reaches the
 	// hashed facts. Key absent: holdings and facts are exactly as before.
 	const holdings =
-		options.hedgeCapBasis === "unmatched"
+		options.hedgeCapBasis === "unmatched" || options.netExposureCap === true
 			? [...new Set(ownRows.map((row) => row.token_id as string))]
 					.map((tokenId) => {
 						const group = ownRows.filter((row) => row.token_id === tokenId);
@@ -751,7 +755,12 @@ export function createMarketMakerRuntime(
 						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
-						{ hedgeCapBasis: deps.assignment.config.hedgeCapBasis },
+						{
+							hedgeCapBasis: deps.assignment.config.hedgeCapBasis,
+							...(deps.assignment.config.netExposureCap !== undefined
+								? { netExposureCap: deps.assignment.config.netExposureCap }
+								: {}),
+						},
 					);
 		const fillTimestamps =
 			lastFillAtByToken.size > 0

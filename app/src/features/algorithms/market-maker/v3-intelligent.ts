@@ -66,6 +66,8 @@ import {
 
 const CAP_DUST_SHARES = 0.05;
 const EPS = 1e-9;
+const HEDGE_LOT_SUM_TOLERANCE = 1e-6;
+const MICRO_FLOOR_EPS = 1e-9;
 const TICK_EPS = 1e-6;
 const SIGMA_B_MIN = 0.04;
 const SIGMA_B_MAX = 0.6;
@@ -78,6 +80,7 @@ export const DEFAULT_V3_MAX_FEED_AGE_MS = 1_000;
 export const DEFAULT_V3_QUEUE_COST_CENTS = 0;
 export const DEFAULT_V3_ADVERSE_FREEZE_CENTS = 0;
 export const DEFAULT_V3_SELL_UNWIND_ENABLED = false;
+export const DEFAULT_NET_EXPOSURE_CAP = false;
 
 export const MARKET_MAKER_V3_REASONS = [
 	"external_fair_missing",
@@ -128,6 +131,7 @@ export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> & {
 	readonly queueCostCents?: number | undefined;
 	readonly adverseFreezeCents?: number | undefined;
 	readonly sellUnwindEnabled?: boolean | undefined;
+	readonly netExposureCap?: boolean | undefined;
 };
 
 export interface MarketMakerV3SellQuote {
@@ -177,6 +181,10 @@ export interface MarketMakerV3Diagnostics {
 	readonly adverseFreezeLotsUnknown?: true;
 	readonly hedgeLotsUnknown?: true;
 	readonly hedgeCapBound?: true;
+	readonly matchedPairsShares?: number;
+	readonly capBasisCostUsdc?: number;
+	readonly matchedPairLockedLossUsd?: number;
+	readonly netExposureLotsUnknown?: true;
 	readonly sourceId: string | null;
 	readonly externalFairAgeMs: number | null;
 }
@@ -421,6 +429,12 @@ function validV3Config(config: MarketMakerV3Config): boolean {
 		return false;
 	}
 	if (
+		config.netExposureCap !== undefined &&
+		typeof config.netExposureCap !== "boolean"
+	) {
+		return false;
+	}
+	if (
 		config.minFairPrice !== undefined &&
 		(!Number.isFinite(config.minFairPrice) ||
 			config.minFairPrice <= 0 ||
@@ -444,6 +458,140 @@ function validV3Config(config: MarketMakerV3Config): boolean {
 		return false;
 	}
 	return true;
+}
+
+/**
+ * IEEE-754-safe micro-USDC floor for post-only SELL `size_usdc`
+ * (`task.1791071408`): clamps to `maxShares`, recovers exact ticks like
+ * `5 * 0.57 === 2.8499999999999996`, and pulls back if floored notional would
+ * exceed `maxShares + EPS`.
+ */
+export function flooredSellSizeUsdc(
+	sellShares: number,
+	limitPrice: number,
+	maxShares: number,
+): number {
+	const cappedShares = Math.min(sellShares, maxShares);
+	if (
+		!Number.isFinite(cappedShares) ||
+		!Number.isFinite(limitPrice) ||
+		!(cappedShares > 0) ||
+		!(limitPrice > 0)
+	) {
+		return 0;
+	}
+	const rawMicro = cappedShares * limitPrice * 1e6;
+	if (!Number.isFinite(rawMicro)) return 0;
+	const microEps = Math.max(
+		MICRO_FLOOR_EPS,
+		Math.abs(rawMicro) * Number.EPSILON * 16,
+	);
+	let micro = Math.floor(rawMicro + microEps);
+	while (micro > 0 && micro / 1e6 / limitPrice > maxShares + EPS) {
+		const next = micro - 1;
+		if (next === micro) return 0;
+		micro = next;
+	}
+	return micro > 0 ? micro / 1e6 : 0;
+}
+
+export interface NetExposureCapBasis {
+	readonly capBasisCostUsdc: number;
+	readonly matchedPairsShares: number;
+	readonly matchedPairLockedLossUsd: number;
+	readonly lotsUnknown: boolean;
+}
+
+function hasValidFifoLots(held: PairHeldSide): boolean {
+	if (held.shares <= EPS) return true;
+	const lots = held.lots;
+	if (lots === undefined || lots.length === 0) return false;
+	let totalShares = 0;
+	for (const lot of lots) {
+		if (!finitePositive(lot.shares) || !finiteNonNegative(lot.costUsdc)) {
+			return false;
+		}
+		totalShares += lot.shares;
+	}
+	return (
+		Math.abs(totalShares - held.shares) <= HEDGE_LOT_SUM_TOLERANCE * held.shares
+	);
+}
+
+function splitFifoMatchedCost(
+	lots: readonly { readonly shares: number; readonly costUsdc: number }[],
+	matched: number,
+): { readonly matchedCostUsdc: number; readonly unmatchedCostUsdc: number } {
+	let remaining = matched;
+	let matchedCostUsdc = 0;
+	let unmatchedCostUsdc = 0;
+	for (const lot of lots) {
+		if (remaining <= 0) {
+			unmatchedCostUsdc += lot.costUsdc;
+			continue;
+		}
+		const take = Math.min(lot.shares, remaining);
+		if (take >= lot.shares) {
+			matchedCostUsdc += lot.costUsdc;
+		} else {
+			const frac = take / lot.shares;
+			matchedCostUsdc += lot.costUsdc * frac;
+			unmatchedCostUsdc += lot.costUsdc * (1 - frac);
+		}
+		remaining -= take;
+	}
+	return { matchedCostUsdc, unmatchedCostUsdc };
+}
+
+/**
+ * Decouple FIFO-matched pairs from `marketCapUsd` (`task.1791071408`):
+ * consumes oldest `min(heldA, heldB)` shares on both legs, charging only
+ * locked loss `max(0, matchedPairsCostUsdc - matched)` plus remaining newest
+ * unmatched cost. Fails closed to gross `heldCostUsdc` on missing/corrupt lots
+ * (`UNKNOWN_REFUSES`).
+ */
+export function computeNetExposureCapBasis(
+	heldA: PairHeldSide,
+	heldB: PairHeldSide,
+): NetExposureCapBasis {
+	const grossCostUsdc = roundUsdc(heldA.costUsdc + heldB.costUsdc);
+	const matched = Math.min(heldA.shares, heldB.shares);
+	if (matched <= CAP_DUST_SHARES) {
+		return {
+			capBasisCostUsdc: grossCostUsdc,
+			matchedPairsShares: 0,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: false,
+		};
+	}
+	if (!hasValidFifoLots(heldA) || !hasValidFifoLots(heldB)) {
+		return {
+			capBasisCostUsdc: grossCostUsdc,
+			matchedPairsShares: 0,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: true,
+		};
+	}
+	const splitA = splitFifoMatchedCost(heldA.lots ?? [], matched);
+	const splitB = splitFifoMatchedCost(heldB.lots ?? [], matched);
+	const matchedPairsCostUsdc = roundUsdc(
+		splitA.matchedCostUsdc + splitB.matchedCostUsdc,
+	);
+	const matchedPairLockedLossUsd = Math.max(
+		0,
+		roundUsdc(matchedPairsCostUsdc - matched),
+	);
+	const capBasisCostUsdc = roundUsdc(
+		splitA.unmatchedCostUsdc +
+			splitB.unmatchedCostUsdc +
+			matchedPairLockedLossUsd,
+	);
+	return {
+		capBasisCostUsdc,
+		matchedPairsShares: Number(matched.toFixed(8)),
+		matchedPairLockedLossUsd,
+		lotsUnknown: false,
+	};
 }
 
 function sumHoldings(input: MarketMakerV3Input, tokenId: string): PairHeldSide {
@@ -932,6 +1080,7 @@ export function planV3Intelligent(
 		config.adverseFreezeCents ?? DEFAULT_V3_ADVERSE_FREEZE_CENTS;
 	const sellUnwindEnabled =
 		config.sellUnwindEnabled ?? DEFAULT_V3_SELL_UNWIND_ENABLED;
+	const netExposureCap = config.netExposureCap ?? DEFAULT_NET_EXPOSURE_CAP;
 	const cQueue = queueCostCents / 100;
 
 	const { sigmaB, sigmaSource } = computeSigmaB(tokenA, externalFair, nowMs);
@@ -940,6 +1089,12 @@ export function planV3Intelligent(
 		sumHoldings(input, tokenB.tokenId),
 	];
 	const heldCostUsdc = roundUsdc(held[0].costUsdc + held[1].costUsdc);
+	const netExposureBasis = netExposureCap
+		? computeNetExposureCapBasis(held[0], held[1])
+		: null;
+	const capBasisCostUsdc = netExposureBasis
+		? netExposureBasis.capBasisCostUsdc
+		: heldCostUsdc;
 	const unmatched: readonly [number, number] = [
 		Math.max(0, held[0].shares - held[1].shares),
 		Math.max(0, held[1].shares - held[0].shares),
@@ -1168,16 +1323,85 @@ export function planV3Intelligent(
 				sum + roundUsdc(commonLiftedShares * fromTicks(bidTicks[idx], scale)),
 			0,
 		);
-		if (heldCostUsdc + openingCost > config.marketCapUsd + EPS) {
+		if (capBasisCostUsdc + openingCost > config.marketCapUsd + EPS) {
 			for (const idx of openingEligible) {
 				withholdReasons[idx] = "market_cap";
 			}
 		}
 	}
 
+	// Step 5 (strategy): Opt-in continuous post-only Maker-SELL unwind (zero entry-price anchor).
+	// Computed before the 2x marketCapUsd hedge check so BUY(heavyIdx) can be suppressed first.
+	const desiredSellQuotes: MarketMakerV3SellQuote[] = [];
+	let queueFloorAskTicks: number | null = null;
+	let sellAsk: number | null = null;
+	let sellTokenId: string | null = null;
+	if (sellUnwindEnabled && heavyIdx !== -1) {
+		const heavyRes = heavyIdx === 0 ? xResA : xResB;
+		const heavyPStar = pStars[heavyIdx];
+		const rawAsk = sigmoid(heavyRes + deltaLogit);
+		queueFloorAskTicks = Math.ceil((heavyPStar + cQueue) * scale - EPS);
+		const askTicks = Math.max(
+			(tops[heavyIdx] as { bid: number; ask: number }).ask,
+			Math.ceil(rawAsk * scale - TICK_EPS),
+			queueFloorAskTicks,
+		);
+		const reservedOtherSellShares = input.ownOrders.reduce(
+			(sum, order) =>
+				order.tokenId === tokens[heavyIdx].tokenId &&
+				order.side === "SELL" &&
+				order.level !== 0
+					? sum + order.shares
+					: sum,
+			0,
+		);
+		const maxSellShares = Math.max(
+			0,
+			held[heavyIdx].shares - reservedOtherSellShares,
+		);
+		const sellShares = Math.min(
+			unmatched[heavyIdx],
+			maxSellShares,
+			config.sizeShares,
+		);
+		if (
+			askTicks <= scale - 1 &&
+			sellShares > CAP_DUST_SHARES &&
+			sellShares >= metas[heavyIdx].minOrderShares - EPS
+		) {
+			const limitPrice = fromTicks(askTicks, scale);
+			const sizeUsdc = flooredSellSizeUsdc(
+				sellShares,
+				limitPrice,
+				maxSellShares,
+			);
+			if (
+				sizeUsdc > 0 &&
+				sizeUsdc / limitPrice >= metas[heavyIdx].minOrderShares - 1e-6
+			) {
+				sellAsk = limitPrice;
+				sellTokenId = tokens[heavyIdx].tokenId;
+				desiredSellQuotes.push({
+					tokenId: tokens[heavyIdx].tokenId,
+					outcome: tokens[heavyIdx].outcome,
+					level: 0,
+					limitPrice,
+					shares: Number((sizeUsdc / limitPrice).toFixed(8)),
+					sizeUsdc,
+					side: "SELL",
+					positionBranch: "v3_sell_unwind",
+				});
+			}
+		}
+	}
+
 	// Determine final BUY size (common when 2 legs survive, own reqShares when 1 leg survives).
+	// Option 1 (0B DB migration): suppress BUY(heavyIdx) whenever SELL(heavyIdx) is emitted so
+	// at most one open order rests per tokenId; leave withholdReasons untouched.
 	let buyEligible = ([0, 1] as const).filter(
-		(idx) => withholdReasons[idx] === null,
+		(idx) =>
+			withholdReasons[idx] === null &&
+			!(desiredSellQuotes.length > 0 && idx === heavyIdx),
 	);
 	let finalBuyShares =
 		buyEligible.length > 0
@@ -1189,7 +1413,7 @@ export function planV3Intelligent(
 				sum + roundUsdc(finalBuyShares * fromTicks(bidTicks[idx], scale)),
 			0,
 		);
-		if (heldCostUsdc + plannedBuyCost > 2 * config.marketCapUsd + EPS) {
+		if (capBasisCostUsdc + plannedBuyCost > 2 * config.marketCapUsd + EPS) {
 			withholdReasons[lightIdx] = "market_cap";
 			buyEligible = buyEligible.filter((idx) => idx !== lightIdx);
 			finalBuyShares =
@@ -1212,43 +1436,6 @@ export function planV3Intelligent(
 			};
 		})
 		.sort(compareTokenId);
-
-	// Step 5 (strategy): Opt-in continuous post-only Maker-SELL unwind (zero entry-price anchor).
-	const desiredSellQuotes: MarketMakerV3SellQuote[] = [];
-	let queueFloorAskTicks: number | null = null;
-	let sellAsk: number | null = null;
-	let sellTokenId: string | null = null;
-	if (sellUnwindEnabled && heavyIdx !== -1) {
-		const heavyRes = heavyIdx === 0 ? xResA : xResB;
-		const heavyPStar = pStars[heavyIdx];
-		const rawAsk = sigmoid(heavyRes + deltaLogit);
-		queueFloorAskTicks = Math.ceil((heavyPStar + cQueue) * scale - EPS);
-		const askTicks = Math.max(
-			(tops[heavyIdx] as { bid: number; ask: number }).ask,
-			Math.ceil(rawAsk * scale - TICK_EPS),
-			queueFloorAskTicks,
-		);
-		const sellShares = Math.min(
-			unmatched[heavyIdx],
-			held[heavyIdx].shares,
-			config.sizeShares,
-		);
-		if (askTicks <= scale - 1 && sellShares > CAP_DUST_SHARES) {
-			const limitPrice = fromTicks(askTicks, scale);
-			sellAsk = limitPrice;
-			sellTokenId = tokens[heavyIdx].tokenId;
-			desiredSellQuotes.push({
-				tokenId: tokens[heavyIdx].tokenId,
-				outcome: tokens[heavyIdx].outcome,
-				level: 0,
-				limitPrice,
-				shares: sellShares,
-				sizeUsdc: roundUsdc(sellShares * limitPrice),
-				side: "SELL",
-				positionBranch: "v3_sell_unwind",
-			});
-		}
-	}
 
 	// Reconcile resting owned orders against desired BUY and SELL slots.
 	const staleByOrderId = new Map(
@@ -1313,11 +1500,15 @@ export function planV3Intelligent(
 		if (desired !== undefined) {
 			const orderTicks = toTicks(order.limitPrice, scale);
 			const desiredTicks = toTicks(desired.limitPrice, scale);
+			const shareTol =
+				desired.side === "SELL"
+					? Math.max(EPS, 1.5e-6 / desired.limitPrice)
+					: EPS;
 			if (
 				orderTicks !== null &&
 				desiredTicks !== null &&
 				orderTicks === desiredTicks &&
-				Math.abs(order.shares - desired.shares) <= EPS
+				Math.abs(order.shares - desired.shares) <= shareTol
 			) {
 				keptSlots.add(slotKey);
 				continue;
@@ -1390,6 +1581,16 @@ export function planV3Intelligent(
 			: {}),
 		...(hedgeLotsUnknown ? { hedgeLotsUnknown: true as const } : {}),
 		...(hedgeCapBound ? { hedgeCapBound: true as const } : {}),
+		...(netExposureBasis !== null
+			? {
+					matchedPairsShares: netExposureBasis.matchedPairsShares,
+					capBasisCostUsdc: netExposureBasis.capBasisCostUsdc,
+					matchedPairLockedLossUsd: netExposureBasis.matchedPairLockedLossUsd,
+					...(netExposureBasis.lotsUnknown
+						? { netExposureLotsUnknown: true as const }
+						: {}),
+				}
+			: {}),
 		sourceId: externalFair.sourceId,
 		externalFairAgeMs,
 	};
