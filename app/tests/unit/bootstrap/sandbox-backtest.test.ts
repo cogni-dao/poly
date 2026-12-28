@@ -711,6 +711,9 @@ describe("createSandboxBacktestCapability", () => {
 			expect(cleanRes.data.developmentReadings?.[0]?.reading.verdict).toBe(
 				"advance_to_paper",
 			);
+			expect(
+				cleanRes.data.developmentReadings?.[0]?.reading.note,
+			).not.toContain("feed_gap_unknown");
 			expect(cleanRes.data.developmentReadings?.[1]?.reading.verdict).toBe(
 				"reject",
 			);
@@ -740,9 +743,29 @@ describe("createSandboxBacktestCapability", () => {
 			expect(r?.refusalReasons).toContain("insufficient_settled_markets");
 		}
 
+		const stateLostRes = await cap.getRunStatus(RUN_ID);
+		expect(stateLostRes.ok).toBe(true);
+		if (stateLostRes.ok) {
+			const r = stateLostRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("unavailable");
+			expect(r?.refusalReasons).toContain("replay_faults_present");
+		}
+
+		// Benign live-WS feedGapUnknownEvents alone must not hard-refuse; surface loudly in note.
+		const feedGapOnlyRes = await cap.getRunStatus(RUN_ID);
+		expect(feedGapOnlyRes.ok).toBe(true);
+		if (feedGapOnlyRes.ok) {
+			const r = feedGapOnlyRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("advance_to_paper");
+			expect(r?.refusalReasons).toEqual([]);
+			expect(r?.relativeDelta).toBe(7);
+			expect(r?.absoluteReferenceNet).toBe(-2);
+			expect(r?.absoluteChallengerNet).toBe(5);
+			expect(r?.note).toContain("feed_gap_unknown");
+			expect(r?.note).toContain("2");
+		}
+
 		for (const expectedReason of [
-			"replay_faults_present",
-			"replay_faults_present",
 			"insufficient_settled_markets",
 			"missing_lineage",
 			"missing_lineage",
@@ -754,6 +777,191 @@ describe("createSandboxBacktestCapability", () => {
 				const r = res.data.developmentReadings?.[0]?.reading;
 				expect(r?.verdict).toBe("unavailable");
 				expect(r?.refusalReasons).toContain(expectedReason);
+			}
+		}
+	});
+
+	it("keeps accountFaults/readErrors/tapeGaps/gammaRefreshErrors fatal and validates feedGapUnknownEvents (bug.5361)", async () => {
+		const manifestSha = "c".repeat(64);
+		const manifest = {
+			schemaVersion: 1 as const,
+			manifestSha256: manifestSha,
+			requestDigest: "d".repeat(64),
+			runId: RUN_ID,
+			createdAt: "2026-12-24T00:00:00Z",
+			commitSha: null,
+			patchSha256: null,
+			patchedFiles: [],
+			config: "R",
+			versus: "R,requoteTicks=4",
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			maxRoots: 200,
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog" as const,
+			skipParity: true,
+			forceParity: false,
+			trial: null,
+		};
+		const cleanHealth = {
+			bootChanges: 0,
+			tapeGaps: 0,
+			feedGapUnknownEvents: 0,
+			readErrors: 0,
+			instrumentUpdates: 4,
+			bookResets: 0,
+			stateLostEvents: 0,
+			accountFaults: 0,
+			placeRefused: 0,
+		};
+		const baseSummary = {
+			runId: RUN_ID,
+			status: "done" as const,
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			config: "R",
+			versus: "R,requoteTicks=4",
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog" as const,
+			sidecarPeakKb: 256000,
+			waves: 1,
+			maxWaveBytes: 0,
+			convertPeakKb: null,
+			replayPeakKb: 256000,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 1,
+			startedAt: "2026-12-24T00:00:00Z",
+			finishedAt: "2026-12-24T00:00:01Z",
+		};
+		const refArm = {
+			spec: "R",
+			hash: "1".repeat(64),
+			fillsCount: 10,
+			marketsWithFills: 4,
+			settledMarkets: 4,
+			totalMarkets: 4,
+			settledNetUsdc: -2,
+			unsettledMarkets: 0,
+			markout60sMeanCents: -1,
+			markout300sMeanCents: null,
+			feesUsdc: 0.2,
+			makerRebateUsdc: 0.05,
+		};
+		const makeStatusResp = (
+			catalogHealth: Record<string, unknown>,
+			chalNet = 5,
+		) =>
+			sseResponse(
+				`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: { runId: RUN_ID, status: "done", phase: "done" },
+					summary: {
+						...baseSummary,
+						catalogHealth,
+						catalogArms: [
+							refArm,
+							{ ...refArm, spec: "R,requoteTicks=4", settledNetUsdc: chalNet },
+						],
+					},
+					manifest,
+					logTail: "",
+				})}`,
+			);
+
+		const fetchImpl = vi
+			.fn()
+			.mockResolvedValueOnce(
+				makeStatusResp({ ...cleanHealth, accountFaults: 1 }),
+			)
+			.mockResolvedValueOnce(makeStatusResp({ ...cleanHealth, readErrors: 1 }))
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...cleanHealth,
+					gammaRefreshOk: true,
+					gammaRefreshErrors: 1,
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...cleanHealth,
+					tapeGaps: 1,
+					feedGapUnknownEvents: 5,
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({ ...cleanHealth, feedGapUnknownEvents: 3 }, -3),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...cleanHealth,
+					feedGapUnknownEvents: Number.MAX_SAFE_INTEGER + 1,
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeStatusResp({
+					...cleanHealth,
+					feedGapUnknownEvents: -1,
+				}),
+			);
+
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!cap) throw new Error("expected capability");
+
+		// accountFaults=1, readErrors=1, gammaRefreshErrors=1 (with gammaRefreshOk=true) stay fatal.
+		for (let i = 0; i < 3; i += 1) {
+			const res = await cap.getRunStatus(RUN_ID);
+			expect(res.ok).toBe(true);
+			if (res.ok) {
+				const r = res.data.developmentReadings?.[0]?.reading;
+				expect(r?.verdict).toBe("unavailable");
+				expect(r?.refusalReasons).toContain("replay_faults_present");
+			}
+		}
+
+		// Combined tapeGaps + feedGapUnknownEvents stays fatal and still warns in note.
+		const comboRes = await cap.getRunStatus(RUN_ID);
+		expect(comboRes.ok).toBe(true);
+		if (comboRes.ok) {
+			const r = comboRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("unavailable");
+			expect(r?.refusalReasons).toContain("replay_faults_present");
+			expect(r?.note).toContain("feed_gap_unknown");
+			expect(r?.note).toContain("5");
+		}
+
+		// Losing challenger with feedGapUnknownEvents still rejects and surfaces warning.
+		const rejectRes = await cap.getRunStatus(RUN_ID);
+		expect(rejectRes.ok).toBe(true);
+		if (rejectRes.ok) {
+			const r = rejectRes.data.developmentReadings?.[0]?.reading;
+			expect(r?.verdict).toBe("reject");
+			expect(r?.refusalReasons).toEqual([]);
+			expect(r?.note).toContain("feed_gap_unknown");
+			expect(r?.note).toContain("3");
+		}
+
+		// Overflow and negative feedGapUnknownEvents are rejected by BacktestSummarySchema (fail closed).
+		for (let i = 0; i < 2; i += 1) {
+			const invalidRes = await cap.getRunStatus(RUN_ID);
+			expect(invalidRes.ok).toBe(true);
+			if (invalidRes.ok) {
+				expect(invalidRes.data.summary).toBeNull();
+				expect(invalidRes.data.developmentReadings).toBeUndefined();
 			}
 		}
 	});
