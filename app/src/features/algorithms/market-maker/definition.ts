@@ -327,9 +327,7 @@ export const marketMakerDefinition: AlgorithmDefinition<
 	splitInput(input: MarketMakerRewardsInput) {
 		return input.rewards !== undefined ||
 			input.externalSignals !== undefined ||
-			input.endDateMs !== undefined ||
-			input.sport !== undefined ||
-			input.isSports !== undefined
+			input.endDateMs !== undefined
 			? splitMarketMakerRewardsInput(input)
 			: splitMarketMakerInput(input);
 	},
@@ -340,8 +338,6 @@ export const marketMakerDefinition: AlgorithmDefinition<
 			f.weatherFloor !== undefined ||
 			f.weatherStationExpected !== undefined ||
 			f.eventSumProb !== undefined ||
-			f.sport !== undefined ||
-			f.isSports !== undefined ||
 			r.endDateMs !== undefined ||
 			r.weatherObservedAtMs !== undefined ||
 			r.eventSumProbObservedAtMs !== undefined

@@ -31,6 +31,12 @@
  */
 
 import type { AlgorithmExposureRow } from "@/features/trading";
+import {
+	type AssignmentEProcessConfig,
+	type AssignmentEProcessReading,
+	computeSettledEventReturns,
+	evaluateSequentialEProcess,
+} from "./e-process";
 
 /** One assignment's authorized money limits (the policy's `risk` object plus its start). */
 export interface AssignmentGuardLimits {
@@ -42,6 +48,8 @@ export interface AssignmentGuardLimits {
 	readonly maxOpenCostUsd: number;
 	/** The assignment's risk start (control `risk_start`); the total budget counts fills from here. */
 	readonly startMs: number;
+	/** Optional opt-in P5 anytime-valid sequential e-process kill switch (`ABSENT_IS_OLD`). */
+	readonly eProcess?: AssignmentEProcessConfig | undefined;
 }
 
 /** One market's mark: its tokens' outcome prices and whether it closed. */
@@ -50,6 +58,10 @@ export interface AssignmentMarketMark {
 	readonly closed: boolean | null;
 	readonly tokens: readonly { tokenId: string }[] | null;
 	readonly outcomePrices: readonly number[] | null;
+	/** Optional Gamma event id for event-level e-process independence grouping (`task.1791071403`). */
+	readonly eventId?: string | null | undefined;
+	/** Optional Gamma event slug fallback for event-level e-process grouping. */
+	readonly eventSlug?: string | null | undefined;
 }
 
 /**
@@ -79,10 +91,13 @@ export interface AssignmentRiskReading {
 	readonly openCostUsd: number;
 	/** Shares held with no usable price (marked at 0). */
 	readonly unmarkedShares: number;
+	/** Optional sequential e-process evaluation; omitted when `risk.eProcess` is unset. */
+	readonly eProcess?: AssignmentEProcessReading | undefined;
 }
 
 export type AssignmentRiskStopReason =
 	| "loss_budget_spent"
+	| "e_process_kill"
 	| "night_loss_stop"
 	| "open_cost_cap";
 
@@ -131,6 +146,10 @@ export function measureAssignmentRisk(input: {
 	readonly mergedRealizedLossUsd?: number | undefined;
 	/** Optional signed realized loss from confirmed non-dry-run merges since `nightStartMs` (default 0). */
 	readonly nightMergedRealizedLossUsd?: number | undefined;
+	/** Optional opt-in P5 sequential e-process config (`ABSENT_IS_OLD`, `task.1791071403`). */
+	readonly eProcess?: AssignmentEProcessConfig | undefined;
+	/** Optional pre-merge own-fill rows strictly scoped to `algorithm_id` and `>= risk_start`. */
+	readonly eProcessRows?: readonly AlgorithmExposureRow[] | undefined;
 }): AssignmentRiskReading {
 	const marks = new Map(
 		input.marks.map((mark) => [mark.conditionId.toLowerCase(), mark]),
@@ -172,21 +191,32 @@ export function measureAssignmentRisk(input: {
 		const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
 		return mark?.closed === true ? sum : sum + row.executed_usdc;
 	}, 0);
+	const eProcessReading = input.eProcess
+		? evaluateSequentialEProcess(
+				computeSettledEventReturns(
+					input.eProcessRows ?? input.total,
+					input.marks,
+				),
+				input.eProcess,
+			)
+		: undefined;
 	return {
 		nightStartMs: input.nightStartMs,
 		nightLossUsd,
 		totalLossUsd,
 		openCostUsd,
 		unmarkedShares,
+		...(eProcessReading !== undefined ? { eProcess: eProcessReading } : {}),
 	};
 }
 
-/** Pure: the first limit the reading reaches, or null while all hold. */
+/** Pure: the first limit the reading reaches, or null while all hold. Permanent stops precede night stop. */
 export function assignmentRiskStop(
 	reading: AssignmentRiskReading,
 	limits: AssignmentGuardLimits,
 ): AssignmentRiskStopReason | null {
 	if (reading.totalLossUsd >= limits.lossBudgetUsd) return "loss_budget_spent";
+	if (reading.eProcess?.triggered === true) return "e_process_kill";
 	if (reading.nightLossUsd >= limits.nightLossStopUsd) return "night_loss_stop";
 	if (reading.openCostUsd >= limits.maxOpenCostUsd) return "open_cost_cap";
 	return null;

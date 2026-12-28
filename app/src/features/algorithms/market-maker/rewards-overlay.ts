@@ -92,8 +92,6 @@ export type MarketMakerRewardsInput = MarketMakerInput & {
 	readonly rewards?: MarketMakerRewardsFacts | undefined;
 	readonly externalSignals?: MarketMakerExternalSignals | undefined;
 	readonly endDateMs?: number | null | undefined;
-	readonly sport?: string | null | undefined;
-	readonly isSports?: boolean | undefined;
 };
 
 /** Extended config accepted by `market-maker/definition.ts` when `rewardsBand`/`weatherFloor` are set. */
@@ -103,7 +101,6 @@ export type MarketMakerRewardsConfig = MarketMakerConfig & {
 };
 
 export const MARKET_MAKER_REWARDS_REASONS = [
-	"sports_excluded",
 	"weather_floor_eliminated",
 	"weather_floor_unavailable",
 	"near_expiry",
@@ -115,7 +112,6 @@ export type MarketMakerRewardsReason =
 	(typeof MARKET_MAKER_REWARDS_REASONS)[number];
 
 export const MARKET_MAKER_REWARDS_REASON_CLASSES = Object.freeze({
-	sports_excluded: "expected_hold",
 	weather_floor_eliminated: "expected_hold",
 	weather_floor_unavailable: "failure",
 	near_expiry: "expected_hold",
@@ -206,12 +202,6 @@ function refuse(
 		cancels: cancelAll(input, reason),
 		diagnostics: emptyDiagnostics(extra),
 	};
-}
-
-export function isSportsRewardsInput(input: MarketMakerRewardsInput): boolean {
-	if (input.game !== null && input.game !== undefined) return true;
-	if (input.isSports === true) return true;
-	return typeof input.sport === "string" && input.sport.trim().length > 0;
 }
 
 function isWeatherFloorEliminated(
@@ -363,22 +353,6 @@ export function planRewardsOverlay(
 	];
 	if (tokenA.tokenId === tokenB.tokenId) {
 		return refuse(input, "blocked", "invalid_input", "duplicate_token");
-	}
-	// SPORTS_EXCLUDED: hard defense-in-depth regardless of minHoursToExpiry.
-	if (isSportsRewardsInput(input)) {
-		return refuse(
-			input,
-			"refused",
-			"sports_excluded",
-			"sports_market_excluded",
-			{
-				...(input.sport != null ? { sport: input.sport } : {}),
-				...(input.isSports === true ? { isSports: true } : {}),
-				...(input.game !== null && input.game !== undefined
-					? { hasGameState: true }
-					: {}),
-			},
-		);
 	}
 	const wf = input.externalSignals?.weatherFloor;
 	if (
@@ -998,9 +972,6 @@ export function staleOwnedRewardsBids(
 	config: MarketMakerRewardsConfig,
 ): MarketMakerCancel[] {
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
-	if (isSportsRewardsInput(input)) {
-		return cancelAll(input, "sports_excluded");
-	}
 	if (isWeatherFloorEliminated(input, config)) {
 		return cancelAll(input, "weather_floor_eliminated");
 	}
@@ -1126,8 +1097,6 @@ export type MarketMakerRewardsFactsV2 = MarketMakerFactsV2 & {
 	readonly weatherFloor?: MarketMakerWeatherFloorFact | null;
 	readonly weatherStationExpected?: boolean;
 	readonly eventSumProb?: number | null;
-	readonly sport?: string | null;
-	readonly isSports?: boolean;
 };
 
 export type MarketMakerRewardsRunFactsV2 = MarketMakerRunFactsV2 & {
@@ -1144,11 +1113,9 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 	const hasRewards = input.rewards !== undefined;
 	const hasSignals = input.externalSignals !== undefined;
 	const hasEndDate = input.endDateMs !== undefined;
-	const hasSport = input.sport !== undefined;
-	const hasIsSports = input.isSports !== undefined;
 	const signals = input.externalSignals;
 	const base = splitMarketMakerInput(input);
-	if (!hasRewards && !hasSignals && !hasEndDate && !hasSport && !hasIsSports) {
+	if (!hasRewards && !hasSignals && !hasEndDate) {
 		return base;
 	}
 	const facts: MarketMakerRewardsFactsV2 = {
@@ -1163,8 +1130,6 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 		...(hasSignals && signals?.eventSumProb !== undefined
 			? { eventSumProb: signals.eventSumProb }
 			: {}),
-		...(hasSport ? { sport: input.sport } : {}),
-		...(hasIsSports ? { isSports: input.isSports } : {}),
 	};
 	const runFacts: MarketMakerRewardsRunFactsV2 = {
 		...base.runFacts,
@@ -1189,8 +1154,6 @@ export function joinMarketMakerRewardsInput(
 		weatherFloor,
 		weatherStationExpected,
 		eventSumProb,
-		sport,
-		isSports,
 		...baseFacts
 	} = facts;
 	const {
@@ -1210,8 +1173,6 @@ export function joinMarketMakerRewardsInput(
 		...base,
 		...(rewards !== undefined ? { rewards } : {}),
 		...(endDateMs !== undefined ? { endDateMs } : {}),
-		...(sport !== undefined ? { sport } : {}),
-		...(isSports !== undefined ? { isSports } : {}),
 		...(hasSignals
 			? {
 					externalSignals: {

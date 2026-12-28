@@ -39,6 +39,8 @@ export interface RiskMarkRow {
 	readonly closed: boolean | null;
 	readonly tokens: readonly { tokenId: string }[] | null;
 	readonly outcomePrices: readonly number[] | null;
+	readonly eventId?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
 }
 
 export interface MakerRiskMarksDeps {
@@ -85,6 +87,8 @@ function markOf(row: RiskMarkRow): AssignmentMarketMark {
 		closed: row.closed,
 		tokens: row.tokens?.map((token) => ({ tokenId: token.tokenId })) ?? null,
 		outcomePrices: row.outcomePrices ? [...row.outcomePrices] : null,
+		...(row.eventId !== undefined ? { eventId: row.eventId } : {}),
+		...(row.eventSlug !== undefined ? { eventSlug: row.eventSlug } : {}),
 	};
 }
 

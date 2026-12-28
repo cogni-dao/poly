@@ -13,14 +13,12 @@ import {
 import { describe, expect, it } from "vitest";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
-	isSportsRewardsInput,
 	joinMarketMakerRewardsInput,
 	MarketMakerConfigSchema,
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsInput,
 	marketMakerDefinition,
 	planRewardsOverlay,
-	splitMarketMakerInput,
 	splitMarketMakerRewardsInput,
 	staleOwnedRewardsBids,
 } from "@/features/algorithms/market-maker";
@@ -1351,140 +1349,7 @@ describe("rewards-ranker/v3, guard seam, and ledger sweep guards", () => {
 	});
 });
 
-describe("task.1791071401 hard sports exclusion and policy schema guard", () => {
-	it("classifies sports_excluded as expected_hold and refuses/cancels all sports inputs regardless of minHoursToExpiry or tick scale", () => {
-		expect(MARKET_MAKER_REWARDS_REASON_CLASSES.sports_excluded).toBe(
-			"expected_hold",
-		);
-		const staleTs = NOW - 120_000;
-		const orders = [
-			{
-				orderId: "ord-yes",
-				tokenId: "yes-1",
-				level: 1,
-				limitPrice: 0.48,
-				shares: 20,
-			},
-			{
-				orderId: "ord-no",
-				tokenId: "no-1",
-				level: 1,
-				limitPrice: 0.48,
-				shares: 20,
-			},
-		];
-		const sportsCases: Array<Partial<MarketMakerRewardsInput>> = [
-			{ sport: "nba" },
-			{ sport: "soccer" },
-			{ isSports: true },
-			{
-				game: {
-					sport: "nba",
-					period: "Q2",
-					ended: false,
-					startedAtMs: NOW - 600_000,
-					observedAtMs: NOW - 1_000,
-					sequence: 1,
-				},
-			},
-		];
-		for (const tickSize of [0.01, 0.001]) {
-			const cfg = baseRewardsConfig({
-				entryPhase: "always_open_until_expiry",
-				rewardsBand: {
-					quoteOffsetFraction: 0.35,
-					maxQuoteOffsetCents: 1.5,
-					staleBookMs: 45_000,
-					requoteTicks: 2,
-					minHoursToExpiry: 0.5,
-				},
-			} as never);
-			const baseTokens = baseRewardsInput().tokens.map((t) => ({
-				...t,
-				book: t.book ? { ...t.book, observedAtMs: staleTs } : null,
-				metadata: t.metadata ? { ...t.metadata, tickSize } : null,
-			}));
-			for (const sportsOverride of sportsCases) {
-				const input = baseRewardsInput({
-					tokens: baseTokens,
-					ownOrders: orders,
-					...sportsOverride,
-				});
-				expect(isSportsRewardsInput(input)).toBe(true);
-				const plan = planRewardsOverlay(input, cfg);
-				expect(plan.status).toBe("refused");
-				expect(plan.reason).toBe("sports_excluded");
-				expect(plan.intents).toEqual([]);
-				expect(plan.cancels).toEqual([
-					{
-						orderId: "ord-no",
-						tokenId: "no-1",
-						level: 1,
-						reason: "sports_excluded",
-					},
-					{
-						orderId: "ord-yes",
-						tokenId: "yes-1",
-						level: 1,
-						reason: "sports_excluded",
-					},
-				]);
-				expect(staleOwnedRewardsBids(input, cfg)).toEqual(plan.cancels);
-			}
-
-			// Non-sports market with fresh book continues to quote normally.
-			const nonSports = baseRewardsInput({
-				sport: null,
-				isSports: false,
-				game: null,
-				tokens: baseRewardsInput().tokens.map((t) => ({
-					...t,
-					metadata: t.metadata ? { ...t.metadata, tickSize } : null,
-				})),
-			});
-			expect(isSportsRewardsInput(nonSports)).toBe(false);
-			expect(planRewardsOverlay(nonSports, cfg).status).toBe("quoted");
-		}
-	});
-
-	it("round-trips sport and isSports losslessly without altering splitMarketMakerInput when omitted", () => {
-		const omitted = baseRewardsInput({
-			rewards: undefined,
-			externalSignals: undefined,
-			endDateMs: undefined,
-		});
-		expect(splitMarketMakerRewardsInput(omitted)).toEqual(
-			splitMarketMakerInput(omitted),
-		);
-		expect(marketMakerDefinition.splitInput(omitted)).toEqual(
-			splitMarketMakerInput(omitted),
-		);
-
-		const cases: Array<Partial<MarketMakerRewardsInput>> = [
-			{ sport: null },
-			{ sport: "nba" },
-			{ isSports: false },
-			{ isSports: true },
-			{ sport: "soccer", isSports: true },
-		];
-		for (const patch of cases) {
-			const input = baseRewardsInput({
-				rewards: undefined,
-				externalSignals: undefined,
-				endDateMs: undefined,
-				...patch,
-			});
-			const direct = splitMarketMakerRewardsInput(input);
-			expect(
-				joinMarketMakerRewardsInput(direct.facts, direct.runFacts),
-			).toEqual(input);
-			const def = marketMakerDefinition.splitInput(input);
-			expect(marketMakerDefinition.joinInput(def.facts, def.runFacts)).toEqual(
-				input,
-			);
-		}
-	});
-
+describe("task.1791071401 MarketMakerControlPolicySchema rewards/expiry selector guard", () => {
 	it("rejects non-rewards_ranked_universe selectors paired with rewardsBand or always_open_until_expiry", () => {
 		const basePolicy = {
 			maxMarkets: 2,

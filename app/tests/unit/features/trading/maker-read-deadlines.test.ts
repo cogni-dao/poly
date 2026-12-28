@@ -202,8 +202,8 @@ function gatedLedger(
 /** A minimal EXPLAIN (FORMAT JSON) plan: a bitmap scan with created_at only in its filter. */
 const ROWS = [
   // Traded only before the night start: total only.
-  { marketId: "m1", tokenId: "101", totalShares: "5", totalUsdc: "2.5", nightShares: "0", nightUsdc: "0" },
-  { marketId: "m1", tokenId: "202", totalShares: "6", totalUsdc: "3", nightShares: "4", nightUsdc: "1.88" },
+  { marketId: "m1", tokenId: "101", totalShares: "5", totalUsdc: "2.5", nightShares: "0", nightUsdc: "0", ownShares: "5", ownUsdc: "2.5" },
+  { marketId: "m1", tokenId: "202", totalShares: "6", totalUsdc: "3", nightShares: "4", nightUsdc: "1.88", ownShares: "6", ownUsdc: "3" },
 ];
 
 const PLAN = {
@@ -281,7 +281,7 @@ describe("one maker read gate on every environment (bug.5263)", () => {
     await vi.advanceTimersByTimeAsync(500);
     held.resolve([]);
     await vi.advanceTimersByTimeAsync(100);
-    expect(g.value).toEqual({ night: [], total: [] });
+    expect(g.value).toEqual({ night: [], total: [], own_gross_total: [] });
     expect(g.at).toBe(600);
     expect(s1.done).toBe(false);
     await vi.advanceTimersByTimeAsync(200);
@@ -528,6 +528,10 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
         { market_id: "m1", token_id: "101", executed_shares: 5, executed_usdc: 2.5 },
         { market_id: "m1", token_id: "202", executed_shares: 6, executed_usdc: 3 },
       ],
+      own_gross_total: [
+        { market_id: "m1", token_id: "101", executed_shares: 5, executed_usdc: 2.5 },
+        { market_id: "m1", token_id: "202", executed_shares: 6, executed_usdc: 3 },
+      ],
     });
   });
 
@@ -644,7 +648,7 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
       timing.push(fields)
     );
     await vi.advanceTimersByTimeAsync(0);
-    expect(value).toEqual({ night: [], total: [] });
+    expect(value).toEqual({ night: [], total: [], own_gross_total: [] });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(timing).toHaveLength(1);
     expect(timing[0]).toMatchObject({ op: "risk_exposure_since", outcome: "ok" });

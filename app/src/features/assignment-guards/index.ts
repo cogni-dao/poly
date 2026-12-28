@@ -10,6 +10,7 @@
  * @public
  */
 
+export * from "./e-process";
 export * from "./guard";
 export * from "./limits";
 export * from "./reader";

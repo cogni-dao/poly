@@ -272,6 +272,12 @@ export interface AlgorithmExposureWindows {
 	merged_realized_loss_usd?: number;
 	/** Signed realized loss from confirmed non-dry-run merges with `confirmed_at >= night_since`. */
 	night_merged_realized_loss_usd?: number;
+	/**
+	 * Pre-merge executed fills strictly scoped to `algorithm_id = args.algorithm_id
+	 * AND created_at >= args.since` (`task.1791071403`). Excludes pre-`risk_start`
+	 * foreign `poly.rewards-maker` cutover rows and confirmed-merge subtractions.
+	 */
+	own_gross_total?: AlgorithmExposureRow[];
 }
 
 /**

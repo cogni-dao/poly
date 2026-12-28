@@ -106,8 +106,6 @@ export interface RewardsFactsFeedInit {
 	readonly rewardsMeta: MarketMakerRewardsFacts | null;
 	readonly endDateMs: number | null;
 	readonly eventSlug?: string | null | undefined;
-	readonly sport?: string | null | undefined;
-	readonly isSports?: boolean | undefined;
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
@@ -398,8 +396,6 @@ export function createRewardsFactsFeed(
 				...(init.endDateMs !== null && Number.isFinite(init.endDateMs)
 					? { endDateMs: init.endDateMs }
 					: {}),
-				...(init.sport !== undefined ? { sport: init.sport } : {}),
-				...(init.isSports !== undefined ? { isSports: init.isSports } : {}),
 				externalSignals: {
 					weatherFloor: weatherState
 						? {

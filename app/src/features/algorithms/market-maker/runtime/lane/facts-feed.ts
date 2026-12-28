@@ -153,8 +153,6 @@ export interface MarketMakerGameMarket {
 	readonly resolutionSource?: string | null;
 	readonly groupItemTitle?: string | null;
 	readonly question?: string | null;
-	/** Optional upstream sports classification flag (`task.1791071401`). */
-	readonly isSports?: boolean | null | undefined;
 }
 
 function normalizeScore(score: string | null | undefined): string | null {

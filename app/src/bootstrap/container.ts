@@ -3035,9 +3035,6 @@ function createContainer(): Container {
 								{ tokenId: c.tokenIds[1], outcome: c.outcomes[1] },
 							],
 							sportsMarketType: null,
-							...(c.marketProfile?.vertical === "sports"
-								? { isSports: true }
-								: {}),
 							// Scanner omits closed/acceptingOrders (filtered earlier by ranker);
 							// `rewards-facts-feed.ts` verifies live `acceptingOrders` via `readMetadata`.
 							acceptingOrders: true,
@@ -3123,10 +3120,8 @@ function createContainer(): Container {
 								() => null,
 							);
 							if (!gammaRow) return null;
-							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds,
-							// without leaking Gamma's synthetic slug-prefix `sportTag` or generic
-							// nested-event `state` into `isSportsRewardsMarket` (`task.1791071401`).
-							return laneModule.toRewardsFallbackMarket(gammaRow);
+							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds.
+							return { ...gammaRow, rewardsMeta: null };
 						};
 						const readExcludedConditions = isRewardsUniverse
 							? () =>
@@ -3263,16 +3258,6 @@ function createContainer(): Container {
 											groupItemTitle: market?.groupItemTitle ?? null,
 											question: market?.question ?? null,
 											eventSlug: market?.eventSlug ?? null,
-											...(() => {
-												const sport =
-													market?.sportTag?.trim() ||
-													market?.sportsMarketType?.trim() ||
-													null;
-												return sport ? { sport } : {};
-											})(),
-											...(market && laneModule.isSportsRewardsMarket(market)
-												? { isSports: true }
-												: {}),
 											...(gammaEventProbSumReader && market?.eventSlug?.trim()
 												? {
 														readEventSumProb: () =>

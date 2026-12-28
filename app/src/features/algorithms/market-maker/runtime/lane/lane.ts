@@ -64,7 +64,6 @@
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
-	classifyMarket,
 	countDroppedMarketTypes,
 	filterMarketTypes,
 	MARKET_RANKER_SELECTOR_ID,
@@ -381,8 +380,7 @@ type RevokeReason =
 	| "deferred_dropped"
 	| "entry_abandoned"
 	| "no_live_feed"
-	| "rewards_slot_rotated"
-	| "sports_excluded";
+	| "rewards_slot_rotated";
 
 /** Live games start within this window before now; the list read is bounded to it. */
 const LIVE_LOOKBACK_MS = 4 * 60 * 60_000;
@@ -396,173 +394,10 @@ const REWARDS_ROTATION_OUTRANK_DELTA_USD = 2.0;
 const REWARDS_ROTATION_REQUIRED_STRIKES = 2;
 const REWARDS_ROTATION_COOLDOWN_MS = 15 * 60_000;
 const REWARDS_ROTATION_TERMINAL_REASONS: ReadonlySet<string> = new Set([
-	"sports_excluded",
 	"weather_floor_eliminated",
 	"game_over",
 	"near_expiry",
 ]);
-
-/**
- * Weather-agnostic sports prefixes aligned with `rewards-universe-source.ts`
- * (`task.1791071401`; `features/algorithms` cannot import `@/adapters`).
- */
-const REWARDS_SPORTS_PREFIXES = [
-	"nba-",
-	"nfl-",
-	"nhl-",
-	"mlb-",
-	"cbb-",
-	"cwbb-",
-	"cfb-",
-	"wnba-",
-	"mls-",
-	"epl-",
-	"ucl-",
-	"lal-",
-	"bun-",
-	"sea-",
-	"fl1-",
-	"atp-",
-	"wta-",
-	"itf-",
-	"ufc-",
-	"cs2-",
-	"lol-",
-	"dota",
-	"val-",
-	"uae1-",
-	"grc-",
-	"isp-",
-	"aze1-",
-	"bel1-",
-	"itsb-",
-	"kxnba",
-	"kxnfl",
-	"kxnhl",
-	"kxmlb",
-] as const;
-
-const REWARDS_SPORTS_TOKEN_RE =
-	/\b(?:nba|nfl|nhl|mlb|mls|wnba|ncaa|ncaab|ncaaf|cfp|epl|ucl|ufc|pga|lpga|atp|wta|fifa|nfc|afc|pro football|premier league|champions league|la liga|bundesliga|serie a|ligue 1|super bowl|world series|stanley cup|nba finals|rookie of the year|mvp|heisman|ballon dor|ballon d or|world cup|formula 1|f1|grand prix|wimbledon|us open|french open|australian open|masters tournament|regular season|playoffs|national championship|counter strike|dota 2|league of legends|valorant)\b/;
-
-function normalizeSportsCheckText(raw: string): string {
-	return raw.toLowerCase().replace(/['’]+/g, "").replace(/[-_]+/g, " ");
-}
-
-/**
- * Hard weather-agnostic sports detector for `always_open_until_expiry` and
- * `rewardsBand` (`task.1791071401`). Runs before weather tokens and ignores
- * `isSports: false` so mislabeled sports markets can never bypass exclusion.
- */
-export function isSportsRewardsMarket(
-	market: Pick<
-		MarketMakerGameMarket,
-		| "eventSlug"
-		| "marketSlug"
-		| "question"
-		| "sportTag"
-		| "sportsMarketType"
-		| "state"
-		| "isSports"
-	>,
-): boolean {
-	if (market.isSports === true) return true;
-	if (market.state !== null && market.state !== undefined) return true;
-	if (
-		typeof market.sportTag === "string" &&
-		market.sportTag.trim().length > 0
-	) {
-		return true;
-	}
-	if (
-		typeof market.sportsMarketType === "string" &&
-		market.sportsMarketType.trim().length > 0
-	) {
-		return true;
-	}
-	const evLow = (market.eventSlug ?? "").trim().toLowerCase();
-	const mkLow = (market.marketSlug ?? "").trim().toLowerCase();
-	if (
-		REWARDS_SPORTS_PREFIXES.some(
-			(prefix) => evLow.startsWith(prefix) || mkLow.startsWith(prefix),
-		)
-	) {
-		return true;
-	}
-	const text = normalizeSportsCheckText(
-		`${market.eventSlug ?? ""} ${market.marketSlug ?? ""} ${market.question ?? ""}`,
-	);
-	if (text.trim().length > 0 && REWARDS_SPORTS_TOKEN_RE.test(text)) {
-		return true;
-	}
-	return (
-		classifyMarket({
-			eventSlug: market.eventSlug,
-			marketSlug: market.marketSlug,
-			question: market.question,
-			sport: market.sportTag,
-			sportsMarketType: market.sportsMarketType,
-		}).vertical === "sports"
-	);
-}
-
-function isRestoredSportsEntry(entry: MakerEntry): boolean {
-	const sportLow =
-		typeof entry.sport === "string" ? entry.sport.trim().toLowerCase() : "";
-	if (sportLow.length > 0 && sportLow !== "rewards" && sportLow !== "unknown") {
-		return true;
-	}
-	return isSportsRewardsMarket({
-		eventSlug: entry.eventSlug,
-		state: null,
-		sportsMarketType: null,
-	});
-}
-
-/**
- * Strip synthetic Gamma slug-prefix `sportTag` and generic nested-event `state`
- * when falling back to `gamma.readMarket()` during rewards restore (`task.1791071401`).
- * Preserves `closed` from `state.ended`, `sportsMarketType`, genuine non-slug
- * `sportTag`, and sports `state` (`period`, `score`, or `teams`).
- */
-export function toRewardsFallbackMarket(
-	gammaRow: MarketMakerGameMarket & {
-		readonly marketTitle?: string | null | undefined;
-		readonly eventTitle?: string | null | undefined;
-	},
-): MarketMakerGameMarket & { readonly rewardsMeta: null } {
-	const slugSport =
-		gammaRow.eventSlug?.split("-")[0]?.trim().toLowerCase() || null;
-	const rawSportTag = gammaRow.sportTag?.trim() || null;
-	const verifiedSportTag =
-		rawSportTag && rawSportTag.toLowerCase() !== slugSport ? rawSportTag : null;
-	const state = gammaRow.state;
-	const hasSportsState =
-		state !== null &&
-		state !== undefined &&
-		(Boolean(state.period?.trim()) ||
-			Boolean(state.score?.trim()) ||
-			(Array.isArray(state.teams) && state.teams.length > 0));
-	return {
-		...gammaRow,
-		closed:
-			gammaRow.closed === true || state?.ended === true
-				? true
-				: (gammaRow.closed ?? null),
-		isSports:
-			gammaRow.isSports === true || gammaRow.requiresLivePeriod === true
-				? true
-				: (gammaRow.isSports ?? null),
-		sportTag: verifiedSportTag,
-		state: hasSportsState ? state : null,
-		question:
-			gammaRow.question?.trim() ||
-			gammaRow.marketTitle?.trim() ||
-			gammaRow.eventTitle?.trim() ||
-			null,
-		rewardsMeta: null,
-	};
-}
 
 /**
  * Bounded grace window past scheduled `startMs` during which an already-armed
@@ -820,9 +655,6 @@ function classifyMarketScheduleAndState(input: {
 	if (input.rewardsEntry) {
 		const { market, candidate } = input;
 		if (!market) return { kind: "fatal", reason: "game_read_unavailable" };
-		if (isSportsRewardsMarket(market)) {
-			return { kind: "fatal", reason: "sports_excluded" };
-		}
 		if (market.closed === true || market.state?.ended === true) {
 			return { kind: "fatal", reason: "market_closed" };
 		}
@@ -1212,9 +1044,6 @@ export function evaluateInitialBatchDispatch(input: {
 	readonly factsFailure: ReadinessFailure | null;
 	/** Non-sports expiry entry mode (`task.1791071367`). */
 	readonly rewardsEntry?: boolean | undefined;
-	/** Hard sports exclusion when rewards or expiry mode is active (`task.1791071401`). */
-	readonly excludeSports?: boolean | undefined;
-	readonly isSports?: boolean | undefined;
 	readonly endMs?: number | undefined;
 	readonly marketEnded?: boolean | undefined;
 	readonly acceptingOrders?: boolean | undefined;
@@ -1248,13 +1077,6 @@ export function evaluateInitialBatchDispatch(input: {
 			allowed: false,
 			structuralValid: false,
 			reason: "metadata_stale",
-		};
-	}
-	if ((input.rewardsEntry || input.excludeSports) && input.isSports === true) {
-		return {
-			allowed: false,
-			structuralValid: false,
-			reason: "sports_excluded",
 		};
 	}
 	if (input.rewardsEntry) {
@@ -1596,12 +1418,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const rewardsEntry =
 		deps.lane.config.entryPhase === "always_open_until_expiry" &&
 		isRewardsUniverse;
-	// task.1791071401 — hard sports exclusion whenever rewards or expiry mode is active.
-	const excludeSports =
-		isRewardsUniverse ||
-		deps.lane.config.entryPhase === "always_open_until_expiry" ||
-		("rewardsBand" in deps.lane.config &&
-			deps.lane.config.rewardsBand !== undefined);
 	// task.1791071176: the account's frozen market-ranker version drives every
 	// rank of this lane (live rank, prepare, slot yield). Other selector kinds
 	// rank prepare order under the absent pin. The boot refuses an unknown id.
@@ -1680,12 +1496,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				readonly maxSpreadCents: number;
 				readonly minSizeShares: number;
 			} | null;
-			/** Preserved sports-check metadata when `gameObservation()` is absent (`task.1791071401`). */
-			marketSlug?: string | null;
-			question?: string | null;
-			sportTag?: string | null;
-			sportsMarketType?: string | null;
-			isSportsMarket?: boolean;
 		}
 	>();
 	/** Unhydrated active rewards IDs kept visible to `recoveryMarkets()` for orphan cancel sweeps. */
@@ -2147,21 +1957,8 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						conditionId,
 						eventId: candidate.eventId,
 						eventSlug: candidate.eventSlug,
-						marketSlug: candidate.marketSlug ?? null,
-						question: candidate.question ?? null,
-						sportTag:
-							candidate.sportTag?.trim() ||
-							(typeof currentFacts?.sport === "string" &&
-							currentFacts.sport.trim().length > 0
-								? currentFacts.sport.trim()
-								: null),
 						tokens: candidate.assignment.tokens,
-						sportsMarketType: candidate.sportsMarketType ?? null,
-						isSports:
-							candidate.isSportsMarket === true ||
-							currentFacts?.isSports === true
-								? true
-								: null,
+						sportsMarketType: null,
 						// Treat missing metadata (`null`) as unknown, not false, so
 						// `factsReadinessFailure()` returns `metadata_unavailable` ->
 						// `delayed_start_grace` until both tokens resolve (wia-d3df373b).
@@ -2183,36 +1980,33 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 		candidate.lastReadMs = observedAtMs;
 		candidate.lastSequence = read?.sequence ?? null;
-		const decision =
-			excludeSports && market && isSportsRewardsMarket(market)
-				? ({ lifecycle: "dropped", reason: "sports_excluded" } as const)
-				: evaluateCandidateObservation({
-						conditionId,
-						candidate: {
-							eventId: candidate.eventId,
-							eventSlug: candidate.eventSlug,
-							requiresLivePeriod: candidate.requiresLivePeriod,
-							startMs: candidate.startMs,
-							endMs: candidate.endMs,
-							ready: candidate.ready,
-							liveFirstReadMs: candidate.liveFirstReadMs,
-							tokens: candidate.assignment.tokens,
-						},
-						market,
-						observedAtMs,
-						previousReadMs: previous,
-						gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
-						factsFailure: factsReadinessFailure(
-							candidate.assignment,
-							candidate.facts,
-							restoring || recheck ? now() : observedAtMs,
-						),
-						entryPhase: rewardsEntry
-							? "always_open_until_expiry"
-							: liveEntry
-								? "live"
-								: undefined,
-					});
+		const decision = evaluateCandidateObservation({
+			conditionId,
+			candidate: {
+				eventId: candidate.eventId,
+				eventSlug: candidate.eventSlug,
+				requiresLivePeriod: candidate.requiresLivePeriod,
+				startMs: candidate.startMs,
+				endMs: candidate.endMs,
+				ready: candidate.ready,
+				liveFirstReadMs: candidate.liveFirstReadMs,
+				tokens: candidate.assignment.tokens,
+			},
+			market,
+			observedAtMs,
+			previousReadMs: previous,
+			gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+			factsFailure: factsReadinessFailure(
+				candidate.assignment,
+				candidate.facts,
+				restoring || recheck ? now() : observedAtMs,
+			),
+			entryPhase: rewardsEntry
+				? "always_open_until_expiry"
+				: liveEntry
+					? "live"
+					: undefined,
+		});
 		if (
 			decision.lifecycle !== "dropped" &&
 			decision.nextStartMs !== undefined
@@ -2250,12 +2044,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					);
 				}
 				const isNoLiveFeed = decision.reason === "no_live_feed";
-				const isSportsExcluded = decision.reason === "sports_excluded";
-				const dropRevokeReason: RevokeReason = isSportsExcluded
-					? "sports_excluded"
-					: isNoLiveFeed
-						? "no_live_feed"
-						: "readiness_lost";
 				loseReadiness(
 					conditionId,
 					candidate,
@@ -2266,13 +2054,12 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							? {}
 							: { bookAgeMs: decision.bookAgeMs }),
 					},
-					dropRevokeReason,
+					isNoLiveFeed ? "no_live_feed" : "readiness_lost",
 				);
 				const dropPeriod = normalizedPeriod(market?.state?.period);
 				const preservePreStartSlot =
 					!rewardsEntry &&
 					!isNoLiveFeed &&
-					!isSportsExcluded &&
 					(observedAtMs < candidate.startMs ||
 						isWithinDelayedPreStartWindow({
 							period: dropPeriod,
@@ -2281,14 +2068,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							startMs: candidate.startMs,
 						}));
 				if (!preservePreStartSlot) {
-					discard(
-						conditionId,
-						isSportsExcluded
-							? "sports_excluded"
-							: isNoLiveFeed
-								? "no_live_feed"
-								: "start_passed",
-					);
+					discard(conditionId, isNoLiveFeed ? "no_live_feed" : "start_passed");
 					emitSlateSnapshot(now());
 				}
 				return;
@@ -2696,12 +2476,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					candidate.facts,
 					at,
 				),
-				...(excludeSports
-					? {
-							excludeSports: true,
-							isSports: isCandidateSports(conditionId, candidate),
-						}
-					: {}),
 				...(rewardsEntry
 					? {
 							rewardsEntry: true,
@@ -3067,7 +2841,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					deferred.has(cid) ||
 					finished.has(cid) ||
 					claimedChallengers.has(cid) ||
-					(excludeSports && isSportsRewardsMarket(candidate)) ||
 					!candidate.eventSlug?.trim() ||
 					!candidate.endDate ||
 					!Number.isFinite(Date.parse(candidate.endDate))
@@ -3328,7 +3101,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			? markets.filter((m) => {
 					const endMs = m.endDate ? Date.parse(m.endDate) : Number.NaN;
 					return (
-						!(excludeSports && isSportsRewardsMarket(m)) &&
 						m.closed !== true &&
 						m.state?.ended !== true &&
 						Number.isFinite(endMs) &&
@@ -3338,7 +3110,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					);
 				})
 			: markets.filter((m) => {
-					if (excludeSports && isSportsRewardsMarket(m)) return false;
 					const start = Date.parse(m.state?.startedAt ?? "");
 					const period = normalizedPeriod(m.state?.period);
 					const preStartPastScheduled = isWithinDelayedPreStartWindow({
@@ -3548,7 +3319,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				continue;
 			}
 			const market = byId.get(id);
-			if (excludeSports && market && isSportsRewardsMarket(market)) continue;
 			if (rewardsEntry) {
 				if (
 					!market?.eventSlug?.trim() ||
@@ -3653,11 +3423,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					lastReadMs: null as number | null,
 					lastSequence: null as number | null,
 					...(rewardsEntry ? { rewardsMeta: market.rewardsMeta ?? null } : {}),
-					marketSlug: market.marketSlug ?? null,
-					question: market.question ?? null,
-					sportTag: market.sportTag ?? null,
-					sportsMarketType: market.sportsMarketType ?? null,
-					isSportsMarket: isSportsRewardsMarket(market),
 				};
 				prepared.set(id, candidate);
 				subscribe(id, candidate);
@@ -4242,36 +4007,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	// recovery sweep, which can outlast this bound under load.
 	let recoveryDeadline = monotonicNow() + RECOVERY_WAIT_MS;
 	let restoring = Boolean(deps.restoreEntries?.length);
-	function isCandidateSports(
-		id: string,
-		candidate: NonNullable<ReturnType<typeof prepared.get>> | undefined,
-	): boolean {
-		const entry = witnesses.get(id);
-		if (entry && isRestoredSportsEntry(entry)) return true;
-		const market = candidate?.facts.gameObservation?.()?.market;
-		if (market && isSportsRewardsMarket(market)) return true;
-		if (candidate?.isSportsMarket === true) return true;
-		const factsSnap = candidate?.facts.current();
-		if (factsSnap?.isSports === true) return true;
-		if (
-			typeof factsSnap?.sport === "string" &&
-			factsSnap.sport.trim().length > 0
-		) {
-			return true;
-		}
-		if (candidate) {
-			return isSportsRewardsMarket({
-				eventSlug: candidate.eventSlug,
-				marketSlug: candidate.marketSlug ?? null,
-				question: candidate.question ?? null,
-				sportTag: candidate.sportTag ?? null,
-				sportsMarketType: candidate.sportsMarketType ?? null,
-				state: null,
-				isSports: null,
-			});
-		}
-		return false;
-	}
 	function verified(
 		id: string,
 		candidate:
@@ -4282,7 +4017,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		const c = candidate;
 		const e = witnesses.get(id);
 		const at = now();
-		if (excludeSports && isCandidateSports(id, c)) return false;
 		if (isRewardsUniverse) {
 			if (
 				!c ||
@@ -4343,9 +4077,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		held: NonNullable<ReturnType<typeof prepared.get>>,
 	): string {
 		if (!riskClear) return "risk_unavailable";
-		if (excludeSports && isCandidateSports(held.assignment.conditionId, held)) {
-			return "sports_excluded";
-		}
 		const at = now();
 		if (isRewardsUniverse) {
 			if (!held.rewardsMeta) return "rewards_metadata_unavailable";
@@ -4425,13 +4156,11 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				? "revision_changed"
 				: entry.expiresAtMs <= now()
 					? "witness_expired"
-					: excludeSports && isCandidateSports(id, held)
-						? "sports_excluded"
-						: // bug.5292: an over signal is judged by keep's two-tick counter in
-							// adoptDeferred, not on one read here.
-							market && !sportAllowed(market)
-							? "sport_not_allowed"
-							: null;
+					: // bug.5292: an over signal is judged by keep's two-tick counter in
+						// adoptDeferred, not on one read here.
+						market && !sportAllowed(market)
+						? "sport_not_allowed"
+						: null;
 	}
 	function dropDeferred(id: string, reason: string) {
 		const held = deferred.get(id);
@@ -4551,21 +4280,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				left.push(e);
 				continue;
 			}
-			if (excludeSports && isRestoredSportsEntry(e)) {
-				if (e.phase === "active") unhydratedRecoveryIds.add(id);
-				noteRestore(id, "dropped", "sports_excluded");
-				log.info(
-					{
-						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-						phase: "entry_recovery_dropped",
-						build_sha: deps.entryJournal?.buildSha,
-						condition_id: id,
-						reason: "sports_excluded",
-					},
-					"maker dropped a sports record during rewards/expiry restore",
-				);
-				continue;
-			}
 			const assignment = marketMakerAssignment(
 				deps.lane,
 				id,
@@ -4577,21 +4291,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				const hydrated = await deps
 					.rehydrateRewardsMarket(id)
 					.catch(() => null);
-				if (excludeSports && hydrated && isSportsRewardsMarket(hydrated)) {
-					if (e.phase === "active") unhydratedRecoveryIds.add(id);
-					noteRestore(id, "dropped", "sports_excluded");
-					log.info(
-						{
-							event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
-							phase: "entry_recovery_dropped",
-							build_sha: deps.entryJournal?.buildSha,
-							condition_id: id,
-							reason: "sports_excluded",
-						},
-						"maker dropped a sports record during rewards/expiry restore",
-					);
-					continue;
-				}
 				const hydratedEndMs = hydrated?.endDate
 					? Date.parse(hydrated.endDate)
 					: Number.NaN;
@@ -4615,13 +4314,6 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 				...(isRewardsUniverse
 					? { rewardsMeta: rehydratedMarket?.rewardsMeta ?? null }
 					: {}),
-				marketSlug: rehydratedMarket?.marketSlug ?? null,
-				question: rehydratedMarket?.question ?? null,
-				sportTag: rehydratedMarket?.sportTag ?? null,
-				sportsMarketType: rehydratedMarket?.sportsMarketType ?? null,
-				isSportsMarket: rehydratedMarket
-					? isSportsRewardsMarket(rehydratedMarket)
-					: false,
 			};
 			witnesses.set(id, e);
 			// One path: an active record is never adopted with its orders. It is
