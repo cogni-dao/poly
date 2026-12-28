@@ -38,6 +38,7 @@ import {
 	type TenantOrderLedger,
 } from "@/features/trading/order-ledger.types";
 import {
+	flooredSellSizeUsdc,
 	type QuoteDecision,
 	type QuoteDecisionInput,
 	type QuoteFrameInput,
@@ -5373,9 +5374,7 @@ describe("slimMakerDecisionRecord (task.1791071279)", () => {
 	it("persists slimmed intent on both placed and skipped rows while preserving read keys and run_facts", async () => {
 		const runFacts = {
 			market: { conditionId: "cond-1" },
-		} as unknown as NonNullable<
-			ReturnType<QuoteDecision["carry"]>["runFacts"]
-		>;
+		} as unknown as NonNullable<ReturnType<QuoteDecision["carry"]>["runFacts"]>;
 		const makeRichRecord = (detail: string) => ({
 			planner_digest: "e".repeat(40),
 			code_version: "market-maker/two-sided-v1",
@@ -5468,213 +5467,255 @@ describe("slimMakerDecisionRecord (task.1791071279)", () => {
 });
 
 describe("refresh dedup and cancel lag probe (bug.5342)", () => {
-		function deferred<T = void>() {
-			let resolve!: (value: T | PromiseLike<T>) => void;
-			let reject!: (reason?: unknown) => void;
-			const promise = new Promise<T>((res, rej) => {
-				resolve = res;
-				reject = rej;
-			});
-			return { promise, resolve, reject };
-		}
+	function deferred<T = void>() {
+		let resolve!: (value: T | PromiseLike<T>) => void;
+		let reject!: (reason?: unknown) => void;
+		const promise = new Promise<T>((res, rej) => {
+			resolve = res;
+			reject = rej;
+		});
+		return { promise, resolve, reject };
+	}
 
-		const cancelTiming = (lines: Record<string, unknown>[]) =>
-			lines.filter((line) => line.event === "poly.quote_session.cancel_timing");
+	const cancelTiming = (lines: Record<string, unknown>[]) =>
+		lines.filter((line) => line.event === "poly.quote_session.cancel_timing");
 
-		it("dispatches aged-order refreshes concurrently and prevents mid-refresh double-cancel", async () => {
-			const cancelStarts: string[] = [];
-			const gate1 = deferred();
-			const gate2 = deferred();
-			const gates: Record<string, ReturnType<typeof deferred>> = {
-				"ord-1": gate1,
-				"ord-2": gate2,
-			};
-			let frameCandidatesDuringRefresh: string[] = [];
-			let armFrameCancel = false;
+	it("dispatches aged-order refreshes concurrently and prevents mid-refresh double-cancel", async () => {
+		const cancelStarts: string[] = [];
+		const gate1 = deferred();
+		const gate2 = deferred();
+		const gates: Record<string, ReturnType<typeof deferred>> = {
+			"ord-1": gate1,
+			"ord-2": gate2,
+		};
+		let frameCandidatesDuringRefresh: string[] = [];
+		let armFrameCancel = false;
 
-			const h = harness({
-				orderRefreshMs: 5_000,
-				decide: () =>
-					decision({
-						signature: "two-sides",
-						orders: [quote(A, 0.47), quote(B, 0.52)],
-					}),
-				beforeCancelOrder: async (orderId) => {
-					cancelStarts.push(orderId);
-					const gate = gates[orderId];
-					if (gate) await gate.promise;
-				},
-				frameCancels: (input) => {
-					if (!armFrameCancel) return null;
-					frameCandidatesDuringRefresh = input.ownOrders.map(
-						(order) => order.orderId,
-					);
-					return decision({
-						signature: "mid-refresh-frame",
-						cancellations: input.ownOrders.map((order) => ({
-							orderId: order.orderId,
-							tokenId: order.tokenId,
-							reason: "replaced",
-						})),
-						correlation_id: input.correlationId,
-					});
-				},
-			});
-
-			await h.session.idle();
-			h.log.length = 0;
-
-			// Advance past refreshMs and wake: both cancelOrder calls start before either resolves.
-			h.tick(5_000);
-			h.session.wake({ reason: "timer", observedAtMs: h.now() });
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
-			expect(h.session.state()).toBe("cancel_pending");
-
-			// A book frame arriving mid-refresh sees neither order as eligible (both are in-flight).
-			armFrameCancel = true;
-			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
-			expect(frameCandidatesDuringRefresh).toEqual([]);
-			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
-
-			gate1.resolve();
-			gate2.resolve();
-			await h.session.idle();
-
-			expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
-			expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+		const h = harness({
+			orderRefreshMs: 5_000,
+			decide: () =>
+				decision({
+					signature: "two-sides",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				}),
+			beforeCancelOrder: async (orderId) => {
+				cancelStarts.push(orderId);
+				const gate = gates[orderId];
+				if (gate) await gate.promise;
+			},
+			frameCancels: (input) => {
+				if (!armFrameCancel) return null;
+				frameCandidatesDuringRefresh = input.ownOrders.map(
+					(order) => order.orderId,
+				);
+				return decision({
+					signature: "mid-refresh-frame",
+					cancellations: input.ownOrders.map((order) => ({
+						orderId: order.orderId,
+						tokenId: order.tokenId,
+						reason: "replaced",
+					})),
+					correlation_id: input.correlationId,
+				});
+			},
 		});
 
-		it("joins an in-flight frame cancel instead of calling cancelOrder twice during refresh", async () => {
-			const cancelStarts: string[] = [];
-			const gate1 = deferred();
-			const gate2 = deferred();
-			const gates: Record<string, ReturnType<typeof deferred>> = {
-				"ord-1": gate1,
-				"ord-2": gate2,
-			};
-			let armFrameCancel = false;
-			let decidesAfterRefresh = 0;
-			let refreshPhase = false;
+		await h.session.idle();
+		h.log.length = 0;
 
-			const h = harness({
-				orderRefreshMs: 5_000,
-				decide: () => {
-					if (refreshPhase) decidesAfterRefresh += 1;
-					return decision({
-						signature: "two-sides",
-						orders: [quote(A, 0.47), quote(B, 0.52)],
-					});
-				},
-				beforeCancelOrder: async (orderId) => {
-					cancelStarts.push(orderId);
-					const gate = gates[orderId];
-					if (gate) await gate.promise;
-				},
-				frameCancels: (input) => {
-					if (!armFrameCancel) return null;
-					const first = input.ownOrders.find(
-						(order) => order.orderId === "ord-1",
-					);
-					if (!first) return null;
-					return decision({
-						signature: "frame-ord-1",
-						cancellations: [
-							{ orderId: first.orderId, tokenId: first.tokenId, reason: "stale" },
-						],
-						correlation_id: input.correlationId,
-					});
-				},
-			});
+		// Advance past refreshMs and wake: both cancelOrder calls start before either resolves.
+		h.tick(5_000);
+		h.session.wake({ reason: "timer", observedAtMs: h.now() });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
+		expect(h.session.state()).toBe("cancel_pending");
 
-			await h.session.idle();
-			h.log.length = 0;
+		// A book frame arriving mid-refresh sees neither order as eligible (both are in-flight).
+		armFrameCancel = true;
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		expect(frameCandidatesDuringRefresh).toEqual([]);
+		expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
 
-			// runFrameCancels starts ord-1 synchronously inside wake; evaluateBody then
-			// joins ord-1's in-flight cancel and starts ord-2 concurrently.
-			refreshPhase = true;
-			armFrameCancel = true;
-			h.tick(5_000);
-			h.session.wake({ reason: "book_change", observedAtMs: h.now() });
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
+		gate1.resolve();
+		gate2.resolve();
+		await h.session.idle();
 
-			// Even after ord-2 settles, evaluateBody still awaits the joined ord-1 cancel.
-			gate2.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(decidesAfterRefresh).toBe(0);
+		expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
+		expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+	});
 
-			gate1.resolve();
-			await h.session.idle();
+	it("joins an in-flight frame cancel instead of calling cancelOrder twice during refresh", async () => {
+		const cancelStarts: string[] = [];
+		const gate1 = deferred();
+		const gate2 = deferred();
+		const gates: Record<string, ReturnType<typeof deferred>> = {
+			"ord-1": gate1,
+			"ord-2": gate2,
+		};
+		let armFrameCancel = false;
+		let decidesAfterRefresh = 0;
+		let refreshPhase = false;
 
-			expect(decidesAfterRefresh).toBeGreaterThanOrEqual(1);
-			expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
-			expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+		const h = harness({
+			orderRefreshMs: 5_000,
+			decide: () => {
+				if (refreshPhase) decidesAfterRefresh += 1;
+				return decision({
+					signature: "two-sides",
+					orders: [quote(A, 0.47), quote(B, 0.52)],
+				});
+			},
+			beforeCancelOrder: async (orderId) => {
+				cancelStarts.push(orderId);
+				const gate = gates[orderId];
+				if (gate) await gate.promise;
+			},
+			frameCancels: (input) => {
+				if (!armFrameCancel) return null;
+				const first = input.ownOrders.find(
+					(order) => order.orderId === "ord-1",
+				);
+				if (!first) return null;
+				return decision({
+					signature: "frame-ord-1",
+					cancellations: [
+						{ orderId: first.orderId, tokenId: first.tokenId, reason: "stale" },
+					],
+					correlation_id: input.correlationId,
+				});
+			},
 		});
 
-		it("keeps CancelFailedError on cancel_pending with cooldown and prefers non-CancelFailedError", async () => {
-			// Case 1: CancelFailedError only -> stays cancel_pending, logs cancel_failed, respects cooldown.
-			const onlyCancelFailed = harness({
-				executionMode: "paper",
-				cancelRetryMs: 5_000,
-				orderRefreshMs: 5_000,
-				ledgerShowsOwnedOpen: true,
-				failCancel: new Set(["ord-1"]),
-				decide: () => decision({ signature: "one", orders: [quote(A, 0.47)] }),
-			});
-			await onlyCancelFailed.session.idle();
-			onlyCancelFailed.log.length = 0;
+		await h.session.idle();
+		h.log.length = 0;
 
-			onlyCancelFailed.tick(5_000);
-			onlyCancelFailed.session.wake({
-				reason: "timer",
-				observedAtMs: onlyCancelFailed.now(),
-			});
-			await onlyCancelFailed.session.idle();
+		// runFrameCancels starts ord-1 synchronously inside wake; evaluateBody then
+		// joins ord-1's in-flight cancel and starts ord-2 concurrently.
+		refreshPhase = true;
+		armFrameCancel = true;
+		h.tick(5_000);
+		h.session.wake({ reason: "book_change", observedAtMs: h.now() });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(cancelStarts).toEqual(["ord-1", "ord-2"]);
 
-			expect(onlyCancelFailed.session.state()).toBe("cancel_pending");
-			expect(
-				onlyCancelFailed.lines.find(
-					(line) => line.phase === "evaluation_failed",
-				),
-			).toMatchObject({ errorCode: "cancel_failed" });
-			expect(
-				cancelTiming(onlyCancelFailed.lines).filter(
-					(line) => line.cancel_reason === "quote_facts_blocked",
-				),
-			).toHaveLength(0);
+		// Even after ord-2 settles, evaluateBody still awaits the joined ord-1 cancel.
+		gate2.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(decidesAfterRefresh).toBe(0);
 
-			onlyCancelFailed.tick(100);
-			onlyCancelFailed.session.wake({
-				reason: "timer",
-				observedAtMs: onlyCancelFailed.now(),
-			});
-			await onlyCancelFailed.session.idle();
-			expect(
-				onlyCancelFailed.log.filter((line) => line === "cancel_failed:ord-1"),
-			).toHaveLength(1);
+		gate1.resolve();
+		await h.session.idle();
 
-			// Case 2: ord-1 rejects with CancelFailedError, ord-2 rejects with a non-CancelFailedError
-			// ledger error -> non-CancelFailedError wins and triggers cancelAll("quote_facts_blocked")
-			// on the remaining non-aged order (ord-3).
+		expect(decidesAfterRefresh).toBeGreaterThanOrEqual(1);
+		expect(cancelStarts.filter((id) => id === "ord-1")).toHaveLength(1);
+		expect(cancelStarts.filter((id) => id === "ord-2")).toHaveLength(1);
+	});
+
+	it("keeps CancelFailedError on cancel_pending with cooldown and prefers non-CancelFailedError", async () => {
+		// Case 1: CancelFailedError only -> stays cancel_pending, logs cancel_failed, respects cooldown.
+		const onlyCancelFailed = harness({
+			executionMode: "paper",
+			cancelRetryMs: 5_000,
+			orderRefreshMs: 5_000,
+			ledgerShowsOwnedOpen: true,
+			failCancel: new Set(["ord-1"]),
+			decide: () => decision({ signature: "one", orders: [quote(A, 0.47)] }),
+		});
+		await onlyCancelFailed.session.idle();
+		onlyCancelFailed.log.length = 0;
+
+		onlyCancelFailed.tick(5_000);
+		onlyCancelFailed.session.wake({
+			reason: "timer",
+			observedAtMs: onlyCancelFailed.now(),
+		});
+		await onlyCancelFailed.session.idle();
+
+		expect(onlyCancelFailed.session.state()).toBe("cancel_pending");
+		expect(
+			onlyCancelFailed.lines.find((line) => line.phase === "evaluation_failed"),
+		).toMatchObject({ errorCode: "cancel_failed" });
+		expect(
+			cancelTiming(onlyCancelFailed.lines).filter(
+				(line) => line.cancel_reason === "quote_facts_blocked",
+			),
+		).toHaveLength(0);
+
+		onlyCancelFailed.tick(100);
+		onlyCancelFailed.session.wake({
+			reason: "timer",
+			observedAtMs: onlyCancelFailed.now(),
+		});
+		await onlyCancelFailed.session.idle();
+		expect(
+			onlyCancelFailed.log.filter((line) => line === "cancel_failed:ord-1"),
+		).toHaveLength(1);
+
+		// Case 2: ord-1 rejects with CancelFailedError, ord-2 rejects with a non-CancelFailedError
+		// ledger error -> non-CancelFailedError wins and triggers cancelAll("quote_facts_blocked")
+		// on the remaining non-aged order (ord-3).
+		let step = 0;
+		const ledgerError = Object.assign(new Error("ledger boom"), {
+			details: { error_code: "ledger_write_failed" },
+		});
+		const mixed = harness({
+			executionMode: "paper",
+			cancelRetryMs: 5_000,
+			orderRefreshMs: 5_000,
+			ledgerShowsOwnedOpen: true,
+			failCancel: new Set(["ord-1"]),
+			onMarkCanceled: async (params) => {
+				if (params.confirmed_cancel?.order_id === "ord-2") {
+					throw ledgerError;
+				}
+			},
+			decide: () => {
+				step += 1;
+				if (step === 1) {
+					return decision({
+						signature: "s1",
+						orders: [quote(A, 0.47), quote(B, 0.52)],
+					});
+				}
+				return decision({
+					signature: "s2",
+					orders: [
+						quote(A, 0.47),
+						quote(B, 0.52),
+						{ ...quote(A, 0.45), level: 1 },
+					],
+				});
+			},
+		});
+		await mixed.session.idle();
+		// Place ord-3 after 3s so at t+5s ord-1 and ord-2 are aged while ord-3 is not.
+		mixed.tick(3_000);
+		mixed.session.wake({ reason: "book_change", observedAtMs: mixed.now() });
+		await mixed.session.idle();
+		mixed.log.length = 0;
+
+		mixed.tick(2_000);
+		mixed.session.wake({ reason: "timer", observedAtMs: mixed.now() });
+		await mixed.session.idle();
+
+		expect(
+			mixed.lines.find((line) => line.phase === "evaluation_failed"),
+		).toMatchObject({ errorCode: "ledger_write_failed" });
+		expect(
+			cancelTiming(mixed.lines).find((line) => line.order_id === "ord-3"),
+		).toMatchObject({ cancel_reason: "quote_facts_blocked" });
+	});
+
+	it("emits event_loop_lag_max_ms on venue cancel success and failure, stops probe before settle, and emits null on withdraw", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const baselineTimers = vi.getTimerCount();
+			let timersDuringMarkCanceled = -1;
 			let step = 0;
-			const ledgerError = Object.assign(new Error("ledger boom"), {
-				details: { error_code: "ledger_write_failed" },
-			});
-			const mixed = harness({
-				executionMode: "paper",
-				cancelRetryMs: 5_000,
-				orderRefreshMs: 5_000,
-				ledgerShowsOwnedOpen: true,
-				failCancel: new Set(["ord-1"]),
-				onMarkCanceled: async (params) => {
-					if (params.confirmed_cancel?.order_id === "ord-2") {
-						throw ledgerError;
-					}
-				},
+			const successAndFail = harness({
 				decide: () => {
 					step += 1;
 					if (step === 1) {
@@ -5683,134 +5724,85 @@ describe("refresh dedup and cancel lag probe (bug.5342)", () => {
 							orders: [quote(A, 0.47), quote(B, 0.52)],
 						});
 					}
-					return decision({
-						signature: "s2",
-						orders: [
-							quote(A, 0.47),
-							quote(B, 0.52),
-							{ ...quote(A, 0.45), level: 1 },
-						],
-					});
-				},
-			});
-			await mixed.session.idle();
-			// Place ord-3 after 3s so at t+5s ord-1 and ord-2 are aged while ord-3 is not.
-			mixed.tick(3_000);
-			mixed.session.wake({ reason: "book_change", observedAtMs: mixed.now() });
-			await mixed.session.idle();
-			mixed.log.length = 0;
-
-			mixed.tick(2_000);
-			mixed.session.wake({ reason: "timer", observedAtMs: mixed.now() });
-			await mixed.session.idle();
-
-			expect(
-				mixed.lines.find((line) => line.phase === "evaluation_failed"),
-			).toMatchObject({ errorCode: "ledger_write_failed" });
-			expect(
-				cancelTiming(mixed.lines).find((line) => line.order_id === "ord-3"),
-			).toMatchObject({ cancel_reason: "quote_facts_blocked" });
-		});
-
-		it("emits event_loop_lag_max_ms on venue cancel success and failure, stops probe before settle, and emits null on withdraw", async () => {
-			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-			try {
-				const baselineTimers = vi.getTimerCount();
-				let timersDuringMarkCanceled = -1;
-				let step = 0;
-				const successAndFail = harness({
-					decide: () => {
-						step += 1;
-						if (step === 1) {
-							return decision({
-								signature: "s1",
-								orders: [quote(A, 0.47), quote(B, 0.52)],
-							});
-						}
-						if (step === 2) {
-							return decision({
-								signature: "s2",
-								cancellations: [
-									{ orderId: "ord-1", tokenId: A, reason: "stale" },
-								],
-							});
-						}
+					if (step === 2) {
 						return decision({
-							signature: "s3",
+							signature: "s2",
 							cancellations: [
-								{ orderId: "ord-2", tokenId: B, reason: "stale" },
+								{ orderId: "ord-1", tokenId: A, reason: "stale" },
 							],
 						});
-					},
-					failCancel: new Set(["ord-2"]),
-					onMarkCanceled: async (params) => {
-						if (params.confirmed_cancel?.order_id === "ord-1") {
-							timersDuringMarkCanceled = vi.getTimerCount();
-						}
-					},
-				});
+					}
+					return decision({
+						signature: "s3",
+						cancellations: [{ orderId: "ord-2", tokenId: B, reason: "stale" }],
+					});
+				},
+				failCancel: new Set(["ord-2"]),
+				onMarkCanceled: async (params) => {
+					if (params.confirmed_cancel?.order_id === "ord-1") {
+						timersDuringMarkCanceled = vi.getTimerCount();
+					}
+				},
+			});
 
-				await successAndFail.session.idle();
-				successAndFail.session.wake({
-					reason: "book_change",
-					observedAtMs: successAndFail.now(),
-				});
-				await successAndFail.session.idle();
+			await successAndFail.session.idle();
+			successAndFail.session.wake({
+				reason: "book_change",
+				observedAtMs: successAndFail.now(),
+			});
+			await successAndFail.session.idle();
 
-				// Probe interval stopped inside inner try/finally before ledger markCanceled ran.
-				expect(timersDuringMarkCanceled).toBe(baselineTimers);
-				expect(vi.getTimerCount()).toBe(baselineTimers);
+			// Probe interval stopped inside inner try/finally before ledger markCanceled ran.
+			expect(timersDuringMarkCanceled).toBe(baselineTimers);
+			expect(vi.getTimerCount()).toBe(baselineTimers);
 
-				successAndFail.session.wake({
-					reason: "book_change",
-					observedAtMs: successAndFail.now(),
-				});
-				await successAndFail.session.idle();
+			successAndFail.session.wake({
+				reason: "book_change",
+				observedAtMs: successAndFail.now(),
+			});
+			await successAndFail.session.idle();
 
-				const lines = cancelTiming(successAndFail.lines);
-				const okLine = lines.find((line) => line.order_id === "ord-1");
-				const failLine = lines.find((line) => line.order_id === "ord-2");
-				expect(okLine?.confirmed).toBe(true);
-				expect(Number.isInteger(okLine?.event_loop_lag_max_ms)).toBe(true);
-				expect(okLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(
-					0,
-				);
-				expect(failLine?.still_owned).toBe(true);
-				expect(Number.isInteger(failLine?.event_loop_lag_max_ms)).toBe(true);
-				expect(failLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(
-					0,
-				);
-				expect(vi.getTimerCount()).toBe(baselineTimers);
+			const lines = cancelTiming(successAndFail.lines);
+			const okLine = lines.find((line) => line.order_id === "ord-1");
+			const failLine = lines.find((line) => line.order_id === "ord-2");
+			expect(okLine?.confirmed).toBe(true);
+			expect(Number.isInteger(okLine?.event_loop_lag_max_ms)).toBe(true);
+			expect(okLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(0);
+			expect(failLine?.still_owned).toBe(true);
+			expect(Number.isInteger(failLine?.event_loop_lag_max_ms)).toBe(true);
+			expect(failLine?.event_loop_lag_max_ms as number).toBeGreaterThanOrEqual(
+				0,
+			);
+			expect(vi.getTimerCount()).toBe(baselineTimers);
 
-				const withdrawOk = harness({
-					decide: () =>
-						decision({ signature: "w-ok", orders: [quote(A, 0.47)] }),
-					markOrderIdFailures: 1,
-				});
-				await withdrawOk.session.idle();
-				expect(cancelTiming(withdrawOk.lines)[0]).toMatchObject({
-					path: "withdraw",
-					event_loop_lag_max_ms: null,
-				});
+			const withdrawOk = harness({
+				decide: () => decision({ signature: "w-ok", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+			});
+			await withdrawOk.session.idle();
+			expect(cancelTiming(withdrawOk.lines)[0]).toMatchObject({
+				path: "withdraw",
+				event_loop_lag_max_ms: null,
+			});
 
-				const withdrawFail = harness({
-					decide: () =>
-						decision({ signature: "w-fail", orders: [quote(A, 0.47)] }),
-					markOrderIdFailures: 1,
-					failCancel: new Set(["ord-1"]),
-				});
-				await withdrawFail.session.idle();
-				expect(cancelTiming(withdrawFail.lines)[0]).toMatchObject({
-					path: "withdraw",
-					still_owned: true,
-					event_loop_lag_max_ms: null,
-				});
-				expect(vi.getTimerCount()).toBe(baselineTimers);
-			} finally {
-				vi.useRealTimers();
-			}
-		});
+			const withdrawFail = harness({
+				decide: () =>
+					decision({ signature: "w-fail", orders: [quote(A, 0.47)] }),
+				markOrderIdFailures: 1,
+				failCancel: new Set(["ord-1"]),
+			});
+			await withdrawFail.session.idle();
+			expect(cancelTiming(withdrawFail.lines)[0]).toMatchObject({
+				path: "withdraw",
+				still_owned: true,
+				event_loop_lag_max_ms: null,
+			});
+			expect(vi.getTimerCount()).toBe(baselineTimers);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
+});
 
 describe("batch cancels (task.1791071295)", () => {
 	function deferred<T = void>() {
@@ -5906,7 +5898,10 @@ describe("batch cancels (task.1791071295)", () => {
 			},
 		});
 		await blocked.session.idle();
-		blocked.session.wake({ reason: "book_change", observedAtMs: blocked.now() });
+		blocked.session.wake({
+			reason: "book_change",
+			observedAtMs: blocked.now(),
+		});
 		await blocked.session.idle();
 		expect(blockedBatches).toEqual([["ord-1", "ord-2"]]);
 		expect(
@@ -5946,7 +5941,10 @@ describe("batch cancels (task.1791071295)", () => {
 			},
 		});
 		await replace.session.idle();
-		replace.session.wake({ reason: "book_change", observedAtMs: replace.now() });
+		replace.session.wake({
+			reason: "book_change",
+			observedAtMs: replace.now(),
+		});
 		await replace.session.idle();
 		expect(replaceBatches).toEqual([["ord-1", "ord-2"]]);
 		expect(
@@ -6261,5 +6259,363 @@ describe("batch cancels (task.1791071295)", () => {
 		expect(cancelTiming(h.lines).every((line) => line.batch_size === 1)).toBe(
 			true,
 		);
+	});
+});
+
+describe("post-only SELL execution (task.1791071408 Slice A)", () => {
+	it("floors SELL size_usdc IEEE-754 safely without exceeding maxShares or dipping below minShares", () => {
+		expect(flooredSellSizeUsdc(5, 0.57, 5)).toBe(2.85);
+		expect(flooredSellSizeUsdc(10, 0.57, 10)).toBe(5.7);
+		expect(flooredSellSizeUsdc(5, 0.14, 5)).toBe(0.7);
+		expect(flooredSellSizeUsdc(5.123456, 0.37, 5.123456)).toBe(1.895678);
+		expect(2.85 / 0.57).toBeLessThanOrEqual(5 + 1e-9);
+		expect(2.85 / 0.57).toBeGreaterThanOrEqual(5 - 1e-6);
+		expect(5.7 / 0.57).toBeLessThanOrEqual(10 + 1e-9);
+		expect(5.7 / 0.57).toBeGreaterThanOrEqual(10 - 1e-6);
+		expect(1.895678 / 0.37).toBeLessThanOrEqual(5.123456 + 1e-9);
+		expect(flooredSellSizeUsdc(0.001, 0.0001, 0.001)).toBe(0);
+		expect(flooredSellSizeUsdc(Number.NaN, 0.5, 5)).toBe(0);
+		expect(flooredSellSizeUsdc(5, 0, 5)).toBe(0);
+	});
+
+	it("withSessionFills retires SELL fills chronologically FIFO, dedupes applied_sell_client_order_ids, and clamps >= 0", () => {
+		const initialLots = [
+			{ shares: 4, costUsdc: 1.6, atMs: 100, clientOrderId: "b1" },
+			{ shares: 4, costUsdc: 2.4, atMs: 200, clientOrderId: "b2" },
+		];
+		const baseRow: MarketExposureRow = {
+			target_id: TARGET,
+			algorithm_id: "poly.market-maker.two-sided",
+			token_id: A,
+			executed_shares: 8,
+			executed_usdc: 4,
+			open_orders: 0,
+			lots: initialLots,
+			applied_sell_client_order_ids: ["s-already-applied"],
+		};
+		// Supplied out of order: SELL(t=1500) must retire b1(4) + 1 of b2 before BUY(t=2000) appends.
+		const out = withSessionFills(
+			[baseRow],
+			[
+				{
+					clientOrderId: "b3",
+					tokenId: A,
+					shares: 3,
+					costUsdc: 1.5,
+					observedAtMs: 2_000,
+					recordedAtMs: null,
+				},
+				{
+					clientOrderId: "s-already-applied",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 3,
+					observedAtMs: 1_200,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+				{
+					clientOrderId: "s-recorded",
+					tokenId: A,
+					shares: 2,
+					costUsdc: 1.2,
+					observedAtMs: 1_300,
+					recordedAtMs: 900,
+					side: "SELL",
+				},
+				{
+					clientOrderId: "s-live",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 2.85,
+					observedAtMs: 1_500,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+		);
+		expect(out[0]?.executed_shares).toBeCloseTo(6, 9);
+		expect(out[0]?.executed_usdc).toBeCloseTo(3.3, 9);
+		expect(out[0]?.lots).toHaveLength(2);
+		expect(out[0]?.lots?.[0]).toMatchObject({
+			shares: 3,
+			costUsdc: expect.closeTo(1.8, 9),
+			clientOrderId: "b2",
+		});
+		expect(out[0]?.lots?.[1]).toMatchObject({
+			shares: 3,
+			costUsdc: 1.5,
+			clientOrderId: "",
+		});
+		// Input lots array must not be mutated.
+		expect(initialLots).toHaveLength(2);
+
+		// Oversell clamps cleanly to 0 shares / 0 usdc.
+		const zeroed = withSessionFills(
+			[baseRow],
+			[
+				{
+					clientOrderId: "s-huge",
+					tokenId: A,
+					shares: 99,
+					costUsdc: 50,
+					observedAtMs: 1_500,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+		);
+		expect(zeroed[0]?.executed_shares).toBe(0);
+		expect(zeroed[0]?.executed_usdc).toBe(0);
+		expect(zeroed[0]?.lots).toEqual([]);
+
+		// Missing lots uses proportional subtraction and preserves lots: undefined.
+		const noLots = withSessionFills(
+			[
+				{
+					target_id: TARGET,
+					algorithm_id: null,
+					token_id: A,
+					executed_shares: 10,
+					executed_usdc: 4,
+					open_orders: 0,
+				},
+			],
+			[
+				{
+					clientOrderId: "s-no-lots",
+					tokenId: A,
+					shares: 4,
+					costUsdc: 2.4,
+					observedAtMs: 1_500,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+		);
+		expect(noLots[0]?.executed_shares).toBeCloseTo(6, 9);
+		expect(noLots[0]?.executed_usdc).toBeCloseTo(2.4, 9);
+		expect(noLots[0]).not.toHaveProperty("lots");
+	});
+
+	it("placeCounted sends post-only GTC SELL with floored size_usdc, matching resting shares, and logs floored size on failure", async () => {
+		const sellIntent: QuoteOrderIntent = {
+			tokenId: A,
+			level: 0,
+			outcome: "Yes",
+			limitPrice: 0.57,
+			shares: 5,
+			sizeUsdc: 2.849999,
+			side: "SELL",
+			positionBranch: "market_maker_unwind",
+		};
+		const buyIntent: QuoteOrderIntent = {
+			...quote(A, 0.45),
+			side: "BUY",
+		};
+		const h = harness({
+			decide: () =>
+				decision({ signature: "s-buy-sell", orders: [buyIntent, sellIntent] }),
+		});
+		await h.session.idle();
+
+		expect(h.intents).toHaveLength(2);
+		const placedBuy = h.intents[0];
+		const placedSell = h.intents[1];
+		expect(placedBuy?.side).toBe("BUY");
+		expect(placedBuy?.attributes?.post_only).toBeUndefined();
+		expect(placedSell?.side).toBe("SELL");
+		expect(placedSell?.size_usdc).toBe(2.85);
+		expect(placedSell?.attributes).toMatchObject({
+			placement: "limit",
+			orderType: "GTC",
+			post_only: true,
+			position_branch: "market_maker_unwind",
+		});
+		expect(placedSell?.attributes?.allow_taker).toBeUndefined();
+		// ownedOrder shares match synchronize's size_usdc / limit_price derivation.
+		const ownedSell = h.session.ownOrders().find((o) => o.side === "SELL");
+		expect(ownedSell?.shares).toBe(Number((2.85 / 0.57).toFixed(8)));
+		await h.session.stop();
+
+		// place_failed logs the floored size_usdc and side.
+		const failH = harness({
+			placeFailureToken: A,
+			placeFailureError: new Error("venue_reject"),
+			decide: () => decision({ signature: "s-fail", orders: [sellIntent] }),
+		});
+		await failH.session.idle();
+		expect(
+			failH.lines.find((line) => line.phase === "place_failed"),
+		).toMatchObject({
+			side: "SELL",
+			size_usdc: 2.85,
+		});
+		await failH.session.stop();
+
+		// Below-floor SELL skips insertQuotePending cleanly.
+		const zeroH = harness({
+			decide: () =>
+				decision({
+					signature: "s-zero",
+					orders: [
+						{ ...sellIntent, shares: 0.001, limitPrice: 0.0001, sizeUsdc: 0 },
+					],
+				}),
+		});
+		await zeroH.session.idle();
+		expect(zeroH.pendingRows).toHaveLength(0);
+		expect(
+			zeroH.lines.find((line) => line.phase === "sell_unwind_below_floor"),
+		).toBeDefined();
+		await zeroH.session.stop();
+	});
+
+	it("preserves SELL side across rehydratePendingFills, synchronize adoption, and stopSession", async () => {
+		const rehydrateH = harness({
+			pendingMarkers: [
+				{
+					client_order_id: "coid-sell-m",
+					order_id: "ord-sell-m",
+					token_id: A,
+					matched_shares: 5,
+					limit_price: null,
+					latest_at_ms: 999_500,
+					first_at_ms: 999_400,
+					created_at_ms: 999_300,
+					side: "SELL",
+				},
+			],
+			decide: () => decision({ signature: "s-rehydrate" }),
+		});
+		await rehydrateH.session.idle();
+		expect(rehydrateH.inputs[0]?.ownFills).toMatchObject([
+			{
+				clientOrderId: "coid-sell-m",
+				tokenId: A,
+				shares: 5,
+				costUsdc: 0, // SELL missing price defaults 0, never 1.
+				side: "SELL",
+			},
+		]);
+		await rehydrateH.session.stop();
+
+		const sellRow: OpenOrderRow = {
+			client_order_id: "coid-ord-sell-1",
+			fill_id: "session-1:tok-a:0:1",
+			order_id: "ord-sell-1",
+			status: "open",
+			billing_account_id: "billing-1",
+			target_id: TARGET,
+			market_id: MARKET,
+			token_id: A,
+			created_at: new Date(999_990),
+			mode: "paper",
+			limit_price: 0.57,
+			quote_level: 0,
+			size_usdc: 2.85,
+			side: "SELL",
+		};
+		const buyRow: OpenOrderRow = {
+			...sellRow,
+			client_order_id: "coid-ord-buy-1",
+			fill_id: "session-1:tok-a:0:2",
+			order_id: "ord-buy-1",
+			limit_price: 0.45,
+			size_usdc: 2.25,
+			side: "BUY",
+		};
+		const syncH = harness({
+			adoptRestingOrders: new Set(["ord-sell-1", "ord-buy-1"]),
+			openRows: [sellRow, buyRow],
+			orderReads: {
+				"ord-sell-1": {
+					found: {
+						order_id: "ord-sell-1",
+						client_order_id: "coid-ord-sell-1",
+						status: "open",
+						filled_size_usdc: 0,
+						total_shares: 0,
+						submitted_at: new Date(999_990).toISOString(),
+					},
+				},
+				"ord-buy-1": {
+					found: {
+						order_id: "ord-buy-1",
+						client_order_id: "coid-ord-buy-1",
+						status: "open",
+						filled_size_usdc: 0,
+						total_shares: 0,
+						submitted_at: new Date(999_990).toISOString(),
+					},
+				},
+			},
+			decide: () => decision({ signature: "s-sync", orders: [] }),
+		});
+		await syncH.session.idle();
+		// Both resting BUY and SELL on (A, level 0) adopt side-by-side without clobbering.
+		expect(syncH.inputs[0]?.ownOrders).toHaveLength(2);
+		expect(
+			syncH.inputs[0]?.ownOrders.find((o) => o.orderId === "ord-sell-1"),
+		).toMatchObject({
+			side: "SELL",
+			shares: Number((2.85 / 0.57).toFixed(8)),
+		});
+		expect(
+			syncH.inputs[0]?.ownOrders.find((o) => o.orderId === "ord-buy-1"),
+		).toMatchObject({
+			shares: 5,
+		});
+		expect(
+			syncH.inputs[0]?.ownOrders.find((o) => o.orderId === "ord-buy-1")?.side,
+		).toBeUndefined();
+		await syncH.session.stop();
+	});
+
+	it("stopSession carries side=SELL on provisional cancel fills", async () => {
+		const sellRow: OpenOrderRow = {
+			client_order_id: "coid-stop-sell",
+			fill_id: "session-1:tok-a:0:1",
+			order_id: "ord-stop-sell",
+			status: "open",
+			billing_account_id: "billing-1",
+			target_id: TARGET,
+			market_id: MARKET,
+			token_id: A,
+			created_at: new Date(999_990),
+			mode: "paper",
+			limit_price: 0.57,
+			quote_level: 0,
+			size_usdc: 2.85,
+			side: "SELL",
+		};
+		const stopH = harness({
+			openRows: [sellRow],
+			orderReads: {
+				"ord-stop-sell": {
+					found: {
+						order_id: "ord-stop-sell",
+						client_order_id: "coid-stop-sell",
+						status: "open",
+						filled_size_usdc: 0,
+						total_shares: 0,
+						submitted_at: new Date(999_990).toISOString(),
+					},
+				},
+			},
+			decide: () => decision({ signature: "s-stop" }),
+		});
+		await stopH.session.idle();
+		await stopH.session.stop();
+		expect(stopH.log).toContain("cancel:ord-stop-sell");
+		expect(
+			stopH.lines.find((line) => line.phase === "own_fill"),
+		).toBeUndefined();
 	});
 });

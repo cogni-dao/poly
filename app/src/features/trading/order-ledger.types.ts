@@ -215,6 +215,7 @@ export const ISO_TIMESTAMPTZ_RE = new RegExp(ISO_TIMESTAMPTZ_SQL_RE);
 export const ALLOWED_QUOTE_POSITION_BRANCHES = new Set([
 	"market_maker",
 	"market_maker_take",
+	"market_maker_unwind",
 	"rewards_maker",
 ]);
 
@@ -246,6 +247,8 @@ export interface MarketExposureRow {
 	open_orders: number;
 	/** Executed orders of this group, oldest fill first; sums to `executed_shares` and `executed_usdc`. */
 	lots?: MarketExposureLot[];
+	/** Ledger `client_order_id`s of SELL fills already retired from this exposure read. */
+	applied_sell_client_order_ids?: readonly string[];
 }
 
 /**
@@ -344,6 +347,7 @@ export interface PendingFillMarker extends PendingFillMarkerWrite {
 	readonly token_id: string;
 	readonly first_at_ms: number;
 	readonly created_at_ms: number;
+	readonly side?: "BUY" | "SELL" | null;
 }
 
 export interface OpenOrderRow {
@@ -379,6 +383,8 @@ export interface OpenOrderRow {
 	 * session uses its `sessionId:` prefix to touch only its own rows.
 	 */
 	fill_id?: string;
+	/** Order side extracted from `attributes.side`; absent/null on legacy rows. */
+	readonly side?: "BUY" | "SELL" | null;
 }
 
 /** Tenant attribution required by every write into `poly_copy_trade_*`. */

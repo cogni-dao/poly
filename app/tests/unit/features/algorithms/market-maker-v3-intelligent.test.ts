@@ -1065,14 +1065,22 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 				},
 			],
 		});
-		expect(decision.status).toBe("blocked");
-		expect(decision.detail).toBe(
-			"sell_unwind_unsupported_on_buy_only_executor",
+		expect(decision.status).toBe("ready");
+		expect(decision.quoting).toBe(true);
+		const sellOrder = decision.orders.find((o) => o.side === "SELL");
+		expect(sellOrder).toBeDefined();
+		expect(sellOrder?.tokenId).toBe(TOKEN_A);
+		expect(sellOrder?.positionBranch).toBe("market_maker_unwind");
+		expect(sellOrder?.sizeUsdc).toBeGreaterThan(0);
+		expect(sellOrder?.shares).toBe(
+			Number(
+				((sellOrder?.sizeUsdc ?? 0) / (sellOrder?.limitPrice ?? 1)).toFixed(8),
+			),
 		);
-		expect(decision.orders).toEqual([]);
-		expect(decision.cancellations).toEqual([
-			{ orderId: "ord-live", tokenId: TOKEN_A, reason: "invalid_input" },
-		]);
+		expect(
+			(decision.record.plan as { sellIntents?: unknown[] } | null)?.sellIntents,
+		).toHaveLength(1);
+		// frameCancels cancels ord-live only when cancels.length > 0; returns null when nothing cancels.
 		const frameDecision = runtime.frameCancels({
 			nowMs: NOW_MS,
 			correlationId: "corr-v3-frame",
@@ -1089,10 +1097,46 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 				},
 			],
 		});
-		expect(frameDecision?.status).toBe("blocked");
-		expect(frameDecision?.detail).toBe(
-			"sell_unwind_unsupported_on_buy_only_executor",
-		);
+		expect(frameDecision?.status).not.toBe("blocked");
+		const quietFrame = runtime.frameCancels({
+			nowMs: NOW_MS,
+			correlationId: "corr-quiet-frame",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [
+				{
+					orderId: "ord-sell-resting",
+					clientOrderId: "c-sell-resting",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: sellOrder?.limitPrice ?? 0.52,
+					shares: sellOrder?.shares ?? 3,
+					placedAtMs: NOW_MS - 500,
+					side: "SELL",
+				},
+			],
+		});
+		expect(quietFrame).toBeNull();
+
+		// recordOwnFills skips SELL fills while withSessionFills still subtracts them.
+		const sellFillDecision = await runtime.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-sell-fill",
+			trigger: { reason: "fill", observedAtMs: NOW_MS },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "c-sell-fill",
+					tokenId: TOKEN_A,
+					shares: 3,
+					costUsdc: 1.56,
+					observedAtMs: NOW_MS,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+		});
+		expect(runtime.inventory()?.unreconciledFills).toBe(0);
+		expect(sellFillDecision.orders.some((o) => o.side === "SELL")).toBe(false);
 
 		// maxHedgePairSum with hedgeCapBasis: "unmatched" clamps light leg & fails closed on missing lots.
 		const cappedPlan = planV3Intelligent(
