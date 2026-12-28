@@ -127,4 +127,18 @@ describe("Poly product wiring", () => {
 		}
 		expect(repoSpec).not.toContain("OPS_TOKEN");
 	});
+
+	it("scopes read-only Kalshi market-data secrets to app and paper-trader without sandbox", () => {
+		const secrets = readRepoFile(".cogni/secrets-catalog.yaml");
+		const blocks = secrets.split(/\n {2}- name: /);
+		for (const secretName of ["KALSHI_API_KEY", "KALSHI_API_SECRET"]) {
+			const block = blocks.find((entry) =>
+				entry.startsWith(`${secretName}\n`),
+			);
+			expect(block, `missing ${secretName} block`).toBeDefined();
+			expect(block).toMatch(/^ {4}workloads: \[app, paper-trader\]$/m);
+			expect(block).toMatch(/^ {4}required: false$/m);
+			expect(block).not.toContain("sandbox");
+		}
+	});
 });
