@@ -20,6 +20,7 @@ import {
 	type RewardsEventProbSumResult,
 	type RewardsWeatherFloorPort,
 	startMarketMakerLane,
+	toRewardsFallbackMarket,
 } from "@/features/algorithms/market-maker/runtime";
 import { createAssignmentRiskReader } from "@/features/assignment-guards/reader";
 import type { MakerEntry } from "@/ports/maker-entry.port";
@@ -1067,8 +1068,114 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 				reason: "sports_excluded",
 			});
 
+			// Also enforces excludeSports without rewardsEntry: true.
+			expect(
+				evaluateInitialBatchDispatch({
+					structuralValid: true,
+					runtimeActive: true,
+					windowOpen: true,
+					metadataStale: false,
+					conditionId: "cond-sports",
+					candidate: {
+						eventId: "nba-lal-bos-2026-12-28",
+						eventSlug: "nba-lal-bos-2026-12-28",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						tokens: [...TOKENS],
+					},
+					gameObservation: undefined,
+					previousReadMs: null,
+					previousSequence: null,
+					gameGapLimitMs: 20_000,
+					observedAtMs: NOW,
+					factsFailure: null,
+					excludeSports: true,
+					isSports: true,
+				}),
+			).toEqual({
+				allowed: false,
+				structuralValid: false,
+				reason: "sports_excluded",
+			});
+
+			// Gamma fallback normalization strips synthetic slug-prefix sportTag and generic
+			// nested-event state on weather markets while preserving genuine sports signals and ended->closed.
+			const weatherGammaRow = {
+				...makeRewardsMarket({
+					conditionId: "cond-weather-gamma",
+					eventSlug: "highest-temperature-in-paris-on-december-28-2026",
+					marketSlug: "highest-temperature-in-paris-on-december-28-2026-10c",
+					sportTag: "highest",
+					question: null,
+					state: {
+						teams: [],
+						period: null,
+						ended: false,
+						score: null,
+						startedAt: new Date(NOW).toISOString(),
+						finishedAt: null,
+						sport: "highest",
+					},
+				}),
+				marketTitle: "Highest temperature in Paris 10°C?",
+				eventTitle: "Paris weather",
+			};
+			const normalizedWeather = toRewardsFallbackMarket(weatherGammaRow);
+			expect(normalizedWeather.sportTag).toBeNull();
+			expect(normalizedWeather.state).toBeNull();
+			expect(normalizedWeather.question).toBe(
+				"Highest temperature in Paris 10°C?",
+			);
+			expect(normalizedWeather.rewardsMeta).toBeNull();
+			expect(isSportsRewardsMarket(normalizedWeather)).toBe(false);
+
+			const endedWeather = toRewardsFallbackMarket({
+				...weatherGammaRow,
+				state: { ...weatherGammaRow.state, ended: true },
+			});
+			expect(endedWeather.closed).toBe(true);
+			expect(isSportsRewardsMarket(endedWeather)).toBe(false);
+
+			expect(
+				isSportsRewardsMarket(
+					toRewardsFallbackMarket({
+						...weatherGammaRow,
+						eventSlug: "neutral-event",
+						sportTag: "nba",
+					}),
+				),
+			).toBe(true);
+			expect(
+				isSportsRewardsMarket(
+					toRewardsFallbackMarket({
+						...weatherGammaRow,
+						eventSlug: "neutral-event",
+						sportTag: "neutral",
+						state: { ...weatherGammaRow.state, period: "Q2" },
+					}),
+				),
+			).toBe(true);
+			expect(
+				isSportsRewardsMarket(
+					toRewardsFallbackMarket({
+						...weatherGammaRow,
+						eventSlug: "neutral-event",
+						sportTag: "neutral",
+						sportsMarketType: "moneyline",
+					}),
+				),
+			).toBe(true);
+
 			// Lane prepare + restore with rewardsBand active and entryPhase omitted.
 			const startedIds: string[] = [];
+			const infoLogs: Array<Record<string, unknown>> = [];
+			const capturingLogger = {
+				...noopLogger,
+				info: (obj: Record<string, unknown>) => {
+					infoLogs.push(obj);
+				},
+				child: () => capturingLogger,
+			};
 			const listeners = new Map<string, (at: number) => void>();
 			const legacySportsEntry: MakerEntry = {
 				conditionId: "cond-legacy-sports",
@@ -1091,6 +1198,12 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 				eventId: "neutral-event-id",
 				eventSlug: "neutral-event-slug",
 			};
+			const weatherFallbackEntry: MakerEntry = {
+				...legacySportsEntry,
+				conditionId: "cond-weather-gamma",
+				eventId: "highest-temperature-in-paris-on-december-28-2026",
+				eventSlug: "highest-temperature-in-paris-on-december-28-2026",
+			};
 			const rehydrateSpy = vi.fn(async (id: string) =>
 				id === "cond-rehydrate-sports"
 					? makeRewardsMarket({
@@ -1099,11 +1212,14 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 							sportsMarketType: "moneyline",
 							rewardsMeta: null,
 						})
-					: null,
+					: id === "cond-weather-gamma"
+						? normalizedWeather
+						: null,
 			);
 			// (a) Restore seam with rewardsBand active and entryPhase omitted:
 			// both pre-rehydrate and post-rehydrate sports entries drop as sports_excluded
-			// while staying visible in recoveryMarkets() for orphan cancel sweeps.
+			// while staying visible in recoveryMarkets() for orphan cancel sweeps,
+			// and weather Gamma fallback defers as rewards_metadata_unavailable (never sports_excluded).
 			const configWithoutEntryPhase: MarketMakerEntryConfig = {
 				...REWARDS_CONFIG,
 				entryPhase: undefined,
@@ -1122,7 +1238,11 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 					config: configWithoutEntryPhase,
 					maxMarkets: 2,
 				},
-				restoreEntries: [legacySportsEntry, postRehydrateSportsEntry],
+				restoreEntries: [
+					legacySportsEntry,
+					postRehydrateSportsEntry,
+					weatherFallbackEntry,
+				],
 				rehydrateRewardsMarket: rehydrateSpy,
 				listGameMarkets: async () => [],
 				listUniverse: async () => ({
@@ -1143,23 +1263,37 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 					startedIds.push(assignment.conditionId);
 					return { stop: async () => {} };
 				},
-				logger: noopLogger,
+				logger: capturingLogger,
 				now: () => NOW,
 				monotonicNow: () => 0,
 				selectEveryMs: 60_000,
 			});
 
 			await restoreOnlyLane.recoveryReady;
-			// Pre-rehydrate sports entry never calls rehydrateRewardsMarket; post-rehydrate calls it once.
-			expect(rehydrateSpy).toHaveBeenCalledTimes(1);
+			// Pre-rehydrate sports entry never calls rehydrateRewardsMarket; post-rehydrate and weather fallback call it once each.
+			expect(rehydrateSpy).toHaveBeenCalledTimes(2);
 			expect(rehydrateSpy).toHaveBeenCalledWith("cond-rehydrate-sports");
-			// Both active dropped sports IDs remain visible for orphan cancel sweeps.
+			expect(rehydrateSpy).toHaveBeenCalledWith("cond-weather-gamma");
+			const droppedIds = infoLogs
+				.filter(
+					(l) =>
+						l.phase === "entry_recovery_dropped" &&
+						l.reason === "sports_excluded",
+				)
+				.map((l) => l.condition_id);
+			expect(droppedIds).toEqual([
+				"cond-legacy-sports",
+				"cond-rehydrate-sports",
+			]);
 			expect(restoreOnlyLane.recoveryMarkets().has("cond-legacy-sports")).toBe(
 				true,
 			);
 			expect(
 				restoreOnlyLane.recoveryMarkets().has("cond-rehydrate-sports"),
 			).toBe(true);
+			expect(restoreOnlyLane.recoveryMarkets().has("cond-weather-gamma")).toBe(
+				true,
+			);
 			await restoreOnlyLane.stop();
 
 			// (b) Prepare seam with always_open_until_expiry: sportsMarket excluded,
@@ -1404,15 +1538,39 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 				NOW + 500,
 			);
 
+			// TTL-hit identical (value, observedAtMs) skips redundant subscriber emit.
+			const emitCountBeforeDup = onUpdate.mock.calls.length;
+			await feed.refresh();
+			expect(onUpdate).toHaveBeenCalledTimes(emitCountBeforeDup);
+
+			// Failed newer read ({ ok: false }) must NOT drop a valid older in-flight read.
+			nextBehavior = undefined;
+			metaTimer();
+			metaTimer();
+			const validOlderReq = pendingResolvers.shift();
+			const failedNewerReq = pendingResolvers.shift();
+			failedNewerReq?.({ ok: false });
+			await Promise.resolve();
+			validOlderReq?.({
+				ok: true,
+				value: 1.07,
+				observedAtMs: NOW + 60_000,
+			});
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 60_000,
+			);
+
 			// Stopped feed ignores late in-flight read.
 			nextBehavior = undefined;
 			metaTimer();
 			const lateReq = pendingResolvers.shift();
 			feed.stop();
 			expect(clearIntervalFn).toHaveBeenCalledTimes(2);
-			lateReq?.({ ok: true, value: 1.5, observedAtMs: NOW + 999 });
+			lateReq?.({ ok: true, value: 1.5, observedAtMs: NOW + 999_999 });
 			await Promise.resolve();
-			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
 
 			// Blank eventSlug never invokes readEventSumProb.
 			const blankSpy = vi.fn();

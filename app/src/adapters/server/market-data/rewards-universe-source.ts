@@ -448,13 +448,12 @@ export function createGammaEventProbSumReader(
 	const fetchFn = options.fetchFn ?? fetch;
 	const gammaBaseUrl = options.gammaBaseUrl ?? DEFAULT_GAMMA_URL;
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-	const ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_EVENT_PROB_SUM_TTL_MS);
-	const maxCacheEntries = Math.max(
-		1,
-		Math.floor(
-			options.maxCacheEntries ?? DEFAULT_EVENT_PROB_SUM_MAX_CACHE_ENTRIES,
-		),
-	);
+	const ttlMs = Number.isFinite(options.ttlMs)
+		? Math.max(0, options.ttlMs as number)
+		: DEFAULT_EVENT_PROB_SUM_TTL_MS;
+	const maxCacheEntries = Number.isFinite(options.maxCacheEntries)
+		? Math.max(1, Math.floor(options.maxCacheEntries as number))
+		: DEFAULT_EVENT_PROB_SUM_MAX_CACHE_ENTRIES;
 	const now = options.now ?? Date.now;
 	let nonce = 0;
 	const cacheBust =
@@ -518,7 +517,10 @@ export function createGammaEventProbSumReader(
 						value,
 						observedAtMs: startedAtMs,
 					};
-					sweepAndStore(slug, result, now());
+					const finishedAtMs = now();
+					if (finishedAtMs < startedAtMs + ttlMs) {
+						sweepAndStore(slug, result, finishedAtMs);
+					}
 					return result;
 				})
 				.catch((): GammaEventProbSumReadResult => ({ ok: false }))

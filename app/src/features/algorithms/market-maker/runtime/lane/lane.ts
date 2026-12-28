@@ -520,6 +520,41 @@ function isRestoredSportsEntry(entry: MakerEntry): boolean {
 }
 
 /**
+ * Strip synthetic Gamma slug-prefix `sportTag` and generic nested-event `state`
+ * when falling back to `gamma.readMarket()` during rewards restore (`task.1791071401`).
+ * Preserves `closed` from `state.ended`, `sportsMarketType`, genuine non-slug
+ * `sportTag`, and sports `state` (`period`, `score`, or `teams`).
+ */
+export function toRewardsFallbackMarket(
+	gammaRow: MarketMakerGameMarket & {
+		readonly marketTitle?: string | null | undefined;
+		readonly eventTitle?: string | null | undefined;
+	},
+): MarketMakerGameMarket & { readonly rewardsMeta: null } {
+	const slugSport =
+		gammaRow.eventSlug?.split("-")[0]?.trim().toLowerCase() || null;
+	const rawSportTag = gammaRow.sportTag?.trim() || null;
+	const verifiedSportTag =
+		rawSportTag && rawSportTag.toLowerCase() !== slugSport ? rawSportTag : null;
+	const state = gammaRow.state;
+	const hasSportsState =
+		state !== null &&
+		state !== undefined &&
+		(Boolean(state.period?.trim()) ||
+			Boolean(state.score?.trim()) ||
+			(Array.isArray(state.teams) && state.teams.length > 0));
+	return {
+		...gammaRow,
+		closed: gammaRow.closed === true || state?.ended === true,
+		sportTag: verifiedSportTag,
+		state: hasSportsState ? state : null,
+		question:
+			gammaRow.question ?? gammaRow.marketTitle ?? gammaRow.eventTitle ?? null,
+		rewardsMeta: null,
+	};
+}
+
+/**
  * Bounded grace window past scheduled `startMs` during which an already-armed
  * period-gated (`candidate.requiresLivePeriod`) witness preserves readiness while
  * Gamma keeps `period: null` and `ended !== true`.
@@ -1167,6 +1202,8 @@ export function evaluateInitialBatchDispatch(input: {
 	readonly factsFailure: ReadinessFailure | null;
 	/** Non-sports expiry entry mode (`task.1791071367`). */
 	readonly rewardsEntry?: boolean | undefined;
+	/** Hard sports exclusion when rewards or expiry mode is active (`task.1791071401`). */
+	readonly excludeSports?: boolean | undefined;
 	readonly isSports?: boolean | undefined;
 	readonly endMs?: number | undefined;
 	readonly marketEnded?: boolean | undefined;
@@ -1203,14 +1240,14 @@ export function evaluateInitialBatchDispatch(input: {
 			reason: "metadata_stale",
 		};
 	}
+	if ((input.rewardsEntry || input.excludeSports) && input.isSports === true) {
+		return {
+			allowed: false,
+			structuralValid: false,
+			reason: "sports_excluded",
+		};
+	}
 	if (input.rewardsEntry) {
-		if (input.isSports === true) {
-			return {
-				allowed: false,
-				structuralValid: false,
-				reason: "sports_excluded",
-			};
-		}
 		if (input.marketEnded === true) {
 			return {
 				allowed: false,
@@ -2102,10 +2139,19 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 						eventSlug: candidate.eventSlug,
 						marketSlug: candidate.marketSlug ?? null,
 						question: candidate.question ?? null,
-						sportTag: candidate.sportTag ?? null,
+						sportTag:
+							candidate.sportTag ??
+							(typeof currentFacts?.sport === "string" &&
+							currentFacts.sport.trim().length > 0
+								? currentFacts.sport.trim()
+								: null),
 						tokens: candidate.assignment.tokens,
 						sportsMarketType: candidate.sportsMarketType ?? null,
-						isSports: candidate.isSportsMarket === true ? true : null,
+						isSports:
+							candidate.isSportsMarket === true ||
+							currentFacts?.isSports === true
+								? true
+								: null,
 						// Treat missing metadata (`null`) as unknown, not false, so
 						// `factsReadinessFailure()` returns `metadata_unavailable` ->
 						// `delayed_start_grace` until both tokens resolve (wia-d3df373b).
@@ -2127,33 +2173,36 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 		}
 		candidate.lastReadMs = observedAtMs;
 		candidate.lastSequence = read?.sequence ?? null;
-		const decision = evaluateCandidateObservation({
-			conditionId,
-			candidate: {
-				eventId: candidate.eventId,
-				eventSlug: candidate.eventSlug,
-				requiresLivePeriod: candidate.requiresLivePeriod,
-				startMs: candidate.startMs,
-				endMs: candidate.endMs,
-				ready: candidate.ready,
-				liveFirstReadMs: candidate.liveFirstReadMs,
-				tokens: candidate.assignment.tokens,
-			},
-			market,
-			observedAtMs,
-			previousReadMs: previous,
-			gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
-			factsFailure: factsReadinessFailure(
-				candidate.assignment,
-				candidate.facts,
-				restoring || recheck ? now() : observedAtMs,
-			),
-			entryPhase: rewardsEntry
-				? "always_open_until_expiry"
-				: liveEntry
-					? "live"
-					: undefined,
-		});
+		const decision =
+			excludeSports && market && isSportsRewardsMarket(market)
+				? ({ lifecycle: "dropped", reason: "sports_excluded" } as const)
+				: evaluateCandidateObservation({
+						conditionId,
+						candidate: {
+							eventId: candidate.eventId,
+							eventSlug: candidate.eventSlug,
+							requiresLivePeriod: candidate.requiresLivePeriod,
+							startMs: candidate.startMs,
+							endMs: candidate.endMs,
+							ready: candidate.ready,
+							liveFirstReadMs: candidate.liveFirstReadMs,
+							tokens: candidate.assignment.tokens,
+						},
+						market,
+						observedAtMs,
+						previousReadMs: previous,
+						gameGapLimitMs: candidate.facts.gameGapLimitMs ?? 20_000,
+						factsFailure: factsReadinessFailure(
+							candidate.assignment,
+							candidate.facts,
+							restoring || recheck ? now() : observedAtMs,
+						),
+						entryPhase: rewardsEntry
+							? "always_open_until_expiry"
+							: liveEntry
+								? "live"
+								: undefined,
+					});
 		if (
 			decision.lifecycle !== "dropped" &&
 			decision.nextStartMs !== undefined
@@ -2637,10 +2686,15 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 					candidate.facts,
 					at,
 				),
+				...(excludeSports
+					? {
+							excludeSports: true,
+							isSports: isCandidateSports(conditionId, candidate),
+						}
+					: {}),
 				...(rewardsEntry
 					? {
 							rewardsEntry: true,
-							isSports: isCandidateSports(conditionId, candidate),
 							endMs: candidate.endMs,
 							marketEnded: currentFacts?.game?.ended === true,
 							acceptingOrders,

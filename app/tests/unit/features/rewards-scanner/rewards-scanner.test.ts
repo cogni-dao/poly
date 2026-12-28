@@ -120,6 +120,22 @@ describe("rewards-universe-source classifiers", () => {
 				"Who will win the 2026 Ballon d'Or?",
 			),
 		).toBe(true);
+		for (const prefix of [
+			"uae1-",
+			"grc-",
+			"isp-",
+			"aze1-",
+			"bel1-",
+			"itsb-",
+			"kxnba",
+			"kxnfl",
+			"kxnhl",
+			"kxmlb",
+		]) {
+			expect(
+				isSportsMarket(`${prefix}sample-match`, null, "Neutral title?"),
+			).toBe(true);
+		}
 		expect(
 			isSportsMarket(
 				"highest-temperature-in-miami-on-december-27-2026",
@@ -1089,5 +1105,103 @@ describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReade
 		expect(fetchFn).toHaveBeenCalledTimes(7);
 		await reader.read("nyc-temp");
 		expect(fetchFn).toHaveBeenCalledTimes(8);
+
+		// Expired-entry sweep runs before FIFO eviction: expire "null-slug" via clock jump, keep fresh entry intact.
+		clock += 10_000;
+		await reader.read("fresh-a"); // clock=1_025_000; "nyc-temp" (1_015_000) & "third-slug" (1_015_000) expire, "null-slug" (1_015_000) expires.
+		const countAfterFreshA = fetchFn.mock.calls.length;
+		await reader.read("fresh-a");
+		expect(fetchFn).toHaveBeenCalledTimes(countAfterFreshA);
+
+		// Slow request finishing after ttlMs is returned but NOT stored in cache; NaN options fall back safely.
+		let slowClock = 2_000_000;
+		const slowReader = createGammaEventProbSumReader({
+			fetchFn: vi.fn(async (input: RequestInfo | URL) => {
+				slowClock += 20_000;
+				const slug = new URL(String(input)).searchParams.get("slug") ?? "";
+				return jsonResponse([
+					{
+						slug,
+						negRisk: true,
+						markets: [
+							{ conditionId: "0xa", bestBid: 0.5, bestAsk: 0.52 },
+							{ conditionId: "0xb", bestBid: 0.5, bestAsk: 0.52 },
+						],
+					},
+				]);
+			}),
+			ttlMs: Number.NaN,
+			maxCacheEntries: Number.NaN,
+			now: () => slowClock,
+			cacheBust: () => "cb-slow",
+		});
+		const slow1 = await slowReader.read("slow-event");
+		expect(slow1).toEqual({
+			ok: true,
+			value: 1.02,
+			observedAtMs: 2_000_000,
+		});
+		const slow2 = await slowReader.read("slow-event");
+		expect(slow2).toEqual({
+			ok: true,
+			value: 1.02,
+			observedAtMs: 2_020_000,
+		});
+	});
+
+	it("preserves prior seed.isSports: true during sampling hydration even when meta.sportsMarketType is null", async () => {
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/events?")) return jsonResponse([]);
+			if (url.includes("/markets?active=true")) return jsonResponse([]);
+			if (url.includes("/sampling-markets")) {
+				return jsonResponse({
+					data: [
+						{
+							condition_id: "0xsport-keep",
+							market_slug: "neutral-slug-keep",
+							question: "Neutral NBA question?",
+							closed: false,
+							accepting_orders: true,
+							tokens: [
+								{ token_id: "tk-y", outcome: "Yes" },
+								{ token_id: "tk-n", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 25 }],
+							},
+						},
+					],
+				});
+			}
+			if (url.includes("/markets?condition_ids=")) {
+				return jsonResponse([
+					{
+						conditionId: "0xsport-keep",
+						slug: "neutral-slug-keep",
+						sportsMarketType: null,
+						events: [{ slug: "neutral-event-keep" }],
+					},
+				]);
+			}
+			if (url.includes("/book?")) {
+				return jsonResponse({
+					bids: [{ price: "0.48", size: "30" }],
+					asks: [{ price: "0.52", size: "30" }],
+				});
+			}
+			if (url.includes("/v2/prices-history?"))
+				return jsonResponse({ data: [] });
+			throw new Error(`unexpected url: ${url}`);
+		});
+		const res = await createRewardsUniverseSource({
+			fetchFn,
+			selectSeeds: (seeds, opts) => selectSeedsToEnrich(seeds, opts),
+		}).read();
+		expect(res.candidates.some((c) => c.conditionId === "0xsport-keep")).toBe(
+			false,
+		);
 	});
 });

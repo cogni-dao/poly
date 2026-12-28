@@ -3123,12 +3123,10 @@ function createContainer(): Container {
 								() => null,
 							);
 							if (!gammaRow) return null;
-							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds.
-							return {
-								...gammaRow,
-								question: gammaRow.marketTitle ?? gammaRow.eventTitle ?? null,
-								rewardsMeta: null,
-							};
+							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds,
+							// without leaking Gamma's synthetic slug-prefix `sportTag` or generic
+							// nested-event `state` into `isSportsRewardsMarket` (`task.1791071401`).
+							return laneModule.toRewardsFallbackMarket(gammaRow);
 						};
 						const readExcludedConditions = isRewardsUniverse
 							? () =>
@@ -3265,14 +3263,13 @@ function createContainer(): Container {
 											groupItemTitle: market?.groupItemTitle ?? null,
 											question: market?.question ?? null,
 											eventSlug: market?.eventSlug ?? null,
-											...(market?.sportTag || market?.sportsMarketType
-												? {
-														sport:
-															market.sportTag ??
-															market.sportsMarketType ??
-															null,
-													}
-												: {}),
+											...(() => {
+												const sport =
+													market?.sportTag?.trim() ||
+													market?.sportsMarketType?.trim() ||
+													null;
+												return sport ? { sport } : {};
+											})(),
 											...(market && laneModule.isSportsRewardsMarket(market)
 												? { isSports: true }
 												: {}),

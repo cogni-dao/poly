@@ -169,6 +169,7 @@ export function createRewardsFactsFeed(
 		init.eventSumProbObservedAtMs;
 	let hasLiveEventSumProb = false;
 	let eventSumProbSeq = 0;
+	let appliedEventSumProbSeq = 0;
 
 	const emit = (observedAtMs: number) => {
 		if (stopped) return;
@@ -231,7 +232,7 @@ export function createRewardsFactsFeed(
 			return;
 		}
 		if (hasLiveEventSumProb) {
-			if (reqSeq !== eventSumProbSeq) return;
+			if (reqSeq <= appliedEventSumProbSeq) return;
 			if (
 				typeof eventSumProbObservedAtMs === "number" &&
 				res.observedAtMs < eventSumProbObservedAtMs
@@ -239,10 +240,15 @@ export function createRewardsFactsFeed(
 				return;
 			}
 		}
+		const unchanged =
+			hasLiveEventSumProb &&
+			res.value === eventSumProb &&
+			res.observedAtMs === eventSumProbObservedAtMs;
+		appliedEventSumProbSeq = reqSeq;
 		hasLiveEventSumProb = true;
 		eventSumProb = res.value;
 		eventSumProbObservedAtMs = res.observedAtMs;
-		emit(res.observedAtMs);
+		if (!unchanged) emit(res.observedAtMs);
 	};
 
 	const refreshMetadata = async () => {
