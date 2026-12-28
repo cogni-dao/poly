@@ -299,7 +299,6 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
         for method, path in (
             ("GET", "/recorder-v1"),
             ("POST", "/place-order"),
-            ("POST", "/place-taker-fok-v1"),
             ("GET", "/portfolio"),
             ("GET", "/docs"),
             ("GET", "/openapi.json"),
@@ -314,8 +313,10 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
             assert resp.status_code == 404, (method, path, resp.text)
             assert resp.json() == {"detail": "catalog_mode_disabled"}
             assert "x-paper-boot-id" in resp.headers
-        # Trailing slash is also gated.
-        assert client.post("/place-taker-fok-v1/").status_code == 404
+        # Taker FOK route is allowlisted in catalog mode (invalid empty body -> 422, not 404 catalog_mode_disabled).
+        taker_open = client.post("/place-taker-fok-v1")
+        assert taker_open.status_code == 422, taker_open.text
+        assert client.post("/place-taker-fok-v1/").status_code == 422
         assert client.get("/healthz").status_code == 200
         assert client.get("/readyz").status_code == 200
         assert client.get("/version").status_code == 200
@@ -519,3 +520,145 @@ def test_book_levels_within_band_and_opt_in_wire_contract(tmp_path: Path, monkey
         for bad_q in ("0", "-1", "26", "nan", "inf"):
             r = client.get(f"/replay/state-v1?include_l2_band_cents={bad_q}")
             assert r.status_code == 422, f"expected 422 for query {bad_q!r}, got {r.status_code}: {r.text}"
+
+
+def test_catalog_mode_allows_taker_fok_route_and_batch_op(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, cond, tokens, t0, _t_end = _record_tape(tmp_path / "tape_taker")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        assert client.post("/replay/advance-v1", json={"until_ns": t0 + 60 * 1_000_000_000}).status_code == 200
+        state = client.get("/replay/state-v1").json()
+        bills_key = f"{cond}-{tokens[1]}.POLYMARKET"
+        ask = state["books"][bills_key]["ask"]
+        assert ask is not None and ask < 0.98
+
+        def taker_req(cid: str, cap: float, shares: float = 10.0, **over: Any) -> dict[str, Any]:
+            return {
+                **ACCOUNT,
+                "client_order_id": cid,
+                "market_id": f"prediction-market:polymarket:{cond}",
+                "token_id": tokens[1],
+                "maker_post_only": False,
+                "outcome": "1",
+                "side": "BUY",
+                "size_usdc": round(shares * cap, 6),
+                "limit_price": cap,
+                "attributes": {
+                    "token_id": tokens[1],
+                    "condition_id": cond,
+                    "placement": "market_fok",
+                    "orderType": "FOK",
+                },
+                **over,
+            }
+
+        # Direct HTTP POST /place-taker-fok-v1 fills whole at/under cap.
+        filled = client.post("/place-taker-fok-v1", json=taker_req("tf-direct", round(ask + 0.01, 4)))
+        assert filled.status_code == 200, filled.text
+        f_body = filled.json()
+        assert f_body["status"] == "filled"
+        assert f_body["total_shares"] == pytest.approx(10.0)
+        assert f_body["fill_price"] <= round(ask + 0.01, 4) + 1e-9
+        assert f_body["attributes"]["placement"] == "market_fok"
+        assert f_body["attributes"]["taker"] is True
+        assert f_body["attributes"]["liquidity"] == ["TAKER"]
+
+        # Batched POST /replay/commands-v1 validates taker guards and handles 409 fok_no_match + 200 fill.
+        batch = client.post(
+            "/replay/commands-v1",
+            json={
+                "commands": [
+                    {"op": "place_taker_fok", "request": taker_req("tf-sell", ask, side="SELL")},
+                    {"op": "place_taker_fok", "request": taker_req("tf-notok", ask, token_id=None)},
+                    {"op": "place_taker_fok", "request": taker_req("tf-po", ask, maker_post_only=True)},
+                    {"op": "place_taker_fok", "request": taker_req("tf-miss", round(max(0.01, ask - 0.02), 4))},
+                    {"op": "place_taker_fok", "request": taker_req("tf-batch", round(ask + 0.01, 4))},
+                ]
+            },
+        )
+        assert batch.status_code == 200, batch.text
+        results = batch.json()["results"]
+        assert [(r["index"], r["op"], r["status"]) for r in results] == [
+            (0, "place_taker_fok", 422),
+            (1, "place_taker_fok", 422),
+            (2, "place_taker_fok", 422),
+            (3, "place_taker_fok", 409),
+            (4, "place_taker_fok", 200),
+        ]
+        assert results[0]["detail"] == "paper_taker_admission_refused"
+        assert results[1]["detail"] == "paper_taker_admission_refused"
+        assert results[2]["detail"] == "paper_taker_admission_refused"
+        assert results[3]["detail"] == "fok_no_match"
+        assert results[4]["body"]["status"] == "filled"
+        assert results[4]["body"]["attributes"]["taker"] is True
+
+
+def test_catalog_mode_post_only_sell_on_cash_netting_account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, cond, tokens, t0, t_end = _record_tape(tmp_path / "tape_sell")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        assert client.post("/replay/advance-v1", json={"until_ns": t0 + 60 * 1_000_000_000}).status_code == 200
+        state = client.get("/replay/state-v1").json()
+        bears_key = f"{cond}-{tokens[0]}.POLYMARKET"
+        bears_bid = state["books"][bears_key]["bid"]
+        bears_ask = state["books"][bears_key]["ask"]
+        assert bears_bid is not None and bears_ask is not None
+
+        def sell_body(cid: str, price: float, shares: float = 10.0) -> dict[str, Any]:
+            body = _maker_body(cond, tokens[0], "Bears", price, cid, shares=shares)
+            body["side"] = "SELL"
+            return body
+
+        # Short SELL when flat must be rejected on AccountType.CASH + OmsType.NETTING with reduce_only.
+        flat_sell = client.post("/place-maker-order-v1", json=sell_body("sell-flat", bears_ask))
+        assert flat_sell.status_code == 422, f"expected short SELL refusal when flat, got {flat_sell.status_code}: {flat_sell.text}"
+        assert flat_sell.json()["detail"] == "paper_maker_admission_refused"
+
+        # Buy 10 shares of Bears via FOK taker BUY so we hold real binary inventory.
+        buy_resp = client.post(
+            "/place-taker-fok-v1",
+            json={
+                **ACCOUNT,
+                "client_order_id": "buy-bears-for-sell",
+                "market_id": f"prediction-market:polymarket:{cond}",
+                "token_id": tokens[0],
+                "maker_post_only": False,
+                "outcome": "0",
+                "side": "BUY",
+                "size_usdc": round(10.0 * round(bears_ask + 0.01, 4), 6),
+                "limit_price": round(bears_ask + 0.01, 4),
+                "attributes": {
+                    "token_id": tokens[0],
+                    "condition_id": cond,
+                    "placement": "market_fok",
+                    "orderType": "FOK",
+                },
+            },
+        )
+        assert buy_resp.status_code == 200, buy_resp.text
+        assert buy_resp.json()["total_shares"] == pytest.approx(10.0)
+
+        # Post-only SELL of held shares must be accepted and rest on the book;
+        # advancing across the recorded tape (Bears BUYER prints at 0.57) fills it with 0 maker fee.
+        sell_px = max(bears_ask, round(bears_bid + 0.01, 4))
+        sell_resp = client.post("/place-maker-order-v1", json=sell_body("sell-held", sell_px, shares=10.0))
+        assert sell_resp.status_code == 200, f"AccountType.CASH rejected post-only SELL of held shares: {sell_resp.status_code}: {sell_resp.text}"
+        sell_oid = sell_resp.json()["order_id"]
+        assert sell_resp.json()["attributes"]["side"] == "SELL"
+        assert sell_resp.json()["attributes"]["post_only"] is True
+
+        assert client.post("/replay/advance-v1", json={"until_ns": t_end}).status_code == 200
+        sell_receipt = client.get(f"/orders/{sell_oid}", params=ACCOUNT).json()
+        assert sell_receipt["attributes"]["side"] == "SELL"
+        assert sell_receipt["status"] == "filled"
+        assert sell_receipt["total_shares"] == pytest.approx(10.0)
+        assert sell_receipt["fees_usdc"] == 0.0
+        assert sell_receipt["attributes"]["liquidity"] == ["MAKER"]
+        acct = client.app.state.venue.get(ACCOUNT["account_id"])
+        assert acct.portfolio() == []

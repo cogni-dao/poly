@@ -21,6 +21,7 @@ import {
 	getMarketMakerPreset,
 	POLY_MAKER_AT_BB_CONFIG,
 	POLY_MAKER_CORE_CONFIG,
+	POLY_MAKER_INTELLIGENT_CONFIG,
 	POLY_MAKER_REWARDS_CONFIG,
 	type PolyMakerProfileConfig,
 	type PolyMakerProfileId,
@@ -43,6 +44,7 @@ import { parseConfigSpec } from "./planner-replay-lib";
 export {
 	POLY_MAKER_AT_BB_CONFIG,
 	POLY_MAKER_CORE_CONFIG,
+	POLY_MAKER_INTELLIGENT_CONFIG,
 	POLY_MAKER_REWARDS_CONFIG,
 };
 
@@ -252,10 +254,11 @@ export interface ResolvedReplayConfig {
 
 /**
  * Resolve canonical `"poly-maker-core"`, `"poly-maker-at-bb"`,
- * `"poly-maker-rewards"`, deprecated read-only aliases (`RN1_V2*`), or any
- * frozen `presets.ts` id/name + allowlisted overrides (supports `key=unset`,
- * `rewardsBand=default`, `weatherFloor=true|false`, dotted `rewardsBand.*` /
- * `weatherFloor.*`, and replay-only `rewardsSelector*` overrides).
+ * `"poly-maker-rewards"`, `"poly-maker-intelligent"`, deprecated read-only
+ * aliases (`RN1_V2*`), or any frozen `presets.ts` id/name + allowlisted
+ * overrides (supports `key=unset`, `rewardsBand=default`,
+ * `weatherFloor=true|false`, dotted `rewardsBand.*` / `weatherFloor.*`, `v3`
+ * knobs, and replay-only `rewardsSelector*` overrides).
  */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
@@ -268,7 +271,7 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const base = profileMatch?.profile.config ?? legacyPreset?.config;
 	if (!base) {
 		throw new Error(
-			`no preset "${presetId}" in market-maker/presets.ts (profiles: poly-maker-core, poly-maker-at-bb, poly-maker-rewards)`,
+			`no preset "${presetId}" in market-maker/presets.ts (profiles: poly-maker-core, poly-maker-at-bb, poly-maker-rewards, poly-maker-intelligent)`,
 		);
 	}
 	const merged: Record<string, unknown> = { ...base };

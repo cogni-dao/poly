@@ -34,6 +34,12 @@ import {
 	planRewardsOverlay,
 } from "../../app/src/features/algorithms/market-maker/rewards-overlay";
 import {
+	type MarketMakerExternalFairFact,
+	type MarketMakerV3Config,
+	type MarketMakerV3Input,
+	planV3Intelligent,
+} from "../../app/src/features/algorithms/market-maker/v3-intelligent";
+import {
 	planRewardsMakerQuotes,
 	type RewardsMakerConfig,
 	type RewardsMakerOpenOrder,
@@ -56,8 +62,10 @@ import {
 	retireMergedLotsFifo,
 } from "../../app/src/features/trading/merge-lot-reduction";
 import {
+	createKalshiOrderbookTimeline,
 	createMetarWeatherTimeline,
 	type ExternalSignalMap,
+	type KalshiExternalFairSample,
 } from "./external-signals";
 import {
 	BOOK_WINDOW_MS,
@@ -92,6 +100,80 @@ export function armHasRewardsBand(
 		"rewardsBand" in config &&
 		(config as MarketMakerRewardsConfig).rewardsBand !== undefined
 	);
+}
+
+/** True when a resolved config opts into `v3` intelligent market making. */
+export function isV3Arm(config: unknown): boolean {
+	return (
+		typeof config === "object" &&
+		config !== null &&
+		(config as { engineVersion?: unknown }).engineVersion === "v3"
+	);
+}
+
+/** Exact live Polymarket `fd` taker fee: `round5(shares * r * p * (1 - p))`. */
+export function computeTakerFeeUsdc(
+	shares: number,
+	takerFeeRate: number,
+	price: number,
+): number {
+	if (
+		!Number.isFinite(shares) ||
+		shares <= 0 ||
+		!Number.isFinite(takerFeeRate) ||
+		takerFeeRate < 0 ||
+		!Number.isFinite(price) ||
+		price <= 0 ||
+		price >= 1
+	) {
+		return 0;
+	}
+	return Math.round(shares * takerFeeRate * price * (1 - price) * 1e5) / 1e5;
+}
+
+interface ReplayIntentLike {
+	readonly tokenId: string;
+	readonly outcome: string;
+	readonly level: number;
+	readonly limitPrice: number;
+	readonly shares: number;
+	readonly sizeUsdc: number;
+	readonly side?: "BUY" | "SELL";
+}
+
+function toExternalFairWire(
+	sample: KalshiExternalFairSample | null,
+): MarketMakerExternalFairFact | null {
+	if (!sample) return null;
+	// Strictly 4 keys so extra provenance never enters hashed planner facts.
+	return {
+		pStar: sample.pStar,
+		sigmaModel: sample.sigmaModel,
+		observedAtMs: sample.observedAtMs,
+		sourceId: sample.sourceId,
+	};
+}
+
+function resolvePitTakerFeeRate(
+	m: CatalogReplayMarketMeta,
+	nowMs: number,
+): number | null {
+	const pit = rewardsParamsAt(m, nowMs);
+	if (pit.takerFeeRate !== null && pit.takerFeeRate >= 0) {
+		return pit.takerFeeRate;
+	}
+	// Strict NO_LOOKAHEAD: never fall back to top-level copied rm_rows[0] before first marker.
+	if (m.rewardsParamSource === "marker") {
+		return null;
+	}
+	if (
+		typeof m.takerFeeRate === "number" &&
+		Number.isFinite(m.takerFeeRate) &&
+		m.takerFeeRate >= 0
+	) {
+		return m.takerFeeRate;
+	}
+	return null;
 }
 
 const MID_MAX_SPREAD = 0.1;
@@ -158,6 +240,8 @@ export interface CatalogMarketResult extends MarketResult {
 	readonly makerRebateUsdc: number;
 	readonly markout60sMeanCents: number | null;
 	readonly markout300sMeanCents: number | null;
+	readonly sellProceedsUsdc?: number;
+	readonly realizedSellPnlUsdc?: number;
 }
 
 export interface CatalogGammaRefreshStats {
@@ -259,11 +343,15 @@ export type CatalogBatchCommand =
 	| {
 			readonly op: "place_maker";
 			readonly request: PlaceMakerRequest;
+	  }
+	| {
+			readonly op: "place_taker_fok";
+			readonly request: PlaceTakerFokRequest;
 	  };
 
 export interface CatalogBatchCommandResult {
 	readonly index: number;
-	readonly op: "cancel" | "place_maker";
+	readonly op: "cancel" | "place_maker" | "place_taker_fok";
 	readonly status: number;
 	readonly boot_id: string;
 	readonly body?: PaperOrderReceipt;
@@ -319,13 +407,32 @@ export interface PlaceMakerRequest {
 	readonly token_id: string;
 	readonly maker_post_only: true;
 	readonly outcome: string;
-	readonly side: "BUY";
+	readonly side: "BUY" | "SELL";
 	readonly size_usdc: number;
 	readonly limit_price: number;
 	readonly attributes: {
 		readonly token_id: string;
 		readonly orderType: "GTC";
 		readonly placement: "limit";
+	};
+}
+
+export interface PlaceTakerFokRequest {
+	readonly account_id: string;
+	readonly starting_balance_usdc: number;
+	readonly client_order_id: string;
+	readonly market_id: string;
+	readonly token_id: string;
+	readonly maker_post_only: false;
+	readonly outcome: string;
+	readonly side: "BUY";
+	readonly size_usdc: number;
+	readonly limit_price: number;
+	readonly attributes: {
+		readonly token_id: string;
+		readonly condition_id: string;
+		readonly orderType: "FOK";
+		readonly placement: "market_fok";
 	};
 }
 
@@ -386,6 +493,7 @@ export interface CatalogReplayClient {
 	): Promise<CatalogAdvanceResponse>;
 	state(includeL2BandCents?: number | null): Promise<CatalogStateResponse>;
 	placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt>;
+	placeTakerFok?(req: PlaceTakerFokRequest): Promise<PaperOrderReceipt>;
 	cancel(accountId: string, orderId: string): Promise<boolean>;
 	orders(accountId: string): Promise<PaperOrderReceipt[]>;
 	history(accountId: string, limit: number): Promise<PaperHistoryRow[]>;
@@ -563,6 +671,17 @@ export function createHttpCatalogReplayClient(
 			);
 			return body;
 		},
+		async placeTakerFok(req: PlaceTakerFokRequest): Promise<PaperOrderReceipt> {
+			const { body } = await requestJson<PaperOrderReceipt>(
+				"/place-taker-fok-v1",
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(req),
+				},
+			);
+			return body;
+		},
 		async cancel(accountId: string, orderId: string): Promise<boolean> {
 			const q = new URLSearchParams({
 				account_id: accountId,
@@ -730,6 +849,18 @@ export interface CatalogArmResult {
 	readonly dailyGrossRewardsByUtcDay?: Readonly<Record<string, number>>;
 	/** Optional per-arm rewards-ranker selector replay telemetry (CLI `--json-out`; omitted when unused). */
 	readonly rewardsSelector?: CatalogArmRewardsSelectorSummary;
+	/** Optional post-only SELL and taker FOK telemetry (omitted when zero/unused). */
+	readonly sellProceedsUsdc?: number;
+	readonly realizedSellPnlUsdc?: number;
+	readonly sellFillsCount?: number;
+	readonly sellsRefusedInsufficientInventory?: number;
+	readonly sellOverfillAnomalies?: number;
+	readonly takerFillsCount?: number;
+	readonly takerFeesUsdc?: number;
+	readonly takerFeePatchedCount?: number;
+	readonly takesSkippedCancelRace?: number;
+	readonly takesNoMatch?: number;
+	readonly takesRefusedByReason?: Readonly<Record<string, number>>;
 }
 
 export interface CatalogHealthDetails {
@@ -1308,6 +1439,84 @@ export function mergeCatalogReplayReports(
 			};
 		}
 
+		const sellProceedsUsdc = armShards.reduce(
+			(acc, a) => acc + (a.sellProceedsUsdc ?? 0),
+			0,
+		);
+		const realizedSellPnlUsdc = armShards.reduce(
+			(acc, a) => acc + (a.realizedSellPnlUsdc ?? 0),
+			0,
+		);
+		const sellFillsCount = armShards.reduce(
+			(acc, a) => acc + (a.sellFillsCount ?? 0),
+			0,
+		);
+		const sellsRefusedInsufficientInventory = armShards.reduce(
+			(acc, a) => acc + (a.sellsRefusedInsufficientInventory ?? 0),
+			0,
+		);
+		const sellOverfillAnomalies = armShards.reduce(
+			(acc, a) => acc + (a.sellOverfillAnomalies ?? 0),
+			0,
+		);
+		const takerFillsCount = armShards.reduce(
+			(acc, a) => acc + (a.takerFillsCount ?? 0),
+			0,
+		);
+		const takerFeesUsdc = armShards.reduce(
+			(acc, a) => acc + (a.takerFeesUsdc ?? 0),
+			0,
+		);
+		const takerFeePatchedCount = armShards.reduce(
+			(acc, a) => acc + (a.takerFeePatchedCount ?? 0),
+			0,
+		);
+		const takesSkippedCancelRace = armShards.reduce(
+			(acc, a) => acc + (a.takesSkippedCancelRace ?? 0),
+			0,
+		);
+		const takesNoMatch = armShards.reduce(
+			(acc, a) => acc + (a.takesNoMatch ?? 0),
+			0,
+		);
+		const mergedTakesRefused = sumNumberMaps(
+			armShards
+				.map((a) => a.takesRefusedByReason)
+				.filter((m): m is Readonly<Record<string, number>> => m !== undefined),
+		);
+		const sellTakeFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "sellProceedsUsdc"
+				| "realizedSellPnlUsdc"
+				| "sellFillsCount"
+				| "sellsRefusedInsufficientInventory"
+				| "sellOverfillAnomalies"
+				| "takerFillsCount"
+				| "takerFeesUsdc"
+				| "takerFeePatchedCount"
+				| "takesSkippedCancelRace"
+				| "takesNoMatch"
+				| "takesRefusedByReason"
+			>
+		> = {
+			...(sellProceedsUsdc > 0 ? { sellProceedsUsdc } : {}),
+			...(realizedSellPnlUsdc !== 0 ? { realizedSellPnlUsdc } : {}),
+			...(sellFillsCount > 0 ? { sellFillsCount } : {}),
+			...(sellsRefusedInsufficientInventory > 0
+				? { sellsRefusedInsufficientInventory }
+				: {}),
+			...(sellOverfillAnomalies > 0 ? { sellOverfillAnomalies } : {}),
+			...(takerFillsCount > 0 ? { takerFillsCount } : {}),
+			...(takerFeesUsdc > 0 ? { takerFeesUsdc } : {}),
+			...(takerFeePatchedCount > 0 ? { takerFeePatchedCount } : {}),
+			...(takesSkippedCancelRace > 0 ? { takesSkippedCancelRace } : {}),
+			...(takesNoMatch > 0 ? { takesNoMatch } : {}),
+			...(Object.keys(mergedTakesRefused).length > 0
+				? { takesRefusedByReason: mergedTakesRefused }
+				: {}),
+		};
+
 		mergedArms.push({
 			accountId: ref.accountId,
 			spec: ref.spec,
@@ -1331,6 +1540,7 @@ export function mergeCatalogReplayReports(
 			...rewardsFields,
 			...simMergeFields,
 			...rewardsSelectorFields,
+			...sellTakeFields,
 		});
 	}
 
@@ -1446,6 +1656,7 @@ interface TrackedOrder {
 	placedAtMs: number;
 	fairAtPlacement: number | null;
 	gameStateKeyAtPlacement: string | null;
+	side?: "BUY" | "SELL";
 }
 
 interface HoldingState {
@@ -1454,6 +1665,9 @@ interface HoldingState {
 	feesUsdc: number;
 	rebateUsdc: number;
 	lots: MarketMakerHoldingLot[];
+	sellProceedsUsdc: number;
+	retiredSellCostUsdc: number;
+	realizedSellPnlUsdc: number;
 }
 
 interface OrderFillTotals {
@@ -1461,6 +1675,7 @@ interface OrderFillTotals {
 	amountUsd: number;
 	feesUsdc: number;
 	rebateUsdc: number;
+	appliedFeePatchUsdc?: number;
 }
 
 interface RawFill {
@@ -1470,6 +1685,7 @@ interface RawFill {
 	price: number;
 	shares: number;
 	queueAheadAtPlacement: number;
+	side?: "BUY" | "SELL";
 }
 
 interface MarketMergeTotals {
@@ -1521,6 +1737,18 @@ interface ArmState {
 	scoringMinutes: number;
 	quotedMinutes: number;
 	selectorState: ArmRewardsSelectorState | null;
+	sellFillsCount: number;
+	sellsRefusedInsufficientInventory: number;
+	sellOverfillAnomalies: number;
+	takerFillsCount: number;
+	takerFeesUsdc: number;
+	takerFeePatchedCount: number;
+	takesSkippedCancelRace: number;
+	takesNoMatch: number;
+	takesRefusedByReason: Record<string, number>;
+	lastTakeNoFillAtMsByMarket: Map<string, number>;
+	patchedTakerFeeByOrder: Map<string, number>;
+	takerOrders: Set<string>;
 }
 
 const FORBIDDEN_REASON_KEYS = new Set([
@@ -2091,6 +2319,18 @@ export async function runCatalogReplay(
 			scoringMinutes: 0,
 			quotedMinutes: 0,
 			selectorState,
+			sellFillsCount: 0,
+			sellsRefusedInsufficientInventory: 0,
+			sellOverfillAnomalies: 0,
+			takerFillsCount: 0,
+			takerFeesUsdc: 0,
+			takerFeePatchedCount: 0,
+			takesSkippedCancelRace: 0,
+			takesNoMatch: 0,
+			takesRefusedByReason: {},
+			lastTakeNoFillAtMsByMarket: new Map(),
+			patchedTakerFeeByOrder: new Map(),
+			takerOrders: new Set(),
 		};
 	});
 
@@ -2180,20 +2420,27 @@ export async function runCatalogReplay(
 		tokenId: string,
 		totalShares: number,
 		totalAmountUsd: number,
-		totalFeesUsdc: number,
+		rawTotalFeesUsdc: number,
 		totalRebateUsdc: number,
 		fallbackPrice: number,
 		tMs: number,
+		side: "BUY" | "SELL" = "BUY",
+		isTaker = false,
 	): void => {
 		const prev = arm.seenOrderTotals.get(k) ?? {
 			shares: 0,
 			amountUsd: 0,
 			feesUsdc: 0,
 			rebateUsdc: 0,
+			appliedFeePatchUsdc: 0,
 		};
+		const prevPatch = prev.appliedFeePatchUsdc ?? 0;
+		const nextPatch = arm.patchedTakerFeeByOrder.get(k) ?? 0;
+		const prevEffFees = prev.feesUsdc + prevPatch;
+		const nextEffFees = rawTotalFeesUsdc + nextPatch;
 		const dShares = totalShares - prev.shares;
 		const dAmount = totalAmountUsd - prev.amountUsd;
-		const dFees = totalFeesUsdc - prev.feesUsdc;
+		const dFees = nextEffFees - prevEffFees;
 		const dRebate = totalRebateUsdc - prev.rebateUsdc;
 		if (dShares <= EPS && Math.abs(dFees) <= EPS && Math.abs(dRebate) <= EPS) {
 			return;
@@ -2201,8 +2448,9 @@ export async function runCatalogReplay(
 		arm.seenOrderTotals.set(k, {
 			shares: totalShares,
 			amountUsd: totalAmountUsd,
-			feesUsdc: totalFeesUsdc,
+			feesUsdc: rawTotalFeesUsdc,
 			rebateUsdc: totalRebateUsdc,
+			...(nextPatch > 0 ? { appliedFeePatchUsdc: nextPatch } : {}),
 		});
 		const info = tokenMeta.get(tokenId);
 		if (!info) return;
@@ -2212,28 +2460,73 @@ export async function runCatalogReplay(
 			feesUsdc: 0,
 			rebateUsdc: 0,
 			lots: [],
+			sellProceedsUsdc: 0,
+			retiredSellCostUsdc: 0,
+			realizedSellPnlUsdc: 0,
 		};
 		const addShares = Math.max(0, dShares);
-		const addCost = Math.max(0, dAmount);
-		h.shares += addShares;
-		h.costUsdc += addCost;
+		const addAmount = Math.max(0, dAmount);
+		const orderIsTaker = isTaker || arm.takerOrders.has(k);
 		h.feesUsdc += dFees;
 		h.rebateUsdc += dRebate;
-		if (addShares > EPS) {
-			h.lots.push({ shares: addShares, costUsdc: addCost });
-			arm.lastFillAt.set(tokenId, tMs);
-			const fillPx = addCost > 0 ? addCost / addShares : fallbackPrice;
-			arm.fills.push({
-				t: tMs,
-				conditionId: info.market.conditionId,
-				tokenId,
-				price: fillPx,
-				shares: addShares,
-				queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
-			});
+		if (side === "SELL") {
+			if (addShares > EPS) {
+				const overfill =
+					addShares > h.shares + EPS || !isMergeLotsIntegrityOk(h);
+				const retireQty = Math.min(addShares, h.shares);
+				const ret = retireMergedLotsFifo(h.lots, retireQty);
+				if (overfill || ret.anomalousCost) {
+					arm.sellOverfillAnomalies += 1;
+				}
+				h.lots = ret.remaining;
+				const nextShares = ret.remaining.reduce((s, l) => s + l.shares, 0);
+				h.shares = nextShares <= EPS ? 0 : nextShares;
+				h.costUsdc =
+					h.shares === 0
+						? 0
+						: ret.remaining.reduce((s, l) => s + l.costUsdc, 0);
+				h.sellProceedsUsdc += addAmount;
+				h.retiredSellCostUsdc += ret.retiredCostUsdc;
+				h.realizedSellPnlUsdc += addAmount - ret.retiredCostUsdc;
+				arm.sellFillsCount += 1;
+				// Do NOT bump arm.lastFillAt on SELL fills (keeps BUY filled-leg pause scoped to BUYs).
+				const fillPx = addAmount > 0 ? addAmount / addShares : fallbackPrice;
+				arm.fills.push({
+					t: tMs,
+					conditionId: info.market.conditionId,
+					tokenId,
+					price: fillPx,
+					shares: addShares,
+					queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
+					side: "SELL",
+				});
+			}
+		} else {
+			h.shares += addShares;
+			h.costUsdc += addAmount;
+			if (addShares > EPS) {
+				h.lots.push({ shares: addShares, costUsdc: addAmount });
+				arm.lastFillAt.set(tokenId, tMs);
+				if (orderIsTaker) {
+					arm.takerFillsCount += 1;
+				}
+				const fillPx = addAmount > 0 ? addAmount / addShares : fallbackPrice;
+				arm.fills.push({
+					t: tMs,
+					conditionId: info.market.conditionId,
+					tokenId,
+					price: fillPx,
+					shares: addShares,
+					queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
+				});
+			}
+		}
+		if (orderIsTaker) {
+			arm.takerFeesUsdc += dFees;
 		}
 		arm.feesUsdc += dFees;
 		arm.makerRebateUsdc += dRebate;
+		// Keep HoldingState even when shares hits 0 so proceeds, retired cost, fees, and rebates settle.
 		arm.holdings.set(tokenId, h);
 	};
 
@@ -2259,6 +2552,12 @@ export async function runCatalogReplay(
 				const orig = Number(r.attributes.originalSize ?? prev?.shares ?? 0);
 				const matched = Number(r.attributes.sizeMatched ?? 0);
 				const remaining = orig - matched;
+				const rawSide =
+					typeof r.attributes.side === "string"
+						? r.attributes.side.toUpperCase()
+						: undefined;
+				const side: "BUY" | "SELL" | undefined =
+					rawSide === "SELL" ? "SELL" : rawSide === "BUY" ? "BUY" : prev?.side;
 				return {
 					orderId: r.order_id,
 					conditionId: prev?.conditionId ?? "",
@@ -2269,6 +2568,7 @@ export async function runCatalogReplay(
 					placedAtMs: prev?.placedAtMs ?? tMs,
 					fairAtPlacement: prev?.fairAtPlacement ?? null,
 					gameStateKeyAtPlacement: prev?.gameStateKeyAtPlacement ?? null,
+					...(side === "SELL" ? { side: "SELL" as const } : {}),
 				};
 			})
 			.filter((o) => o.shares > EPS);
@@ -2288,6 +2588,8 @@ export async function runCatalogReplay(
 			{
 				orderId: string;
 				tokenId: string;
+				side: "BUY" | "SELL";
+				isTaker: boolean;
 				dShares: number;
 				dNotional: number;
 				dFees: number;
@@ -2296,15 +2598,22 @@ export async function runCatalogReplay(
 			}
 		>();
 		for (const ev of events) {
+			const evSide: "BUY" | "SELL" =
+				ev.side?.toUpperCase() === "SELL" ? "SELL" : "BUY";
+			const evTaker = ev.liquidity?.toUpperCase() === "TAKER";
 			const g = grouped.get(ev.order_id) ?? {
 				orderId: ev.order_id,
 				tokenId: ev.token_id,
+				side: evSide,
+				isTaker: evTaker,
 				dShares: 0,
 				dNotional: 0,
 				dFees: 0,
 				dRebate: 0,
 				fallbackPx: ev.avg_price ?? 0,
 			};
+			if (evSide === "SELL") g.side = "SELL";
+			if (evTaker) g.isTaker = true;
 			g.dShares += ev.qty;
 			g.dNotional += ev.notional;
 			g.dFees += ev.fee_usdc;
@@ -2330,6 +2639,8 @@ export async function runCatalogReplay(
 				prev.rebateUsdc + g.dRebate,
 				g.fallbackPx,
 				tMs,
+				g.side,
+				g.isTaker,
 			);
 		}
 	};
@@ -2617,6 +2928,11 @@ export async function runCatalogReplay(
 		for (const row of rows) {
 			const k = `${genPrefix}:${row.order_id}`;
 			seenInHistory.add(row.order_id);
+			const rowSide: "BUY" | "SELL" =
+				row.side?.toUpperCase() === "SELL" ? "SELL" : "BUY";
+			const rowTaker =
+				Array.isArray(row.liquidity) &&
+				row.liquidity.some((l) => l?.toUpperCase() === "TAKER");
 			recordFillDelta(
 				arm,
 				k,
@@ -2627,6 +2943,8 @@ export async function runCatalogReplay(
 				row.maker_rebate_usdc,
 				row.avg_price ?? 0,
 				tMs,
+				rowSide,
+				rowTaker,
 			);
 		}
 		// AccountEngine.history() sorts closed_ns desc (0 for open), so open partial fills
@@ -2641,6 +2959,18 @@ export async function runCatalogReplay(
 				const k = `${genPrefix}:${r.order_id}`;
 				const prev = arm.seenOrderTotals.get(k);
 				if (prev && matched <= prev.shares + EPS) continue;
+				const rawSide =
+					typeof r.attributes.side === "string"
+						? r.attributes.side.toUpperCase()
+						: undefined;
+				const openSide: "BUY" | "SELL" = rawSide === "SELL" ? "SELL" : "BUY";
+				const openLiq = r.attributes.liquidity;
+				const openTaker =
+					r.attributes.taker === true ||
+					(Array.isArray(openLiq) &&
+						openLiq.some(
+							(l) => typeof l === "string" && l.toUpperCase() === "TAKER",
+						));
 				recordFillDelta(
 					arm,
 					k,
@@ -2651,6 +2981,8 @@ export async function runCatalogReplay(
 					prev?.rebateUsdc ?? 0,
 					px,
 					tMs,
+					openSide,
+					openTaker,
 				);
 			}
 		}
@@ -2662,6 +2994,10 @@ export async function runCatalogReplay(
 	const anyRewardsBand = armRewardsFlags.some(Boolean);
 	const anyRewardsSelector = arms.some((a) => a.selectorState !== null);
 	const enableRewardsSubstrate = isRewardsMaker || anyRewardsBand;
+	const anyV3Arm = !isRewardsMaker && arms.some((a) => isV3Arm(a.config));
+	const kalshiTimeline = anyV3Arm
+		? createKalshiOrderbookTimeline(meta.externalSignals)
+		: null;
 	const metarTimeline = enableRewardsSubstrate
 		? createMetarWeatherTimeline(meta.externalSignals)
 		: null;
@@ -3001,7 +3337,7 @@ export async function runCatalogReplay(
 						)
 						.map((o) => ({
 							tokenId: o.tokenId,
-							side: "BUY" as const,
+							side: o.side ?? ("BUY" as const),
 							price: o.limitPrice,
 							shares: o.shares,
 						}));
@@ -3017,6 +3353,7 @@ export async function runCatalogReplay(
 				}
 			}
 
+			const pendingSellSharesByToken = new Map<string, number>();
 			const pendingCancels: {
 				cmd: CatalogBatchCommand;
 				orderId: string;
@@ -3025,6 +3362,7 @@ export async function runCatalogReplay(
 				cmd: CatalogBatchCommand;
 				market: CatalogReplayMarketMeta;
 				tokenId: string;
+				side: "BUY" | "SELL";
 				level: number;
 				limitPrice: number;
 				shares: number;
@@ -3033,18 +3371,52 @@ export async function runCatalogReplay(
 				gameKey: string;
 			}[] = [];
 
+			const recordTakerReceiptFeePatch = (
+				receipt: PaperOrderReceipt,
+				takerFeeRate: number,
+			): void => {
+				const genPrefix = bootKey ?? `g${bootGen}`;
+				const ok = `${genPrefix}:${receipt.order_id}`;
+				arm.takerOrders.add(ok);
+				placementQueueByOrder.set(ok, Number.NaN);
+				const filledShares = Number(
+					receipt.total_shares ?? receipt.attributes.sizeMatched ?? 0,
+				);
+				const fillPrice = Number(
+					receipt.fill_price ??
+						(filledShares > 0 ? receipt.filled_size_usdc / filledShares : 0),
+				);
+				const rawReceiptFee = Number(receipt.fees_usdc ?? 0);
+				if (
+					filledShares > EPS &&
+					rawReceiptFee <= EPS &&
+					takerFeeRate > 0 &&
+					!arm.patchedTakerFeeByOrder.has(ok)
+				) {
+					const patch = computeTakerFeeUsdc(
+						filledShares,
+						takerFeeRate,
+						fillPrice,
+					);
+					if (patch > 0) {
+						arm.patchedTakerFeeByOrder.set(ok, patch);
+						arm.takerFeePatchedCount += 1;
+					}
+				}
+			};
+
 			let sawBootLost = false;
 			for (const m of markets) {
 				const tickSize = tickSizeAt(m, nowMs);
 				let planCancels: readonly { readonly orderId: string }[];
-				let planIntents: readonly {
+				let planIntents: readonly ReplayIntentLike[];
+				let planTakes: readonly {
 					readonly tokenId: string;
 					readonly outcome: string;
-					readonly level: number;
 					readonly limitPrice: number;
 					readonly shares: number;
 					readonly sizeUsdc: number;
-				}[];
+				}[] = [];
 				let fairA: number | null;
 				let gameKey: string;
 
@@ -3241,8 +3613,12 @@ export async function runCatalogReplay(
 								? { fairAtPlacement: o.fairAtPlacement }
 								: {}),
 							gameStateKeyAtPlacement: o.gameStateKeyAtPlacement,
+							...(o.side === "SELL" ? { side: "SELL" as const } : {}),
 						}));
 
+					const lastTakeNoFillAtMs = arm.lastTakeNoFillAtMsByMarket.get(
+						m.conditionId,
+					);
 					const account: MarketMakerAccountFacts = {
 						holdings: m.tokens
 							.filter((tok) => arm.holdings.has(tok.tokenId))
@@ -3252,7 +3628,7 @@ export async function runCatalogReplay(
 									tokenId: tok.tokenId,
 									shares: h.shares,
 									costUsdc: h.costUsdc,
-									...(mmCfg.hedgeCapBasis !== undefined
+									...(mmCfg.hedgeCapBasis !== undefined || isV3Arm(mmCfg)
 										? { lots: h.lots }
 										: {}),
 								};
@@ -3267,6 +3643,7 @@ export async function runCatalogReplay(
 									arm.lastFillAt.get(tok.tokenId) as number,
 								]),
 						),
+						...(lastTakeNoFillAtMs !== undefined ? { lastTakeNoFillAtMs } : {}),
 					};
 
 					if (hasRewardsBand) {
@@ -3338,6 +3715,40 @@ export async function runCatalogReplay(
 							fairA = plan.diagnostics.fairA;
 							gameKey = "rewards";
 						}
+					} else if (isV3Arm(mmCfg)) {
+						const game = gameStateAt(
+							m,
+							startByCond.get(m.conditionId) ?? null,
+							nowMs,
+						);
+						const externalFair = toExternalFairWire(
+							kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
+						);
+						const v3Input: MarketMakerV3Input = {
+							nowMs,
+							conditionId: m.conditionId,
+							tokens,
+							game,
+							account,
+							ownOrders,
+							externalFair,
+							endDateMs: parseStartMs(m.endDateIso),
+						};
+						const v3Plan = planV3Intelligent(
+							v3Input,
+							mmCfg as unknown as MarketMakerV3Config,
+						);
+						const rk = v3Plan.detail
+							? `${v3Plan.reason}:${v3Plan.detail}`
+							: v3Plan.reason;
+						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+						arm.plans += 1;
+						if (v3Plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+						if (v3Plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+						planCancels = v3Plan.cancels;
+						planIntents = [...v3Plan.intents, ...v3Plan.sellIntents];
+						fairA = v3Plan.diagnostics.pStarA;
+						gameKey = planner.gameStateKey(game);
 					} else {
 						const game = gameStateAt(
 							m,
@@ -3364,10 +3775,279 @@ export async function runCatalogReplay(
 						if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
 						planCancels = plan.cancels;
 						planIntents = plan.intents;
+						planTakes = plan.takes ?? [];
 						fairA = plan.diagnostics.fairA;
 						gameKey = planner.gameStateKey(game);
 					}
 				}
+
+				// Strict CANCEL_THEN_TAKE for v1 takerHedgeBandShares / planTwoSidedQuotes.
+				if (planTakes.length > 0) {
+					let sawCancelRace = false;
+					if (useBatched) {
+						if (planCancels.length > 0) {
+							const cancelResults = await sendCommandsChunked(
+								planCancels.map((c) => ({
+									op: "cancel" as const,
+									account_id: arm.accountId,
+									starting_balance_usdc: options.startingBalanceUsdc,
+									order_id: c.orderId,
+								})),
+							);
+							for (const r of cancelResults) {
+								const oid = (planCancels[r.index] as { orderId: string })
+									.orderId;
+								if (r.status === 204) {
+									arm.ownOrders = arm.ownOrders.filter(
+										(o) => o.orderId !== oid,
+									);
+								} else if (r.status === 404) {
+									sawCancelRace = true;
+									arm.ownOrders = arm.ownOrders.filter(
+										(o) => o.orderId !== oid,
+									);
+								} else if (r.status === 410) {
+									stateLostEvents += 1;
+									sawBootLost = true;
+									arm.ownOrders = [];
+									arm.fillCursor = 0;
+									break;
+								} else if (
+									r.status === 503 &&
+									detailCode(new CatalogHttpError(503, r.detail)) ===
+										"paper_account_faulted"
+								) {
+									arm.faulted = true;
+									accountFaults += 1;
+									arm.ownOrders = [];
+									break;
+								} else {
+									throw new CatalogHttpError(r.status, r.detail);
+								}
+							}
+						}
+					} else {
+						for (const c of planCancels) {
+							try {
+								const canceled = await client.cancel(arm.accountId, c.orderId);
+								if (!canceled) {
+									sawCancelRace = true;
+								}
+							} catch (err) {
+								if (err instanceof CatalogHttpError && err.status === 410) {
+									stateLostEvents += 1;
+									sawBootLost = true;
+									arm.ownOrders = [];
+									break;
+								}
+								if (
+									err instanceof CatalogHttpError &&
+									err.status === 503 &&
+									detailCode(err) === "paper_account_faulted"
+								) {
+									arm.faulted = true;
+									accountFaults += 1;
+									arm.ownOrders = [];
+									break;
+								}
+								throw err;
+							}
+							arm.ownOrders = arm.ownOrders.filter(
+								(o) => o.orderId !== c.orderId,
+							);
+						}
+					}
+					if (arm.faulted || sawBootLost) break;
+					if (sawCancelRace) {
+						arm.takesSkippedCancelRace += 1;
+						continue;
+					}
+
+					for (const take of planTakes) {
+						const takerFeeRate = resolvePitTakerFeeRate(m, nowMs);
+						if (takerFeeRate === null) {
+							arm.takesRefusedByReason.taker_fee_unknown =
+								(arm.takesRefusedByReason.taker_fee_unknown ?? 0) + 1;
+							continue;
+						}
+						arm.seq += 1;
+						arm.hasInteracted = true;
+						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
+						const outcome =
+							tokenMeta.get(take.tokenId)?.tapeOutcome || take.outcome || "0";
+						const req: PlaceTakerFokRequest = {
+							account_id: arm.accountId,
+							starting_balance_usdc: options.startingBalanceUsdc,
+							client_order_id: clientOrderId,
+							market_id: `prediction-market:polymarket:${m.conditionId}`,
+							token_id: take.tokenId,
+							maker_post_only: false,
+							outcome,
+							side: "BUY",
+							size_usdc: take.sizeUsdc,
+							limit_price: take.limitPrice,
+							attributes: {
+								token_id: take.tokenId,
+								condition_id: m.conditionId,
+								orderType: "FOK",
+								placement: "market_fok",
+							},
+						};
+						if (useBatched) {
+							const [r0] = await sendCommandsChunked([
+								{ op: "place_taker_fok", request: req },
+							]);
+							if (!r0) continue;
+							if (r0.status === 409) {
+								arm.takesNoMatch += 1;
+								arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
+								continue;
+							}
+							if (r0.status === 422) {
+								const code = detailCode(new CatalogHttpError(422, r0.detail));
+								arm.takesRefusedByReason[code] =
+									(arm.takesRefusedByReason[code] ?? 0) + 1;
+								arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
+								continue;
+							}
+							if (r0.status === 410) {
+								stateLostEvents += 1;
+								sawBootLost = true;
+								arm.ownOrders = [];
+								arm.fillCursor = 0;
+								break;
+							}
+							if (
+								r0.status === 503 &&
+								detailCode(new CatalogHttpError(503, r0.detail)) ===
+									"paper_account_faulted"
+							) {
+								arm.faulted = true;
+								accountFaults += 1;
+								arm.ownOrders = [];
+								break;
+							}
+							if (r0.status !== 200 || !r0.body) {
+								throw new CatalogHttpError(r0.status, r0.detail);
+							}
+							if (r0.body.bootId && r0.body.bootId !== bootKey) {
+								handleBootTransition(r0.body.bootId, nowMs);
+								sawBootLost = true;
+								break;
+							}
+							// Single-home fill accounting: syncArmFromBatch ingests shares/notional; only patch missing fee here.
+							recordTakerReceiptFeePatch(r0.body, takerFeeRate);
+						} else {
+							if (typeof client.placeTakerFok !== "function") {
+								throw new Error(
+									"catalog client does not implement placeTakerFok (Path B required)",
+								);
+							}
+							let receipt: PaperOrderReceipt;
+							try {
+								receipt = await client.placeTakerFok(req);
+							} catch (err) {
+								if (err instanceof CatalogHttpError && err.status === 409) {
+									arm.takesNoMatch += 1;
+									arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
+									continue;
+								}
+								if (err instanceof CatalogHttpError && err.status === 422) {
+									const code = detailCode(err);
+									arm.takesRefusedByReason[code] =
+										(arm.takesRefusedByReason[code] ?? 0) + 1;
+									arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
+									continue;
+								}
+								if (err instanceof CatalogHttpError && err.status === 410) {
+									stateLostEvents += 1;
+									sawBootLost = true;
+									arm.ownOrders = [];
+									break;
+								}
+								if (
+									err instanceof CatalogHttpError &&
+									err.status === 503 &&
+									detailCode(err) === "paper_account_faulted"
+								) {
+									arm.faulted = true;
+									accountFaults += 1;
+									arm.ownOrders = [];
+									break;
+								}
+								throw err;
+							}
+							if (receipt.bootId && receipt.bootId !== bootKey) {
+								handleBootTransition(receipt.bootId, nowMs);
+								sawBootLost = true;
+								break;
+							}
+							// Single-home fill accounting: syncArm ingests shares/notional; only patch missing fee here.
+							recordTakerReceiptFeePatch(receipt, takerFeeRate);
+						}
+					}
+					if (arm.faulted || sawBootLost) break;
+					continue;
+				}
+
+				const resolveValidatedIntentSide = (
+					q: ReplayIntentLike,
+				): "BUY" | "SELL" | null => {
+					const rawSide = q.side;
+					if (
+						rawSide !== undefined &&
+						rawSide !== "BUY" &&
+						rawSide !== "SELL"
+					) {
+						arm.refusedByReason.invalid_order_side =
+							(arm.refusedByReason.invalid_order_side ?? 0) + 1;
+						return null;
+					}
+					const side: "BUY" | "SELL" = rawSide === "SELL" ? "SELL" : "BUY";
+					if (side === "SELL") {
+						const heldShares = arm.holdings.get(q.tokenId)?.shares ?? 0;
+						let reservedSellShares =
+							pendingSellSharesByToken.get(q.tokenId) ?? 0;
+						for (const o of arm.ownOrders) {
+							if (o.tokenId === q.tokenId && o.side === "SELL") {
+								reservedSellShares += o.shares;
+							}
+						}
+						if (
+							!(heldShares > EPS) ||
+							q.shares > heldShares - reservedSellShares + EPS
+						) {
+							arm.sellsRefusedInsufficientInventory += 1;
+							return null;
+						}
+						pendingSellSharesByToken.set(
+							q.tokenId,
+							(pendingSellSharesByToken.get(q.tokenId) ?? 0) + q.shares,
+						);
+					}
+					return side;
+				};
+
+				const computeQueueAtPlacement = (
+					tokBook: CatalogBookSnapshot | undefined,
+					side: "BUY" | "SELL",
+					limitPrice: number,
+				): number => {
+					if (side === "SELL") {
+						return tokBook &&
+							tokBook.ask !== null &&
+							Math.abs(limitPrice - tokBook.ask) <= EPS &&
+							tokBook.ask_size !== null
+							? tokBook.ask_size
+							: Number.NaN;
+					}
+					return tokBook &&
+						tokBook.bid !== null &&
+						Math.abs(limitPrice - tokBook.bid) <= EPS &&
+						tokBook.bid_size !== null
+						? tokBook.bid_size
+						: Number.NaN;
+				};
 
 				if (useBatched) {
 					for (const c of planCancels) {
@@ -3382,6 +4062,8 @@ export async function runCatalogReplay(
 						});
 					}
 					for (const q of planIntents) {
+						const side = resolveValidatedIntentSide(q);
+						if (side === null) continue;
 						arm.seq += 1;
 						arm.hasInteracted = true;
 						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
@@ -3391,18 +4073,17 @@ export async function runCatalogReplay(
 							m.conditionId,
 							q.tokenId,
 						);
-						const queueAtPlacement =
-							tokBook &&
-							tokBook.bid !== null &&
-							Math.abs(q.limitPrice - tokBook.bid) <= EPS &&
-							tokBook.bid_size !== null
-								? tokBook.bid_size
-								: Number.NaN;
+						const queueAtPlacement = computeQueueAtPlacement(
+							tokBook,
+							side,
+							q.limitPrice,
+						);
 						const outcome =
 							tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
 						pendingPlaces.push({
 							market: m,
 							tokenId: q.tokenId,
+							side,
 							level: q.level,
 							limitPrice: q.limitPrice,
 							shares: q.shares,
@@ -3424,7 +4105,7 @@ export async function runCatalogReplay(
 									token_id: q.tokenId,
 									maker_post_only: true,
 									outcome,
-									side: "BUY",
+									side,
 									size_usdc: q.sizeUsdc,
 									limit_price: q.limitPrice,
 									attributes: {
@@ -3464,6 +4145,8 @@ export async function runCatalogReplay(
 				if (arm.faulted || sawBootLost) break;
 
 				for (const q of planIntents) {
+					const side = resolveValidatedIntentSide(q);
+					if (side === null) continue;
 					arm.seq += 1;
 					arm.hasInteracted = true;
 					const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
@@ -3473,13 +4156,11 @@ export async function runCatalogReplay(
 						m.conditionId,
 						q.tokenId,
 					);
-					const queueAtPlacement =
-						tokBook &&
-						tokBook.bid !== null &&
-						Math.abs(q.limitPrice - tokBook.bid) <= EPS &&
-						tokBook.bid_size !== null
-							? tokBook.bid_size
-							: Number.NaN;
+					const queueAtPlacement = computeQueueAtPlacement(
+						tokBook,
+						side,
+						q.limitPrice,
+					);
 					const outcome =
 						tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
 					let receipt: PaperOrderReceipt;
@@ -3492,7 +4173,7 @@ export async function runCatalogReplay(
 							token_id: q.tokenId,
 							maker_post_only: true,
 							outcome,
-							side: "BUY",
+							side,
 							size_usdc: q.sizeUsdc,
 							limit_price: q.limitPrice,
 							attributes: {
@@ -3556,6 +4237,7 @@ export async function runCatalogReplay(
 											? fairA
 											: Number((1 - fairA).toFixed(8)),
 								gameStateKeyAtPlacement: gameKey,
+								...(side === "SELL" ? { side: "SELL" as const } : {}),
 							});
 						}
 					}
@@ -3659,6 +4341,9 @@ export async function runCatalogReplay(
 									placedAtMs: nowMs,
 									fairAtPlacement: metaItem.fairAtPlacement,
 									gameStateKeyAtPlacement: metaItem.gameKey,
+									...(metaItem.side === "SELL"
+										? { side: "SELL" as const }
+										: {}),
 								});
 							}
 						}
@@ -3793,7 +4478,11 @@ export async function runCatalogReplay(
 					midsByToken.get(f.tokenId) as { t: number; m: number | null }[],
 					f.t + h,
 				);
-				return hit === null || hit.m === null ? null : 100 * (hit.m - f.price);
+				return hit === null || hit.m === null
+					? null
+					: f.side === "SELL"
+						? 100 * (f.price - hit.m)
+						: 100 * (hit.m - f.price);
 			}),
 		}));
 
@@ -3819,16 +4508,24 @@ export async function runCatalogReplay(
 			let valueUsdc = 0;
 			let feesUsdc = 0;
 			let makerRebateUsdc = 0;
+			let sellProceedsUsdc = 0;
+			let realizedSellPnlUsdc = 0;
 			let unpriced = false;
 			const held: MarketResult["held"][number][] = [];
 			for (const tok of m.tokens) {
 				const h = arm.holdings.get(tok.tokenId);
 				if (!h) continue;
-				// Accumulate per-market fees/rebates before the EPS share skip so full-merge tokens retain fees in netUsdc.
+				// Accumulate per-market fees/rebates and SELL proceeds/retired cost before the EPS share skip.
 				feesUsdc += h.feesUsdc;
 				makerRebateUsdc += h.rebateUsdc;
 				// quant-proof-checklist #5: never net rebates into fill cost, pair cost, or settled PnL.
 				costUsdc += h.feesUsdc;
+				if (h.sellProceedsUsdc > 0 || h.retiredSellCostUsdc > 0) {
+					costUsdc += h.retiredSellCostUsdc;
+					valueUsdc += h.sellProceedsUsdc;
+					sellProceedsUsdc += h.sellProceedsUsdc;
+					realizedSellPnlUsdc += h.realizedSellPnlUsdc;
+				}
 				if (h.shares <= EPS) continue;
 				const effectiveCost = h.costUsdc + h.feesUsdc;
 				costUsdc += h.costUsdc;
@@ -3909,6 +4606,9 @@ export async function runCatalogReplay(
 				markout60sMeanCents,
 				markout300sMeanCents,
 				held,
+				...(sellProceedsUsdc > 0 || realizedSellPnlUsdc !== 0
+					? { sellProceedsUsdc, realizedSellPnlUsdc }
+					: {}),
 			};
 		});
 
@@ -4021,6 +4721,60 @@ export async function runCatalogReplay(
 				})()
 			: {};
 
+		let armSellProceedsUsdc = 0;
+		let armRealizedSellPnlUsdc = 0;
+		for (const mr of marketResults) {
+			armSellProceedsUsdc += mr.sellProceedsUsdc ?? 0;
+			armRealizedSellPnlUsdc += mr.realizedSellPnlUsdc ?? 0;
+		}
+		const sellTakeFields: Partial<
+			Pick<
+				CatalogArmResult,
+				| "sellProceedsUsdc"
+				| "realizedSellPnlUsdc"
+				| "sellFillsCount"
+				| "sellsRefusedInsufficientInventory"
+				| "sellOverfillAnomalies"
+				| "takerFillsCount"
+				| "takerFeesUsdc"
+				| "takerFeePatchedCount"
+				| "takesSkippedCancelRace"
+				| "takesNoMatch"
+				| "takesRefusedByReason"
+			>
+		> = {
+			...(armSellProceedsUsdc > 0
+				? { sellProceedsUsdc: armSellProceedsUsdc }
+				: {}),
+			...(armRealizedSellPnlUsdc !== 0
+				? { realizedSellPnlUsdc: armRealizedSellPnlUsdc }
+				: {}),
+			...(arm.sellFillsCount > 0 ? { sellFillsCount: arm.sellFillsCount } : {}),
+			...(arm.sellsRefusedInsufficientInventory > 0
+				? {
+						sellsRefusedInsufficientInventory:
+							arm.sellsRefusedInsufficientInventory,
+					}
+				: {}),
+			...(arm.sellOverfillAnomalies > 0
+				? { sellOverfillAnomalies: arm.sellOverfillAnomalies }
+				: {}),
+			...(arm.takerFillsCount > 0
+				? { takerFillsCount: arm.takerFillsCount }
+				: {}),
+			...(arm.takerFeesUsdc > 0 ? { takerFeesUsdc: arm.takerFeesUsdc } : {}),
+			...(arm.takerFeePatchedCount > 0
+				? { takerFeePatchedCount: arm.takerFeePatchedCount }
+				: {}),
+			...(arm.takesSkippedCancelRace > 0
+				? { takesSkippedCancelRace: arm.takesSkippedCancelRace }
+				: {}),
+			...(arm.takesNoMatch > 0 ? { takesNoMatch: arm.takesNoMatch } : {}),
+			...(Object.keys(arm.takesRefusedByReason).length > 0
+				? { takesRefusedByReason: { ...arm.takesRefusedByReason } }
+				: {}),
+		};
+
 		return {
 			accountId: arm.accountId,
 			spec: arm.spec,
@@ -4034,6 +4788,7 @@ export async function runCatalogReplay(
 			...rewardsFields,
 			...simMergeFields,
 			...rewardsSelectorFields,
+			...sellTakeFields,
 		};
 	});
 
@@ -4041,6 +4796,11 @@ export async function runCatalogReplay(
 		if (ar.unpricedMarkets.length > 0) {
 			warnings.push(
 				`arm ${ar.spec} (${ar.accountId}) has ${ar.unpricedMarkets.length} held market(s) with no winnerTokenId and no observed book mark; netUsdc reported as NaN`,
+			);
+		}
+		if ((ar.takerFeePatchedCount ?? 0) > 0) {
+			warnings.push(
+				`arm ${ar.spec} (${ar.accountId}) patched taker fees on ${ar.takerFeePatchedCount} FOK fill(s) where sidecar returned fees_usdc=0 with PIT takerFeeRate > 0`,
 			);
 		}
 	}

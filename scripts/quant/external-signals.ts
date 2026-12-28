@@ -21,6 +21,11 @@ import {
 } from "../../app/src/adapters/server/market-data/metar-weather-parser";
 
 export const AWC_METAR_STREAM_KEY = "awc_metar:metar_obs" as const;
+export const KALSHI_ORDERBOOK_STREAM_KEY =
+	"kalshi_orderbook:orderbook_delta" as const;
+
+const KALSHI_MIN_PRICE = 0.0001;
+const KALSHI_MAX_PRICE = 0.9999;
 
 export interface ExternalSignalEvent<
 	TPayload = Readonly<Record<string, unknown>>,
@@ -198,6 +203,213 @@ export function createMetarWeatherTimeline(
 				observedHigh: cached.monotonicHigh,
 				observedAtMs: cached.observedAtMs,
 			};
+		},
+	};
+}
+
+export interface KalshiOrderbookPayload {
+	readonly kalshi_ticker?: string | null;
+	readonly series_ticker?: string | null;
+	readonly event_ticker?: string | null;
+	readonly sport?: string | null;
+	readonly market_type?: string | null;
+	readonly inverted?: boolean | null;
+	readonly event?: string | null;
+	readonly best_bid?: number | null;
+	readonly best_ask?: number | null;
+	readonly best_bid_size?: number | null;
+	readonly best_ask_size?: number | null;
+	readonly mid?: number | null;
+	readonly micro_price?: number | null;
+	readonly spread_cents?: number | null;
+	readonly seq?: number | null;
+}
+
+/** Compatible with `informed-volatility-mm-design` §1 `FairValueSample`. */
+export interface KalshiExternalFairSample {
+	/** Stoikov micro-price in Polymarket `tokens[0]` polarity (already aligned by recorder). */
+	readonly pStar: number;
+	/** Optional model volatility pass-through; always `null` from raw Kalshi L2 (never fabricated). */
+	readonly sigmaModel: number | null;
+	/** Honest observation timestamp in ms: clamped `obsTimeMs <= atMs`, else `atMs`. */
+	readonly observedAtMs: number;
+	/** Replay arrival timestamp (`max(ceil(ts_ns/1e6), receipt_time_ms)`). */
+	readonly receivedAtMs: number;
+	readonly sourceId: typeof KALSHI_ORDERBOOK_STREAM_KEY;
+	readonly kalshiTicker: string | null;
+	readonly sport: string | null;
+	readonly marketType: string | null;
+	/** Provenance only — payload prices are ALREADY polarity-aligned by `kalshi_orderbook.py:1693`. */
+	readonly inverted: boolean;
+	readonly bestBid: number | null;
+	readonly bestAsk: number | null;
+	readonly bestBidSize: number | null;
+	readonly bestAskSize: number | null;
+	readonly mid: number | null;
+	readonly spreadCents: number | null;
+	readonly seq: number | null;
+}
+
+export interface KalshiOrderbookTimeline
+	extends ExternalSignalAdapter<string, KalshiExternalFairSample | null> {
+	readonly hasEvents: boolean;
+}
+
+interface KalshiEntityTimelineState {
+	readonly cursor: ExternalSignalCursor<KalshiOrderbookPayload>;
+	lastValid: KalshiExternalFairSample | null;
+}
+
+function isValidKalshiProb(x: unknown): x is number {
+	return (
+		typeof x === "number" &&
+		Number.isFinite(x) &&
+		x >= KALSHI_MIN_PRICE &&
+		x <= KALSHI_MAX_PRICE
+	);
+}
+
+function isNonNegativeFinite(x: unknown): x is number {
+	return typeof x === "number" && Number.isFinite(x) && x >= 0;
+}
+
+function nonEmptyStrOrNull(x: unknown): string | null {
+	return typeof x === "string" && x.length > 0 ? x : null;
+}
+
+function parseKalshiOrderbookEvent(
+	ev: ExternalSignalEvent<KalshiOrderbookPayload>,
+): KalshiExternalFairSample | null {
+	if (!Number.isFinite(ev.atMs)) return null;
+	const p = ev.payload;
+	if (!p || typeof p !== "object") return null;
+
+	const pStar = p.micro_price;
+	if (!isValidKalshiProb(pStar)) return null;
+
+	const hasBid = p.best_bid !== undefined && p.best_bid !== null;
+	const hasAsk = p.best_ask !== undefined && p.best_ask !== null;
+	if (hasBid && !isValidKalshiProb(p.best_bid)) return null;
+	if (hasAsk && !isValidKalshiProb(p.best_ask)) return null;
+	const bestBid = hasBid ? (p.best_bid as number) : null;
+	const bestAsk = hasAsk ? (p.best_ask as number) : null;
+	if (bestBid !== null && bestAsk !== null && bestBid >= bestAsk) return null;
+
+	const hasBidSize = p.best_bid_size !== undefined && p.best_bid_size !== null;
+	const hasAskSize = p.best_ask_size !== undefined && p.best_ask_size !== null;
+	if (hasBidSize && !isNonNegativeFinite(p.best_bid_size)) return null;
+	if (hasAskSize && !isNonNegativeFinite(p.best_ask_size)) return null;
+	const bestBidSize = hasBidSize ? (p.best_bid_size as number) : null;
+	const bestAskSize = hasAskSize ? (p.best_ask_size as number) : null;
+
+	const mid = isValidKalshiProb(p.mid) ? p.mid : null;
+	const spreadCents = isNonNegativeFinite(p.spread_cents)
+		? p.spread_cents
+		: null;
+	const seq =
+		typeof p.seq === "number" && Number.isSafeInteger(p.seq) && p.seq >= 0
+			? p.seq
+			: null;
+
+	const observedAtMs =
+		typeof ev.obsTimeMs === "number" &&
+		Number.isFinite(ev.obsTimeMs) &&
+		ev.obsTimeMs > 0
+			? Math.min(ev.obsTimeMs, ev.atMs)
+			: ev.atMs;
+
+	// Never invert payload prices here: kalshi_orderbook.py:960-973,1693 already
+	// aligns micro_price, mid, best_bid, and best_ask to Polymarket tokens[0].
+	return {
+		pStar,
+		sigmaModel: null,
+		observedAtMs,
+		receivedAtMs: ev.atMs,
+		sourceId: KALSHI_ORDERBOOK_STREAM_KEY,
+		kalshiTicker: nonEmptyStrOrNull(p.kalshi_ticker),
+		sport: nonEmptyStrOrNull(p.sport),
+		marketType: nonEmptyStrOrNull(p.market_type),
+		inverted: p.inverted === true,
+		bestBid,
+		bestAsk,
+		bestBidSize,
+		bestAskSize,
+		mid,
+		spreadCents,
+		seq,
+	};
+}
+
+/**
+ * Adapts `kalshi_orderbook:orderbook_delta` markers into point-in-time
+ * `KalshiExternalFairSample` snapshots keyed case-insensitively by `conditionId`.
+ * Guarantees strict `atMs <= nowMs` monotonicity and never double-inverts prices.
+ */
+export function createKalshiOrderbookTimeline(
+	externalSignals: ExternalSignalMap | undefined | null,
+): KalshiOrderbookTimeline {
+	const stream = externalSignals?.[KALSHI_ORDERBOOK_STREAM_KEY] as
+		| Readonly<
+				Record<string, readonly ExternalSignalEvent<KalshiOrderbookPayload>[]>
+		  >
+		| undefined;
+	const buckets = new Map<
+		string,
+		ExternalSignalEvent<KalshiOrderbookPayload>[]
+	>();
+
+	if (stream) {
+		for (const [rawConditionId, events] of Object.entries(stream)) {
+			if (!Array.isArray(events) || events.length === 0) continue;
+			const conditionKey = rawConditionId.trim().toLowerCase();
+			if (!conditionKey) continue;
+			const existing = buckets.get(conditionKey);
+			if (existing) {
+				existing.push(...events);
+			} else {
+				buckets.set(conditionKey, [...events]);
+			}
+		}
+	}
+
+	const byCondition = new Map<string, KalshiEntityTimelineState>();
+	for (const [conditionKey, events] of buckets) {
+		// Sort defensively only when duplicate differently-cased keys merged or out-of-order.
+		let sorted = true;
+		for (let i = 1; i < events.length; i += 1) {
+			if (
+				(events[i] as ExternalSignalEvent<KalshiOrderbookPayload>).atMs <
+				(events[i - 1] as ExternalSignalEvent<KalshiOrderbookPayload>).atMs
+			) {
+				sorted = false;
+				break;
+			}
+		}
+		if (!sorted) {
+			events.sort((a, b) => a.atMs - b.atMs);
+		}
+		byCondition.set(conditionKey, {
+			cursor: createExternalSignalCursor(events),
+			lastValid: null,
+		});
+	}
+
+	return {
+		streamKey: KALSHI_ORDERBOOK_STREAM_KEY,
+		hasEvents: byCondition.size > 0,
+		at(conditionId: string, nowMs: number): KalshiExternalFairSample | null {
+			if (typeof conditionId !== "string") return null;
+			const state = byCondition.get(conditionId.trim().toLowerCase());
+			if (!state) return null;
+
+			const fresh = state.cursor.drainUntil(nowMs);
+			for (const ev of fresh) {
+				const parsed = parseKalshiOrderbookEvent(ev);
+				if (parsed !== null) {
+					state.lastValid = parsed;
+				}
+			}
+			return state.lastValid;
 		},
 	};
 }

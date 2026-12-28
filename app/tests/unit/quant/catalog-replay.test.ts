@@ -25,6 +25,8 @@ import {
 import {
 	CATALOG_RSS_CONSTANTS,
 	type CatalogAdvanceResponse,
+	type CatalogBatchCommand,
+	type CatalogBatchCommandsResponse,
 	CatalogHttpError,
 	type CatalogReplayClient,
 	type CatalogReplayMeta,
@@ -32,6 +34,7 @@ import {
 	type CatalogStateResponse,
 	classifyCatalogMarketForRewards,
 	computeShardStartingBalanceUsdc,
+	computeTakerFeeUsdc,
 	createHttpCatalogReplayClient,
 	evaluateRewardsSelectorSnapshot,
 	isMergeLotsIntegrityOk,
@@ -40,10 +43,12 @@ import {
 	type PaperHistoryRow,
 	type PaperOrderReceipt,
 	type PlaceMakerRequest,
+	type PlaceTakerFokRequest,
 	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "../../../../scripts/quant/catalog-replay-lib";
+import { KALSHI_ORDERBOOK_STREAM_KEY } from "../../../../scripts/quant/external-signals";
 import {
 	pairedDifference,
 	pairingLine,
@@ -4841,5 +4846,1267 @@ describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791
 		});
 		expect(jsonOut.arms[0]?.rewardsSelector).toEqual(mv6);
 		expect(jsonOut.arms[1]?.rewardsSelector).toBeUndefined();
+	});
+});
+
+describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and post-only SELL replay", () => {
+	it("computes exact Polymarket fd taker fee round5(shares * r * p * (1 - p))", () => {
+		expect(computeTakerFeeUsdc(10, 0.05, 0.5)).toBe(0.125);
+		expect(computeTakerFeeUsdc(10, 0.05, 0.56)).toBe(0.1232);
+		expect(computeTakerFeeUsdc(10, 0.0, 0.5)).toBe(0);
+		expect(computeTakerFeeUsdc(0, 0.05, 0.5)).toBe(0);
+		expect(computeTakerFeeUsdc(10, Number.NaN, 0.5)).toBe(0);
+		expect(computeTakerFeeUsdc(10, 0.05, 1)).toBe(0);
+	});
+
+	it("executes CANCEL_THEN_TAKE in strict order, patches zero-fee receipts monotonically without double counting, refuses unknown takerFeeRate, and skips 404 cancel races", async () => {
+		const calls: string[] = [];
+		let openOrders: PaperOrderReceipt[] = [];
+		const histRows: PaperHistoryRow[] = [];
+		let seq = 0;
+		let cancelStatus: 204 | 404 = 204;
+		let takerMode: "zero_fee" | "real_fee" | "fok_no_match" | "reject_422" =
+			"zero_fee";
+		let fireTakeAtMs = BASE_MS + 5_000;
+		const seenAccounts: MarketMakerInput["account"][] = [];
+
+		const client: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				return {
+					now_ns: untilMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: BASE_MS * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.5,
+							bid_size: 20,
+							ask_size: 30,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.5,
+							ask: 0.52,
+							bid_size: 20,
+							ask_size: 30,
+							epoch: 1,
+						},
+					},
+				};
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				calls.push(`place_maker:${req.side}:${req.token_id}`);
+				seq += 1;
+				const rec: PaperOrderReceipt = {
+					order_id: `m-${seq}`,
+					client_order_id: req.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(BASE_MS).toISOString(),
+					bootId: "111111111111",
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: req.size_usdc / req.limit_price,
+						sizeMatched: 0,
+						side: req.side,
+					},
+				};
+				openOrders.push(rec);
+				return rec;
+			},
+			async placeTakerFok(
+				req: PlaceTakerFokRequest,
+			): Promise<PaperOrderReceipt> {
+				calls.push(`place_taker:${req.token_id}`);
+				expect(req.side).toBe("BUY");
+				expect(req.maker_post_only).toBe(false);
+				expect(req.attributes.orderType).toBe("FOK");
+				expect(req.attributes.placement).toBe("market_fok");
+				if (takerMode === "fok_no_match") {
+					throw new CatalogHttpError(409, "fok_no_match");
+				}
+				if (takerMode === "reject_422") {
+					throw new CatalogHttpError(422, "insufficient_balance");
+				}
+				seq += 1;
+				const orderId = `t-${seq}`;
+				const fee = takerMode === "real_fee" ? 0.125 : 0;
+				const receipt: PaperOrderReceipt = {
+					order_id: orderId,
+					client_order_id: req.client_order_id,
+					status: "filled",
+					filled_size_usdc: 5.0,
+					fill_price: 0.5,
+					total_shares: 10,
+					fees_usdc: fee,
+					submitted_at: new Date(BASE_MS).toISOString(),
+					bootId: "111111111111",
+					attributes: {
+						tokenId: req.token_id,
+						side: "BUY",
+						taker: true,
+						placement: "market_fok",
+						liquidity: ["TAKER"],
+					},
+				};
+				histRows.push({
+					order_id: orderId,
+					client_order_id: req.client_order_id,
+					token_id: req.token_id,
+					side: "BUY",
+					shares: 10,
+					amount_usd: 5.0,
+					avg_price: 0.5,
+					fees_usdc: fee,
+					maker_rebate_usdc: 0,
+					liquidity: ["TAKER"],
+				});
+				return receipt;
+			},
+			async cancel(_accountId: string, orderId: string): Promise<boolean> {
+				calls.push(`cancel:${orderId}`);
+				openOrders = openOrders.filter((o) => o.order_id !== orderId);
+				return cancelStatus === 204;
+			},
+			async orders(): Promise<PaperOrderReceipt[]> {
+				return [...openOrders];
+			},
+			async history(): Promise<PaperHistoryRow[]> {
+				return [...histRows];
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
+
+		const planner = {
+			gameStateKey: marketMakerGameStateKey,
+			plan(input: MarketMakerInput): MarketMakerPlan {
+				seenAccounts.push(input.account);
+				if (input.nowMs === fireTakeAtMs) {
+					return {
+						status: "ready",
+						reason: "light_leg_take",
+						detail: "unmatched_above_band",
+						quotes: [],
+						intents: [],
+						cancels: input.ownOrders.map((o) => ({
+							orderId: o.orderId,
+							tokenId: o.tokenId,
+							level: o.level,
+							reason: "light_leg_take",
+						})),
+						takes: [
+							{
+								tokenId: TOK_A,
+								outcome: "Bears",
+								limitPrice: 0.5,
+								shares: 10,
+								sizeUsdc: 5.0,
+								unmatchedBefore: 10,
+							},
+						],
+						diagnostics: { fairA: 0.49 },
+					} as unknown as MarketMakerPlan;
+				}
+				const intents =
+					input.ownOrders.length === 0 && input.nowMs === BASE_MS
+						? [
+								{
+									tokenId: TOK_A,
+									outcome: "Bears",
+									level: 0,
+									limitPrice: 0.48,
+									shares: 10,
+									sizeUsdc: 4.8,
+								},
+							]
+						: [];
+				return {
+					status: "ready",
+					reason: "quoted",
+					detail: null,
+					quotes: intents,
+					intents,
+					cancels: [],
+					takes: [],
+					diagnostics: { fairA: 0.49 },
+				} as unknown as MarketMakerPlan;
+			},
+		};
+
+		// 1. Happy path with zero-fee sidecar receipt -> patched once to 0.125 and never reversed across sync cycles.
+		const reportPatched = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					winnerTokenId: TOK_A,
+					closed: true,
+					feeRateBps: 1000,
+					takerFeeRate: 0.05,
+				}),
+				endMs: BASE_MS + 15_000,
+			},
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(calls.slice(0, 3)).toEqual([
+			`place_maker:BUY:${TOK_A}`,
+			"cancel:m-1",
+			`place_taker:${TOK_A}`,
+		]);
+		const armP = reportPatched.arms[0];
+		expect(armP?.takerFillsCount).toBe(1);
+		expect(armP?.takerFeesUsdc).toBeCloseTo(0.125, 9);
+		expect(armP?.takerFeePatchedCount).toBe(1);
+		expect(armP?.feesUsdc).toBeCloseTo(0.125, 9);
+		expect(armP?.result.fills).toHaveLength(1); // single-home: not double-counted
+		expect(armP?.result.markets[0]?.netUsdc).toBeCloseTo(10 - 5.0 - 0.125, 9);
+		expect(
+			reportPatched.warnings.some((w) => w.includes("patched taker fees")),
+		).toBe(true);
+		expect(seenAccounts[0]?.lastTakeNoFillAtMs).toBeUndefined();
+
+		// 2. Real-fee receipt does NOT patch.
+		calls.length = 0;
+		openOrders = [];
+		histRows.length = 0;
+		seq = 0;
+		takerMode = "real_fee";
+		const reportRealFee = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({ winnerTokenId: TOK_A, takerFeeRate: 0.05 }),
+				endMs: BASE_MS + 10_000,
+			},
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(reportRealFee.arms[0]?.takerFeePatchedCount).toBeUndefined();
+		expect(reportRealFee.arms[0]?.takerFeesUsdc).toBeCloseTo(0.125, 9);
+
+		// 3. Unknown takerFeeRate (even when feeRateBps = 1000) refuses take; marker source before first marker also refuses.
+		calls.length = 0;
+		openOrders = [];
+		histRows.length = 0;
+		seq = 0;
+		const reportUnknownFee = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					feeRateBps: 1000,
+					takerFeeRate: null,
+					rewardsParamSource: "unavailable",
+				}),
+				endMs: BASE_MS + 5_000,
+			},
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(calls).not.toContain(`place_taker:${TOK_A}`);
+		expect(reportUnknownFee.arms[0]?.takesRefusedByReason).toEqual({
+			taker_fee_unknown: 1,
+		});
+
+		calls.length = 0;
+		openOrders = [];
+		histRows.length = 0;
+		seq = 0;
+		const reportMarkerBeforeFirst = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					takerFeeRate: 0.05,
+					rewardsParamSource: "marker",
+					rewardsParamChanges: [
+						{
+							atMs: BASE_MS + 60_000,
+							dailyRateUsd: null,
+							maxSpreadCents: null,
+							minSizeShares: null,
+							acceptingOrders: true,
+							closed: false,
+							takerFeeRate: 0.05,
+						},
+					],
+				}),
+				endMs: BASE_MS + 5_000,
+			},
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(reportMarkerBeforeFirst.arms[0]?.takesRefusedByReason).toEqual({
+			taker_fee_unknown: 1,
+		});
+
+		// 4. Cancel 404 race skips take.
+		calls.length = 0;
+		openOrders = [];
+		histRows.length = 0;
+		seq = 0;
+		cancelStatus = 404;
+		const reportRace = await runCatalogReplay(
+			client,
+			{ ...mkMeta({ takerFeeRate: 0.05 }), endMs: BASE_MS + 5_000 },
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(calls).not.toContain(`place_taker:${TOK_A}`);
+		expect(reportRace.arms[0]?.takesSkippedCancelRace).toBe(1);
+
+		// 5. Batched 409 fok_no_match records takesNoMatch and propagates lastTakeNoFillAtMs.
+		cancelStatus = 204;
+		takerMode = "fok_no_match";
+		openOrders = [];
+		histRows.length = 0;
+		seq = 0;
+		seenAccounts.length = 0;
+		fireTakeAtMs = BASE_MS + 5_000;
+		const batchOps: string[] = [];
+		const batchedClient: CatalogReplayClient = {
+			...client,
+			async commandsBatch(
+				cmds: readonly CatalogBatchCommand[],
+			): Promise<CatalogBatchCommandsResponse> {
+				const results: CatalogBatchCommandsResponse["results"][number][] = [];
+				for (let i = 0; i < cmds.length; i += 1) {
+					const cmd = cmds[i] as CatalogBatchCommand;
+					batchOps.push(cmd.op);
+					if (cmd.op === "cancel") {
+						openOrders = openOrders.filter((o) => o.order_id !== cmd.order_id);
+						results.push({
+							index: i,
+							op: "cancel",
+							status: 204,
+							boot_id: "111111111111",
+						});
+					} else if (cmd.op === "place_maker") {
+						const rec = await client.placeMaker(cmd.request);
+						results.push({
+							index: i,
+							op: "place_maker",
+							status: 200,
+							boot_id: "111111111111",
+							body: rec,
+						});
+					} else {
+						try {
+							const rec = await client.placeTakerFok?.(cmd.request);
+							results.push({
+								index: i,
+								op: "place_taker_fok",
+								status: 200,
+								boot_id: "111111111111",
+								body: rec,
+							});
+						} catch (err) {
+							if (err instanceof CatalogHttpError) {
+								results.push({
+									index: i,
+									op: "place_taker_fok",
+									status: err.status,
+									boot_id: "111111111111",
+									detail: err.detail,
+								});
+							} else {
+								throw err;
+							}
+						}
+					}
+				}
+				return {
+					boot_id: "111111111111",
+					paperBootId: "111111111111",
+					results,
+				};
+			},
+		};
+		const reportNoMatch = await runCatalogReplay(
+			batchedClient,
+			{ ...mkMeta({ takerFeeRate: 0.05 }), endMs: BASE_MS + 10_000 },
+			[{ spec: "V1", config: { ...CFG, engineVersion: "v1" }, hash: "h0" }],
+			planner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: true,
+			},
+		);
+		expect(batchOps).toEqual(["place_maker", "cancel", "place_taker_fok"]);
+		expect(reportNoMatch.arms[0]?.takesNoMatch).toBe(1);
+		expect(seenAccounts[2]?.lastTakeNoFillAtMs).toBe(BASE_MS + 5_000);
+	});
+
+	it("wires real planV3Intelligent end-to-end with poly-maker-intelligent overrides, adverse_freeze, sell_unwind_post_only, external_fair_missing/stale, mapOpenOrders side preservation, FIFO settlement, markout flip, and v2 ABSENT_IS_OLD", async () => {
+		const v3Resolved = resolveReplayConfig(
+			"poly-maker-intelligent,gamma=0.5,skewMaxLogit=0.45,maxFeedAgeMs=2000,queueCostCents=0,adverseFreezeCents=5,sellUnwindEnabled=true",
+		);
+		expect(v3Resolved.profileName).toBe("poly-maker-intelligent");
+		expect(v3Resolved.config.engineVersion).toBe("v3");
+		expect((v3Resolved.config as unknown as { gamma?: number }).gamma).toBe(
+			0.5,
+		);
+		expect(
+			(v3Resolved.config as unknown as { skewMaxLogit?: number }).skewMaxLogit,
+		).toBe(0.45);
+		expect(
+			(v3Resolved.config as unknown as { maxFeedAgeMs?: number }).maxFeedAgeMs,
+		).toBe(2_000);
+		expect(
+			(v3Resolved.config as unknown as { queueCostCents?: number })
+				.queueCostCents,
+		).toBe(0);
+		expect(
+			(v3Resolved.config as unknown as { adverseFreezeCents?: number })
+				.adverseFreezeCents,
+		).toBe(5);
+		expect(
+			(v3Resolved.config as unknown as { sellUnwindEnabled?: boolean })
+				.sellUnwindEnabled,
+		).toBe(true);
+
+		const v2Resolved = resolveReplayConfig("poly-maker-core");
+		const placedReqs: PlaceMakerRequest[] = [];
+		const openByAcct = new Map<string, PaperOrderReceipt[]>();
+		const fillsByAcct = new Map<
+			string,
+			NonNullable<CatalogAdvanceResponse["fills"]>[string]["events"]
+		>();
+		const v2SeenInputs: Record<string, unknown>[] = [];
+		let curMs = BASE_MS;
+		let seq = 0;
+		let soldOrder: PaperOrderReceipt | null = null;
+		let filledBuy = false;
+		let filledSell = false;
+		const bookFor = (tMs: number) =>
+			tMs <= BASE_MS + 5_000
+				? { bid: 0.48, ask: 0.52, askSize: 77 }
+				: tMs <= BASE_MS + 15_000
+					? { bid: 0.4, ask: 0.42, askSize: 77 }
+					: { bid: 0.63, ask: 0.65, askSize: 77 };
+
+		const client: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				curMs = untilMs;
+				if (curMs === BASE_MS + 10_000 && !filledBuy) {
+					filledBuy = true;
+					const v3Open = openByAcct.get("arm-1") ?? [];
+					const buyTokA = v3Open.find((o) => o.attributes.tokenId === TOK_A);
+					openByAcct.set("arm-1", []);
+					if (buyTokA) {
+						fillsByAcct.set("arm-1", [
+							{
+								seq: 10,
+								order_id: buyTokA.order_id,
+								client_order_id: buyTokA.client_order_id,
+								token_id: TOK_A,
+								side: "BUY",
+								qty: 5,
+								notional: 2.4,
+								avg_price: 0.48,
+								fee_usdc: 0,
+								maker_rebate_usdc: 0,
+								liquidity: "MAKER",
+								ts_event_ns: curMs * 1_000_000,
+								status: "filled",
+							},
+						]);
+					}
+				}
+				if (curMs === BASE_MS + 20_000 && !filledSell && soldOrder) {
+					filledSell = true;
+					const sellPx = Number(soldOrder.attributes.price);
+					openByAcct.set("arm-1", []);
+					fillsByAcct.set("arm-1", [
+						{
+							seq: 20,
+							order_id: soldOrder.order_id,
+							client_order_id: soldOrder.client_order_id,
+							token_id: TOK_A,
+							side: "SELL",
+							qty: 3,
+							notional: 3 * sellPx,
+							avg_price: sellPx,
+							fee_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: "MAKER",
+							ts_event_ns: curMs * 1_000_000,
+							status: "filled",
+						},
+					]);
+				}
+				const b = bookFor(curMs);
+				const ooMap: NonNullable<CatalogAdvanceResponse["open_orders"]> = {};
+				const fMap: NonNullable<CatalogAdvanceResponse["fills"]> = {};
+				for (const acct of ["arm-0", "arm-1"]) {
+					ooMap[acct] = {
+						status: 200,
+						orders: (openByAcct.get(acct) ?? []).map((o) =>
+							// Intentionally omit attributes.side on open sync to prove mapOpenOrders falls back to prev.side.
+							acct === "arm-1" && o.attributes.side === "SELL"
+								? {
+										...o,
+										attributes: {
+											tokenId: o.attributes.tokenId,
+											price: o.attributes.price,
+											originalSize: o.attributes.originalSize,
+											sizeMatched: o.attributes.sizeMatched,
+										},
+									}
+								: o,
+						),
+					};
+					const evs = fillsByAcct.get(acct) ?? [];
+					fMap[acct] = { status: 200, cursor: evs.length, events: evs };
+					fillsByAcct.set(acct, []);
+				}
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: b.bid,
+							ask: b.ask,
+							bid_size: 40,
+							ask_size: b.askSize,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: Number((1 - b.ask).toFixed(4)),
+							ask: Number((1 - b.bid).toFixed(4)),
+							bid_size: 40,
+							ask_size: 40,
+							epoch: 1,
+						},
+					},
+					open_orders: ooMap,
+					fills: fMap,
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async commandsBatch(
+				cmds: readonly CatalogBatchCommand[],
+			): Promise<CatalogBatchCommandsResponse> {
+				const results: CatalogBatchCommandsResponse["results"][number][] = [];
+				for (let i = 0; i < cmds.length; i += 1) {
+					const cmd = cmds[i] as CatalogBatchCommand;
+					if (cmd.op === "cancel") {
+						for (const [acct, list] of openByAcct) {
+							openByAcct.set(
+								acct,
+								list.filter((o) => o.order_id !== cmd.order_id),
+							);
+						}
+						results.push({
+							index: i,
+							op: "cancel",
+							status: 204,
+							boot_id: "111111111111",
+						});
+						continue;
+					}
+					if (cmd.op !== "place_maker") continue;
+					const req = cmd.request;
+					placedReqs.push(req);
+					seq += 1;
+					const oid = `${req.account_id}-${seq}`;
+					const shares = req.size_usdc / req.limit_price;
+					const rec: PaperOrderReceipt = {
+						order_id: oid,
+						client_order_id: req.client_order_id,
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: new Date(curMs).toISOString(),
+						bootId: "111111111111",
+						attributes: {
+							tokenId: req.token_id,
+							price: req.limit_price,
+							originalSize: shares,
+							sizeMatched: 0,
+							side: req.side,
+						},
+					};
+					const list = openByAcct.get(req.account_id) ?? [];
+					list.push(rec);
+					openByAcct.set(req.account_id, list);
+					if (req.side === "SELL") soldOrder = rec;
+					results.push({
+						index: i,
+						op: "place_maker",
+						status: 200,
+						boot_id: "111111111111",
+						body: rec,
+					});
+				}
+				return {
+					boot_id: "111111111111",
+					paperBootId: "111111111111",
+					results,
+				};
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				throw new Error(`unexpected unbatched placeMaker ${req.side}`);
+			},
+			async cancel(): Promise<boolean> {
+				return true;
+			},
+			async orders(acct: string): Promise<PaperOrderReceipt[]> {
+				return [...(openByAcct.get(acct) ?? [])];
+			},
+			async history(): Promise<PaperHistoryRow[]> {
+				return [];
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
+
+		const v2SpyPlanner = {
+			gameStateKey: marketMakerGameStateKey,
+			plan(input: MarketMakerInput): MarketMakerPlan {
+				v2SeenInputs.push({ ...(input as unknown as Record<string, unknown>) });
+				return {
+					status: "ready",
+					reason: "quoted",
+					detail: null,
+					quotes: [],
+					intents: [],
+					cancels: [],
+					takes: [],
+					diagnostics: { fairA: null },
+				} as unknown as MarketMakerPlan;
+			},
+		};
+
+		const report = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					winnerTokenId: TOK_A,
+					closed: true,
+					endDateIso: "2026-12-29T00:00:00Z",
+				}),
+				endMs: BASE_MS + 80_000,
+				externalSignals: {
+					[KALSHI_ORDERBOOK_STREAM_KEY]: {
+						[COND.toUpperCase().replace("0X", "0x")]: [
+							{
+								atMs: BASE_MS + 5_000,
+								obsTimeMs: BASE_MS + 4_900,
+								payload: {
+									micro_price: 0.5,
+									best_bid: 0.49,
+									best_ask: 0.51,
+									inverted: true,
+									kalshi_ticker: "KX-EXTRA-IGNORED",
+								},
+							},
+							{
+								atMs: BASE_MS + 10_000,
+								obsTimeMs: BASE_MS + 9_900,
+								payload: {
+									// Drops 7c below 0.48 entry -> triggers adverse_freeze + sell_unwind_post_only.
+									micro_price: 0.41,
+									best_bid: 0.4,
+									best_ask: 0.42,
+									inverted: true,
+								},
+							},
+							{
+								atMs: BASE_MS + 15_000,
+								obsTimeMs: BASE_MS + 14_900,
+								payload: {
+									micro_price: 0.41,
+									best_bid: 0.4,
+									best_ask: 0.42,
+									inverted: true,
+								},
+							},
+						],
+					},
+				},
+			},
+			[
+				{
+					spec: "poly-maker-core",
+					config: v2Resolved.config,
+					hash: v2Resolved.hash,
+				},
+				{
+					spec: "poly-maker-intelligent",
+					config: v3Resolved.config,
+					hash: v3Resolved.hash,
+				},
+			],
+			v2SpyPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: true,
+			},
+		);
+
+		// ABSENT_IS_OLD: v2 receives NO externalFair and NO endDateMs and emits ZERO new sell*/take* keys.
+		for (const inp of v2SeenInputs) {
+			expect("externalFair" in inp).toBe(false);
+			expect("endDateMs" in inp).toBe(false);
+		}
+		const armV2 = report.arms[0];
+		expect(armV2?.sellProceedsUsdc).toBeUndefined();
+		expect(armV2?.realizedSellPnlUsdc).toBeUndefined();
+		expect(armV2?.sellFillsCount).toBeUndefined();
+		expect(armV2?.takerFillsCount).toBeUndefined();
+		expect(armV2?.takesRefusedByReason).toBeUndefined();
+		expect(armV2?.result.markets[0]?.sellProceedsUsdc).toBeUndefined();
+
+		// Real planV3Intelligent lifecycle: missing -> quoted_v3_normal -> adverse_freeze (with sellIntents dispatched!) -> external_fair_stale!
+		const armV3 = report.arms[1];
+		expect(
+			armV3?.result.refusedByReason["external_fair_missing:external_fair"],
+		).toBe(1);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("quoted_v3_normal"),
+			),
+		).toBe(true);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("adverse_freeze"),
+			),
+		).toBe(true);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("external_fair_stale"),
+			),
+		).toBe(true);
+
+		const sellPlaced = placedReqs.filter((r) => r.side === "SELL");
+		expect(sellPlaced).toHaveLength(1);
+		const sellPx = sellPlaced[0]?.limit_price as number;
+		expect(sellPx).toBeGreaterThanOrEqual(0.42);
+		expect(sellPlaced[0]?.token_id).toBe(TOK_A);
+		// BUY 5 @ 0.48 (cost 2.40), SELL 3 @ sellPx (retired cost 1.44), remaining 2 @ 0.48 (cost 0.96) settles at $1 -> net = 2 + 3*sellPx - 2.40.
+		expect(armV3?.sellFillsCount).toBe(1);
+		expect(armV3?.sellProceedsUsdc).toBeCloseTo(3 * sellPx, 9);
+		expect(armV3?.realizedSellPnlUsdc).toBeCloseTo(3 * (sellPx - 0.48), 9);
+		expect(armV3?.feesUsdc).toBe(0);
+		expect(armV3?.result.markets[0]?.netUsdc).toBeCloseTo(
+			2 + 3 * sellPx - 2.4,
+			9,
+		);
+		expect(armV3?.result.markets[0]?.held[0]?.shares).toBeCloseTo(2, 9);
+		expect(armV3?.result.markets[0]?.held[0]?.costUsdc).toBeCloseTo(0.96, 9);
+
+		// SELL fill used ask_size (77) at sellPx (0.42 -> exact match) and flipped markout sign: 100 * (sellPx - 0.64).
+		const buyFill = armV3?.result.fills[0];
+		const sellFill = armV3?.result.fills[1];
+		expect(buyFill?.markoutCents[0]).toBeCloseTo(100 * (0.64 - 0.48), 6);
+		if (sellPx === 0.42) {
+			expect(sellFill?.queueAheadAtPlacement).toBe(77);
+		}
+		expect(sellFill?.markoutCents[0]).toBeCloseTo(100 * (sellPx - 0.64), 6);
+
+		// mergeCatalogReplayReports sums new optional sell*/take* counters and omits them when absent.
+		const protoRefused = JSON.parse(
+			'{"taker_fee_unknown":1,"__proto__":9}',
+		) as Record<string, number>;
+		const s0: CatalogReplayReport = {
+			...report,
+			arms: [
+				{
+					...(armV2 as NonNullable<typeof armV2>),
+					eventNets: [],
+					result: {
+						...(armV2 as NonNullable<typeof armV2>).result,
+						markets: [],
+					},
+				},
+				{
+					...(armV3 as NonNullable<typeof armV3>),
+					eventNets: [],
+					result: {
+						...(armV3 as NonNullable<typeof armV3>).result,
+						markets: [],
+					},
+					takerFillsCount: 1,
+					takerFeesUsdc: 0.125,
+					takerFeePatchedCount: 1,
+					takesSkippedCancelRace: 2,
+					takesNoMatch: 1,
+					sellOverfillAnomalies: 1,
+					takesRefusedByReason: protoRefused,
+				},
+			],
+		};
+		const s1: CatalogReplayReport = {
+			...report,
+			arms: [
+				{
+					...(armV2 as NonNullable<typeof armV2>),
+					eventNets: [],
+					result: {
+						...(armV2 as NonNullable<typeof armV2>).result,
+						markets: [],
+					},
+				},
+				{
+					...(armV3 as NonNullable<typeof armV3>),
+					eventNets: [],
+					result: {
+						...(armV3 as NonNullable<typeof armV3>).result,
+						markets: [],
+					},
+					sellProceedsUsdc: 2.0,
+					realizedSellPnlUsdc: -1.4,
+					sellFillsCount: 1,
+					sellsRefusedInsufficientInventory: 1,
+					takerFillsCount: 2,
+					takerFeesUsdc: 0.25,
+					takesNoMatch: 3,
+					takesRefusedByReason: {
+						taker_fee_unknown: 2,
+						insufficient_balance: 1,
+					},
+				},
+			],
+		};
+		const merged = mergeCatalogReplayReports([s0, s1], {
+			startingBalanceUsdc: 2_000,
+		});
+		expect(merged.arms[0]?.sellProceedsUsdc).toBeUndefined();
+		expect(merged.arms[0]?.takesRefusedByReason).toBeUndefined();
+		expect(merged.arms[1]?.sellProceedsUsdc).toBeCloseTo(3 * sellPx + 2.0, 9);
+		expect(merged.arms[1]?.realizedSellPnlUsdc).toBeCloseTo(
+			3 * (sellPx - 0.48) - 1.4,
+			9,
+		);
+		// When sigmaB shifted on BASE_MS + 15_000, the conservative reservedSellShares guard refused the replacement SELL (zero short risk).
+		expect(armV3?.sellsRefusedInsufficientInventory).toBe(1);
+		expect(merged.arms[1]?.sellFillsCount).toBe(2);
+		expect(merged.arms[1]?.sellsRefusedInsufficientInventory).toBe(2);
+		expect(merged.arms[1]?.sellOverfillAnomalies).toBe(1);
+		expect(merged.arms[1]?.takerFillsCount).toBe(3);
+		expect(merged.arms[1]?.takerFeesUsdc).toBeCloseTo(0.375, 9);
+		expect(merged.arms[1]?.takerFeePatchedCount).toBe(1);
+		expect(merged.arms[1]?.takesSkippedCancelRace).toBe(2);
+		expect(merged.arms[1]?.takesNoMatch).toBe(4);
+		expect(merged.arms[1]?.takesRefusedByReason).toEqual({
+			insufficient_balance: 1,
+			taker_fee_unknown: 3,
+		});
+		expect(
+			Object.hasOwn(merged.arms[1]?.takesRefusedByReason ?? {}, "__proto__"),
+		).toBe(false);
+	});
+
+	it("keeps HoldingState on full SELL to zero shares, records sellOverfillAnomalies without negative shares/cost, and skips SELL orders in rewards scoring", async () => {
+		const startMinuteMs = Math.floor(BASE_MS / 60_000) * 60_000;
+		const v3Unwind = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000,sellUnwindEnabled=true",
+		);
+		const rewCfg = resolveReplayConfig("poly-maker-rewards");
+		const makeUnwindTest = async (sellFillQty: number) => {
+			let curMs = startMinuteMs;
+			const histRows: PaperHistoryRow[] = [];
+			const openOrders: PaperOrderReceipt[] = [];
+			let sellPx = 0;
+			let filledBuy = false;
+			const client: CatalogReplayClient = {
+				async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+					curMs = untilMs;
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "111111111111",
+						exhausted: false,
+						instrument_updates: 2,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+					};
+				},
+				async state(): Promise<CatalogStateResponse> {
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "111111111111",
+						exhausted: false,
+						subscribed: [],
+						books: {
+							[`${COND}-${TOK_A}.POLYMARKET`]: {
+								bid: 0.48,
+								ask: 0.52,
+								bid_size: 20,
+								ask_size: 20,
+								l2_bids: [{ price: 0.48, size: 20 }],
+								l2_asks: [{ price: 0.52, size: 20 }],
+								epoch: 1,
+							},
+							[`${COND}-${TOK_B}.POLYMARKET`]: {
+								bid: 0.48,
+								ask: 0.52,
+								bid_size: 20,
+								ask_size: 20,
+								l2_bids: [{ price: 0.48, size: 20 }],
+								l2_asks: [{ price: 0.52, size: 20 }],
+								epoch: 1,
+							},
+						},
+					};
+				},
+				async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+					const oid = `ord-${req.side}-${req.token_id}-${curMs}`;
+					const shares = req.size_usdc / req.limit_price;
+					if (req.side === "BUY" && req.token_id === TOK_A && !filledBuy) {
+						filledBuy = true;
+						histRows.push({
+							order_id: oid,
+							client_order_id: req.client_order_id,
+							token_id: req.token_id,
+							side: "BUY",
+							shares: 5,
+							amount_usd: 2.4,
+							avg_price: 0.48,
+							fees_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: ["MAKER"],
+						});
+					} else if (req.side === "SELL") {
+						sellPx = req.limit_price;
+						histRows.push({
+							order_id: oid,
+							client_order_id: req.client_order_id,
+							token_id: req.token_id,
+							side: "SELL",
+							shares: sellFillQty,
+							amount_usd: sellFillQty * sellPx,
+							avg_price: sellPx,
+							fees_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: ["MAKER"],
+						});
+					}
+					return {
+						order_id: oid,
+						client_order_id: req.client_order_id,
+						status: "filled",
+						filled_size_usdc: shares * req.limit_price,
+						fill_price: req.limit_price,
+						total_shares: shares,
+						fees_usdc: 0,
+						submitted_at: new Date(curMs).toISOString(),
+						bootId: "111111111111",
+						attributes: { tokenId: req.token_id, side: req.side },
+					};
+				},
+				async cancel(): Promise<boolean> {
+					return true;
+				},
+				async orders(): Promise<PaperOrderReceipt[]> {
+					return [...openOrders];
+				},
+				async history(): Promise<PaperHistoryRow[]> {
+					return [...histRows];
+				},
+				async balance(): Promise<PaperBalanceResponse> {
+					return {
+						cash: 1_000,
+						free: 1_000,
+						locked: 0,
+						starting_balance: 1_000,
+					};
+				},
+			};
+
+			const report = await runCatalogReplay(
+				client,
+				{
+					...mkMeta({ winnerTokenId: null, closed: false }),
+					startMs: startMinuteMs,
+					endMs: startMinuteMs + 10_000,
+					externalSignals: {
+						[KALSHI_ORDERBOOK_STREAM_KEY]: {
+							[COND]: [
+								{
+									atMs: startMinuteMs,
+									obsTimeMs: startMinuteMs,
+									payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+								},
+								{
+									atMs: startMinuteMs + 5_000,
+									obsTimeMs: startMinuteMs + 5_000,
+									payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+								},
+							],
+						},
+					},
+				},
+				[
+					{
+						spec: "poly-maker-intelligent",
+						config: v3Unwind.config,
+						hash: v3Unwind.hash,
+					},
+				],
+				{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+				{
+					cycleMs: 5_000,
+					startingBalanceUsdc: 1_000,
+					markoutsMs: [60_000],
+					useBatchedIpc: false,
+				},
+			);
+			return { report, sellPx };
+		};
+
+		const fullSell = await makeUnwindTest(5);
+		expect(fullSell.report.arms[0]?.unpricedMarkets).toEqual([]);
+		expect(fullSell.report.arms[0]?.sellFillsCount).toBe(1);
+		expect(fullSell.report.arms[0]?.sellOverfillAnomalies).toBeUndefined();
+		expect(fullSell.report.arms[0]?.sellProceedsUsdc).toBeCloseTo(
+			5 * fullSell.sellPx,
+			9,
+		);
+		expect(fullSell.report.arms[0]?.realizedSellPnlUsdc).toBeCloseTo(
+			5 * (fullSell.sellPx - 0.48),
+			9,
+		);
+		expect(fullSell.report.arms[0]?.result.markets[0]?.held).toEqual([]);
+		expect(fullSell.report.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
+			5 * (fullSell.sellPx - 0.48),
+			9,
+		);
+
+		const overfill = await makeUnwindTest(8);
+		expect(overfill.report.arms[0]?.sellOverfillAnomalies).toBe(1);
+		expect(overfill.report.arms[0]?.sellFillsCount).toBe(1);
+		expect(overfill.report.arms[0]?.result.markets[0]?.held).toEqual([]);
+		expect(overfill.report.arms[0]?.result.markets[0]?.costUsdc).toBeCloseTo(
+			2.4,
+			9,
+		);
+		expect(overfill.report.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
+			8 * overfill.sellPx - 2.4,
+			9,
+		);
+
+		// Verify rewards scorer never counts a resting SELL order as a BUY bid.
+		let rMs = startMinuteMs;
+		const rewardsClient: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				rMs = untilMs;
+				return {
+					now_ns: rMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: rMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 20,
+							ask_size: 20,
+							l2_bids: [{ price: 0.48, size: 20 }],
+							l2_asks: [{ price: 0.52, size: 20 }],
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 20,
+							ask_size: 20,
+							l2_bids: [{ price: 0.48, size: 20 }],
+							l2_asks: [{ price: 0.52, size: 20 }],
+							epoch: 1,
+						},
+					},
+				};
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				return {
+					order_id: `noop-${rMs}`,
+					client_order_id: req.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(rMs).toISOString(),
+					bootId: "111111111111",
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: req.size_usdc / req.limit_price,
+						sizeMatched: 0,
+						side: req.side,
+					},
+				};
+			},
+			async cancel(): Promise<boolean> {
+				return true;
+			},
+			async orders(): Promise<PaperOrderReceipt[]> {
+				return [
+					{
+						order_id: "resting-sell-1",
+						client_order_id: "rs-1",
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: new Date(startMinuteMs).toISOString(),
+						bootId: "111111111111",
+						attributes: {
+							tokenId: TOK_A,
+							price: 0.51,
+							originalSize: 10,
+							sizeMatched: 0,
+							side: "SELL",
+						},
+					},
+				];
+			},
+			async history(): Promise<PaperHistoryRow[]> {
+				return [];
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
+		const metaRewards: CatalogReplayMeta = {
+			...mkMeta({
+				winnerTokenId: null,
+				closed: false,
+				rewardsParamSource: "marker",
+				rewardsDailyRateUsd: 25,
+				rewardsMaxSpreadCents: 4,
+				rewardsMinSizeShares: 5,
+				rewardsParamChanges: [
+					{
+						atMs: startMinuteMs,
+						dailyRateUsd: 25,
+						maxSpreadCents: 4,
+						minSizeShares: 5,
+						acceptingOrders: true,
+						closed: false,
+						takerFeeRate: null,
+					},
+				],
+			}),
+			startMs: startMinuteMs,
+			endMs: startMinuteMs + 60_000,
+		};
+		const rewardsSellReport = await runCatalogReplay(
+			rewardsClient,
+			metaRewards,
+			[
+				{
+					spec: "poly-maker-rewards",
+					config: rewCfg.config,
+					hash: rewCfg.hash,
+				},
+			],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 60_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: false,
+			},
+		);
+		expect(rewardsSellReport.arms[0]?.quotedMinutes ?? 0).toBe(0);
+		expect(rewardsSellReport.arms[0]?.scoringMinutes ?? 0).toBe(0);
 	});
 });
