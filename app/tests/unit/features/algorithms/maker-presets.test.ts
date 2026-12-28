@@ -250,7 +250,7 @@ describe("maker preset library (task.1791071126)", () => {
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"d87d1439916e8a98fd6183b9065365e5042cf1d8",
+			"0196285d1aef424d1488591d50930ba3e7d954a8",
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
 			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",
