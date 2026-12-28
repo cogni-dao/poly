@@ -46,6 +46,7 @@ import {
 	DEFAULT_NET_EXPOSURE_CAP,
 	flooredSellSizeUsdc,
 } from "@/features/algorithms/market-maker/v3-intelligent";
+import { flooredSellSizeUsdc as quoteSessionFlooredSellSizeUsdc } from "@/features/trading/quote-session";
 
 const NOW_MS = 1_760_000_000_000;
 const CONDITION_ID = "0xcond-v3-test";
@@ -1773,5 +1774,151 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 				),
 			).toBe(true);
 		}
+	});
+
+	it("passes v3 SELL sizeUsdc/shares through runtime without double-flooring churn (5.123456 @ 0.37)", async () => {
+		const cfg = makeConfig({
+			sellUnwindEnabled: true,
+			sizeShares: 10,
+			maxSpreadCents: 10,
+			minFairPrice: 0.05,
+			maxFairPrice: 0.95,
+		});
+		const inp = makeInput({
+			externalFair: makeFair({ pStar: 0.35 }),
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.33,
+						bestBidShares: 50,
+						bestAsk: 0.37,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.63,
+						bestBidShares: 50,
+						bestAsk: 0.67,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+			],
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5.123456,
+						costUsdc: 2.0,
+						lots: [{ shares: 5.123456, costUsdc: 2.0 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+		});
+
+		const planned = planV3Intelligent(inp, cfg);
+		expect(planned.sellIntents).toHaveLength(1);
+		const sell = planned.sellIntents[0]!;
+		expect(sell.limitPrice).toBe(0.37);
+		expect(sell.sizeUsdc).toBe(1.895678);
+		expect(sell.shares).toBe(5.12345405);
+
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "asgn-sell-passthrough",
+				billingAccountId: "acct-sell-passthrough",
+				createdByUserId: "user-sell-passthrough",
+				conditionId: CONDITION_ID,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "Yes" },
+					{ tokenId: TOKEN_B, outcome: "No" },
+				],
+				config: cfg,
+			},
+			targetId: "tgt-sell-passthrough",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => ({
+					conditionId: CONDITION_ID,
+					tokens: inp.tokens,
+					game: inp.game,
+					externalFair: inp.externalFair,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [
+				{
+					target_id: "tgt-sell-passthrough",
+					algorithm_id: "poly.market-maker.two-sided",
+					token_id: TOKEN_A,
+					executed_shares: 5.123456,
+					executed_usdc: 2.0,
+					open_orders: 0,
+					lots: [
+						{
+							shares: 5.123456,
+							costUsdc: 2.0,
+							atMs: NOW_MS - 500,
+							clientOrderId: "c-buy-a",
+						},
+					],
+				},
+			],
+			now: () => NOW_MS,
+		});
+		await runtime.refreshAccount();
+		const decision = await runtime.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-sell-passthrough",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+		});
+		const sellOrder = decision.orders.find((o) => o.side === "SELL")!;
+		expect(sellOrder.sizeUsdc).toBe(sell.sizeUsdc);
+		expect(sellOrder.shares).toBe(sell.shares);
+
+		// Simulate quote-session's single final safety floor: total hops drops from 3 -> 2.
+		const qSizeUsdc = quoteSessionFlooredSellSizeUsdc(
+			sellOrder.shares,
+			sellOrder.limitPrice,
+			sellOrder.shares,
+		);
+		const restingShares = Number((qSizeUsdc / sellOrder.limitPrice).toFixed(8));
+		const shareTol = Math.max(1e-9, 1.5e-6 / sell.limitPrice);
+		expect(qSizeUsdc).toBe(1.895677);
+		expect(restingShares).toBe(5.12345135);
+		expect(Math.abs(restingShares - sell.shares)).toBeLessThanOrEqual(shareTol);
+
+		// Re-plan with resting order at post-quote-session shares: zero cancel-replace churn.
+		const keptPlan = planV3Intelligent(
+			{
+				...inp,
+				ownOrders: [
+					{
+						orderId: "s-resting-after-qs",
+						tokenId: TOKEN_A,
+						level: 0,
+						limitPrice: sellOrder.limitPrice,
+						shares: restingShares,
+						side: "SELL",
+					},
+				],
+			},
+			cfg,
+		);
+		expect(keptPlan.sellIntents).toEqual([]);
+		expect(
+			keptPlan.cancels.some(
+				(cancel) => cancel.orderId === "s-resting-after-qs",
+			),
+		).toBe(false);
 	});
 });

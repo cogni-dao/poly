@@ -50,10 +50,7 @@ import type {
 	QuoteFrameInput,
 } from "@/features/trading";
 // Direct module import: the pure overlay without the barrel's DB-backed ledger.
-import {
-	flooredSellSizeUsdc,
-	withSessionFills,
-} from "@/features/trading/quote-session";
+import { withSessionFills } from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
 	buildLineage,
@@ -964,20 +961,15 @@ export function createMarketMakerRuntime(
 			v3Plan !== null &&
 			deps.assignment.config.sellUnwindEnabled === true
 				? v3Plan.sellIntents.flatMap((sell) => {
-						const sizeUsdc = flooredSellSizeUsdc(
-							sell.shares,
-							sell.limitPrice,
-							sell.shares,
-						);
-						if (!(sizeUsdc > 0)) return [];
+						if (!(sell.sizeUsdc > 0)) return [];
 						return [
 							{
 								tokenId: sell.tokenId,
 								level: sell.level,
 								outcome: sell.outcome,
 								limitPrice: sell.limitPrice,
-								shares: Number((sizeUsdc / sell.limitPrice).toFixed(8)),
-								sizeUsdc,
+								shares: sell.shares,
+								sizeUsdc: sell.sizeUsdc,
 								side: "SELL" as const,
 								positionBranch: "market_maker_unwind" as const,
 							},
