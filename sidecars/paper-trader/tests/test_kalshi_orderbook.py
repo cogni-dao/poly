@@ -631,3 +631,459 @@ def test_ws_protocol_unmapped_seq_gap_rate_limit_and_pressure(rsa_keypair: tuple
         assert src._books == {}
 
     asyncio.run(scenario())
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes, status_code: int = 200, headers: dict[str, str] | None = None) -> None:
+        self._body = body
+        self.status_code = status_code
+        self.headers = headers or {}
+
+    async def __aenter__(self) -> _FakeHttpResponse:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"http_{self.status_code}")
+
+    async def aiter_bytes(self):
+        yield self._body
+
+
+class _FakeHttpClient:
+    def __init__(self, responder: Any, stats: dict[str, Any]) -> None:
+        self._responder = responder
+        self._stats = stats
+
+    async def __aenter__(self) -> _FakeHttpClient:
+        self._stats["opens"] += 1
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    def stream(self, method: str, url: str, headers: dict[str, str] | None = None) -> _FakeHttpResponse:
+        assert method == "GET"
+        assert headers and "KALSHI-ACCESS-SIGNATURE" in headers
+        self._stats["urls"].append(url)
+        return self._responder(url)
+
+
+class _FakeSportsSlate:
+    def __init__(self, items: list[dict[str, Any]]) -> None:
+        self._items = items
+
+    def held_sports_metadata(self) -> list[dict[str, Any]]:
+        return list(self._items)
+
+
+def _nfl_spread_events_payload() -> dict[str, Any]:
+    return {
+        "events": [
+            {
+                "event_ticker": "KXNFLSPREAD-26DEC28NYGDET",
+                "series_ticker": "KXNFLSPREAD",
+                "title": "New York G vs Detroit: Spread",
+                "markets": [
+                    {
+                        "ticker": "KXNFLSPREAD-26DEC28NYGDET-DET7",
+                        "title": "Detroit wins by over 6.5 points?",
+                        "yes_sub_title": "Detroit wins by over 6.5 points",
+                        "floor_strike": 6.5,
+                        "status": "active",
+                        "expected_expiration_time": "2026-12-29T04:15:00Z",
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_from_environ_valid_pem_and_scheme_validation(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    _, pem = rsa_keypair
+    src_ok = ko.KalshiOrderbookSignalSource.from_environ({"KALSHI_API_KEY": "k-valid", "KALSHI_API_SECRET": pem})
+    st_ok = src_ok.status()
+    assert st_ok["enabled"] is True
+    assert st_ok["reason"] is None
+    assert st_ok["ws_state"] == "idle"
+
+    with caplog.at_level("WARNING"):
+        src_http = ko.KalshiOrderbookSignalSource.from_environ(
+            {
+                "KALSHI_API_KEY": "k-valid",
+                "KALSHI_API_SECRET": pem,
+                "KALSHI_REST_URL": "http://insecure.example/trade-api/v2?token=secret-url",
+            }
+        )
+        src_ws = ko.KalshiOrderbookSignalSource.from_environ(
+            {
+                "KALSHI_API_KEY": "k-valid",
+                "KALSHI_API_SECRET": pem,
+                "KALSHI_WS_URL": "ws://insecure.example/trade-api/ws/v2",
+            }
+        )
+    assert src_http.status()["enabled"] is False
+    assert src_http.status()["reason"] == "invalid_config"
+    assert src_ws.status()["enabled"] is False
+    assert src_ws.status()["reason"] == "invalid_config"
+    assert "secret-url" not in caplog.text
+
+
+def test_reconcile_http_429_breaks_loop_preserves_matches_and_backs_off(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    priv, _ = rsa_keypair
+    nfl_ml = _sports_item(
+        COND_NFL_ML,
+        slug="nfl-nyg-det-2026-12-29",
+        event_slug="nfl-nyg-det-2026-12-29",
+        series_slug="nfl-2026",
+        event_title="Giants vs. Lions",
+        outcomes=["Giants", "Lions"],
+        mtype="moneyline",
+    )
+    nfl_sp = _sports_item(
+        COND_NFL_SP,
+        slug="nfl-nyg-det-2026-12-29-spread-home-6pt5",
+        event_slug="nfl-nyg-det-2026-12-29",
+        series_slug="nfl-2026",
+        event_title="Giants vs. Lions",
+        question="Spread: Lions (-6.5)",
+        outcomes=["Lions", "Giants"],
+        mtype="spreads",
+    )
+    nfl_to = _sports_item(
+        COND_NFL_TO,
+        slug="nfl-nyg-det-2026-12-29-total-50pt5",
+        event_slug="nfl-nyg-det-2026-12-29",
+        series_slug="nfl-2026",
+        event_title="Giants vs. Lions",
+        question="Giants vs. Lions: O/U 50.5",
+        outcomes=["Under", "Over"],
+        mtype="totals",
+    )
+    stats: dict[str, Any] = {"opens": 0, "urls": []}
+
+    def responder(url: str) -> _FakeHttpResponse:
+        if "KXNFLGAME" in url:
+            return _FakeHttpResponse(json.dumps(_nfl_events_payload()).encode("utf-8"), 200)
+        if "KXNFLSPREAD" in url:
+            return _FakeHttpResponse(b"rate limited", 429, headers={"Retry-After": "999"})
+        raise AssertionError(f"must break series loop on 429 before fetching {url}")
+
+    src = ko.KalshiOrderbookSignalSource(
+        api_key="k-test",
+        private_key=priv,
+        enabled=True,
+        reconcile_seconds=30.0,
+        initial_backoff_s=1.0,
+        max_backoff_s=60.0,
+        client_factory=lambda: _FakeHttpClient(responder, stats),
+        rng=lambda: 0.0,
+    )
+    src._slate = _FakeSportsSlate([nfl_ml, nfl_sp, nfl_to])
+    prior_sp = ko.KalshiSportsMatch(
+        condition_id=COND_NFL_SP,
+        kalshi_ticker="KXNFLSPREAD-26DEC28NYGDET-DET7",
+        series_ticker="KXNFLSPREAD",
+        event_ticker="KXNFLSPREAD-26DEC28NYGDET",
+        sport="nfl",
+        market_type="spreads",
+        inverted=False,
+    )
+    src._matches_by_ticker = {prior_sp.kalshi_ticker: prior_sp}
+
+    count = asyncio.run(src.reconcile_once())
+    assert count == 2
+    assert stats["opens"] == 1  # single AsyncClient reused across series
+    assert len(stats["urls"]) == 2  # KXNFLGAME + KXNFLSPREAD only; KXNFLTOTAL skipped
+    assert "KXNFLGAME-26DEC28NYGDET-NYG" in src._matches_by_ticker
+    assert prior_sp.kalshi_ticker in src._matches_by_ticker
+    assert src.status()["rest_429s"] == 1
+    assert src._rest_rate_limited is True
+    assert src._rest_retry_after_s == 60.0  # Retry-After capped at max_backoff_s
+
+    # Verify exponential backoff 1 -> 2 -> Retry-After(10) -> 20 -> 40 -> 60 -> reset(30).
+    outcomes = [
+        (True, None),
+        (True, None),
+        (True, 10.0),
+        (True, None),
+        (True, None),
+        (True, None),
+        (False, None),
+    ]
+    recorded_sleeps: list[float] = []
+    real_idx = 0
+
+    async def fake_reconcile_once() -> int:
+        nonlocal real_idx
+        rl, ra = outcomes[real_idx]
+        real_idx += 1
+        src._rest_rate_limited = rl
+        src._rest_retry_after_s = ra
+        return 0
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+        if len(recorded_sleeps) >= len(outcomes) + 1:
+            src._stopped = True
+
+    src._stopped = False
+    monkeypatch.setattr(src, "reconcile_once", fake_reconcile_once)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    asyncio.run(src._reconcile_loop())
+    assert recorded_sleeps == [5.0, 1.0, 2.0, 10.0, 20.0, 40.0, 60.0, 30.0]
+
+
+def test_reconcile_partial_5xx_preserves_held_matches_and_runs_gc_once(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    priv, _ = rsa_keypair
+    nfl_ml = _sports_item(
+        COND_NFL_ML,
+        slug="nfl-nyg-det-2026-12-29",
+        event_slug="nfl-nyg-det-2026-12-29",
+        series_slug="nfl-2026",
+        event_title="Giants vs. Lions",
+        outcomes=["Giants", "Lions"],
+        mtype="moneyline",
+    )
+    nfl_sp = _sports_item(
+        COND_NFL_SP,
+        slug="nfl-nyg-det-2026-12-29-spread-home-6pt5",
+        event_slug="nfl-nyg-det-2026-12-29",
+        series_slug="nfl-2026",
+        event_title="Giants vs. Lions",
+        question="Spread: Lions (-6.5)",
+        outcomes=["Lions", "Giants"],
+        mtype="spreads",
+    )
+    stats: dict[str, Any] = {"opens": 0, "urls": []}
+    gc_calls = 0
+
+    def fake_gc() -> int:
+        nonlocal gc_calls
+        gc_calls += 1
+        return 0
+
+    def responder(url: str) -> _FakeHttpResponse:
+        if "KXNFLGAME" in url:
+            return _FakeHttpResponse(json.dumps(_nfl_events_payload()).encode("utf-8"), 200)
+        return _FakeHttpResponse(b"server err", 503)
+
+    monkeypatch.setattr(ko.gc, "collect", fake_gc)
+    monkeypatch.setattr(ko, "release_glibc_memory", lambda: None)
+
+    src = ko.KalshiOrderbookSignalSource(
+        api_key="k-test",
+        private_key=priv,
+        enabled=True,
+        client_factory=lambda: _FakeHttpClient(responder, stats),
+    )
+    slate = _FakeSportsSlate([nfl_ml, nfl_sp])
+    src._slate = slate
+    prior_sp = ko.KalshiSportsMatch(
+        condition_id=COND_NFL_SP,
+        kalshi_ticker="KXNFLSPREAD-26DEC28NYGDET-DET7",
+        series_ticker="KXNFLSPREAD",
+        event_ticker="KXNFLSPREAD-26DEC28NYGDET",
+        sport="nfl",
+        market_type="spreads",
+        inverted=False,
+    )
+    src._matches_by_ticker = {prior_sp.kalshi_ticker: prior_sp}
+
+    assert asyncio.run(src.reconcile_once()) == 2
+    assert stats["opens"] == 1
+    assert gc_calls == 1
+    assert src.status()["rest_errors"] == 1
+    assert src.status()["rest_429s"] == 0
+    assert prior_sp.kalshi_ticker in src._matches_by_ticker
+
+    # Once the slate releases COND_NFL_SP, failed series no longer retains it.
+    slate._items = [nfl_ml]
+    assert asyncio.run(src.reconcile_once()) == 1
+    assert prior_sp.kalshi_ticker not in src._matches_by_ticker
+
+
+def test_stop_cancels_tasks_before_bounded_unsubscribe_and_close(rsa_keypair: tuple[rsa.RSAPrivateKey, str]) -> None:
+    priv, _ = rsa_keypair
+    order: list[str] = []
+
+    class _HangingWs:
+        async def send(self, data: str) -> None:
+            order.append(f"send:{json.loads(data)['id']}")
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            order.append("close")
+            await asyncio.Event().wait()
+
+    src = ko.KalshiOrderbookSignalSource(api_key="k-test", private_key=priv, enabled=True)
+
+    async def scenario() -> None:
+        async def worker() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                order.append("task_cancelled")
+                raise
+
+        src._stopped = False
+        src._ws = _HangingWs()
+        src._sid = 42
+        src._next_cmd_id = 7
+        src._matches_by_ticker = {
+            "T1": ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+        }
+        src._tasks = [asyncio.create_task(worker())]
+        await asyncio.sleep(0)
+        t0 = asyncio.get_running_loop().time()
+        await src.stop()
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert order == ["task_cancelled", "send:7", "close"]
+        assert src._next_cmd_id == 8
+        assert elapsed < 3.5
+        assert src.status()["ws_state"] == "stopped"
+        assert src._matches_by_ticker == {}
+        assert src._books == {}
+        assert src._last_emit == {}
+
+    asyncio.run(scenario())
+
+
+def test_reconcile_subscriptions_lock_failure_rollback_and_ws_error_class(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    priv, _ = rsa_keypair
+    m1 = ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+    m2 = ko.KalshiSportsMatch(COND_NFL_SP, "T2", "KXNFLSPREAD", "EV2", "nfl", "spreads", False)
+    m3 = ko.KalshiSportsMatch(COND_NFL_TO, "T3", "KXNFLTOTAL", "EV3", "nfl", "totals", False)
+
+    class _FlakyWs:
+        def __init__(self) -> None:
+            self.fail_next = True
+            self.sent: list[dict[str, Any]] = []
+            self.gate: asyncio.Event | None = None
+            self.in_send = asyncio.Event()
+
+        async def send(self, data: str) -> None:
+            payload = json.loads(data)
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("ws_write_failed")
+            self.in_send.set()
+            if self.gate is not None:
+                await self.gate.wait()
+            self.sent.append(payload)
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        src = ko.KalshiOrderbookSignalSource(api_key="k-test", private_key=priv, enabled=True)
+        ws = _FlakyWs()
+        src._ws = ws
+
+        # Initial subscribe failure resets _subscribe_in_flight and classifies as ws_errors (not rest_errors).
+        await src._apply_matches({"T1": m1})
+        assert src._subscribe_in_flight is False
+        assert src._subscribed_tickers == set()
+        assert src.status()["ws_errors"] == 1
+        assert src.status()["rest_errors"] == 0
+        assert src.status()["last_error"] == "ws_send:RuntimeError"
+
+        # Retry succeeds and subscribed ack resets backoff.
+        src._ws_backoff_s = 16.0
+        await src._apply_matches({"T1": m1})
+        assert src._subscribe_in_flight is True
+        assert ws.sent[-1]["cmd"] == "subscribe"
+
+        # Concurrent subscribed ack + _apply_matches serialize under _sub_lock with snapshotted sid.
+        ws.gate = asyncio.Event()
+        ws.in_send.clear()
+        src._matches_by_ticker = {"T1": m1, "T2": m2}
+        t_ack = asyncio.create_task(
+            src.handle_frame(json.dumps({"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 9}}), ws=ws)
+        )
+        await ws.in_send.wait()
+        assert src._ws_backoff_s == src._initial_backoff_s
+        t_add = asyncio.create_task(src._apply_matches({"T1": m1, "T2": m2, "T3": m3}))
+        await asyncio.sleep(0)
+        ws.gate.set()
+        await asyncio.gather(t_ack, t_add)
+
+        add_cmds = [s for s in ws.sent if s["cmd"] == "update_subscription"]
+        assert len(add_cmds) == 2
+        assert all(c["params"]["sid"] == 9 for c in add_cmds)
+        assert add_cmds[0]["params"]["market_tickers"] == ["T2"]
+        assert add_cmds[1]["params"]["market_tickers"] == ["T3"]
+        assert src._subscribed_tickers == {"T1", "T2", "T3"}
+
+    asyncio.run(scenario())
+
+
+def test_exact_half_cent_ieee754_boundary_and_apply_delta_none_guards(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    priv, _ = rsa_keypair
+    emitted: list[ExternalSignalRecord] = []
+    clock = {"mono": 50.0, "wall_ms": 1798507000123}
+    src = ko.KalshiOrderbookSignalSource(
+        api_key="k-test",
+        private_key=priv,
+        enabled=True,
+        min_emit_interval_ms=500,
+        price_move_bypass=0.005,
+        wall_ms=lambda: clock["wall_ms"],
+        mono=lambda: clock["mono"],
+    )
+    src._emit = lambda rec: (emitted.append(rec), True)[1]
+    match = ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+    src._matches_by_ticker = {"T1": match}
+
+    async def scenario() -> None:
+        # 0.570 - 0.565 == 0.004999999999999893 in IEEE-754 float, but exactly 50 integer ticks.
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "seq": 1,
+                    "msg": {
+                        "market_ticker": "T1",
+                        "clock": 1,
+                        "yes_dollars_fp": [["0.5650", "10.00"]],
+                        "no_dollars_fp": [["0.4150", "10.00"]],
+                    },
+                }
+            ),
+            receipt_time_ms=True,  # type: ignore[arg-type] - verify bool guard falls back to wall_ms
+        )
+        assert len(emitted) == 1
+        assert emitted[0].receipt_time_ms == 1798507000123
+
+        clock["mono"] += 0.1
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_delta",
+                    "seq": 2,
+                    "msg": {"market_ticker": "T1", "clock": 2, "side": "yes", "price_dollars": "0.5700", "delta_fp": "15.00"},
+                }
+            )
+        )
+        assert len(emitted) == 2
+
+    asyncio.run(scenario())
+
+    book = ko.KalshiOrderbookState()
+    book.apply_snapshot({"yes": [[50, 10]], "no": [[45, 10]]})
+    assert book.apply_delta({"side": "yes", "price_dollars": None, "price": 51, "delta_fp": None, "delta": 5}) is True
+    top = book.top_of_book()
+    assert top is not None and top.best_bid == 0.51 and top.best_bid_size == 5.0

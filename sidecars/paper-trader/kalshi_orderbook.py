@@ -42,7 +42,7 @@ from external_signals import (
     external_signals_enabled,
 )
 from recorder import release_glibc_memory
-from slate import _read_bounded_bytes
+from slate import _to_finite_num, parse_ts
 
 log = logging.getLogger("poly-paper-sidecar")
 
@@ -405,21 +405,6 @@ def extract_poly_sd1s_candidates(held_sports: list[Mapping[str, Any]]) -> tuple[
     return candidates, excluded_sd0s, skipped_other
 
 
-def _parse_iso_s(value: Any) -> Optional[float]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip().replace(" ", "T", 1)
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
 def _parse_event_ticker_date(event_ticker: str) -> Optional[datetime]:
     m = _EVENT_TICKER_DATE_RE.search(event_ticker.upper())
     if not m:
@@ -432,24 +417,6 @@ def _parse_event_ticker_date(event_ticker: str) -> Optional[datetime]:
         return datetime(2000 + int(yy), month, int(dd), tzinfo=timezone.utc)
     except ValueError:
         return None
-
-
-def _finite_num(raw: Any) -> Optional[float]:
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        return val if math.isfinite(val) else None
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            val = float(s)
-        except ValueError:
-            return None
-        return val if math.isfinite(val) else None
-    return None
 
 
 def parse_kalshi_events_payload(raw_bytes: bytes, series_ticker: str) -> list[KalshiEventMarket]:
@@ -493,9 +460,9 @@ def parse_kalshi_events_payload(raw_bytes: bytes, series_ticker: str) -> list[Ka
                     event_sub_title=ev_sub.strip(),
                     title=m.get("title").strip() if isinstance(m.get("title"), str) else "",
                     yes_sub_title=m.get("yes_sub_title").strip() if isinstance(m.get("yes_sub_title"), str) else "",
-                    floor_strike=_finite_num(m.get("floor_strike")),
-                    expected_expiration_s=_parse_iso_s(m.get("expected_expiration_time")),
-                    close_time_s=_parse_iso_s(m.get("close_time")),
+                    floor_strike=_to_finite_num(m.get("floor_strike")),
+                    expected_expiration_s=parse_ts(m.get("expected_expiration_time")),
+                    close_time_s=parse_ts(m.get("close_time")),
                 )
             )
     return out
@@ -664,12 +631,12 @@ def _detect_total_yes_side(k: KalshiEventMarket) -> Optional[str]:
 def _extract_poly_total_line(poly: PolySportsCandidate) -> Optional[float]:
     m = _POLY_TOTAL_RE.search(poly.question)
     if m:
-        return _finite_num(m.group(1))
+        return _to_finite_num(m.group(1))
     ms = _POLY_TOTAL_SLUG_RE.search(poly.slug)
     if ms:
         whole = ms.group(1)
         frac = ms.group(2)
-        return _finite_num(f"{whole}.{frac}" if frac else whole)
+        return _to_finite_num(f"{whole}.{frac}" if frac else whole)
     return None
 
 
@@ -679,7 +646,7 @@ def _extract_poly_spread(poly: PolySportsCandidate) -> Optional[tuple[str, float
     if not m:
         return None
     raw_team = m.group(1).strip()
-    raw_line = _finite_num(m.group(2))
+    raw_line = _to_finite_num(m.group(2))
     if raw_line is None or raw_line == 0:
         return None
     if raw_line < 0:
@@ -750,7 +717,7 @@ def _score_pair(poly: PolySportsCandidate, k: KalshiEventMarket) -> Optional[Kal
         if not k_match:
             return None
         k_fav_raw = k_match.group(1).strip()
-        k_line = k.floor_strike if k.floor_strike is not None else _finite_num(k_match.group(2))
+        k_line = k.floor_strike if k.floor_strike is not None else _to_finite_num(k_match.group(2))
         if k_line is None or abs(abs(k_line) - poly_line) >= 0.01:
             return None
         if not _team_eq(poly.sport, k_fav_raw, fav_raw):
@@ -809,10 +776,17 @@ def match_polymarket_to_kalshi_sd1s(
     complementary pair `(inverted=False, inverted=True)`, picks `inverted=False`.
     All other ambiguities fail closed.
     """
+    by_series: dict[str, list[KalshiEventMarket]] = {}
+    for k in kalshi_markets:
+        by_series.setdefault(k.series_ticker, []).append(k)
+
     by_poly: dict[str, list[KalshiSportsMatch]] = {}
     for poly in poly_candidates:
+        expected_series = KALSHI_SD1S_SERIES_BY_SPORT.get(poly.sport, {}).get(poly.sports_market_type)
+        if not expected_series:
+            continue
         hits: list[KalshiSportsMatch] = []
-        for k in kalshi_markets:
+        for k in by_series.get(expected_series, ()):
             m = _score_pair(poly, k)
             if m is not None:
                 hits.append(m)
@@ -864,7 +838,7 @@ class KalshiTopOfBook:
 
 
 def _parse_price_tick(raw_dollars: Any, *, cents: bool = False) -> Optional[int]:
-    val = _finite_num(raw_dollars)
+    val = _to_finite_num(raw_dollars)
     if val is None:
         return None
     dollars = val / 100.0 if cents else val
@@ -877,7 +851,7 @@ def _parse_price_tick(raw_dollars: Any, *, cents: bool = False) -> Optional[int]
 
 
 def _parse_size(raw: Any) -> Optional[float]:
-    val = _finite_num(raw)
+    val = _to_finite_num(raw)
     if val is None or val < 0.0:
         return None
     return val
@@ -949,12 +923,12 @@ class KalshiOrderbookState:
         side = msg.get("side")
         if side not in ("yes", "no"):
             return True
-        if "price_dollars" in msg:
+        if msg.get("price_dollars") is not None:
             tick = _parse_price_tick(msg.get("price_dollars"), cents=False)
         else:
             tick = _parse_price_tick(msg.get("price"), cents=True)
-        delta_raw = msg.get("delta_fp") if "delta_fp" in msg else msg.get("delta")
-        delta = _finite_num(delta_raw)
+        delta_raw = msg.get("delta_fp") if msg.get("delta_fp") is not None else msg.get("delta")
+        delta = _to_finite_num(delta_raw)
         if tick is None or delta is None:
             return True
         levels = self.yes_bids if side == "yes" else self.no_bids
@@ -1043,10 +1017,58 @@ def _parse_obs_time_ms(frame: Mapping[str, Any], msg: Mapping[str, Any]) -> Opti
     if type(raw_ts) is int and raw_ts > 0:
         return raw_ts * 1_000 if raw_ts < 1_000_000_000_000 else raw_ts
     if isinstance(raw_ts, str):
-        parsed_s = _parse_iso_s(raw_ts)
+        parsed_s = parse_ts(raw_ts)
         if parsed_s is not None and parsed_s > 0:
             return int(round(parsed_s * 1_000))
     return _strict_pos_int(frame.get("sending_ts_ms"))
+
+
+class _KalshiRateLimitError(Exception):
+    def __init__(self, retry_after_s: Optional[float] = None) -> None:
+        super().__init__("kalshi_rate_limited")
+        self.retry_after_s = retry_after_s
+
+
+def _parse_retry_after_s(headers: Any, *, max_backoff_s: float) -> Optional[float]:
+    if headers is None:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    val = _to_finite_num(raw)
+    if val is None or val <= 0.0:
+        return None
+    return max(1.0, min(max_backoff_s, val))
+
+
+async def _read_bounded_kalshi_bytes(
+    client: Any,
+    url: str,
+    headers: dict[str, str],
+    max_bytes: int,
+    *,
+    max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
+    label: str = "kalshi_events",
+) -> bytes:
+    """Stream authenticated Kalshi GET with per-request headers and HTTP 429 detection."""
+    async with client.stream("GET", url, headers=headers) as response:
+        status = getattr(response, "status_code", 200)
+        if status == 429:
+            raise _KalshiRateLimitError(
+                _parse_retry_after_s(getattr(response, "headers", None), max_backoff_s=max_backoff_s)
+            )
+        response.raise_for_status()
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{label}_response_exceeds_{max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _valid_secure_url(url: str, expected_scheme: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == expected_scheme and bool(parsed.netloc)
 
 
 def _ws_headers_kwarg() -> str:
@@ -1074,9 +1096,9 @@ def _required_series_for_candidates(candidates: list[PolySportsCandidate]) -> li
 @dataclass(frozen=True)
 class _LastEmit:
     mono: float
-    best_bid: float
-    best_ask: float
-    micro_price: float
+    bid_ticks: int
+    ask_ticks: int
+    micro_ticks: int
 
 
 class KalshiOrderbookSignalSource:
@@ -1128,8 +1150,8 @@ class KalshiOrderbookSignalSource:
         self._rest_max_bytes = rest_max_bytes
         self._rest_timeout_s = rest_timeout_s
         self._min_emit_interval_s = max(0.0, min_emit_interval_ms / 1_000.0)
-        self._price_move_bypass = max(0.0, price_move_bypass)
-        self._micro_eps = max(0.0, micro_eps)
+        self._price_move_bypass_ticks = max(0, round(price_move_bypass * _PRICE_SCALE))
+        self._micro_eps_ticks = max(0, round(micro_eps * _PRICE_SCALE))
         self._ws_max_frame_bytes = ws_max_frame_bytes
         self._ws_max_queue = ws_max_queue
         self._idle_watchdog_s = idle_watchdog_s
@@ -1152,14 +1174,18 @@ class KalshiOrderbookSignalSource:
 
         self._ws: Any = None
         self._ws_state = "disabled" if not self._enabled else "idle"
+        self._ws_backoff_s = initial_backoff_s
         self._sid: Optional[int] = None
         self._last_seq: Optional[int] = None
         self._subscribe_in_flight = False
         self._subscribed_tickers: set[str] = set()
         self._next_cmd_id = 1
+        self._sub_lock = asyncio.Lock()
         self._matches_changed = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
         self._stopped = True
+        self._rest_rate_limited = False
+        self._rest_retry_after_s: Optional[float] = None
 
         self._excluded_sd0s = 0
         self._skipped_other = 0
@@ -1169,6 +1195,7 @@ class KalshiOrderbookSignalSource:
         self._idle_timeouts = 0
         self._dropped_pressure = 0
         self._rate_limited = 0
+        self._rest_429s = 0
         self._rest_errors = 0
         self._ws_errors = 0
         self._last_error: Optional[str] = None
@@ -1200,6 +1227,12 @@ class KalshiOrderbookSignalSource:
             return cls(enabled=False, reason="invalid_credentials")
         rest_url = (environ.get("KALSHI_REST_URL") or DEFAULT_KALSHI_REST_URL).strip() or DEFAULT_KALSHI_REST_URL
         ws_url = (environ.get("KALSHI_WS_URL") or DEFAULT_KALSHI_WS_URL).strip() or DEFAULT_KALSHI_WS_URL
+        if not _valid_secure_url(rest_url, "https") or not _valid_secure_url(ws_url, "wss"):
+            log.warning(
+                "kalshi orderbook signal disabled",
+                extra={"event": EVENT_EXTERNAL_SIGNAL_DISABLED, "provider": KALSHI_PROVIDER, "reason": "invalid_config"},
+            )
+            return cls(enabled=False, reason="invalid_config")
         return cls(api_key=api_key, private_key=priv_key, enabled=True, reason="", rest_url=rest_url, ws_url=ws_url)
 
     def active_keys(self, slate: Any) -> list[str]:
@@ -1231,27 +1264,39 @@ class KalshiOrderbookSignalSource:
         self._stopped = True
         self._matches_changed.set()
         ws = self._ws
+        sid = self._sid
         self._ws = None
-        if ws is not None:
-            if self._sid is not None:
-                try:
-                    await self._send_json(
-                        ws,
-                        {"id": self._next_cmd_id, "cmd": "unsubscribe", "params": {"sids": [self._sid]}},
-                    )
-                    self._next_cmd_id += 1
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                await ws.close()
-            except Exception:  # noqa: BLE001
-                pass
         tasks = list(self._tasks)
         self._tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
+            except asyncio.TimeoutError:
+                log.warning(
+                    "kalshi orderbook tasks timed out during stop",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": self.name,
+                        "signal_type": self.signal_type,
+                    },
+                )
+        if ws is not None:
+            if sid is not None:
+                cmd_id = self._next_cmd_id
+                self._next_cmd_id += 1
+                try:
+                    await asyncio.wait_for(
+                        self._send_json(ws, {"id": cmd_id, "cmd": "unsubscribe", "params": {"sids": [sid]}}),
+                        timeout=1.0,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                await asyncio.wait_for(ws.close(), timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
         self._reset_ws_state()
         self._matches_by_ticker.clear()
         self._books.clear()
@@ -1273,6 +1318,7 @@ class KalshiOrderbookSignalSource:
             "idle_timeouts": self._idle_timeouts,
             "dropped_pressure": self._dropped_pressure,
             "rate_limited": self._rate_limited,
+            "rest_429s": self._rest_429s,
             "rest_errors": self._rest_errors,
             "ws_errors": self._ws_errors,
             "last_error": self._last_error,
@@ -1284,17 +1330,19 @@ class KalshiOrderbookSignalSource:
         self._subscribe_in_flight = False
         self._subscribed_tickers.clear()
 
-    def _open_http_client(self, headers: dict[str, str]) -> Any:
+    def _open_http_client(self) -> Any:
         if self._client_factory is not None:
             return self._client_factory()
         import httpx
 
         return httpx.AsyncClient(
             timeout=self._rest_timeout_s,
-            headers={"Accept": "application/json", "User-Agent": "CogniPoly-SidecarRecorder/1.0", **headers},
+            headers={"Accept": "application/json", "User-Agent": "CogniPoly-SidecarRecorder/1.0"},
         )
 
     async def reconcile_once(self) -> int:
+        self._rest_rate_limited = False
+        self._rest_retry_after_s = None
         if not self._enabled or self._slate is None or not hasattr(self._slate, "held_sports_metadata"):
             return 0
         held = self._slate.held_sports_metadata()
@@ -1310,55 +1358,127 @@ class KalshiOrderbookSignalSource:
             return 0
         assert self._private_key is not None
         kalshi_markets: list[KalshiEventMarket] = []
-        any_ok = False
-        for series in series_list:
-            qs = urlencode(
-                {
-                    "series_ticker": series,
-                    "status": "open",
-                    "with_nested_markets": "true",
-                    "limit": str(DEFAULT_EVENTS_LIMIT),
-                }
-            )
-            url = f"{self._rest_url}/events?{qs}"
-            try:
-                auth_headers = build_kalshi_auth_headers(
-                    self._api_key, self._private_key, "GET", url, now_ms=self._wall_ms()
-                )
-                async with self._open_http_client(auth_headers) as client:
-                    raw = await _read_bounded_bytes(client, url, self._rest_max_bytes, label="kalshi_events")
-                parsed = await asyncio.to_thread(parse_kalshi_events_payload, raw, series)
-                del raw
-                kalshi_markets.extend(parsed)
-                any_ok = True
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - isolate series failures without logging headers
-                self._rest_errors += 1
-                self._last_error = f"rest:{type(exc).__name__}"
-                log.warning(
-                    "kalshi events fetch failed",
-                    extra={
-                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
-                        "provider": self.name,
-                        "signal_type": self.signal_type,
-                        "series_ticker": series,
-                        "error_type": type(exc).__name__,
-                    },
-                )
-            finally:
-                gc.collect()
-                release_glibc_memory()
-        if not any_ok:
+        succeeded_series: set[str] = set()
+        failed_series: set[str] = set()
+        try:
+            async with self._open_http_client() as client:
+                for idx, series in enumerate(series_list):
+                    qs = urlencode(
+                        {
+                            "series_ticker": series,
+                            "status": "open",
+                            "with_nested_markets": "true",
+                            "limit": str(DEFAULT_EVENTS_LIMIT),
+                        }
+                    )
+                    url = f"{self._rest_url}/events?{qs}"
+                    try:
+                        auth_headers = build_kalshi_auth_headers(
+                            self._api_key, self._private_key, "GET", url, now_ms=self._wall_ms()
+                        )
+                        raw = await _read_bounded_kalshi_bytes(
+                            client,
+                            url,
+                            auth_headers,
+                            self._rest_max_bytes,
+                            max_backoff_s=self._max_backoff_s,
+                            label="kalshi_events",
+                        )
+                        parsed = await asyncio.to_thread(parse_kalshi_events_payload, raw, series)
+                        del raw
+                        kalshi_markets.extend(parsed)
+                        succeeded_series.add(series)
+                    except asyncio.CancelledError:
+                        raise
+                    except _KalshiRateLimitError as exc:
+                        self._rest_rate_limited = True
+                        self._rest_retry_after_s = exc.retry_after_s
+                        self._rest_429s += 1
+                        self._last_error = "rest_429"
+                        failed_series.update(series_list[idx:])
+                        log.warning(
+                            "kalshi events rate limited (429); backing off",
+                            extra={
+                                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                "provider": self.name,
+                                "signal_type": self.signal_type,
+                                "series_ticker": series,
+                                "retry_after_s": exc.retry_after_s,
+                                "rest_429s": self._rest_429s,
+                            },
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001 - isolate series failures without logging headers
+                        resp = getattr(exc, "response", None)
+                        if getattr(resp, "status_code", None) == 429 or getattr(exc, "status_code", None) == 429:
+                            retry_after = _parse_retry_after_s(
+                                getattr(resp, "headers", None) if resp is not None else None,
+                                max_backoff_s=self._max_backoff_s,
+                            )
+                            self._rest_rate_limited = True
+                            self._rest_retry_after_s = retry_after
+                            self._rest_429s += 1
+                            self._last_error = "rest_429"
+                            failed_series.update(series_list[idx:])
+                            log.warning(
+                                "kalshi events rate limited (429); backing off",
+                                extra={
+                                    "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                    "provider": self.name,
+                                    "signal_type": self.signal_type,
+                                    "series_ticker": series,
+                                    "retry_after_s": retry_after,
+                                    "rest_429s": self._rest_429s,
+                                },
+                            )
+                            break
+                        failed_series.add(series)
+                        self._rest_errors += 1
+                        self._last_error = f"rest:{type(exc).__name__}"
+                        log.warning(
+                            "kalshi events fetch failed",
+                            extra={
+                                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                "provider": self.name,
+                                "signal_type": self.signal_type,
+                                "series_ticker": series,
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+        finally:
+            gc.collect()
+            release_glibc_memory()
+        if not succeeded_series:
             return len(self._matches_by_ticker)
+        held_cids = {c.condition_id for c in candidates}
         sticky = {m.condition_id for m in self._matches_by_ticker.values()}
-        matched_by_cid = match_polymarket_to_kalshi_sd1s(
-            candidates,
+        succeeded_cands = [
+            c
+            for c in candidates
+            if KALSHI_SD1S_SERIES_BY_SPORT.get(c.sport, {}).get(c.sports_market_type) in succeeded_series
+        ]
+        fresh_by_cid = await asyncio.to_thread(
+            match_polymarket_to_kalshi_sd1s,
+            succeeded_cands,
             kalshi_markets,
-            max_markets=self._max_markets,
+            max_markets=max(self._max_markets, len(candidates)),
             sticky_condition_ids=sticky,
         )
-        matched_by_ticker = {m.kalshi_ticker: m for m in matched_by_cid.values()}
+        merged_by_cid = dict(fresh_by_cid)
+        used_tickers = {m.kalshi_ticker for m in merged_by_cid.values()}
+        for prev_match in self._matches_by_ticker.values():
+            if (
+                prev_match.series_ticker in failed_series
+                and prev_match.condition_id in held_cids
+                and prev_match.condition_id not in merged_by_cid
+                and prev_match.kalshi_ticker not in used_tickers
+            ):
+                merged_by_cid[prev_match.condition_id] = prev_match
+                used_tickers.add(prev_match.kalshi_ticker)
+        if len(merged_by_cid) > self._max_markets:
+            ordered = sorted(merged_by_cid.keys(), key=lambda c: (0 if c in sticky else 1, c))
+            merged_by_cid = {c: merged_by_cid[c] for c in ordered[: self._max_markets]}
+        matched_by_ticker = {m.kalshi_ticker: m for m in merged_by_cid.values()}
         await self._apply_matches(matched_by_ticker)
         return len(matched_by_ticker)
 
@@ -1378,10 +1498,17 @@ class KalshiOrderbookSignalSource:
                 except Exception:  # noqa: BLE001
                     pass
             else:
-                await self._reconcile_subscriptions(ws)
+                try:
+                    await self._reconcile_subscriptions(ws)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate WS send errors from REST error counters
+                    self._ws_errors += 1
+                    self._last_error = f"ws_send:{type(exc).__name__}"
 
     async def _reconcile_loop(self) -> None:
         await asyncio.sleep(5.0)
+        rest_backoff_s = 0.0
         while not self._stopped:
             try:
                 await self.reconcile_once()
@@ -1390,71 +1517,98 @@ class KalshiOrderbookSignalSource:
             except Exception as exc:  # noqa: BLE001
                 self._rest_errors += 1
                 self._last_error = f"reconcile:{type(exc).__name__}"
-            await asyncio.sleep(self._reconcile_seconds)
+            if self._rest_rate_limited:
+                base = (
+                    self._initial_backoff_s
+                    if rest_backoff_s <= 0.0
+                    else min(self._max_backoff_s, rest_backoff_s * 2.0)
+                )
+                if self._rest_retry_after_s is not None:
+                    base = max(base, min(self._max_backoff_s, self._rest_retry_after_s))
+                rest_backoff_s = min(self._max_backoff_s, base)
+                jitter = rest_backoff_s * 0.2 * self._rng()
+                sleep_s = min(self._max_backoff_s, rest_backoff_s + jitter)
+            else:
+                rest_backoff_s = 0.0
+                sleep_s = self._reconcile_seconds
+            await asyncio.sleep(sleep_s)
 
     async def _send_json(self, ws: Any, payload: Mapping[str, Any]) -> None:
         await ws.send(json.dumps(payload, separators=(",", ":")))
 
     async def _reconcile_subscriptions(self, ws: Any) -> None:
-        desired = set(self._matches_by_ticker.keys())
-        if self._sid is None:
-            if self._subscribe_in_flight or not desired:
+        async with self._sub_lock:
+            if ws is not self._ws:
                 return
-            initial = sorted(desired)
-            self._subscribe_in_flight = True
-            self._subscribed_tickers = set(initial)
-            cmd_id = self._next_cmd_id
-            self._next_cmd_id += 1
-            await self._send_json(
-                ws,
-                {
-                    "id": cmd_id,
-                    "cmd": "subscribe",
-                    "params": {
-                        "channels": ["orderbook_delta"],
-                        "market_tickers": initial,
-                    },
-                },
-            )
-            return
-        if not desired:
+            desired = set(self._matches_by_ticker.keys())
             sid = self._sid
-            self._reset_ws_state()
-            cmd_id = self._next_cmd_id
-            self._next_cmd_id += 1
-            await self._send_json(ws, {"id": cmd_id, "cmd": "unsubscribe", "params": {"sids": [sid]}})
-            return
-        to_add = sorted(desired - self._subscribed_tickers)
-        to_remove = sorted(self._subscribed_tickers - desired)
-        if to_add:
-            cmd_id = self._next_cmd_id
-            self._next_cmd_id += 1
-            await self._send_json(
-                ws,
-                {
-                    "id": cmd_id,
-                    "cmd": "update_subscription",
-                    "params": {"sid": self._sid, "action": "add_markets", "market_tickers": to_add},
-                },
-            )
-            self._subscribed_tickers.update(to_add)
-        if to_remove:
-            cmd_id = self._next_cmd_id
-            self._next_cmd_id += 1
-            await self._send_json(
-                ws,
-                {
-                    "id": cmd_id,
-                    "cmd": "update_subscription",
-                    "params": {"sid": self._sid, "action": "delete_markets", "market_tickers": to_remove},
-                },
-            )
-            self._subscribed_tickers.difference_update(to_remove)
+            if sid is None:
+                if self._subscribe_in_flight or not desired:
+                    return
+                initial = sorted(desired)
+                self._subscribe_in_flight = True
+                self._subscribed_tickers = set(initial)
+                cmd_id = self._next_cmd_id
+                self._next_cmd_id += 1
+                try:
+                    await self._send_json(
+                        ws,
+                        {
+                            "id": cmd_id,
+                            "cmd": "subscribe",
+                            "params": {
+                                "channels": ["orderbook_delta"],
+                                "market_tickers": initial,
+                            },
+                        },
+                    )
+                except BaseException:
+                    if ws is self._ws:
+                        self._subscribe_in_flight = False
+                        self._subscribed_tickers.clear()
+                    raise
+                return
+            if not desired:
+                self._reset_ws_state()
+                cmd_id = self._next_cmd_id
+                self._next_cmd_id += 1
+                await self._send_json(ws, {"id": cmd_id, "cmd": "unsubscribe", "params": {"sids": [sid]}})
+                return
+            to_add = sorted(desired - self._subscribed_tickers)
+            to_remove = sorted(self._subscribed_tickers - desired)
+            if to_add:
+                cmd_id = self._next_cmd_id
+                self._next_cmd_id += 1
+                await self._send_json(
+                    ws,
+                    {
+                        "id": cmd_id,
+                        "cmd": "update_subscription",
+                        "params": {"sid": sid, "action": "add_markets", "market_tickers": to_add},
+                    },
+                )
+                if ws is self._ws and self._sid == sid:
+                    self._subscribed_tickers.update(to_add)
+            if to_remove:
+                if ws is not self._ws or self._sid != sid:
+                    return
+                cmd_id = self._next_cmd_id
+                self._next_cmd_id += 1
+                await self._send_json(
+                    ws,
+                    {
+                        "id": cmd_id,
+                        "cmd": "update_subscription",
+                        "params": {"sid": sid, "action": "delete_markets", "market_tickers": to_remove},
+                    },
+                )
+                if ws is self._ws and self._sid == sid:
+                    self._subscribed_tickers.difference_update(to_remove)
 
     async def handle_frame(self, raw_text: str, *, ws: Any = None, receipt_time_ms: Optional[int] = None) -> str:
         """Process one Kalshi WS v2 JSON frame on the event-loop thread.
         Returns `"ok"`, `"resync"` (caller closes WS to force snapshot resync), or `"ignored"`."""
-        if len(raw_text.encode("utf-8")) > self._ws_max_frame_bytes:
+        if len(raw_text) > self._ws_max_frame_bytes // 4 and len(raw_text.encode("utf-8")) > self._ws_max_frame_bytes:
             self._ws_errors += 1
             return "ignored"
         try:
@@ -1475,6 +1629,7 @@ class KalshiOrderbookSignalSource:
             if ack_sid is not None:
                 self._sid = ack_sid
                 self._last_seq = None
+                self._ws_backoff_s = self._initial_backoff_s
                 if ws is not None:
                     await self._reconcile_subscriptions(ws)
             return "ok"
@@ -1539,6 +1694,7 @@ class KalshiOrderbookSignalSource:
         if top is None:
             return "ok"
 
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
         self._maybe_emit(
             match=match,
             top=top,
@@ -1546,7 +1702,7 @@ class KalshiOrderbookSignalSource:
             frame=frame,
             msg=msg,
             seq=seq,
-            receipt_time_ms=receipt_time_ms if receipt_time_ms is not None else self._wall_ms(),
+            receipt_time_ms=rt_ms,
         )
         return "ok"
 
@@ -1563,14 +1719,19 @@ class KalshiOrderbookSignalSource:
     ) -> None:
         if self._emit is None:
             return
+        if type(receipt_time_ms) is not int or receipt_time_ms <= 0:
+            receipt_time_ms = self._wall_ms()
         now_mono = self._mono()
         prev = self._last_emit.get(match.kalshi_ticker)
         is_snapshot = event == "snapshot"
+        bid_ticks = round(top.best_bid * _PRICE_SCALE)
+        ask_ticks = round(top.best_ask * _PRICE_SCALE)
+        micro_ticks = round(top.micro_price * _PRICE_SCALE)
         if not is_snapshot and prev is not None:
-            bid_moved = abs(top.best_bid - prev.best_bid) >= self._price_move_bypass
-            ask_moved = abs(top.best_ask - prev.best_ask) >= self._price_move_bypass
-            bbo_changed = top.best_bid != prev.best_bid or top.best_ask != prev.best_ask
-            micro_changed = abs(top.micro_price - prev.micro_price) >= self._micro_eps
+            bid_moved = abs(bid_ticks - prev.bid_ticks) >= self._price_move_bypass_ticks
+            ask_moved = abs(ask_ticks - prev.ask_ticks) >= self._price_move_bypass_ticks
+            bbo_changed = bid_ticks != prev.bid_ticks or ask_ticks != prev.ask_ticks
+            micro_changed = abs(micro_ticks - prev.micro_ticks) >= self._micro_eps_ticks
             if not bbo_changed and not micro_changed:
                 return
             if not (bid_moved or ask_moved) and (now_mono - prev.mono) < self._min_emit_interval_s:
@@ -1584,9 +1745,6 @@ class KalshiOrderbookSignalSource:
 
         obs_time_ms = _parse_obs_time_ms(frame, msg)
         clock = msg.get("clock")
-        bid_ticks = round(top.best_bid * _PRICE_SCALE)
-        ask_ticks = round(top.best_ask * _PRICE_SCALE)
-        micro_ticks = round(top.micro_price * _PRICE_SCALE)
         if type(clock) is int and clock >= 0:
             dedupe_key = f"{match.kalshi_ticker}:c{clock}:{event}:{bid_ticks}:{ask_ticks}:{micro_ticks}"
         else:
@@ -1615,17 +1773,18 @@ class KalshiOrderbookSignalSource:
             signal_type=self.signal_type,
             entity_key=match.condition_id,
             obs_time_ms=obs_time_ms,
-            receipt_time_ms=int(receipt_time_ms),
+            receipt_time_ms=receipt_time_ms,
             dedupe_key=dedupe_key,
             payload=payload,
             condition_id=match.condition_id,
         )
-        self._emit(rec)
+        if not self._emit(rec):
+            return
         self._last_emit[match.kalshi_ticker] = _LastEmit(
             mono=now_mono,
-            best_bid=top.best_bid,
-            best_ask=top.best_ask,
-            micro_price=top.micro_price,
+            bid_ticks=bid_ticks,
+            ask_ticks=ask_ticks,
+            micro_ticks=micro_ticks,
         )
 
     def _open_ws(self, headers: dict[str, str]) -> Any:
@@ -1644,7 +1803,7 @@ class KalshiOrderbookSignalSource:
         )
 
     async def _ws_loop(self) -> None:
-        backoff_s = self._initial_backoff_s
+        self._ws_backoff_s = self._initial_backoff_s
         while not self._stopped:
             if not self._matches_by_ticker:
                 self._ws_state = "idle"
@@ -1664,7 +1823,6 @@ class KalshiOrderbookSignalSource:
                 async with self._open_ws(headers) as ws:
                     self._ws = ws
                     self._ws_state = "live"
-                    backoff_s = self._initial_backoff_s
                     await self._reconcile_subscriptions(ws)
                     while not self._stopped and self._matches_by_ticker:
                         try:
@@ -1674,7 +1832,7 @@ class KalshiOrderbookSignalSource:
                             self._last_error = "idle_timeout"
                             break
                         if isinstance(raw, (bytes, bytearray)):
-                            text = raw.decode("utf-8", errors="ignore")
+                            text = raw.decode("utf-8", errors="replace")
                         elif isinstance(raw, str):
                             text = raw
                         else:
@@ -1695,7 +1853,7 @@ class KalshiOrderbookSignalSource:
                         "provider": self.name,
                         "signal_type": self.signal_type,
                         "error_type": type(exc).__name__,
-                        "backoff_s": round(backoff_s, 2),
+                        "backoff_s": round(self._ws_backoff_s, 2),
                     },
                 )
             finally:
@@ -1703,6 +1861,6 @@ class KalshiOrderbookSignalSource:
                 self._reset_ws_state()
             if self._stopped or not self._matches_by_ticker:
                 continue
-            jitter = backoff_s * 0.2 * self._rng()
-            await asyncio.sleep(min(self._max_backoff_s, backoff_s + jitter))
-            backoff_s = min(self._max_backoff_s, backoff_s * 2.0)
+            jitter = self._ws_backoff_s * 0.2 * self._rng()
+            await asyncio.sleep(min(self._max_backoff_s, self._ws_backoff_s + jitter))
+            self._ws_backoff_s = min(self._max_backoff_s, self._ws_backoff_s * 2.0)

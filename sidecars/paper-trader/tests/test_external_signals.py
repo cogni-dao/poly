@@ -382,3 +382,27 @@ def test_stream_source_lifecycle_control_row_backpressure_and_sports_metadata() 
     assert cands[0].event_slug == "nfl-nyg-det-2026-12-29"
     assert cands[0].series_slug == "nfl-2026"
     assert cands[0].event_title == "Giants vs. Lions"
+
+    # Real Slate.held_sports_metadata() exposes sports meta (with outcomes fallback) and on_release() pops it.
+    slate = sl.Slate(venue=SimpleNamespace(), config=sl.SlateConfig())
+    cid = cands[0].condition_id
+    slate.sports_markets[cid] = SimpleNamespace(outcomes=("Giants", "Lions"))
+    slate._sports_meta[cid] = {
+        "slug": cands[0].slug,
+        "event_slug": cands[0].event_slug,
+        "series_slug": cands[0].series_slug,
+        "event_title": cands[0].event_title,
+        "question": cands[0].question,
+        "sports_market_type": cands[0].kind,
+        "game_start_s": cands[0].start_s,
+        "end_date": cands[0].end_date,
+    }
+    held = slate.held_sports_metadata()
+    assert len(held) == 1
+    assert held[0]["condition_id"] == cid
+    assert held[0]["meta"]["outcomes"] == ["Giants", "Lions"]
+    assert held[0]["meta"]["series_slug"] == "nfl-2026"
+    released = slate.on_release(cid, reason="closed")
+    assert released is not None
+    assert cid not in slate._sports_meta
+    assert slate.held_sports_metadata() == []
