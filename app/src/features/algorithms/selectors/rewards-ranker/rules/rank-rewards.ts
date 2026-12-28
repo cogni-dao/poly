@@ -49,11 +49,13 @@ export type RewardsLegacyExclusionReason =
 
 export type RewardsExclusionReason =
 	| RewardsLegacyExclusionReason
-	| "book_imbalanced";
+	| "book_imbalanced"
+	| "turnover_ev_negative";
 
 export type RewardsExclusionCounts = Readonly<
 	Record<RewardsLegacyExclusionReason, number> & {
 		readonly book_imbalanced?: number | undefined;
+		readonly turnover_ev_negative?: number | undefined;
 	}
 >;
 
@@ -129,6 +131,16 @@ export interface RewardsRankerConfig {
 	readonly jumpLookbackHours?: number | null | undefined;
 	/** Optional max `max(qBid, qAsk) / min(qBid, qAsk)` ratio inside `rewardsMaxSpread` (`rewards-ranker/v4+`); absent/non-positive disables the filter and omits `book_imbalanced`. */
 	readonly maxBookImbalanceRatio?: number | null | undefined;
+	/** Optional fraction of modeled gross daily reward realized after uptime discount (`rewards-ranker/v5+`). */
+	readonly rewardUptimeFactor?: number | null | undefined;
+	/** Optional fraction of 24h market share volume assumed captured passively (`rewards-ranker/v5+`). */
+	readonly turnoverCaptureRate?: number | null | undefined;
+	/** Optional baseline adverse-selection cost per captured share (`$/sh`, `rewards-ranker/v5+`). */
+	readonly turnoverAdverseBaseRate?: number | null | undefined;
+	/** Optional taker-curve adverse fee coefficient when `feesEnabled !== false` (`rewards-ranker/v5+`). */
+	readonly turnoverFeeRateWhenEnabled?: number | null | undefined;
+	/** Optional minimum unrounded `evSlotNetDailyUsd` (`$/day`, strict `>`) required to pass (`rewards-ranker/v5+`). */
+	readonly minTurnoverEvDailyUsd?: number | null | undefined;
 }
 
 export const REWARDS_RANKER_CONFIG: RewardsRankerConfig = Object.freeze({
@@ -162,6 +174,9 @@ export interface RewardsCandidateMetrics {
 	readonly netExpectedDailyUsd: number;
 	readonly spreadCents: number;
 	readonly hoursToExpiry: number | null;
+	readonly turnoverAdverseCostUsd?: number | undefined;
+	readonly evSlotNetDailyUsd?: number | undefined;
+	readonly breakEvenCapturePct?: number | null | undefined;
 }
 
 export interface RewardsRankedMarket {
@@ -357,7 +372,7 @@ export function computeJumpRiskSummary(
 function emptyExclusionCounts(): Record<
 	RewardsLegacyExclusionReason,
 	number
-> & { book_imbalanced?: number } {
+> & { book_imbalanced?: number; turnover_ev_negative?: number } {
 	return {
 		sports_excluded: 0,
 		low_daily_rate: 0,
@@ -382,9 +397,35 @@ export function rankRewardsMarkets(
 		config.maxBookImbalanceRatio > 0
 			? config.maxBookImbalanceRatio
 			: null;
+	const turnoverEvConfig =
+		typeof config.rewardUptimeFactor === "number" &&
+		Number.isFinite(config.rewardUptimeFactor) &&
+		config.rewardUptimeFactor > 0 &&
+		typeof config.turnoverCaptureRate === "number" &&
+		Number.isFinite(config.turnoverCaptureRate) &&
+		config.turnoverCaptureRate >= 0 &&
+		typeof config.turnoverAdverseBaseRate === "number" &&
+		Number.isFinite(config.turnoverAdverseBaseRate) &&
+		config.turnoverAdverseBaseRate >= 0 &&
+		typeof config.turnoverFeeRateWhenEnabled === "number" &&
+		Number.isFinite(config.turnoverFeeRateWhenEnabled) &&
+		config.turnoverFeeRateWhenEnabled >= 0 &&
+		typeof config.minTurnoverEvDailyUsd === "number" &&
+		Number.isFinite(config.minTurnoverEvDailyUsd)
+			? {
+					rewardUptimeFactor: config.rewardUptimeFactor,
+					turnoverCaptureRate: config.turnoverCaptureRate,
+					turnoverAdverseBaseRate: config.turnoverAdverseBaseRate,
+					turnoverFeeRateWhenEnabled: config.turnoverFeeRateWhenEnabled,
+					minTurnoverEvDailyUsd: config.minTurnoverEvDailyUsd,
+				}
+			: null;
 	const excluded = emptyExclusionCounts();
 	if (maxBookImbalanceRatio !== null) {
 		excluded.book_imbalanced = 0;
+	}
+	if (turnoverEvConfig !== null) {
+		excluded.turnover_ev_negative = 0;
 	}
 	const slotCapUsd =
 		request.scoringSlotCapUsd !== undefined &&
@@ -581,9 +622,62 @@ export function rankRewardsMarkets(
 			continue;
 		}
 
-		const netExpectedDailyUsd =
+		const jumpNetExpectedDailyUsd =
 			grossDailyRewardUsd -
 			config.adverseWeight * (jump.jumpAdverseCostUsd ?? 0);
+		let netExpectedDailyUsd = jumpNetExpectedDailyUsd;
+		let turnoverMetrics:
+			| {
+					readonly turnoverAdverseCostUsd: number;
+					readonly evSlotNetDailyUsd: number;
+					readonly breakEvenCapturePct: number | null;
+			  }
+			| undefined;
+		if (turnoverEvConfig !== null) {
+			if (
+				typeof candidate.volume24hUsd !== "number" ||
+				!Number.isFinite(candidate.volume24hUsd) ||
+				candidate.volume24hUsd < 0
+			) {
+				excluded.missing_field += 1;
+				continue;
+			}
+			const estRew = turnoverEvConfig.rewardUptimeFactor * grossDailyRewardUsd;
+			const feeRate =
+				candidate.feesEnabled === false
+					? 0
+					: turnoverEvConfig.turnoverFeeRateWhenEnabled;
+			const unitAdv =
+				(candidate.volume24hUsd / Math.max(0.1, mid)) *
+				(turnoverEvConfig.turnoverAdverseBaseRate + feeRate * mid * (1 - mid));
+			const turnoverAdverseCostUsd =
+				turnoverEvConfig.turnoverCaptureRate * unitAdv;
+			const evSlotNetDailyUsd = estRew - turnoverAdverseCostUsd;
+			if (
+				!Number.isFinite(evSlotNetDailyUsd) ||
+				evSlotNetDailyUsd <= turnoverEvConfig.minTurnoverEvDailyUsd
+			) {
+				excluded.turnover_ev_negative =
+					(excluded.turnover_ev_negative ?? 0) + 1;
+				continue;
+			}
+			const rawBreakEvenCapturePct =
+				unitAdv > 0 ? (estRew / unitAdv) * 100 : null;
+			const breakEvenCapturePct =
+				rawBreakEvenCapturePct !== null &&
+				Number.isFinite(rawBreakEvenCapturePct)
+					? roundTo(rawBreakEvenCapturePct, 2)
+					: null;
+			netExpectedDailyUsd = Math.min(
+				jumpNetExpectedDailyUsd,
+				evSlotNetDailyUsd,
+			);
+			turnoverMetrics = {
+				turnoverAdverseCostUsd: roundTo(turnoverAdverseCostUsd, 4),
+				evSlotNetDailyUsd: roundTo(evSlotNetDailyUsd, 4),
+				breakEvenCapturePct,
+			};
+		}
 
 		eligible.push({
 			candidate,
@@ -605,6 +699,7 @@ export function rankRewardsMarkets(
 				spreadCents: roundTo(spreadUsd * 100, 2),
 				hoursToExpiry:
 					hoursToExpiry !== null ? roundTo(hoursToExpiry, 2) : null,
+				...(turnoverMetrics !== undefined ? turnoverMetrics : {}),
 			},
 		});
 	}

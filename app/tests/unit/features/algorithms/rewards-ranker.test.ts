@@ -22,6 +22,8 @@ import {
 	REWARDS_RANKER_V3_VERSION,
 	REWARDS_RANKER_V4_CONFIG,
 	REWARDS_RANKER_V4_VERSION,
+	REWARDS_RANKER_V5_CONFIG,
+	REWARDS_RANKER_V5_VERSION,
 	REWARDS_RANKER_VERSION,
 	type RewardsCandidateInput,
 	rankRewardsAtVersion,
@@ -582,6 +584,350 @@ describe("rewards-ranker/v4 (append-only book imbalance <=5x + two-sided gross >
 				String(disabledRatio),
 			).toBe(false);
 			expect(disabled.ranked, String(disabledRatio)).toHaveLength(1);
+		}
+	});
+});
+
+describe("rewards-ranker/v5 (append-only calm-pool turnover EV_slot filter & ranking)", () => {
+	const v5BalancedSize = 3 * (20 / (1 - 2 * 0.015));
+
+	function makeBalancedPool(
+		overrides: Partial<RewardsCandidateInput> = {},
+	): RewardsCandidateInput {
+		// With cap=$20, mid=0.50, spread=3c (quoteOffset=1.5c), maxSpread=4.5c:
+		// poolProxy === 3 * ourScore -> grossDailyRewardUsd === dailyRateUsd * 0.25 exactly.
+		// At dailyRateUsd=16: gross=4.0, estRew=3.0.
+		// With feesEnabled!=false: unitAdv = vol24 * 0.025, adv@5% = vol24 * 0.00125 (BE@vol=2400).
+		return makeCandidate({
+			dailyRateUsd: 16,
+			bids: [{ price: 0.485, size: v5BalancedSize }],
+			asks: [{ price: 0.515, size: v5BalancedSize }],
+			...overrides,
+		});
+	}
+
+	it("keeps v1-v4 frozen with turnover_ev_negative and v5 metrics omitted, and rejects unknown/proto keys", () => {
+		expect(REWARDS_RANKER_ABSENT_VERSION).toBe("rewards-ranker/v1");
+		expect(REWARDS_RANKER_LATEST_VERSION).toBe("rewards-ranker/v2");
+		expect(resolveRewardsRankerVersion("rewards-ranker/v5")?.id).toBe(
+			REWARDS_RANKER_V5_VERSION,
+		);
+		expect(resolveRewardsRankerVersion("rewards-ranker/v99")).toBeNull();
+		expect(resolveRewardsRankerVersion("__proto__")).toBeNull();
+		expect(resolveRewardsRankerVersion("toString")).toBeNull();
+
+		const v5Keys = [
+			"rewardUptimeFactor",
+			"turnoverCaptureRate",
+			"turnoverAdverseBaseRate",
+			"turnoverFeeRateWhenEnabled",
+			"minTurnoverEvDailyUsd",
+		] as const;
+		for (const cfg of [
+			REWARDS_RANKER_CONFIG,
+			REWARDS_RANKER_V2_CONFIG,
+			REWARDS_RANKER_V3_CONFIG,
+			REWARDS_RANKER_V4_CONFIG,
+		]) {
+			for (const key of v5Keys) {
+				expect(Object.hasOwn(cfg, key), key).toBe(false);
+			}
+		}
+		expect(REWARDS_RANKER_V5_CONFIG).toMatchObject({
+			maxBookImbalanceRatio: 5,
+			minDailyRewardUsd: 2.0,
+			rewardUptimeFactor: 0.75,
+			turnoverCaptureRate: 0.05,
+			turnoverAdverseBaseRate: 0.01,
+			turnoverFeeRateWhenEnabled: 0.01,
+			minTurnoverEvDailyUsd: 0,
+		});
+		expect(REWARDS_RANKER_V5_CONFIG.preselect).toBe(
+			REWARDS_RANKER_V4_CONFIG.preselect,
+		);
+
+		const highVolTrap = makeBalancedPool({
+			conditionId: "0xtrap",
+			volume24hUsd: 25_000,
+		});
+		for (const verId of [
+			REWARDS_RANKER_VERSION,
+			REWARDS_RANKER_V2_VERSION,
+			REWARDS_RANKER_V3_VERSION,
+			REWARDS_RANKER_V4_VERSION,
+		]) {
+			const ver = resolveRewardsRankerVersion(verId);
+			if (!ver) throw new Error(`expected ${verId}`);
+			const res = rankRewardsAtVersion(ver, {
+				markets: [highVolTrap],
+				nowMs: BASE_NOW,
+				scoringSlotCapUsd: 20,
+			});
+			expect(res.version).toBe(verId);
+			expect(
+				Object.hasOwn(res.excludedByReason, "turnover_ev_negative"),
+				verId,
+			).toBe(false);
+			expect(res.ranked, verId).toHaveLength(1);
+			const m = res.ranked[0]?.metrics;
+			if (!m) throw new Error(`expected metrics for ${verId}`);
+			expect(Object.hasOwn(m, "turnoverAdverseCostUsd"), verId).toBe(false);
+			expect(Object.hasOwn(m, "evSlotNetDailyUsd"), verId).toBe(false);
+			expect(Object.hasOwn(m, "breakEvenCapturePct"), verId).toBe(false);
+		}
+	});
+
+	it("filters high-volume traps and enforces exact unrounded evSlot > minTurnoverEvDailyUsd", () => {
+		const v5 = resolveRewardsRankerVersion(REWARDS_RANKER_V5_VERSION);
+		if (!v5) throw new Error("expected v5");
+
+		const calm = makeBalancedPool({
+			conditionId: "0xcalm",
+			eventSlug: "ev-calm",
+			volume24hUsd: 1_200,
+		});
+		const trap = makeBalancedPool({
+			conditionId: "0xtrap",
+			eventSlug: "ev-trap",
+			volume24hUsd: 4_000,
+		});
+		const exactZero = makeBalancedPool({
+			conditionId: "0xzero",
+			eventSlug: "ev-zero",
+			volume24hUsd: 2_400, // estRew=3.0, adv=3.0 -> evSlot=0 (rejected)
+		});
+		const tinyPos = makeBalancedPool({
+			conditionId: "0xtinypos",
+			eventSlug: "ev-tinypos",
+			volume24hUsd: 2_399.99, // unrounded evSlot=+0.0000125 (rounds to 0 at 4dp, passes)
+		});
+		const tinyNeg = makeBalancedPool({
+			conditionId: "0xtinyneg",
+			eventSlug: "ev-tinyneg",
+			volume24hUsd: 2_400.01, // unrounded evSlot=-0.0000125 (rejected)
+		});
+
+		const res = rankRewardsAtVersion(v5, {
+			markets: [calm, trap, exactZero, tinyPos, tinyNeg],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.version).toBe("rewards-ranker/v5");
+		expect(res.ranked.map((r) => r.conditionId)).toEqual([
+			"0xcalm",
+			"0xtinypos",
+		]);
+		expect(res.excludedByReason.turnover_ev_negative).toBe(3);
+		expect(res.excludedByReason.missing_field).toBe(0);
+
+		const calmMetrics = res.ranked[0]?.metrics;
+		expect(calmMetrics?.grossDailyRewardUsd).toBe(4);
+		expect(calmMetrics?.turnoverAdverseCostUsd).toBe(1.5);
+		expect(calmMetrics?.evSlotNetDailyUsd).toBe(1.5);
+		expect(calmMetrics?.breakEvenCapturePct).toBe(10);
+		expect(calmMetrics?.netExpectedDailyUsd).toBe(1.5);
+
+		const tinyPosMetrics = res.ranked[1]?.metrics;
+		expect(tinyPosMetrics?.evSlotNetDailyUsd).toBe(0);
+		expect(tinyPosMetrics?.breakEvenCapturePct).toBe(5);
+	});
+
+	it("maps missing/NaN/negative vol24 to missing_field and passes vol24=0 with breakEvenCapturePct=null", () => {
+		const v5 = resolveRewardsRankerVersion(REWARDS_RANKER_V5_VERSION);
+		if (!v5) throw new Error("expected v5");
+
+		const volNull = makeBalancedPool({
+			conditionId: "0xvol-null",
+			eventSlug: "ev-vol-null",
+			volume24hUsd: null,
+		});
+		const volNaN = makeBalancedPool({
+			conditionId: "0xvol-nan",
+			eventSlug: "ev-vol-nan",
+			volume24hUsd: Number.NaN,
+		});
+		const volNeg = makeBalancedPool({
+			conditionId: "0xvol-neg",
+			eventSlug: "ev-vol-neg",
+			volume24hUsd: -1,
+		});
+		const volZero = makeBalancedPool({
+			conditionId: "0xvol-zero",
+			eventSlug: "ev-vol-zero",
+			volume24hUsd: 0,
+		});
+
+		const res = rankRewardsAtVersion(v5, {
+			markets: [volNull, volNaN, volNeg, volZero],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.excludedByReason.missing_field).toBe(3);
+		expect(res.excludedByReason.turnover_ev_negative).toBe(0);
+		expect(res.ranked.map((r) => r.conditionId)).toEqual(["0xvol-zero"]);
+		const m = res.ranked[0]?.metrics;
+		expect(m?.turnoverAdverseCostUsd).toBe(0);
+		expect(m?.evSlotNetDailyUsd).toBe(3);
+		expect(m?.breakEvenCapturePct).toBeNull();
+		expect(m?.netExpectedDailyUsd).toBe(3);
+		expect(
+			JSON.parse(JSON.stringify(res)).ranked[0].metrics.breakEvenCapturePct,
+		).toBeNull();
+	});
+
+	it("applies taker fee curve conservatively for feesEnabled true/null and omits it only for false", () => {
+		const v5 = resolveRewardsRankerVersion(REWARDS_RANKER_V5_VERSION);
+		if (!v5) throw new Error("expected v5");
+
+		const feeFalse = makeBalancedPool({
+			conditionId: "0xfee-false",
+			eventSlug: "ev-fee-false",
+			feesEnabled: false,
+			volume24hUsd: 2_400, // unitAdv = 48, adv = 2.4, evSlot = 0.6, BE = 6.25%
+		});
+		const feeTrueReject = makeBalancedPool({
+			conditionId: "0xfee-true",
+			eventSlug: "ev-fee-true",
+			feesEnabled: true,
+			volume24hUsd: 2_400, // evSlot = 0 -> reject
+		});
+		const feeNullReject = makeBalancedPool({
+			conditionId: "0xfee-null",
+			eventSlug: "ev-fee-null",
+			feesEnabled: null,
+			volume24hUsd: 2_400, // treated as enabled -> evSlot = 0 -> reject
+		});
+		const feeTruePass = makeBalancedPool({
+			conditionId: "0xfee-true-ok",
+			eventSlug: "ev-fee-true-ok",
+			feesEnabled: true,
+			volume24hUsd: 1_200,
+		});
+		const feeNullPass = makeBalancedPool({
+			conditionId: "0xfee-null-ok",
+			eventSlug: "ev-fee-null-ok",
+			feesEnabled: null,
+			volume24hUsd: 1_200,
+		});
+
+		const res = rankRewardsAtVersion(v5, {
+			markets: [
+				feeFalse,
+				feeTrueReject,
+				feeNullReject,
+				feeTruePass,
+				feeNullPass,
+			],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.excludedByReason.turnover_ev_negative).toBe(2);
+		const byId = new Map(res.ranked.map((r) => [r.conditionId, r.metrics]));
+		expect(byId.get("0xfee-false")).toMatchObject({
+			turnoverAdverseCostUsd: 2.4,
+			evSlotNetDailyUsd: 0.6,
+			breakEvenCapturePct: 6.25,
+		});
+		expect(byId.get("0xfee-true-ok")).toMatchObject({
+			turnoverAdverseCostUsd: 1.5,
+			evSlotNetDailyUsd: 1.5,
+			breakEvenCapturePct: 10,
+		});
+		expect(byId.get("0xfee-null-ok")).toMatchObject({
+			turnoverAdverseCostUsd: 1.5,
+			evSlotNetDailyUsd: 1.5,
+			breakEvenCapturePct: 10,
+		});
+	});
+
+	it("ranks by min(jumpNetExpectedDailyUsd, evSlotNetDailyUsd)", () => {
+		const v5 = resolveRewardsRankerVersion(REWARDS_RANKER_V5_VERSION);
+		if (!v5) throw new Error("expected v5");
+
+		const highGrossHighVol = makeBalancedPool({
+			conditionId: "0xa-high-vol",
+			eventSlug: "ev-a",
+			dailyRateUsd: 20, // gross=5, estRew=3.75, jumpNet=5.0, evSlot=0.75 -> min=0.75
+			volume24hUsd: 2_400,
+		});
+		const lowerGrossCalmVol = makeBalancedPool({
+			conditionId: "0xb-calm-vol",
+			eventSlug: "ev-b",
+			dailyRateUsd: 16, // gross=4, estRew=3.0, jumpNet=4.0, evSlot=2.5 -> min=2.5
+			volume24hUsd: 400,
+		});
+		const jumpLimited = makeBalancedPool({
+			conditionId: "0xc-jump-limited",
+			eventSlug: "ev-c",
+			dailyRateUsd: 16, // gross=4, estRew=3.0, vol=0 -> evSlot=3.0, single 8c jump -> jumpNet=2.6598
+			volume24hUsd: 0,
+			priceHistory: [
+				{ tsMs: BASE_NOW - 5 * 3_600_000, price: 0.5 },
+				{ tsMs: BASE_NOW - 4 * 3_600_000, price: 0.58 },
+				{ tsMs: BASE_NOW, price: 0.58 },
+			],
+		});
+
+		const res = rankRewardsAtVersion(v5, {
+			markets: [highGrossHighVol, lowerGrossCalmVol, jumpLimited],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.ranked.map((r) => r.conditionId)).toEqual([
+			"0xc-jump-limited",
+			"0xb-calm-vol",
+			"0xa-high-vol",
+		]);
+		const jumpMetrics = res.ranked[0]?.metrics;
+		if (!jumpMetrics || jumpMetrics.jumpAdverseCostUsd === null) {
+			throw new Error("expected jump metrics");
+		}
+		expect(jumpMetrics.evSlotNetDailyUsd).toBe(3);
+		expect(jumpMetrics.netExpectedDailyUsd).toBeCloseTo(
+			jumpMetrics.grossDailyRewardUsd - 0.25 * jumpMetrics.jumpAdverseCostUsd,
+			4,
+		);
+		expect(jumpMetrics.netExpectedDailyUsd).toBeLessThan(
+			jumpMetrics.evSlotNetDailyUsd ?? 0,
+		);
+		expect(res.ranked[1]?.metrics.netExpectedDailyUsd).toBe(2.5);
+		expect(res.ranked[2]?.metrics.netExpectedDailyUsd).toBe(0.75);
+	});
+
+	it("disables the turnover EV filter and omits keys when any of the 5 knobs is missing or out of domain", () => {
+		const highVolTrap = makeBalancedPool({
+			conditionId: "0xtrap-disabled",
+			volume24hUsd: 25_000,
+		});
+		const invalidOverrides = [
+			{ rewardUptimeFactor: undefined },
+			{ rewardUptimeFactor: 0 },
+			{ rewardUptimeFactor: -0.5 },
+			{ rewardUptimeFactor: Number.NaN },
+			{ rewardUptimeFactor: Number.POSITIVE_INFINITY },
+			{ turnoverCaptureRate: null },
+			{ turnoverCaptureRate: -0.01 },
+			{ turnoverAdverseBaseRate: -0.001 },
+			{ turnoverFeeRateWhenEnabled: Number.NaN },
+			{ minTurnoverEvDailyUsd: Number.POSITIVE_INFINITY },
+			{ minTurnoverEvDailyUsd: undefined },
+		];
+		for (const patch of invalidOverrides) {
+			const res = rankRewardsMarkets(
+				{ markets: [highVolTrap], nowMs: BASE_NOW, scoringSlotCapUsd: 20 },
+				{ ...REWARDS_RANKER_V5_CONFIG, ...patch },
+			);
+			const label = JSON.stringify(patch);
+			expect(
+				Object.hasOwn(res.excludedByReason, "turnover_ev_negative"),
+				label,
+			).toBe(false);
+			expect(res.ranked, label).toHaveLength(1);
+			const m = res.ranked[0]?.metrics;
+			if (!m) throw new Error(`expected metrics for ${label}`);
+			expect(Object.hasOwn(m, "turnoverAdverseCostUsd"), label).toBe(false);
+			expect(Object.hasOwn(m, "evSlotNetDailyUsd"), label).toBe(false);
+			expect(Object.hasOwn(m, "breakEvenCapturePct"), label).toBe(false);
 		}
 	});
 });

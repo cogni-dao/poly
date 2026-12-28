@@ -108,6 +108,9 @@ export interface RewardsRankedMarketPort {
 		readonly netExpectedDailyUsd: number;
 		readonly spreadCents: number;
 		readonly hoursToExpiry: number | null;
+		readonly turnoverAdverseCostUsd?: number | undefined;
+		readonly evSlotNetDailyUsd?: number | undefined;
+		readonly breakEvenCapturePct?: number | null | undefined;
 	};
 }
 
@@ -121,8 +124,15 @@ export interface RewardsRankResultPort {
 	readonly scoringSlotCapUsd: number;
 	readonly ranked: readonly RewardsRankedMarketPort[];
 	readonly excludedByReason: Readonly<
-		Record<Exclude<PolyRewardsExclusionReason, "book_imbalanced">, number> & {
+		Record<
+			Exclude<
+				PolyRewardsExclusionReason,
+				"book_imbalanced" | "turnover_ev_negative"
+			>,
+			number
+		> & {
 			readonly book_imbalanced?: number | undefined;
+			readonly turnover_ev_negative?: number | undefined;
 		}
 	>;
 }
