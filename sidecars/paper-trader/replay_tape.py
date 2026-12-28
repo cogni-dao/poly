@@ -680,6 +680,11 @@ _PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MIN_OFFSET_MS = -5000
 _MAX_OFFSET_MS = 5000
 _MAX_PROFILES = 6
+DEFAULT_LATENCY_PROFILES: tuple[dict[str, Any], ...] = (
+    {"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0},
+    {"name": "paper_zero_latency", "place_offset_ms": 0, "cancel_offset_ms": -70},
+    {"name": "live_clob_rtt", "place_offset_ms": 410, "cancel_offset_ms": -35},
+)
 
 
 def _validate_offset_ms(val: Any, key: str) -> int:
@@ -721,7 +726,7 @@ def parse_latency_profiles(
         p_off = _validate_offset_ms(0 if place_offset_ms is None else place_offset_ms, "--place-offset-ms")
         c_off = _validate_offset_ms(0 if cancel_offset_ms is None else cancel_offset_ms, "--cancel-offset-ms")
         return [{"name": "custom", "place_offset_ms": p_off, "cancel_offset_ms": c_off}]
-    return [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
+    return [dict(p) for p in DEFAULT_LATENCY_PROFILES]
 
 
 def _build_live_commands(
@@ -992,9 +997,9 @@ def compute_live_calibration_metrics(
                 earliest_rep = min(po.fill_ts) if getattr(po, "fill_ts", None) else int(rec["t"])
                 _accum(cond_replay, cond, tok, rep_qty, float(po.filled_notional), int(earliest_rep))
 
-    open_live_sh = open_live_not = open_rep_sh = open_rep_not = 0.0
-    hedge_live_sh = hedge_live_not = hedge_rep_sh = hedge_rep_not = 0.0
-    all_live_sh = all_live_not = all_rep_sh = all_rep_not = 0.0
+    open_biases_cents: list[float] = []
+    hedge_biases_cents: list[float] = []
+    all_biases_cents: list[float] = []
     live_pair_costs: list[float] = []
     replay_pair_costs: list[float] = []
 
@@ -1008,33 +1013,25 @@ def compute_live_calibration_metrics(
             if rep_entry is None or l_sh <= 0 or rep_entry[0] <= 0:
                 continue
             r_sh, r_not, _r_ts = rep_entry
-            all_live_sh += l_sh
-            all_live_not += l_not
-            all_rep_sh += r_sh
-            all_rep_not += r_not
+            # Per-(condition, token) diff before averaging avoids Simpson's paradox across unequal shares.
+            diff_cents = ((r_not / r_sh) - (l_not / l_sh)) * 100.0
+            all_biases_cents.append(diff_cents)
             if tok == opening_tok:
-                open_live_sh += l_sh
-                open_live_not += l_not
-                open_rep_sh += r_sh
-                open_rep_not += r_not
+                open_biases_cents.append(diff_cents)
             else:
-                hedge_live_sh += l_sh
-                hedge_live_not += l_not
-                hedge_rep_sh += r_sh
-                hedge_rep_not += r_not
-        if len(live_toks) >= 2 and len(rep_toks) >= 2:
-            l_top = sorted(live_toks.items(), key=lambda kv: -kv[1][0])[:2]
-            r_top = sorted(rep_toks.items(), key=lambda kv: -kv[1][0])[:2]
-            if all(v[1][0] > 0 for v in l_top) and all(v[1][0] > 0 for v in r_top):
-                l_pc = sum(v[1][1] / v[1][0] for v in l_top) * 100.0
-                r_pc = sum(v[1][1] / v[1][0] for v in r_top) * 100.0
-                live_pair_costs.append(l_pc)
-                replay_pair_costs.append(r_pc)
+                hedge_biases_cents.append(diff_cents)
+        common_toks = [
+            tok for tok in live_toks if tok in rep_toks and live_toks[tok][0] > 0 and rep_toks[tok][0] > 0
+        ]
+        if len(common_toks) >= 2:
+            pair_toks = sorted(common_toks, key=lambda t: -live_toks[t][0])[:2]
+            l_pc = sum(live_toks[t][1] / live_toks[t][0] for t in pair_toks) * 100.0
+            r_pc = sum(rep_toks[t][1] / rep_toks[t][0] for t in pair_toks) * 100.0
+            live_pair_costs.append(l_pc)
+            replay_pair_costs.append(r_pc)
 
-    def _bias_cents(l_sh: float, l_not: float, r_sh: float, r_not: float) -> Optional[float]:
-        if l_sh <= 0 or r_sh <= 0:
-            return None
-        return round(((r_not / r_sh) - (l_not / l_sh)) * 100.0, 4)
+    def _mean_or_none(vals: list[float]) -> Optional[float]:
+        return round(sum(vals) / len(vals), 4) if vals else None
 
     paired_both = len(live_pair_costs)
     live_pc_mean = round(sum(live_pair_costs) / paired_both, 4) if paired_both > 0 else None
@@ -1059,9 +1056,9 @@ def compute_live_calibration_metrics(
         "fp_orders": fp_orders,
         "precision": round(tp_orders / (tp_orders + fp_orders), 6) if (tp_orders + fp_orders) > 0 else None,
         "recall": round(tp_orders / (tp_orders + fn_orders), 6) if (tp_orders + fn_orders) > 0 else None,
-        "opening_leg_price_bias_cents": _bias_cents(open_live_sh, open_live_not, open_rep_sh, open_rep_not),
-        "hedge_leg_price_bias_cents": _bias_cents(hedge_live_sh, hedge_live_not, hedge_rep_sh, hedge_rep_not),
-        "overall_price_bias_cents": _bias_cents(all_live_sh, all_live_not, all_rep_sh, all_rep_not),
+        "opening_leg_price_bias_cents": _mean_or_none(open_biases_cents),
+        "hedge_leg_price_bias_cents": _mean_or_none(hedge_biases_cents),
+        "overall_price_bias_cents": _mean_or_none(all_biases_cents),
         "paired_conditions_both": paired_both,
         "live_pair_cost_cents": live_pc_mean,
         "replay_pair_cost_cents": rep_pc_mean,
@@ -1184,7 +1181,7 @@ def run_live_orders(
     profiles = (
         list(latency_profiles)
         if latency_profiles
-        else [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
+        else [dict(p) for p in DEFAULT_LATENCY_PROFILES]
     )
     # Pick record-emission profile: prefer (0, 0), else first profile.
     primary_idx = next(

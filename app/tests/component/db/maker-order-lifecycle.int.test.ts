@@ -88,6 +88,7 @@ type Seeded = { orderId: string | null; clientOrderId: string };
 const VALID_ENTRY_HASH = sha("d");
 const VALID_MM_DIGEST = "e".repeat(40);
 const VALID_ACK_AT = new Date(NOW - 5 * MINUTE).toISOString();
+const ASSIGNMENT_ID = randomUUID();
 
 async function seedRow(args: {
 	account?: string;
@@ -123,7 +124,7 @@ async function seedRow(args: {
 			algorithmVersionId: sha("a"),
 			configHash: sha("b"),
 			inputSnapshotId: sha("c"),
-			assignmentId: randomUUID(),
+			assignmentId: ASSIGNMENT_ID,
 			correlationId: args.correlationId ?? randomUUID(),
 			shares: args.shares ?? null,
 			attributes: {
@@ -263,6 +264,8 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 					algorithmId: ALGO,
 					algorithmVersionId: sha("a"),
 					configHash: sha("b"),
+					inputSnapshotId: sha("c"),
+					assignmentId: ASSIGNMENT_ID,
 					correlationId: `sess-primary-${tag}:1`,
 					intent: {
 						market_id: marketId,
@@ -281,6 +284,8 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 					algorithmId: ALGO,
 					algorithmVersionId: sha("a"),
 					configHash: sha("b"),
+					inputSnapshotId: sha("c"),
+					assignmentId: ASSIGNMENT_ID,
 					correlationId: `sess-fb-${tag}:1`,
 					intent: {
 						market_id: marketId,
@@ -299,6 +304,8 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 					algorithmId: ALGO,
 					algorithmVersionId: sha("a"),
 					configHash: sha("b"),
+					inputSnapshotId: sha("c"),
+					assignmentId: ASSIGNMENT_ID,
 					correlationId: `sess-future-${tag}:1`,
 					intent: {
 						market_id: marketId,

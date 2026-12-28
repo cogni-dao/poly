@@ -170,9 +170,20 @@ function resolveLineage(
 } {
 	const alg = nonEmpty(order.algorithm_id);
 	// Never read `order.decision_config_hash` (bug.5187).
-	const directEntryHash =
-		nonEmpty(order.entry_config_hash) ??
-		nonEmpty(explicitOrderHashes.get(order.order_id));
+	const orderHash = nonEmpty(order.entry_config_hash);
+	const explicitHash = nonEmpty(explicitOrderHashes.get(order.order_id));
+	if (
+		orderHash !== null &&
+		explicitHash !== null &&
+		orderHash !== explicitHash
+	) {
+		return {
+			algorithm_id: null,
+			planner_digest: null,
+			config_hash: null,
+		};
+	}
+	const directEntryHash = orderHash ?? explicitHash;
 	const directPlannerDigest = nonEmpty(order.planner_digest);
 
 	const matched = entryJournal.filter((rec) => {

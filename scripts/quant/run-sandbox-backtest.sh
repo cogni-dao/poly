@@ -924,6 +924,11 @@ if [ -n "$LIVE_ORDERS_FILE" ]; then
   if [ "${#LIVE_SYNC_ROOTS[@]}" -eq 0 ]; then
     fail_with "no_tape_roots" "no tape roots matched for liveOrdersReplay" 1
   fi
+  for rp in "${LIVE_SYNC_ROOTS[@]}"; do
+    if [ -z "$rp" ] || [ ! -d "$rp" ]; then
+      fail_with "tape_sync_failed" "synced live-replay tape root directory missing on disk: ${rp:-empty}" 1
+    fi
+  done
   LIVE_ORDERS_JSONL="${WORK_DIR}/live-orders.jsonl"
   if ! "$PY_BIN" -I - "$RUN_DIR/$LIVE_ORDERS_FILE" "$LIVE_ORDERS_JSONL" <<'PY'; then
 import gzip, os, stat, sys

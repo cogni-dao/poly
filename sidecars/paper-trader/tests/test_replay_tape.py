@@ -921,7 +921,7 @@ def test_live_orders_jsonl_preserves_lineage_and_exclusions_with_dual_bounds(tmp
 
 
 def test_parse_latency_profiles_and_causal_offsets():
-    assert rt.parse_latency_profiles() == [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
+    assert rt.parse_latency_profiles() == list(rt.DEFAULT_LATENCY_PROFILES)
     assert rt.parse_latency_profiles(place_offset_ms=410, cancel_offset_ms=-35) == [
         {"name": "custom", "place_offset_ms": 410, "cancel_offset_ms": -35}
     ]
@@ -970,7 +970,8 @@ def test_build_live_commands_clamps_cancel_and_checks_shifted_bounds():
     assert excl["shift-past-end"] == "no_tape"
     assert excl["cancel-past-end"] == "no_tape"
     assert "clamp" in bkey
-    assert clamped == 0
+    # 1220 + 50 = 1270 < 1200 + 100 = 1300 -> clamped to place time.
+    assert clamped == 1
     cmds2, bkey2, _excl2, _fills2, clamped2 = rt._build_live_commands(
         [rows[0]], [FakeRoot()], 1000.0, place_offset_ms=100, cancel_offset_ms=-200
     )
@@ -1043,4 +1044,59 @@ def test_run_live_orders_matrix_and_calibration_metrics(tmp_path):
     assert raw_on["fill_capture_ratio_shares"] == pytest.approx(1.0)
     assert raw_on["opening_leg_price_bias_cents"] == pytest.approx(0.0)
     assert raw_on["paired_conditions_both"] == 0
+
+
+def test_compute_live_calibration_metrics_avoids_simpsons_paradox():
+    class FakePO:
+        def __init__(self, shares: float, notional: float, fill_ts: list[int]) -> None:
+            self.filled_shares = shares
+            self.filled_notional = notional
+            self.fees_paid = 0.0
+            self.maker_rebate = 0.0
+            self.fill_ts = fill_ts
+
+    class FakeFeed:
+        tape_gaps: list[Any] = []
+        read_errors: list[Any] = []
+
+    class FakeReplay:
+        feed = FakeFeed()
+
+        def __init__(self, orders: dict[tuple[str, str], dict[str, Any]]) -> None:
+            self.orders = orders
+
+    base = {
+        "algorithm_id": "poly.market-maker.two-sided",
+        "planner_digest": "a" * 40,
+        "config_hash": "sha256:" + "b" * 64,
+    }
+    # Cond 1: opening tok-1a live 100 @ 0.20, replay 10 @ 0.20 (0c bias); hedge tok-1b live 10 @ 0.70, replay 10 @ 0.72 (+2c bias)
+    # Cond 2: opening tok-2a live 10 @ 0.80, replay 100 @ 0.80 (0c bias); hedge tok-2b live 10 @ 0.15, replay 10 @ 0.15 (0c bias)
+    live_rows = [
+        {**base, "order_id": "o1a", "condition_id": "c1", "token_id": "t1a"},
+        {**base, "order_id": "o1b", "condition_id": "c1", "token_id": "t1b"},
+        {**base, "order_id": "o2a", "condition_id": "c2", "token_id": "t2a"},
+        {**base, "order_id": "o2b", "condition_id": "c2", "token_id": "t2b"},
+    ]
+    bkey = {r["order_id"]: ("boot", r["order_id"]) for r in live_rows}
+    fills = {
+        ("boot", "o1a"): [{"ts_ns": 1000, "last_qty": 100.0, "last_px": 0.20, "commission": 0.0}],
+        ("boot", "o1b"): [{"ts_ns": 2000, "last_qty": 10.0, "last_px": 0.70, "commission": 0.0}],
+        ("boot", "o2a"): [{"ts_ns": 1000, "last_qty": 10.0, "last_px": 0.80, "commission": 0.0}],
+        ("boot", "o2b"): [{"ts_ns": 2000, "last_qty": 10.0, "last_px": 0.15, "commission": 0.0}],
+    }
+    rep_orders = {
+        ("boot", "o1a"): {"po": FakePO(10.0, 2.0, [1000]), "error": None, "t": 1000},
+        ("boot", "o1b"): {"po": FakePO(10.0, 7.2, [2000]), "error": None, "t": 2000},
+        ("boot", "o2a"): {"po": FakePO(100.0, 80.0, [1000]), "error": None, "t": 1000},
+        ("boot", "o2b"): {"po": FakePO(10.0, 1.5, [2000]), "error": None, "t": 2000},
+    }
+    metrics = rt.compute_live_calibration_metrics(live_rows, FakeReplay(rep_orders), bkey, {}, fills)
+    assert metrics["opening_leg_price_bias_cents"] == pytest.approx(0.0)
+    assert metrics["hedge_leg_price_bias_cents"] == pytest.approx(1.0)
+    assert metrics["overall_price_bias_cents"] == pytest.approx(0.5)
+    assert metrics["paired_conditions_both"] == 2
+    assert metrics["live_pair_cost_cents"] == pytest.approx(92.5)
+    assert metrics["replay_pair_cost_cents"] == pytest.approx(93.5)
+    assert metrics["pair_cost_bias_cents"] == pytest.approx(1.0)
 

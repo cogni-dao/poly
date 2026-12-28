@@ -106,7 +106,10 @@ try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         sys.exit(3)
-    os.write(fd, data)
+    mv = memoryview(data)
+    written = 0
+    while written < len(mv):
+        written += os.write(fd, mv[written:])
 finally:
     os.close(fd)
 PY`;
@@ -1170,6 +1173,7 @@ export function createSandboxBacktestCapability(
 							offset,
 							offset + LIVE_ORDERS_STAGE_CHUNK_CHARS,
 						);
+						stagedLiveOrders = true;
 						const stageRes = await client.runCommand({
 							command: STAGE_LIVE_ORDERS_CHUNK_COMMAND,
 							timeoutMs: LIVE_ORDERS_STAGE_TIMEOUT_MS,
@@ -1179,7 +1183,6 @@ export function createSandboxBacktestCapability(
 								BT_CHUNK_B64: chunk,
 							},
 						});
-						stagedLiveOrders = true;
 						if (stageRes.exitCode !== 0) {
 							await cleanupStagedLiveOrders(client, runId);
 							stagedLiveOrders = false;
