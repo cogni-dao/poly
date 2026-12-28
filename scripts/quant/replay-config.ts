@@ -2,117 +2,61 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Shared replay configuration resolver (task.1791071299).
+ * Shared replay configuration resolver (task.1791071299, task.1791071398).
  *
- * Keeps `app/src/features/algorithms/market-maker/presets.ts` (all `v1` frozen
- * presets, including `"V2"` = `velocityPauseCents: 2`) and
- * `MARKET_MAKER_PLANNER_DIGEST` untouched while allowing `catalog-replay.ts`
- * and `planner-replay.ts` to resolve non-colliding `"RN1_V2"` specs cleanly.
+ * Resolves canonical semver-separated `poly-maker-*` profiles from
+ * `app/src/features/algorithms/market-maker/presets.ts`, frozen `v1` presets
+ * (including `"V2"` = `velocityPauseCents: 2`), and `poly.rewards-maker`
+ * `"DEFAULT"`, keeping deprecated `RN1_V2*` strings strictly as read-only
+ * replay aliases (`ABSENT_IS_OLD`, zero planner digest change).
+ *
+ * Also parses replay-only `rewardsSelector*` overrides and strips them before
+ * schema validation and `hashCanonical` (`RIGHT_IDENTITY`).
  */
 
 import { hashCanonical } from "../../app/src/features/algorithms/contract";
 import { MarketMakerConfigSchema } from "../../app/src/features/algorithms/market-maker/definition";
-import type { MarketMakerEntryConfig } from "../../app/src/features/algorithms/market-maker/entry-config";
 import type { MarketMakerConfig } from "../../app/src/features/algorithms/market-maker/planner/plan";
-import { getMarketMakerPreset } from "../../app/src/features/algorithms/market-maker/presets";
+import {
+	getMarketMakerPreset,
+	POLY_MAKER_AT_BB_CONFIG,
+	POLY_MAKER_CORE_CONFIG,
+	POLY_MAKER_REWARDS_CONFIG,
+	type PolyMakerProfileConfig,
+	type PolyMakerProfileId,
+	resolvePolyMakerProfile,
+} from "../../app/src/features/algorithms/market-maker/presets";
 import { RewardsMakerConfigSchema } from "../../app/src/features/algorithms/rewards-maker/definition";
 import {
 	DEFAULT_REWARDS_MAKER_CONFIG,
 	type RewardsMakerConfig,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
+import {
+	MAX_SCORING_SLOT_CAP_USD,
+	MIN_SCORING_SLOT_CAP_USD,
+	REWARDS_RANKER_VERSIONS,
+	type RewardsRankerVersion,
+	resolveRewardsRankerVersion,
+} from "../../app/src/features/algorithms/selectors";
 import { parseConfigSpec } from "./planner-replay-lib";
 
-/**
- * Production `engineVersion: "v2"` baseline (matches candidate/prod `v2`
- * config with zero purged `v1` keys). Typed as `MarketMakerEntryConfig`
- * because `entryPhase` is lane-only and intentionally omitted from
- * `MarketMakerConfig`.
- */
-export const RN1_V2_REFERENCE_CONFIG: MarketMakerEntryConfig = Object.freeze({
-	engineVersion: "v2",
-	entryPhase: "live",
-	firstEntryWindowMs: 30_000,
-	hedgeCapBasis: "unmatched",
-	inventoryCapShares: 5,
-	levels: 1,
-	lookaheadMs: 3_600_000,
-	marketCapUsd: 60,
-	maxFairPrice: 0.8,
-	maxHedgePairSum: 0.98,
-	maxSpreadCents: 10,
-	maxUnhedgedCostUsd: 20,
-	minFairPrice: 0.2,
-	minHalfSpreadCents: 1,
-	observationSlots: 20,
-	pairSum: 0.98,
-	realizedLegCap: false,
-	sizeShares: 5,
-});
+export {
+	POLY_MAKER_AT_BB_CONFIG,
+	POLY_MAKER_CORE_CONFIG,
+	POLY_MAKER_REWARDS_CONFIG,
+};
 
-/**
- * True RN1 `at_bb` (`RN1-O1`) variant of `RN1_V2_REFERENCE_CONFIG`: omits
- * `minHalfSpreadCents` so `pairSum: 0.99` yields `halfSpreadTicks = 0.5`
- * (quoting exact `bb` on 1c-spread books instead of clamping back to `0.98`).
- */
-export const RN1_V2_AT_BB_REFERENCE_CONFIG: MarketMakerEntryConfig =
-	Object.freeze({
-		engineVersion: "v2",
-		entryPhase: "live",
-		firstEntryWindowMs: 30_000,
-		hedgeCapBasis: "unmatched",
-		inventoryCapShares: 5,
-		levels: 1,
-		lookaheadMs: 3_600_000,
-		marketCapUsd: 60,
-		maxFairPrice: 0.8,
-		maxHedgePairSum: 0.99,
-		maxSpreadCents: 10,
-		maxUnhedgedCostUsd: 20,
-		minFairPrice: 0.2,
-		observationSlots: 20,
-		pairSum: 0.99,
-		realizedLegCap: false,
-		sizeShares: 5,
-	});
+/** @deprecated Read-only alias for `POLY_MAKER_CORE_CONFIG`. Use `poly-maker-core`. */
+export const RN1_V2_REFERENCE_CONFIG: PolyMakerProfileConfig =
+	POLY_MAKER_CORE_CONFIG;
 
-/**
- * Converged Weather/Rewards `RN1_V2` reference config (`task.1791071368`).
- * Enables opt-in `rewardsBand` + `weatherFloor` on `poly.market-maker.two-sided`
- * while leaving `RN1_V2_REFERENCE_CONFIG` and `RN1_V2_AT_BB_REFERENCE_CONFIG`
- * untouched and hash-identical.
- */
-export const RN1_V2_REWARDS_REFERENCE_CONFIG: MarketMakerEntryConfig =
-	Object.freeze({
-		engineVersion: "v2",
-		entryPhase: "always_open_until_expiry",
-		firstEntryWindowMs: 30_000,
-		hedgeCapBasis: "unmatched",
-		inventoryCapShares: 20,
-		levels: 1,
-		lookaheadMs: 3_600_000,
-		marketCapUsd: 40,
-		maxFairPrice: 0.73,
-		maxHedgePairSum: 0.98,
-		maxSpreadCents: 10,
-		maxUnhedgedCostUsd: 20,
-		minFairPrice: 0.27,
-		minHalfSpreadCents: 1,
-		observationSlots: 20,
-		pairSum: 0.98,
-		realizedLegCap: false,
-		rewardsBand: Object.freeze({
-			quoteOffsetFraction: 0.35,
-			maxQuoteOffsetCents: 1.5,
-			staleBookMs: 45_000,
-			requoteTicks: 2,
-			minHoursToExpiry: 4,
-			skewEnabled: true,
-		}),
-		sizeShares: 20,
-		weatherFloor: Object.freeze({
-			enabled: true,
-		}),
-	});
+/** @deprecated Read-only alias for `POLY_MAKER_AT_BB_CONFIG`. Use `poly-maker-at-bb`. */
+export const RN1_V2_AT_BB_REFERENCE_CONFIG: PolyMakerProfileConfig =
+	POLY_MAKER_AT_BB_CONFIG;
+
+/** @deprecated Read-only alias for `POLY_MAKER_REWARDS_CONFIG`. Use `poly-maker-rewards`. */
+export const RN1_V2_REWARDS_REFERENCE_CONFIG: PolyMakerProfileConfig =
+	POLY_MAKER_REWARDS_CONFIG;
 
 const FORBIDDEN_OVERRIDE_SEGMENTS = new Set([
 	"__proto__",
@@ -133,6 +77,163 @@ const NESTED_OVERRIDE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> =
 		weatherFloor: new Set(["enabled"]),
 	};
 
+const REWARDS_SELECTOR_KEYS = new Set([
+	"rewardsSelector",
+	"rewardsSelectorSlotCapUsd",
+	"rewardsSelectorMaxMarkets",
+]);
+
+const MAX_SELECTOR_MAX_MARKETS = 200;
+
+const SELECTOR_SHORTHAND_RE = /^v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+const SELECTOR_DASH_RE = /^rewards-ranker-v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+const SELECTOR_SLASH_RE = /^rewards-ranker\/v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+
+export interface RewardsSelectorReplayConfig {
+	readonly versionId: string;
+	readonly scoringSlotCapUsd?: number;
+	readonly maxMarkets?: number | null;
+}
+
+/**
+ * Normalize `v<N>`, `rewards-ranker-v<N>`, or `rewards-ranker/v<N>` and resolve
+ * dynamically via `resolveRewardsRankerVersion` (zero hardcoded version list).
+ */
+export function normalizeAndResolveRewardsSelectorVersion(
+	raw: string,
+	resolveVersion: (
+		version: string | undefined,
+	) => RewardsRankerVersion | null = resolveRewardsRankerVersion,
+): string {
+	if (typeof raw !== "string") {
+		throw new Error("rewardsSelector must be a version string");
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "" || FORBIDDEN_OVERRIDE_SEGMENTS.has(trimmed)) {
+		throw new Error(`rewardsSelector "${raw}" is forbidden or empty`);
+	}
+	let canonicalId: string | null = null;
+	const shortMatch = SELECTOR_SHORTHAND_RE.exec(trimmed);
+	if (shortMatch) {
+		canonicalId = `rewards-ranker/v${shortMatch[1]}`;
+	} else {
+		const dashMatch = SELECTOR_DASH_RE.exec(trimmed);
+		if (dashMatch) {
+			canonicalId = `rewards-ranker/v${dashMatch[1]}`;
+		} else {
+			const slashMatch = SELECTOR_SLASH_RE.exec(trimmed);
+			if (slashMatch) {
+				canonicalId = `rewards-ranker/v${slashMatch[1]}`;
+			}
+		}
+	}
+	if (!canonicalId) {
+		const available = Object.keys(REWARDS_RANKER_VERSIONS).sort().join(", ");
+		throw new Error(
+			`unknown rewards-ranker selector version "${raw}" (available: ${available})`,
+		);
+	}
+	const resolved = resolveVersion(canonicalId);
+	if (!resolved) {
+		const available = Object.keys(REWARDS_RANKER_VERSIONS).sort().join(", ");
+		throw new Error(
+			`unknown rewards-ranker selector version "${raw}" (available: ${available})`,
+		);
+	}
+	return resolved.id;
+}
+
+function extractRewardsSelectorOverrides(
+	overrides: Record<string, number | boolean | string>,
+): {
+	readonly configOverrides: Record<string, number | boolean | string>;
+	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+} {
+	const configOverrides: Record<string, number | boolean | string> = {};
+	let rawVersion: number | boolean | string | undefined;
+	let hasVersion = false;
+	let rawSlotCap: number | boolean | string | undefined;
+	let hasSlotCap = false;
+	let rawMaxMarkets: number | boolean | string | undefined;
+	let hasMaxMarkets = false;
+
+	for (const [key, value] of Object.entries(overrides)) {
+		if (!REWARDS_SELECTOR_KEYS.has(key)) {
+			configOverrides[key] = value;
+			continue;
+		}
+		if (key === "rewardsSelector") {
+			rawVersion = value;
+			hasVersion = true;
+		} else if (key === "rewardsSelectorSlotCapUsd") {
+			rawSlotCap = value;
+			hasSlotCap = true;
+		} else if (key === "rewardsSelectorMaxMarkets") {
+			rawMaxMarkets = value;
+			hasMaxMarkets = true;
+		}
+	}
+
+	if (!hasVersion) {
+		if (hasSlotCap || hasMaxMarkets) {
+			throw new Error(
+				"rewardsSelectorSlotCapUsd and rewardsSelectorMaxMarkets require rewardsSelector",
+			);
+		}
+		return { configOverrides };
+	}
+
+	if (typeof rawVersion !== "string") {
+		throw new Error(
+			`rewardsSelector must be a version string (got ${typeof rawVersion}: ${String(rawVersion)})`,
+		);
+	}
+	if (rawVersion === "unset") {
+		throw new Error('cannot unset "rewardsSelector"');
+	}
+	const versionId = normalizeAndResolveRewardsSelectorVersion(rawVersion);
+
+	let scoringSlotCapUsd: number | undefined;
+	if (hasSlotCap) {
+		if (
+			typeof rawSlotCap !== "number" ||
+			!Number.isFinite(rawSlotCap) ||
+			rawSlotCap < MIN_SCORING_SLOT_CAP_USD ||
+			rawSlotCap > MAX_SCORING_SLOT_CAP_USD
+		) {
+			throw new Error(
+				`rewardsSelectorSlotCapUsd must be a finite number in [${MIN_SCORING_SLOT_CAP_USD}, ${MAX_SCORING_SLOT_CAP_USD}]`,
+			);
+		}
+		scoringSlotCapUsd = rawSlotCap;
+	}
+
+	let maxMarkets: number | undefined;
+	if (hasMaxMarkets) {
+		if (
+			typeof rawMaxMarkets !== "number" ||
+			!Number.isFinite(rawMaxMarkets) ||
+			!Number.isInteger(rawMaxMarkets) ||
+			rawMaxMarkets < 1 ||
+			rawMaxMarkets > MAX_SELECTOR_MAX_MARKETS
+		) {
+			throw new Error(
+				`rewardsSelectorMaxMarkets must be an integer in [1, ${MAX_SELECTOR_MAX_MARKETS}]`,
+			);
+		}
+		maxMarkets = rawMaxMarkets;
+	}
+
+	return {
+		configOverrides,
+		rewardsSelector: {
+			versionId,
+			...(scoringSlotCapUsd !== undefined ? { scoringSlotCapUsd } : {}),
+			...(maxMarkets !== undefined ? { maxMarkets } : {}),
+		},
+	};
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -141,26 +242,35 @@ export interface ResolvedReplayConfig {
 	readonly config: MarketMakerConfig;
 	readonly hash: string;
 	readonly overrides: Record<string, number | boolean | string>;
+	readonly profileName?: PolyMakerProfileId;
+	readonly semver?: string;
+	readonly deprecatedAlias?: string;
+	readonly rewardsSelector?: RewardsSelectorReplayConfig;
 }
 
-/** Resolve `"RN1_V2[,k=v...]"`, `"RN1_V2_AT_BB[,k=v...]"`, `"RN1_V2_REWARDS[,k=v...]"`, or any frozen `presets.ts` id/name + allowlisted overrides (supports `key=unset`, `rewardsBand=default`, `weatherFloor=true|false`, dotted `rewardsBand.*` / `weatherFloor.enabled`). */
+/**
+ * Resolve canonical `"poly-maker-core"`, `"poly-maker-at-bb"`,
+ * `"poly-maker-rewards"`, deprecated read-only aliases (`RN1_V2*`), or any
+ * frozen `presets.ts` id/name + allowlisted overrides (supports `key=unset`,
+ * `rewardsBand=default`, `weatherFloor=true|false`, dotted `rewardsBand.*` /
+ * `weatherFloor.enabled`, and replay-only `rewardsSelector*` overrides).
+ */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
-	const { presetId, overrides } = parseConfigSpec(spec);
-	const base =
-		presetId === "RN1_V2"
-			? RN1_V2_REFERENCE_CONFIG
-			: presetId === "RN1_V2_AT_BB"
-				? RN1_V2_AT_BB_REFERENCE_CONFIG
-				: presetId === "RN1_V2_REWARDS"
-					? RN1_V2_REWARDS_REFERENCE_CONFIG
-					: getMarketMakerPreset(presetId)?.config;
+	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
+	const { configOverrides, rewardsSelector } =
+		extractRewardsSelectorOverrides(rawOverrides);
+	const profileMatch = resolvePolyMakerProfile(presetId);
+	const legacyPreset = profileMatch
+		? undefined
+		: getMarketMakerPreset(presetId);
+	const base = profileMatch?.profile.config ?? legacyPreset?.config;
 	if (!base) {
 		throw new Error(
-			`no preset "${presetId}" in market-maker/presets.ts, RN1_V2, RN1_V2_AT_BB, or RN1_V2_REWARDS`,
+			`no preset "${presetId}" in market-maker/presets.ts (profiles: poly-maker-core, poly-maker-at-bb, poly-maker-rewards)`,
 		);
 	}
 	const merged: Record<string, unknown> = { ...base };
-	for (const [key, value] of Object.entries(overrides)) {
+	for (const [key, value] of Object.entries(configOverrides)) {
 		const segments = key.split(".");
 		for (const seg of segments) {
 			if (seg === "" || FORBIDDEN_OVERRIDE_SEGMENTS.has(seg)) {
@@ -242,10 +352,23 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 		}
 	}
 	const parsed = MarketMakerConfigSchema.parse(merged);
+	if (rewardsSelector && parsed.rewardsBand === undefined) {
+		throw new Error(
+			"rewardsSelector requires a rewardsBand profile (e.g. poly-maker-rewards or rewardsBand=default)",
+		);
+	}
 	return {
 		config: parsed as MarketMakerConfig,
 		hash: hashCanonical(parsed),
-		overrides,
+		overrides: configOverrides,
+		...(profileMatch ? { profileName: profileMatch.profile.name } : {}),
+		...(profileMatch
+			? { semver: profileMatch.profile.semver }
+			: legacyPreset
+				? { semver: legacyPreset.semver }
+				: {}),
+		...(profileMatch?.viaDeprecatedAlias ? { deprecatedAlias: presetId } : {}),
+		...(rewardsSelector ? { rewardsSelector } : {}),
 	};
 }
 
@@ -253,20 +376,23 @@ export interface ResolvedRewardsMakerReplayConfig {
 	readonly config: RewardsMakerConfig;
 	readonly hash: string;
 	readonly overrides: Record<string, number | boolean | string>;
+	readonly rewardsSelector?: RewardsSelectorReplayConfig;
 }
 
-/** Resolve `"DEFAULT[,k=v...]"` for `poly.rewards-maker` hosted catalog replays. */
+/** Resolve `"DEFAULT[,k=v...]"` (including replay-only `rewardsSelector*`) for `poly.rewards-maker` hosted catalog replays. */
 export function resolveRewardsMakerReplayConfig(
 	spec: string,
 ): ResolvedRewardsMakerReplayConfig {
-	const { presetId, overrides } = parseConfigSpec(spec);
+	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
 	if (presetId !== "DEFAULT") {
 		throw new Error(
 			`unknown rewards-maker preset "${presetId}"; expected "DEFAULT"`,
 		);
 	}
+	const { configOverrides, rewardsSelector } =
+		extractRewardsSelectorOverrides(rawOverrides);
 	const merged: Record<string, unknown> = { ...DEFAULT_REWARDS_MAKER_CONFIG };
-	for (const [key, value] of Object.entries(overrides)) {
+	for (const [key, value] of Object.entries(configOverrides)) {
 		if (value === "unset") {
 			if (!Object.hasOwn(DEFAULT_REWARDS_MAKER_CONFIG, key)) {
 				throw new Error(`cannot unset "${key}": not set on preset "DEFAULT"`);
@@ -280,6 +406,7 @@ export function resolveRewardsMakerReplayConfig(
 	return {
 		config: parsed as RewardsMakerConfig,
 		hash: hashCanonical(parsed),
-		overrides,
+		overrides: configOverrides,
+		...(rewardsSelector ? { rewardsSelector } : {}),
 	};
 }

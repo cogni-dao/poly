@@ -28,7 +28,12 @@
  * @public
  */
 
+import type { MarketMakerEntryConfig } from "./entry-config";
 import type { MarketMakerConfig } from "./planner/plan";
+import type { MarketMakerRewardsConfig } from "./rewards-overlay";
+
+/** Explicit semver pattern for the profile-catalog label namespace (no version baked into ids/names/titles). */
+export const POLY_MAKER_SEMVER_PATTERN = /^\d+\.\d+\.\d+$/;
 
 /** Canonical hash of the production revision-16 config (read 2026-12-17 22:52 UTC). */
 export const MARKET_MAKER_REFERENCE_CONFIG_HASH =
@@ -80,6 +85,8 @@ export type MarketMakerPresetRule =
 export interface MarketMakerPreset {
 	readonly id: MarketMakerPresetId;
 	readonly name: string;
+	/** Explicit profile-catalog semver separated from `id`/`name`; never replaces `algorithm_version_id` or planner digest. */
+	readonly semver: string;
 	/** Human sentence of the one change; `null` for the reference. */
 	readonly change: string | null;
 	/** The single config key that differs from the reference; `null` for R. */
@@ -114,6 +121,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "R",
 			name: "maker-r-reference-r16",
+			semver: "1.0.0",
 			change: null,
 			changedKey: null,
 			roadmapRow: null,
@@ -126,6 +134,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "I5",
 			name: "maker-i5-inventory-cap-5",
+			semver: "1.0.0",
 			change: "inventoryCapShares 10 -> 5",
 			changedKey: "inventoryCapShares",
 			roadmapRow: RESIDUAL,
@@ -139,6 +148,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "U4",
 			name: "maker-u4-unhedged-cost-4",
+			semver: "1.0.0",
 			change: "maxUnhedgedCostUsd 20 -> 4",
 			changedKey: "maxUnhedgedCostUsd",
 			roadmapRow: RESIDUAL,
@@ -152,6 +162,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "H103",
 			name: "maker-h103-hedge-pair-sum-103",
+			semver: "1.0.0",
 			change: "maxHedgePairSum 1.01 -> 1.03",
 			changedKey: "maxHedgePairSum",
 			roadmapRow: RESIDUAL,
@@ -165,6 +176,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "F60",
 			name: "maker-f60-filled-leg-pause-60s",
+			semver: "1.0.0",
 			change: "filledLegPauseMs 30000 -> 60000",
 			changedKey: "filledLegPauseMs",
 			roadmapRow: RESIDUAL,
@@ -178,6 +190,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "S3",
 			name: "maker-s3-half-spread-3c",
+			semver: "1.0.0",
 			change: "minHalfSpreadCents 2 -> 3",
 			changedKey: "minHalfSpreadCents",
 			roadmapRow: "adverse first-fill markout",
@@ -191,6 +204,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "V2",
 			name: "maker-v2-velocity-pause-2c",
+			semver: "1.0.0",
 			change: "velocityPauseCents 3 -> 2",
 			changedKey: "velocityPauseCents",
 			roadmapRow: "losses around price jumps",
@@ -206,6 +220,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "L5",
 			name: "maker-l5-lean-replaces-cap-50",
+			semver: "1.0.0",
 			change:
 				"inventoryCapShares 10 -> 50 at a fixed lean of 5 shares per tick (skewSharesPerTick 5, neutral at R)",
 			changedKey: "inventoryCapShares",
@@ -229,6 +244,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "T0",
 			name: "maker-t0-take-band-0",
+			semver: "1.0.0",
 			change: "takerHedgeBandShares absent -> 0",
 			changedKey: "takerHedgeBandShares",
 			roadmapRow: RESIDUAL,
@@ -247,6 +263,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "T5",
 			name: "maker-t5-take-band-5",
+			semver: "1.0.0",
 			change: "takerHedgeBandShares absent -> 5",
 			changedKey: "takerHedgeBandShares",
 			roadmapRow: RESIDUAL,
@@ -265,6 +282,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "Q1",
 			name: "maker-q1-requote-ticks-1",
+			semver: "1.0.0",
 			change: "requoteTicks 2 -> 1",
 			changedKey: "requoteTicks",
 			roadmapRow: "adverse first-fill markout",
@@ -282,6 +300,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		{
 			id: "H99",
 			name: "maker-h99-hedge-pair-sum-99",
+			semver: "1.0.0",
 			change: "maxHedgePairSum 1.01 -> 0.99",
 			changedKey: "maxHedgePairSum",
 			roadmapRow: RESIDUAL,
@@ -298,6 +317,206 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 		},
 	] satisfies readonly MarketMakerPreset[],
 );
+
+/** Combined entry + optional rewards overlay config type for `poly-maker` profiles. */
+export type PolyMakerProfileConfig = MarketMakerEntryConfig &
+	Pick<MarketMakerRewardsConfig, "rewardsBand" | "weatherFloor">;
+
+/**
+ * Production `engineVersion: "v2"` baseline (`MARKET_MAKER_PLANNER_DIGEST`).
+ * Exact hash-identical replacement for deprecated `RN1_V2` replay alias.
+ */
+export const POLY_MAKER_CORE_CONFIG: PolyMakerProfileConfig = Object.freeze({
+	engineVersion: "v2",
+	entryPhase: "live",
+	firstEntryWindowMs: 30_000,
+	hedgeCapBasis: "unmatched",
+	inventoryCapShares: 5,
+	levels: 1,
+	lookaheadMs: 3_600_000,
+	marketCapUsd: 60,
+	maxFairPrice: 0.8,
+	maxHedgePairSum: 0.98,
+	maxSpreadCents: 10,
+	maxUnhedgedCostUsd: 20,
+	minFairPrice: 0.2,
+	minHalfSpreadCents: 1,
+	observationSlots: 20,
+	pairSum: 0.98,
+	realizedLegCap: false,
+	sizeShares: 5,
+});
+
+/**
+ * `at_bb` variant of `POLY_MAKER_CORE_CONFIG` (`MARKET_MAKER_PLANNER_DIGEST`):
+ * omits `minHalfSpreadCents` so `pairSum: 0.99` yields `halfSpreadTicks = 0.5`.
+ * Exact hash-identical replacement for deprecated `RN1_V2_AT_BB` replay alias.
+ */
+export const POLY_MAKER_AT_BB_CONFIG: PolyMakerProfileConfig = Object.freeze({
+	engineVersion: "v2",
+	entryPhase: "live",
+	firstEntryWindowMs: 30_000,
+	hedgeCapBasis: "unmatched",
+	inventoryCapShares: 5,
+	levels: 1,
+	lookaheadMs: 3_600_000,
+	marketCapUsd: 60,
+	maxFairPrice: 0.8,
+	maxHedgePairSum: 0.99,
+	maxSpreadCents: 10,
+	maxUnhedgedCostUsd: 20,
+	minFairPrice: 0.2,
+	observationSlots: 20,
+	pairSum: 0.99,
+	realizedLegCap: false,
+	sizeShares: 5,
+});
+
+/**
+ * Converged Weather/Rewards profile (`MARKET_MAKER_REWARDS_PLANNER_DIGEST`):
+ * enables opt-in `rewardsBand` and `weatherFloor` on `poly.market-maker.two-sided`.
+ * Exact hash-identical replacement for deprecated `RN1_V2_REWARDS` replay alias.
+ */
+export const POLY_MAKER_REWARDS_CONFIG: PolyMakerProfileConfig = Object.freeze({
+	engineVersion: "v2",
+	entryPhase: "always_open_until_expiry",
+	firstEntryWindowMs: 30_000,
+	hedgeCapBasis: "unmatched",
+	inventoryCapShares: 20,
+	levels: 1,
+	lookaheadMs: 3_600_000,
+	marketCapUsd: 40,
+	maxFairPrice: 0.73,
+	maxHedgePairSum: 0.98,
+	maxSpreadCents: 10,
+	maxUnhedgedCostUsd: 20,
+	minFairPrice: 0.27,
+	minHalfSpreadCents: 1,
+	observationSlots: 20,
+	pairSum: 0.98,
+	realizedLegCap: false,
+	rewardsBand: Object.freeze({
+		quoteOffsetFraction: 0.35,
+		maxQuoteOffsetCents: 1.5,
+		staleBookMs: 45_000,
+		requoteTicks: 2,
+		minHoursToExpiry: 4,
+		skewEnabled: true,
+	}),
+	sizeShares: 20,
+	weatherFloor: Object.freeze({
+		enabled: true,
+	}),
+});
+
+export type PolyMakerProfileId =
+	| "poly-maker-core"
+	| "poly-maker-at-bb"
+	| "poly-maker-rewards";
+
+export type PolyMakerLegacyAlias = "RN1_V2" | "RN1_V2_AT_BB" | "RN1_V2_REWARDS";
+
+export interface PolyMakerProfile {
+	readonly id: PolyMakerProfileId;
+	readonly name: PolyMakerProfileId;
+	/** Clean human title with zero version baked in. */
+	readonly title: string;
+	/** Explicit profile-catalog semver separated from `id`, `name`, and `title`. */
+	readonly semver: string;
+	/** Short alias suffix keeping `paper-runner` aliases `<= 32` chars for any 1..20-char `runTag`. */
+	readonly aliasSuffix: string;
+	/** Read-only legacy aliases accepted strictly in replay/config parsers (`ABSENT_IS_OLD`). */
+	readonly deprecatedAliases: readonly PolyMakerLegacyAlias[];
+	readonly description: string;
+	readonly config: PolyMakerProfileConfig;
+}
+
+export const POLY_MAKER_PROFILES: readonly PolyMakerProfile[] = Object.freeze([
+	{
+		id: "poly-maker-core",
+		name: "poly-maker-core",
+		title: "Poly Maker Core",
+		semver: "0.2.0",
+		aliasSuffix: "core",
+		deprecatedAliases: Object.freeze(["RN1_V2"] as const),
+		description:
+			"Symmetric v2 floor-quote profile with unmatched FIFO hedge cap and 1c minimum half-spread.",
+		config: POLY_MAKER_CORE_CONFIG,
+	},
+	{
+		id: "poly-maker-at-bb",
+		name: "poly-maker-at-bb",
+		title: "Poly Maker At Best Bid",
+		semver: "0.2.1",
+		aliasSuffix: "at-bb",
+		deprecatedAliases: Object.freeze(["RN1_V2_AT_BB"] as const),
+		description:
+			"Symmetric v2 profile omitting minHalfSpreadCents with pairSum 0.99 to quote at best bid on 1c books.",
+		config: POLY_MAKER_AT_BB_CONFIG,
+	},
+	{
+		id: "poly-maker-rewards",
+		name: "poly-maker-rewards",
+		title: "Poly Maker Rewards",
+		semver: "0.3.0",
+		aliasSuffix: "rewards",
+		deprecatedAliases: Object.freeze(["RN1_V2_REWARDS"] as const),
+		description:
+			"Converged v2 Liquidity Rewards profile with always_open_until_expiry, rewardsBand, and weatherFloor.",
+		config: POLY_MAKER_REWARDS_CONFIG,
+	},
+] satisfies readonly PolyMakerProfile[]);
+
+/** Deprecated read-only legacy alias map (`Object.hasOwn` lookup only). */
+export const POLY_MAKER_DEPRECATED_ALIASES: Readonly<
+	Record<PolyMakerLegacyAlias, PolyMakerProfileId>
+> = Object.freeze({
+	RN1_V2: "poly-maker-core",
+	RN1_V2_AT_BB: "poly-maker-at-bb",
+	RN1_V2_REWARDS: "poly-maker-rewards",
+});
+
+/** Canonical-only profile lookup; rejects deprecated `RN1_*` aliases and prototype keys. */
+export function getPolyMakerProfile(
+	idOrName: string,
+): PolyMakerProfile | undefined {
+	return POLY_MAKER_PROFILES.find(
+		(profile) => profile.id === idOrName || profile.name === idOrName,
+	);
+}
+
+/**
+ * Read-only config/replay resolver supporting canonical `poly-maker-*` ids
+ * plus deprecated `RN1_V2*` aliases (`ABSENT_IS_OLD`). Fails closed on unknown
+ * and prototype keys.
+ */
+export function resolvePolyMakerProfile(idOrAlias: string):
+	| {
+			readonly profile: PolyMakerProfile;
+			readonly viaDeprecatedAlias: boolean;
+	  }
+	| undefined {
+	const canonical = getPolyMakerProfile(idOrAlias);
+	if (canonical) {
+		return { profile: canonical, viaDeprecatedAlias: false };
+	}
+	if (Object.hasOwn(POLY_MAKER_DEPRECATED_ALIASES, idOrAlias)) {
+		const targetId =
+			POLY_MAKER_DEPRECATED_ALIASES[idOrAlias as PolyMakerLegacyAlias];
+		const profile = getPolyMakerProfile(targetId);
+		if (profile) {
+			return { profile, viaDeprecatedAlias: true };
+		}
+	}
+	return undefined;
+}
+
+/** Display label combining separate `name` and `semver` fields (`<name>@<semver>`). */
+export function formatPolyMakerLabel(
+	profile: Pick<PolyMakerProfile, "name" | "semver">,
+): string {
+	return `${profile.name}@${profile.semver}`;
+}
 
 /** Look a preset up by id or name. */
 export function getMarketMakerPreset(
@@ -318,20 +537,24 @@ export const MARKET_MAKER_RUN_TAG_PATTERN = /^[a-zA-Z0-9_-]{1,20}$/;
 /**
  * Draft for the venue owner's `paper-runner.mjs make-spec` (run-time fields left as placeholders).
  * `risk` is the assignment guard's limits (story.5046): the caller supplies them, because
- * guards are owned outside the algorithm.
+ * guards are owned outside the algorithm. Top-level `semver` stays outside `config` so
+ * `configDigest` remains invariant.
  */
 export function marketMakerPresetDraft<TRisk extends object>(
-	preset: MarketMakerPreset,
+	preset: MarketMakerPreset | PolyMakerProfile,
 	runTag: string,
 	risk: TRisk,
 ) {
 	if (!MARKET_MAKER_RUN_TAG_PATTERN.test(runTag)) {
 		throw new Error("run tag must match [a-zA-Z0-9_-]{1,20}");
 	}
+	const aliasSuffix =
+		"aliasSuffix" in preset ? preset.aliasSuffix : preset.id.toLowerCase();
 	return {
-		alias: `${runTag}-${preset.id.toLowerCase()}`,
+		alias: `${runTag}-${aliasSuffix}`,
 		experimentId: `maker-preset-${runTag}`,
 		arm: preset.id,
+		semver: preset.semver,
 		stopPolicy: "continuous" as const,
 		stopAt: "STOP_AT_WITHIN_24H_ISO",
 		buildSha: "REVIEWED_BUILD_SHA",
