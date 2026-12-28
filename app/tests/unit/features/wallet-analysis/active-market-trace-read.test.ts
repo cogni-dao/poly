@@ -900,4 +900,136 @@ describe("getActiveMarketTraceForAccount", () => {
 		const sibSql = seen.find((q) => q.includes("WHERE event_slug =")) ?? "";
 		expect(sibSql).toContain("ORDER BY condition_id ASC");
 	});
+
+	it("formats temperature range, higher+, lower≤, and negative sibling labels accurately with LIMIT 24", async () => {
+		const SIB_R1 = `0x${"71".repeat(32)}`;
+		const SIB_R2 = `0x${"72".repeat(32)}`;
+		const SIB_HI = `0x${"73".repeat(32)}`;
+		const SIB_LO = `0x${"74".repeat(32)}`;
+		const SIB_NEG = `0x${"75".repeat(32)}`;
+		const { tx, seen } = makeMockTx((q) => {
+			if (q.includes("clock_timestamp")) {
+				return [{ captured_at: "2026-12-27T06:00:00.000Z" }];
+			}
+			if (q.includes("poly_wallet_connections")) {
+				return [
+					{
+						kind: "privy_live",
+						address: `0x${"11".repeat(20)}`,
+						funder_address: null,
+					},
+				];
+			}
+			if (q.includes("FROM poly_copy_trade_decisions")) {
+				return [
+					{
+						decided_at: "2026-12-27T05:30:00.000Z",
+						outcome: "placed",
+						reason: "quote_active",
+						algorithm_id: "poly.rewards-maker",
+						algorithm_version_id: `sha256:${"c".repeat(64)}`,
+						config_hash: `sha256:${"d".repeat(64)}`,
+						plan_status: "ready",
+						plan_detail: "quote_active",
+						plan_quotes: [],
+					},
+				];
+			}
+			if (q.includes("WHERE event_slug =")) {
+				return [
+					{
+						condition_id: SIB_R1,
+						event_title: null,
+						market_title:
+							"Will the highest temperature in Dallas be between 62°F and 63°F on December 28?",
+						market_slug: "dallas-62-63f",
+						raw: {
+							clobTokenIds: JSON.stringify(["1", "2"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.45", "0.55"]),
+						},
+					},
+					{
+						condition_id: SIB_R2,
+						event_title: null,
+						market_title: "Dallas high 80–81°F?",
+						market_slug: "dallas-80-81f",
+						raw: {
+							clobTokenIds: JSON.stringify(["3", "4"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.20", "0.80"]),
+						},
+					},
+					{
+						condition_id: SIB_HI,
+						event_title: null,
+						market_title:
+							"Will the highest temperature in Dallas be 66°F or higher on December 28?",
+						market_slug: "dallas-66f-higher",
+						raw: {
+							clobTokenIds: JSON.stringify(["5", "6"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.15", "0.85"]),
+						},
+					},
+					{
+						condition_id: SIB_LO,
+						event_title: null,
+						market_title:
+							"Will the highest temperature in Dallas be 54°F or below on December 28?",
+						market_slug: "dallas-54f-below",
+						raw: {
+							clobTokenIds: JSON.stringify(["7", "8"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.05", "0.95"]),
+						},
+					},
+					{
+						condition_id: SIB_NEG,
+						event_title: null,
+						market_title: "High temp -5°C on December 28?",
+						market_slug: "temp-neg-5c",
+						raw: {
+							clobTokenIds: JSON.stringify(["9", "10"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+							outcomePrices: JSON.stringify(["0.02", "0.98"]),
+						},
+					},
+				];
+			}
+			if (q.includes("FROM poly_market_metadata")) {
+				return [
+					{
+						condition_id: SIB_R1,
+						market_title:
+							"Will the highest temperature in Dallas be between 62°F and 63°F on December 28?",
+						event_title: null,
+						event_slug: "highest-temperature-in-dallas-on-december-28",
+						market_slug: "dallas-62-63f",
+						raw: {
+							clobTokenIds: JSON.stringify(["1", "2"]),
+							outcomes: JSON.stringify(["Yes", "No"]),
+						},
+					},
+				];
+			}
+			return [];
+		});
+
+		const res = await getActiveMarketTraceForAccount(
+			tx,
+			ACCOUNT_ID,
+			{ condition_id: SIB_R1 },
+			"production",
+		);
+		expect(res?.response.event_siblings?.map((s) => s.label)).toEqual([
+			"62-63°F",
+			"80-81°F",
+			"66°F+",
+			"≤54°F",
+			"-5°C",
+		]);
+		const sibSql = seen.find((q) => q.includes("WHERE event_slug =")) ?? "";
+		expect(sibSql).toContain("LIMIT $2");
+	});
 });

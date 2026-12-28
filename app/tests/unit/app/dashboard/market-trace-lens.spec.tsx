@@ -285,8 +285,14 @@ describe("MarketTraceLens multi-line event and per-line P&L isolation", () => {
 		await waitFor(() => {
 			expect(screen.getByText("9°C")).toBeTruthy();
 		});
-		// Unheld reference sibling 9°C must NOT be rendered as a clickable button
-		expect(screen.queryByRole("button", { name: /9°C/ })).toBeNull();
+		// Unheld sibling 9°C IS now a clickable pill in the unified bar and previews locally without firing trace calls.
+		const unheldCallsBefore = mockFetchTrace.mock.calls.length;
+		const pill9 = screen.getByRole("button", { name: /9°C.*94%/ });
+		fireEvent.click(pill9);
+		expect(onSelectLine).not.toHaveBeenCalledWith(CID_9C);
+		expect(mockFetchTrace.mock.calls.length).toBe(unheldCallsBefore);
+		expect(lens.getAttribute("data-view-mode")).toBe("line");
+		expect(screen.getByText("No position")).toBeTruthy();
 
 		// Held pill 7°C IS clickable and triggers line drill-in
 		const pill7 = screen.getByRole("button", { name: /7°C.*\$4\.39/ });
@@ -295,6 +301,146 @@ describe("MarketTraceLens multi-line event and per-line P&L isolation", () => {
 		expect(lens.getAttribute("data-view-mode")).toBe("line");
 		expect(screen.getByText("+$4.39 P/L")).toBeTruthy();
 		expect(screen.queryByText("-$4.77 Event P/L")).toBeNull();
+	});
+
+	it("keeps single-line mode when 1-held-line event receives event_siblings, formats range labels, and shows all resting orders in footer", async () => {
+		mockFetchTrace.mockClear();
+		const cid62 = `0x${"62".repeat(32)}`;
+		const cid60 = `0x${"60".repeat(32)}`;
+		const cid64 = `0x${"64".repeat(32)}`;
+		const res = makeTraceResponse(cid62, [
+			{
+				condition_id: cid62,
+				label: "Highest Temperature in Dallas",
+				title:
+					"Will the highest temperature in Dallas be between 62°F and 63°F on December 28?",
+				market_slug: "dallas-62-63f",
+				token_ids: ["6201", "6202"],
+				outcomes: ["Yes", "No"],
+				last_price_a: 0.45,
+			},
+			{
+				condition_id: cid60,
+				label: "60-61°F",
+				title:
+					"Will the highest temperature in Dallas be between 60°F and 61°F on December 28?",
+				market_slug: "dallas-60-61f",
+				token_ids: ["6001", "6002"],
+				outcomes: ["Yes", "No"],
+				last_price_a: 0.32,
+			},
+			{
+				condition_id: cid64,
+				label: "64°F+",
+				title:
+					"Will the highest temperature in Dallas be 64°F or higher on December 28?",
+				market_slug: "dallas-64f-higher",
+				token_ids: ["6401", "6402"],
+				outcomes: ["Yes", "No"],
+				last_price_a: 0.14,
+			},
+		]);
+		res.market.title =
+			"Will the highest temperature in Dallas be between 62°F and 63°F on December 28?";
+		res.resting_orders = [
+			{
+				order_id: "o1",
+				token_id: "6202",
+				side: "BUY",
+				limit_price: 0.53,
+				shares: 20,
+				placed_at: null,
+				status: "open",
+			},
+			{
+				order_id: "o2",
+				token_id: "6201",
+				side: "BUY",
+				limit_price: 0.44,
+				shares: 20,
+				placed_at: null,
+				status: "open",
+			},
+		];
+		res.trace.lines = [
+			{
+				id: "rest:1",
+				kind: "resting_order",
+				side: "BUY",
+				tokenId: "6202",
+				nativePrice: 0.53,
+				chartProbA: 0.47,
+				shares: 20,
+				label: "Bid No 53¢ (≡47¢) · 20 sh",
+				sublabel: "open",
+				tone: "amber",
+				style: "solid",
+				extendsFuture: true,
+			},
+			{
+				id: "rest:2",
+				kind: "resting_order",
+				side: "BUY",
+				tokenId: "6201",
+				nativePrice: 0.44,
+				chartProbA: 0.44,
+				shares: 20,
+				label: "Bid Yes 44¢ · 20 sh",
+				sublabel: "open",
+				tone: "emerald",
+				style: "solid",
+				extendsFuture: true,
+			},
+		] as never;
+		mockFetchTrace.mockResolvedValueOnce(res);
+
+		const dallasRow: MarketsTableRowGroup = {
+			groupKey: "dallas-dec-28",
+			eventTitle: "Highest Temperature in Dallas on December 28",
+			eventSlug: "highest-temperature-in-dallas-on-december-28",
+			status: "live",
+			ourEntryValueUsdc: null,
+			ourValueUsdc: null,
+			pnlUsd: null,
+			targetEntryValueUsdc: null,
+			targetValueUsdc: null,
+			lines: [],
+			marketLines: [
+				{
+					conditionId: cid62,
+					stage: "quoting",
+					marketTitle: "Highest Temperature in Dallas on December 28",
+					line: null,
+					slateItem: null,
+					makerStats: null,
+					openOrdersCount: 2,
+				},
+			],
+		};
+
+		wrap(
+			<MarketTraceLens
+				principalId="p1"
+				conditionId={cid62}
+				row={dallasRow}
+				selectionScope="event"
+			/>,
+		);
+
+		const lens = screen.getByTestId("market-trace-lens");
+		// Single held line starts in line mode and stays in line mode after event_siblings resolve.
+		expect(lens.getAttribute("data-view-mode")).toBe("line");
+
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: /62-63°F/ })).toBeTruthy();
+		});
+		expect(lens.getAttribute("data-view-mode")).toBe("line");
+		expect(screen.getByRole("button", { name: /60-61°F/ })).toBeTruthy();
+		expect(screen.getByRole("button", { name: /64°F\+/ })).toBeTruthy();
+		expect(screen.queryByText(/Highest Tempera/)).toBeNull();
+		// Both resting orders appear in the footer strip.
+		expect(screen.getByText("Bid No 53¢ (≡47¢) · 20 sh")).toBeTruthy();
+		expect(screen.getByText("Bid Yes 44¢ · 20 sh")).toBeTruthy();
 	});
 
 	it("shows single-line P/L in selectionScope='line' (never parent event total)", () => {
