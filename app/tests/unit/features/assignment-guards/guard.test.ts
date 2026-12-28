@@ -290,3 +290,173 @@ describe("assignment risk reader rewards income offset (task.1791071340)", () =>
 		expect(r.totalLossUsd).toBeCloseTo(30, 6);
 	});
 });
+
+describe("assignment guard e-process integration (task.1791071403)", () => {
+	const E_CFG = { alpha: 0.05, rMin: 0, minSettledMarkets: 1 };
+	const E_LIMITS = { ...LIMITS, eProcess: E_CFG };
+
+	it("orders permanent stops before night_loss_stop and upgrades a latched night stop immediately", () => {
+		const guard = createAssignmentRiskGuard({ limits: E_LIMITS });
+		const triggeredE = {
+			eValue: 25,
+			threshold: 20,
+			settledMarkets: 12,
+			meanNormalizedReturn: -0.3,
+			triggered: true,
+		};
+
+		// Simultaneous e_process_kill + night_loss_stop -> e_process_kill wins.
+		expect(
+			guard.readingArrived(
+				reading({ nightLossUsd: 40, eProcess: triggeredE }),
+				ctx(),
+			),
+		).toMatchObject({ kind: "halt", reason: "e_process_kill" });
+
+		// Simultaneous loss_budget_spent + e_process_kill -> loss_budget_spent wins.
+		expect(
+			guard.readingArrived(
+				reading({ totalLossUsd: 120, eProcess: triggeredE }),
+				ctx(),
+			),
+		).toMatchObject({ kind: "halt", reason: "loss_budget_spent" });
+
+		// Upgrade an already-latched night_loss_stop immediately.
+		const nightHalt = guard.readingArrived(reading({ nightLossUsd: 35 }), ctx());
+		expect(nightHalt).toMatchObject({ kind: "halt", reason: "night_loss_stop" });
+		guard.recordHalt("night_loss_stop", reading({ nightLossUsd: 35 }));
+		expect(
+			guard.readingArrived(reading({ nightLossUsd: 35 }), ctx()),
+		).toEqual({ kind: "refuse", stopReason: "night_loss_stop" });
+		expect(
+			guard.readingArrived(
+				reading({ nightLossUsd: 35, eProcess: triggeredE }),
+				ctx(),
+			),
+		).toMatchObject({ kind: "halt", reason: "e_process_kill" });
+		guard.recordHalt("e_process_kill", reading({ eProcess: triggeredE }));
+		expect(guard.refuseBeforeRead(ctx())).toEqual({
+			kind: "refuse",
+			stopReason: "e_process_kill",
+		});
+	});
+
+	it("preserves ABSENT_IS_OLD logs and emits optional e-process telemetry only when configured", () => {
+		const plainLines: Record<string, unknown>[] = [];
+		const plainGuard = createAssignmentRiskGuard({ limits: LIMITS });
+		plainGuard.readingArrived(reading({}), {
+			...ctx(),
+			log: {
+				...ctx().log,
+				info: (f: Record<string, unknown>) => plainLines.push(f),
+			},
+		} as ReturnType<typeof ctx>);
+		expect(plainGuard.limitLogFields()).toEqual({
+			night_loss_stop_usd: LIMITS.nightLossStopUsd,
+			loss_budget_usd: LIMITS.lossBudgetUsd,
+			max_open_cost_usd: LIMITS.maxOpenCostUsd,
+		});
+		expect(Object.hasOwn(plainLines[0] ?? {}, "e_process_value")).toBe(false);
+
+		const eLines: Record<string, unknown>[] = [];
+		const eGuard = createAssignmentRiskGuard({ limits: E_LIMITS });
+		eGuard.readingArrived(
+			reading({
+				eProcess: {
+					eValue: 2.5,
+					threshold: 20,
+					settledMarkets: 4,
+					meanNormalizedReturn: -0.05,
+					triggered: false,
+				},
+			}),
+			{
+				...ctx(),
+				log: {
+					...ctx().log,
+					info: (f: Record<string, unknown>) => eLines.push(f),
+				},
+			} as ReturnType<typeof ctx>,
+		);
+		expect(eGuard.limitLogFields()).toEqual({
+			night_loss_stop_usd: LIMITS.nightLossStopUsd,
+			loss_budget_usd: LIMITS.lossBudgetUsd,
+			max_open_cost_usd: LIMITS.maxOpenCostUsd,
+			e_process_alpha: 0.05,
+			e_process_r_min: 0,
+			e_process_min_settled: 1,
+		});
+		expect(eLines[0]).toMatchObject({
+			e_process_value: 2.5,
+			e_process_threshold: 20,
+			e_process_settled_markets: 4,
+		});
+	});
+
+	it("unions own_gross_total marks for merged conditions and refuses merge-reduced fallback without own_gross_total", async () => {
+		const MERGED_COND =
+			"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+		const readMarks = vi.fn(async (ids: readonly string[]) =>
+			ids.map((id) => ({
+				conditionId: id,
+				closed: true,
+				tokens: [{ tokenId: `${id}-yes` }, { tokenId: `${id}-no` }],
+				outcomePrices: [1, 0],
+				eventId: `ev-${id}`,
+			})),
+		);
+		const withOwnGross = createAssignmentRiskReader({
+			limits: E_LIMITS,
+			algorithmId: "poly.market-maker.two-sided",
+			now: () => NOW,
+			exposureWindows: async () => ({
+				night: [],
+				total: [], // cleanly merged out of total!
+				own_gross_total: [
+					{
+						market_id: `prediction-market:polymarket:${MERGED_COND}`,
+						token_id: `${MERGED_COND}-yes`,
+						executed_shares: 10,
+						executed_usdc: 4.5,
+					},
+					{
+						market_id: `prediction-market:polymarket:${MERGED_COND}`,
+						token_id: `${MERGED_COND}-no`,
+						executed_shares: 10,
+						executed_usdc: 4.5,
+					},
+				],
+				merged_realized_loss_usd: -1,
+				night_merged_realized_loss_usd: 0,
+			}),
+			readMarks,
+		});
+		const r1 = await withOwnGross();
+		expect(readMarks).toHaveBeenCalledWith([MERGED_COND]);
+		expect(r1.eProcess?.settledMarkets).toBe(1);
+		expect(r1.eProcess?.meanNormalizedReturn).toBeCloseTo(0.1, 12);
+
+		// Post-merge payload lacking own_gross_total MUST NOT score residual-leg bias.
+		const residualOnly = createAssignmentRiskReader({
+			limits: E_LIMITS,
+			algorithmId: "poly.market-maker.two-sided",
+			now: () => NOW,
+			exposureWindows: async () => ({
+				night: [],
+				total: [
+					{
+						market_id: `prediction-market:polymarket:${MERGED_COND}`,
+						token_id: `${MERGED_COND}-no`,
+						executed_shares: 1,
+						executed_usdc: 0.5,
+					},
+				],
+				merged_realized_loss_usd: -4.5,
+			}),
+			readMarks,
+		});
+		const r2 = await residualOnly();
+		expect(r2.eProcess?.settledMarkets).toBe(0);
+		expect(r2.eProcess?.triggered).toBe(false);
+	});
+});

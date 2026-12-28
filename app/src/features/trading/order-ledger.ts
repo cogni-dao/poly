@@ -2184,10 +2184,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
     END`;
 		const shares = sql`COALESCE(${polyCopyTradeFills.shares}, 0)`;
 		const inNight = sql`${polyCopyTradeFills.createdAt} >= ${args.night_since.toISOString()}::timestamptz`;
+		const inOwnSince = sql`${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz`;
 		const totalShares = sql<string>`COALESCE(SUM(${shares}), 0)`;
 		const totalUsdc = sql<string>`COALESCE(SUM(${usdc}), 0)`;
 		const nightShares = sql<string>`COALESCE(SUM(${shares}) FILTER (WHERE ${inNight}), 0)`;
 		const nightUsdc = sql<string>`COALESCE(SUM(${usdc}) FILTER (WHERE ${inNight}), 0)`;
+		const ownShares = sql<string>`COALESCE(SUM(${shares}) FILTER (WHERE ${inOwnSince}), 0)`;
+		const ownUsdc = sql<string>`COALESCE(SUM(${usdc}) FILTER (WHERE ${inOwnSince}), 0)`;
 		const tokenId = sql<
 			string | null
 		>`${polyCopyTradeFills.attributes}->>'token_id'`;
@@ -2231,6 +2234,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				totalUsdc,
 				nightShares,
 				nightUsdc,
+				ownShares,
+				ownUsdc,
 				hasConfirmedMerge,
 			})
 			.from(polyCopyTradeFills)
@@ -2261,10 +2266,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			totalUsdc: string;
 			nightShares: string;
 			nightUsdc: string;
+			ownShares?: string;
+			ownUsdc?: string;
 			hasConfirmedMerge?: boolean | string | null;
 		}> = await algorithmExposureWindowsQuery(db, billingAccountId, args);
 		const night: AlgorithmExposureRow[] = [];
 		const total: AlgorithmExposureRow[] = [];
+		const ownGrossTotal: AlgorithmExposureRow[] = [];
 		const mergeCandidateConds = new Set<string>();
 		for (const row of rows) {
 			const totalShares = Number(row.totalShares);
@@ -2281,6 +2289,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					);
 				}
 			}
+			const ownGrossShares = Number(row.ownShares ?? "0");
+			if (ownGrossShares > 0) {
+				ownGrossTotal.push({
+					market_id: row.marketId,
+					token_id: row.tokenId,
+					executed_shares: ownGrossShares,
+					executed_usdc: Number(row.ownUsdc ?? "0"),
+				});
+			}
 			const nightShares = Number(row.nightShares);
 			if (nightShares > 0) {
 				night.push({
@@ -2292,7 +2309,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			}
 		}
 		if (total.length === 0 || mergeCandidateConds.size === 0) {
-			return { night, total };
+			return { night, total, own_gross_total: ownGrossTotal };
 		}
 
 		const jobsByCond = await readConfirmedMergeJobsByCondition(
@@ -2301,7 +2318,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			[...mergeCandidateConds],
 			args.since,
 		);
-		if (jobsByCond.size === 0) return { night, total };
+		if (jobsByCond.size === 0) {
+			return { night, total, own_gross_total: ownGrossTotal };
+		}
 
 		const mergedConds = [...jobsByCond.keys()];
 		const filledSizeUsdc = sql`CASE
@@ -2476,7 +2495,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				addDelta(remNightCost, `${cond}\0${tk}`, v);
 		}
 
-		if (!anyApplied) return { night, total };
+		if (!anyApplied) return { night, total, own_gross_total: ownGrossTotal };
 
 		const subtractRows = (
 			inputRows: AlgorithmExposureRow[],
@@ -2516,6 +2535,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		return {
 			night: subtractRows(night, remNightShares, remNightCost),
 			total: subtractRows(total, remTotalShares, remTotalCost),
+			own_gross_total: ownGrossTotal,
 			merged_realized_loss_usd: mergedRealizedLossUsd,
 			night_merged_realized_loss_usd: nightMergedRealizedLossUsd,
 		};

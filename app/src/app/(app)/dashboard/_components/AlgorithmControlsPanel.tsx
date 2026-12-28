@@ -1102,6 +1102,9 @@ function MakerPolicyEditor({
 				nightLossStopUsd: Number.parseFloat(nightLossStopUsd),
 				lossBudgetUsd: Number.parseFloat(lossBudgetUsd),
 				maxOpenCostUsd: Number.parseFloat(maxOpenCostUsd),
+				...(riskUnset || policy.risk.eProcess === undefined
+					? {}
+					: { eProcess: policy.risk.eProcess }),
 			},
 		};
 		const parsed = MarketMakerControlPolicySchema.safeParse(candidate);
