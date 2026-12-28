@@ -16,7 +16,7 @@
  * @public
  */
 
-import type { MarketMakerConfig } from "./planner/plan";
+import type { MarketMakerV3Config } from "./v3-intelligent";
 
 /**
  * `live`: the lane may enter a game already in play (an arm experiment;
@@ -26,7 +26,7 @@ import type { MarketMakerConfig } from "./planner/plan";
  */
 export type MarketMakerEntryPhase = "live" | "always_open_until_expiry";
 
-export type MarketMakerEntryConfig = MarketMakerConfig & {
+export type MarketMakerEntryConfig = MarketMakerV3Config & {
 	readonly entryPhase?: MarketMakerEntryPhase | undefined;
 	/** bug.5275: 1 keeps the last good game read across one failed poll; absent or 0 = today. */
 	readonly gameMissedPollsHeld?: 0 | 1 | undefined;

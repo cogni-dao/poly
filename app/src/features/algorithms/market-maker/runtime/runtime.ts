@@ -111,13 +111,7 @@ type MarketMakerCombinedConfig = Omit<
 		| "sellUnwindEnabled"
 	>;
 
-/** Optional external fair-value signal supplied by a runtime feed (task.1791071406). */
-export interface MarketMakerExternalFairFact {
-	readonly pStar: number;
-	readonly sigmaModel?: number | null | undefined;
-	readonly observedAtMs: number;
-	readonly sourceId: string;
-}
+export type { MarketMakerExternalFairFact };
 
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {
@@ -129,8 +123,6 @@ export interface MarketMakerMarketFacts {
 	readonly rewards?: MarketMakerRewardsFacts | undefined;
 	/** Optional external signals (e.g. METAR weather floor, task.1791071363). */
 	readonly externalSignals?: MarketMakerExternalSignals | undefined;
-	/** Optional external fair-value fact (e.g. Kalshi orderbook_delta, task.1791071406). */
-	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	/** Optional market expiry ms for non-sports expiry entry mode. */
 	readonly endDateMs?: number | null | undefined;
 	/** Optional external fair-value anchor for `engineVersion: "v3"` (task.1791071405). */

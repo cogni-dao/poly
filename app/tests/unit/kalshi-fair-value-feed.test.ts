@@ -15,6 +15,8 @@ import {
 	KALSHI_ORDERBOOK_SOURCE_ID,
 	type KalshiFairValueWsClientLike,
 } from "@/adapters/server/market-data/kalshi-fair-value-feed";
+import { resolveMarketMakerEntryConfig } from "@/bootstrap/jobs/market-maker-quote.job";
+import { MarketMakerConfigSchema } from "@/features/algorithms/market-maker";
 import {
 	createMarketMakerFactsFeed,
 	type MarketMakerExternalFairMarketInfo,
@@ -452,5 +454,32 @@ describe("KalshiFairValueFeed", () => {
 		sub2.stop();
 		sub3.stop();
 		feed.close();
+	});
+
+	it("resolves a valid v3 entry config through resolveMarketMakerEntryConfig without purged v1 keys", () => {
+		const resolved = resolveMarketMakerEntryConfig(
+			{
+				pairSum: 0.98,
+				levels: 1,
+				sizeShares: 10,
+				maxSpreadCents: 10,
+				inventoryCapShares: 50,
+				marketCapUsd: 100,
+				realizedLegCap: true,
+				engineVersion: "v3",
+				gamma: 0.5,
+				skewMaxLogit: 0.45,
+				maxFeedAgeMs: 1_000,
+				queueCostCents: 1,
+				adverseFreezeCents: 2,
+				sellUnwindEnabled: true,
+			},
+			{ kind: "ranked_universe", version: "v1", liveSlots: 2 },
+			2,
+			"paper",
+		);
+		expect(resolved).not.toBeNull();
+		expect(resolved?.engineVersion).toBe("v3");
+		expect(MarketMakerConfigSchema.safeParse(resolved).success).toBe(true);
 	});
 });
