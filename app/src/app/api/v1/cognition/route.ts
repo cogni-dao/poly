@@ -19,11 +19,12 @@
  *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: invariants + markdown render even
  *     when the hub is unconfigured or empty.
  *   - NO_INTERNAL_BIND_ADDR: origin derived from forwarded headers first.
- *   - MEMO_SERVES_SESSIONS (task.1791071187): GET serves a process-wide
- *     stale-while-revalidate memo per origin (`_memo.ts`), so hub read latency
- *     never reaches session-cognition.sh's 4 s fetch bound.
+ *   - MEMO_SERVES_SESSIONS (task.1791071187, task.1791071384): GET serves a
+ *     process-wide stale-while-revalidate memo per origin (`_memo.ts`), with
+ *     narrow `degradedFreshMs` fast refresh and bounded background joins so
+ *     session-cognition.sh's 4 s fetch bound holds even on slow goalProgress.
  * Side-effects: IO (HTTP response, Doltgres reads via container port)
- * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract, https://poly.cognidao.org/knowledge/poly-cognition-expert, work/items/task.1791071384
  * @public
  */
 
@@ -52,9 +53,12 @@ import {
 	resolveOrientation,
 	SESSION_BOOTSTRAP_INVARIANTS,
 } from "./_bundle";
-import { cognitionBundleMemo } from "./_memo";
+import { cognitionBundleMemo, type MemoComputeContext } from "./_memo";
 import {
+	GOAL_PROGRESS_BACKGROUND_BUDGET_MS,
+	GOAL_PROGRESS_FOREGROUND_BUDGET_MS,
 	OPEN_WORK_ITEM_STATUSES,
+	parseActiveResearchStrategyRows,
 	parseRoadmapPhases,
 	parseTopStrategyRows,
 	type QueueItemSummary,
@@ -121,10 +125,11 @@ async function readBoundedSlice<T>(
 	}
 }
 
-// The knowledge Doltgres client is built with postgres.js `max: 5` (the
-// @cogni/knowledge-store buildDoltgresClient default); 3 domain reads leave
-// room for the concurrent orientation, strategy and roadmap reads.
-const DOMAIN_READ_CONCURRENCY = 3;
+// The knowledge Doltgres client uses postgres.js `max: 5` (default in
+// @cogni/knowledge-store buildDoltgresClient). Lowering domain scan concurrency
+// to 2 cuts peak concurrent callers from 8 to 7 (queueing drops from 3 to 2)
+// alongside exactOrientation, resolveGoals, strategy, roadmap, and goalProgress.
+const DOMAIN_READ_CONCURRENCY = 2;
 
 interface HubScan {
 	readonly skillsIndex: CognitionSkillPointer[];
@@ -213,6 +218,11 @@ type CognitionBundleResponse = ReturnType<
 	typeof CognitionBundleResponseSchema.parse
 >;
 
+interface MemoizedBundle {
+	readonly bundle: CognitionBundleResponse;
+	readonly goalProgressDegraded: boolean;
+}
+
 /**
  * Compose the bundle from live hub and store reads. The memo in GET decides when
  * this runs; its `cognition.bundle_success` line marks each real compose.
@@ -220,189 +230,224 @@ type CognitionBundleResponse = ReturnType<
 async function composeBundle(
 	ctx: RequestContext,
 	origin: string,
-): Promise<CognitionBundleResponse> {
-		const container = getContainer();
-		const node = container.nodeId;
-		const name = getNodeName();
-		const mission = getNodeMission();
-		const buildSha = serverEnv().APP_BUILD_SHA ?? "unknown";
-		const generatedAt = new Date().toISOString();
+	computeContext: MemoComputeContext,
+): Promise<MemoizedBundle> {
+	const container = getContainer();
+	const node = container.nodeId;
+	const name = getNodeName();
+	const mission = getNodeMission();
+	const buildSha = serverEnv().APP_BUILD_SHA ?? "unknown";
+	const generatedAt = new Date().toISOString();
 
-		const exactOrientationId = `${name}-agent-orientation`;
-		// Cognition is delivered live from the hub; the irreducible invariants below
-		// are the only piece that must survive an unconfigured/empty hub.
-		const port = container.knowledgeStorePort;
-		// bug.5220: the hub scan and the supplemental snapshot reads run concurrently,
-		// and the per-domain reads run DOMAIN_READ_CONCURRENCY at a time, so the
-		// route answers inside session-cognition.sh's 4 s fetch bound.
-		const scanPromise = port
-			? scanHub(port, exactOrientationId)
-			: Promise.resolve<HubScan>({
-					skillsIndex: [],
-					domainPointers: [],
-					orientationId: null,
-				});
-		// Observed below; this keeps a scan failure during the concurrent reads
-		// from surfacing as an unhandled rejection before that await.
-		scanPromise.catch(() => undefined);
+	const exactOrientationId = `${name}-agent-orientation`;
+	// Cognition is delivered live from the hub; the irreducible invariants below
+	// are the only piece that must survive an unconfigured/empty hub.
+	const port = container.knowledgeStorePort;
+	// bug.5220: the hub scan and the supplemental snapshot reads run concurrently,
+	// and the per-domain reads run DOMAIN_READ_CONCURRENCY at a time, so the
+	// route answers inside session-cognition.sh's 4 s fetch bound.
+	const scanPromise = port
+		? scanHub(port, exactOrientationId)
+		: Promise.resolve<HubScan>({
+				skillsIndex: [],
+				domainPointers: [],
+				orientationId: null,
+			});
+	// Observed below; this keeps a scan failure during the concurrent reads
+	// from surfacing as an unhandled rejection before that await.
+	scanPromise.catch(() => undefined);
 
-		const queueAbort = new AbortController();
+	const queueAbort = new AbortController();
+	const goalProgressBudgetMs = computeContext.isBackgroundRefresh
+		? GOAL_PROGRESS_BACKGROUND_BUDGET_MS
+		: GOAL_PROGRESS_FOREGROUND_BUDGET_MS;
 
-		// Direct lookup, not scan-dependent: the scan above is capped at
-		// PER_DOMAIN_LIMIT rows per domain and misses older entries (bug.5280).
-		// Supplemental Poly context reads run concurrently within a single bounded
-		// budget (inside session-cognition.sh's 4 s fetch timeout).
-		const [
-			exactOrientation,
-			goals,
-			strategySlice,
-			goalProgressSlice,
-			roadmapSlice,
-			queueSlice,
-		] = await Promise.all([
-			// Exact id only here; the scanned id and the generic seed are the
-			// fallbacks below, in resolveOrientation's order.
-			port
-				? port
-						.getKnowledge(exactOrientationId)
-						.then((entry): OrientationEntry | null =>
-							entry ? { id: entry.id, content: entry.content } : null,
-						)
-				: Promise.resolve<OrientationEntry | null>(null),
-			resolveGoals(port),
-			readBoundedSlice<readonly StrategyRowSummary[]>(async () => {
-				if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
-				const entry = await port.getKnowledge("poly-strategy-index");
-				if (!entry?.content) {
-					return { status: "unavailable", reason: "strategy_index_missing" };
-				}
-				const rows = parseTopStrategyRows(entry.content, 3);
-				return rows.length > 0
-					? { status: "ok", data: rows }
-					: { status: "unavailable", reason: "strategy_table_unparseable" };
-			}, SNAPSHOT_READ_BUDGET_MS),
-			readBoundedSlice(async () => {
-				if (!container.goalProgress) {
-					return { status: "unavailable", reason: "goal_progress_unconfigured" };
-				}
-				const progress = await container.goalProgress();
-				return { status: "ok", data: progress };
-			}, SNAPSHOT_READ_BUDGET_MS),
-			readBoundedSlice<readonly string[]>(async () => {
-				if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
-				const entry = await port.getKnowledge("poly-profitability-roadmap");
-				if (!entry?.content) {
-					return { status: "unavailable", reason: "roadmap_missing" };
-				}
-				const phases = parseRoadmapPhases(entry.content, 4);
-				return phases.length > 0
-					? { status: "ok", data: phases }
-					: { status: "unavailable", reason: "roadmap_phases_missing" };
-			}, SNAPSHOT_READ_BUDGET_MS),
-			readBoundedSlice<readonly QueueItemSummary[]>(
-				async () => {
-					const workStore = container.doltgresWorkItems;
-					if (!workStore?.listSummaries) {
-						return { status: "unavailable", reason: "work_store_unconfigured" };
-					}
-					const page = await workStore.listSummaries(
-						{
-							statuses: [...OPEN_WORK_ITEM_STATUSES],
-							sortBy: "rankScore",
-							sortDirection: "desc",
-							limit: 8,
-						},
-						{ signal: queueAbort.signal },
-					);
-					return {
-						status: "ok",
-						data: page.items.map((item) => ({
-							id: item.id,
-							status: item.status,
-							rankScore: item.scores ? (rankScore(item.scores) ?? null) : null,
-							title: item.title,
-						})),
-					};
-				},
-				SNAPSHOT_READ_BUDGET_MS,
-				() => queueAbort.abort(),
-			),
-		]);
-
-		const { skillsIndex, domainPointers, orientationId } = await scanPromise;
-		// The exact lookup missed: resolve the scanned id, then the generic seed.
-		const orientation =
-			exactOrientation ??
-			(port
-				? await resolveOrientation(port, exactOrientationId, orientationId)
-				: null);
-
-		if (goals.status === "unavailable") {
-			ctx.log.warn({ reason: goals.reason }, "cognition.goals_unavailable");
-		}
-		for (const [slice, result] of [
-			["strategy", strategySlice],
-			["goalProgress", goalProgressSlice],
-			["roadmap", roadmapSlice],
-			["queue", queueSlice],
-		] as const) {
-			if (result.status === "unavailable") {
-				logEvent(ctx.log, EVENT_NAMES.COGNITION_SNAPSHOT_DEGRADED, {
-					reqId: ctx.reqId,
-					slice,
-					reason: result.reason,
-				});
+	// Direct lookup, not scan-dependent: the scan above is capped at
+	// PER_DOMAIN_LIMIT rows per domain and misses older entries (bug.5280).
+	// Supplemental Poly context reads run concurrently within bounded budgets;
+	// only `queue` takes an AbortSignal (`goalProgress` relies on
+	// createGoalProgressReader's internal deadline and built-in lastGood cache).
+	const [
+		exactOrientation,
+		goals,
+		strategyBundleSlice,
+		goalProgressSlice,
+		roadmapSlice,
+		queueSlice,
+	] = await Promise.all([
+		// Exact id only here; the scanned id and the generic seed are the
+		// fallbacks below, in resolveOrientation's order.
+		port
+			? port
+					.getKnowledge(exactOrientationId)
+					.then((entry): OrientationEntry | null =>
+						entry ? { id: entry.id, content: entry.content } : null,
+					)
+			: Promise.resolve<OrientationEntry | null>(null),
+		resolveGoals(port),
+		// Single `poly-strategy-index` read feeds both top open rows and active score-0 research priors.
+		readBoundedSlice<{
+			readonly top: readonly StrategyRowSummary[];
+			readonly researchPriors: readonly StrategyRowSummary[];
+		}>(async () => {
+			if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
+			const entry = await port.getKnowledge("poly-strategy-index");
+			if (!entry?.content) {
+				return { status: "unavailable", reason: "strategy_index_missing" };
 			}
+			const top = parseTopStrategyRows(entry.content, 3);
+			if (top.length === 0) {
+				return { status: "unavailable", reason: "strategy_table_unparseable" };
+			}
+			const researchPriors = parseActiveResearchStrategyRows(entry.content, 3);
+			return { status: "ok", data: { top, researchPriors } };
+		}, SNAPSHOT_READ_BUDGET_MS),
+		readBoundedSlice(async () => {
+			if (!container.goalProgress) {
+				return { status: "unavailable", reason: "goal_progress_unconfigured" };
+			}
+			const rawProgress = container.goalProgress();
+			// Belt-and-suspenders: keep detached post-timeout rejections handled.
+			rawProgress.catch(() => undefined);
+			const progress = await rawProgress;
+			return { status: "ok", data: progress };
+		}, goalProgressBudgetMs),
+		readBoundedSlice<readonly string[]>(async () => {
+			if (!port) return { status: "unavailable", reason: "hub_unconfigured" };
+			const entry = await port.getKnowledge("poly-profitability-roadmap");
+			if (!entry?.content) {
+				return { status: "unavailable", reason: "roadmap_missing" };
+			}
+			const phases = parseRoadmapPhases(entry.content, 4);
+			return phases.length > 0
+				? { status: "ok", data: phases }
+				: { status: "unavailable", reason: "roadmap_phases_missing" };
+		}, SNAPSHOT_READ_BUDGET_MS),
+		readBoundedSlice<readonly QueueItemSummary[]>(
+			async () => {
+				const workStore = container.doltgresWorkItems;
+				if (!workStore?.listSummaries) {
+					return { status: "unavailable", reason: "work_store_unconfigured" };
+				}
+				const page = await workStore.listSummaries(
+					{
+						statuses: [...OPEN_WORK_ITEM_STATUSES],
+						sortBy: "rankScore",
+						sortDirection: "desc",
+						limit: 8,
+					},
+					{ signal: queueAbort.signal },
+				);
+				return {
+					status: "ok",
+					data: page.items.map((item) => ({
+						id: item.id,
+						status: item.status,
+						rankScore: item.scores ? (rankScore(item.scores) ?? null) : null,
+						title: item.title,
+					})),
+				};
+			},
+			SNAPSHOT_READ_BUDGET_MS,
+			() => queueAbort.abort(),
+		),
+	]);
+
+	const strategySlice: SnapshotSlice<readonly StrategyRowSummary[]> =
+		strategyBundleSlice.status === "ok"
+			? { status: "ok", data: strategyBundleSlice.data.top }
+			: strategyBundleSlice;
+	const researchPriorsSlice: SnapshotSlice<readonly StrategyRowSummary[]> =
+		strategyBundleSlice.status === "ok"
+			? { status: "ok", data: strategyBundleSlice.data.researchPriors }
+			: strategyBundleSlice;
+
+	const { skillsIndex, domainPointers, orientationId } = await scanPromise;
+	// The exact lookup missed: resolve the scanned id, then the generic seed.
+	const orientation =
+		exactOrientation ??
+		(port
+			? await resolveOrientation(port, exactOrientationId, orientationId)
+			: null);
+
+	if (goals.status === "unavailable") {
+		ctx.log.warn({ reason: goals.reason }, "cognition.goals_unavailable");
+	}
+	for (const [slice, result] of [
+		["strategy", strategySlice],
+		["researchPriors", researchPriorsSlice],
+		["goalProgress", goalProgressSlice],
+		["roadmap", roadmapSlice],
+		["queue", queueSlice],
+	] as const) {
+		if (result.status === "unavailable") {
+			logEvent(ctx.log, EVENT_NAMES.COGNITION_SNAPSHOT_DEGRADED, {
+				reqId: ctx.reqId,
+				slice,
+				reason: result.reason,
+			});
 		}
+	}
 
-		const toolingInvariants = [...SESSION_BOOTSTRAP_INVARIANTS];
-		const recallProtocol =
-			`RECALL both planes before writing: merged via GET ${origin}/api/v1/knowledge?domain=<domain>, ` +
-			`and your open contribution branch via GET ${origin}/api/v1/knowledge/contributions/{id}/diff. ` +
-			"Refine in place over writing new (REFINE_OVER_EXTEND).";
+	const toolingInvariants = [...SESSION_BOOTSTRAP_INVARIANTS];
+	const recallProtocol =
+		`RECALL both planes before writing: merged via GET ${origin}/api/v1/knowledge?domain=<domain>, ` +
+		`and your open contribution branch via GET ${origin}/api/v1/knowledge/contributions/{id}/diff. ` +
+		"Refine in place over writing new (REFINE_OVER_EXTEND).";
 
-		const baseMarkdown = renderBundleMarkdown({
+	const baseMarkdown = renderBundleMarkdown({
+		node,
+		name,
+		mission,
+		generatedAt,
+		origin,
+		buildSha,
+		toolingInvariants,
+		skillsIndex,
+		domainPointers,
+		orientation,
+		goals,
+	});
+	const snapshot = renderPolyFoundationalSnapshot({
+		strategy: strategySlice,
+		researchPriors: researchPriorsSlice,
+		goalProgress: goalProgressSlice,
+		roadmapPhases: roadmapSlice,
+		queue: queueSlice,
+	});
+	const markdown = `${baseMarkdown.trimEnd()}\n\n${snapshot.markdown}`;
+
+	const goalProgressDegraded =
+		goalProgressSlice.status === "unavailable" &&
+		goalProgressSlice.reason !== "goal_progress_unconfigured";
+
+	ctx.log.info(
+		{
 			node,
 			name,
-			mission,
-			generatedAt,
-			origin,
-			buildSha,
-			toolingInvariants,
-			skillsIndex,
-			domainPointers,
-			orientation,
-			goals,
-		});
-		const snapshot = renderPolyFoundationalSnapshot({
-			strategy: strategySlice,
-			goalProgress: goalProgressSlice,
-			roadmapPhases: roadmapSlice,
-			queue: queueSlice,
-		});
-		const markdown = `${baseMarkdown.trimEnd()}\n\n${snapshot.markdown}`;
+			skills: skillsIndex.length,
+			domains: domainPointers.length,
+			orientation: orientation?.id ?? null,
+			goalsStatus: goals.status,
+			goals: goals.status === "ok" ? goals.goals.map((g) => g.id) : [],
+			strategyStatus: strategySlice.status,
+			researchPriorsStatus: researchPriorsSlice.status,
+			goalProgressStatus: goalProgressSlice.status,
+			goalProgressStale:
+				goalProgressSlice.status === "ok" &&
+				Boolean(goalProgressSlice.data.stale),
+			roadmapStatus: roadmapSlice.status,
+			queueStatus: queueSlice.status,
+			snapshotBytes: snapshot.bytes,
+			snapshotTruncated: snapshot.truncated,
+			isBackgroundRefresh: computeContext.isBackgroundRefresh,
+			hub: Boolean(port),
+		},
+		"cognition.bundle_success",
+	);
 
-		ctx.log.info(
-			{
-				node,
-				name,
-				skills: skillsIndex.length,
-				domains: domainPointers.length,
-				orientation: orientation?.id ?? null,
-				goalsStatus: goals.status,
-				goals: goals.status === "ok" ? goals.goals.map((g) => g.id) : [],
-				strategyStatus: strategySlice.status,
-				goalProgressStatus: goalProgressSlice.status,
-				roadmapStatus: roadmapSlice.status,
-				queueStatus: queueSlice.status,
-				snapshotBytes: snapshot.bytes,
-				snapshotTruncated: snapshot.truncated,
-				hub: Boolean(port),
-			},
-			"cognition.bundle_success",
-		);
-
-		return CognitionBundleResponseSchema.parse({
+	return {
+		bundle: CognitionBundleResponseSchema.parse({
 			node,
 			name,
 			mission,
@@ -414,7 +459,9 @@ async function composeBundle(
 			domainPointers,
 			recallProtocol,
 			markdown,
-		});
+		}),
+		goalProgressDegraded,
+	};
 }
 
 export const GET = wrapRouteHandlerWithLogging(
@@ -429,9 +476,11 @@ export const GET = wrapRouteHandlerWithLogging(
 		const origin = publicOrigin(request);
 		// task.1791071187: session starts read a process-wide memo, so hub read
 		// latency never reaches session-cognition.sh's 4 s fetch bound.
-		const { value, served, ageMs } = await cognitionBundleMemo<CognitionBundleResponse>().get(
+		const { value, served, ageMs } = await cognitionBundleMemo<MemoizedBundle>({
+			isDegraded: (entry) => entry.goalProgressDegraded,
+		}).get(
 			origin,
-			() => composeBundle(ctx, origin),
+			(computeContext) => composeBundle(ctx, origin, computeContext),
 			(error) =>
 				ctx.log.warn(
 					{ reason: safeErrorReason(error) },
@@ -442,7 +491,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			{ served, ageMs: Number.isFinite(ageMs) ? Math.round(ageMs) : null },
 			"cognition.bundle_served",
 		);
-		const response = NextResponse.json(value);
+		const response = NextResponse.json(value.bundle);
 		response.headers.set("Cache-Control", CACHE_CONTROL);
 		return response;
 	},
