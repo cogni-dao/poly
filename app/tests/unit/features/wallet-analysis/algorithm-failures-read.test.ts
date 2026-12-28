@@ -22,6 +22,7 @@ import {
 	MARKET_MAKER_REASON_CLASSES,
 	MARKET_MAKER_REFUSAL_REASONS,
 	MARKET_MAKER_REWARDS_REASONS,
+	MARKET_MAKER_V3_REASONS,
 } from "@/features/algorithms/market-maker";
 import {
 	type AlgorithmFailureGroupDbRow,
@@ -57,6 +58,7 @@ describe("maker reason classes", () => {
 			...MARKET_MAKER_REFUSAL_REASONS,
 			...MARKET_MAKER_BLOCK_REASONS,
 			...MARKET_MAKER_REWARDS_REASONS,
+			...MARKET_MAKER_V3_REASONS,
 		].sort();
 		expect(Object.keys(MARKET_MAKER_REASON_CLASSES).sort()).toEqual(all);
 		for (const cls of Object.values(MARKET_MAKER_REASON_CLASSES)) {
