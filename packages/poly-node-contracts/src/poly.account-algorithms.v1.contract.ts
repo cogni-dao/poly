@@ -253,11 +253,20 @@ export type MarketMakerMarketSelectorConfig = z.infer<
 	typeof MarketMakerMarketSelectorSchema
 >;
 
+export const MarketMakerRiskEProcessSchema = z
+	.object({
+		alpha: z.number().finite().gt(0).lte(0.25),
+		rMin: z.number().finite().min(-0.5).max(0.5),
+		minSettledMarkets: z.number().int().min(1).max(1000).optional(),
+	})
+	.strict();
+
 export const MarketMakerRiskPolicySchema = z
 	.object({
 		nightLossStopUsd: z.number().positive(),
 		lossBudgetUsd: z.number().positive(),
 		maxOpenCostUsd: z.number().positive(),
+		eProcess: MarketMakerRiskEProcessSchema.optional(),
 	})
 	.strict();
 

@@ -109,6 +109,9 @@ export interface AssignmentRiskGuard {
 		readonly night_loss_stop_usd: number;
 		readonly loss_budget_usd: number;
 		readonly max_open_cost_usd: number;
+		readonly e_process_alpha?: number;
+		readonly e_process_r_min?: number;
+		readonly e_process_min_settled?: number;
 	};
 	/** A new slot's per-market cost cap: its share of open-cost headroom; 0 without a reading. */
 	slotCapUsd(configuredUsd: number, targetLiveSlots: number): number;
@@ -155,7 +158,10 @@ export function createAssignmentRiskGuard(
 		limits,
 		pollEveryMs: GUARD_POLL_EVERY_MS,
 		refuseBeforeRead(ctx) {
-			if (halt?.reason === "loss_budget_spent") {
+			if (
+				halt?.reason === "loss_budget_spent" ||
+				halt?.reason === "e_process_kill"
+			) {
 				latestReading = null;
 				return { kind: "refuse", stopReason: halt.reason };
 			}
@@ -233,19 +239,29 @@ export function createAssignmentRiskGuard(
 						total_loss_usd: reading.totalLossUsd,
 						open_cost_usd: reading.openCostUsd,
 						unmarked_shares: reading.unmarkedShares,
+						...(reading.eProcess !== undefined
+							? {
+									e_process_value: reading.eProcess.eValue,
+									e_process_threshold: reading.eProcess.threshold,
+									e_process_settled_markets: reading.eProcess.settledMarkets,
+								}
+							: {}),
 						halt_reason: halt?.reason ?? null,
 						active_markets: ctx.activeMarkets,
 					},
 					"market-maker canary risk reading",
 				);
 			}
+			const reason = assignmentRiskStop(reading, limits);
 			if (
 				halt?.reason === "night_loss_stop" &&
 				halt.nightStartMs === reading.nightStartMs
 			) {
+				if (reason === "loss_budget_spent" || reason === "e_process_kill") {
+					return { kind: "halt", reason, reading, stopReason: reason };
+				}
 				return { kind: "refuse", stopReason: halt.reason };
 			}
-			const reason = assignmentRiskStop(reading, limits);
 			if (reason !== null) {
 				return { kind: "halt", reason, reading, stopReason: reason };
 			}
@@ -284,6 +300,15 @@ export function createAssignmentRiskGuard(
 				night_loss_stop_usd: limits.nightLossStopUsd,
 				loss_budget_usd: limits.lossBudgetUsd,
 				max_open_cost_usd: limits.maxOpenCostUsd,
+				...(limits.eProcess !== undefined
+					? {
+							e_process_alpha: limits.eProcess.alpha,
+							e_process_r_min: limits.eProcess.rMin,
+							...(limits.eProcess.minSettledMarkets !== undefined
+								? { e_process_min_settled: limits.eProcess.minSettledMarkets }
+								: {}),
+						}
+					: {}),
 			};
 		},
 		slotCapUsd(configuredUsd, targetLiveSlots) {

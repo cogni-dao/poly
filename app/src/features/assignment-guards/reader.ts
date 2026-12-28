@@ -93,6 +93,7 @@ export function createAssignmentRiskReader(
 		const {
 			night,
 			total,
+			own_gross_total,
 			merged_realized_loss_usd,
 			night_merged_realized_loss_usd,
 		} = await deps.exposureWindows({
@@ -111,8 +112,23 @@ export function createAssignmentRiskReader(
 				? { nightMergedRealizedLossUsd: night_merged_realized_loss_usd }
 				: {}),
 		};
+		const eProcessFields = deps.limits.eProcess
+			? {
+					eProcess: deps.limits.eProcess,
+					eProcessRows:
+						own_gross_total ??
+						(merged_realized_loss_usd === undefined ? total : []),
+				}
+			: {};
 		const conditionIds = [
-			...new Set(total.map((row) => conditionIdOfMarketId(row.market_id))),
+			...new Set([
+				...total.map((row) => conditionIdOfMarketId(row.market_id)),
+				...(deps.limits.eProcess
+					? (own_gross_total ?? []).map((row) =>
+							conditionIdOfMarketId(row.market_id),
+						)
+					: []),
+			]),
 		];
 		const marks =
 			conditionIds.length > 0 ? await deps.readMarks(conditionIds) : [];
@@ -124,6 +140,7 @@ export function createAssignmentRiskReader(
 				total,
 				marks,
 				...mergedLossFields,
+				...eProcessFields,
 			});
 		}
 
@@ -135,6 +152,7 @@ export function createAssignmentRiskReader(
 				total,
 				marks,
 				...mergedLossFields,
+				...eProcessFields,
 			});
 		}
 
@@ -172,6 +190,7 @@ export function createAssignmentRiskReader(
 			total,
 			marks,
 			...mergedLossFields,
+			...eProcessFields,
 			rewardsIncomeUsd,
 			nightRewardsIncomeUsd,
 		});
