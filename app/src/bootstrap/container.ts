@@ -3244,6 +3244,16 @@ function createContainer(): Container {
 											resolutionSource: market?.resolutionSource ?? null,
 											groupItemTitle: market?.groupItemTitle ?? null,
 											question: market?.question ?? null,
+											...(market?.rewardsMeta?.eventSumProb !== undefined
+												? { eventSumProb: market.rewardsMeta.eventSumProb }
+												: {}),
+											...(market?.rewardsMeta?.eventSumProbObservedAtMs !==
+											undefined
+												? {
+														eventSumProbObservedAtMs:
+															market.rewardsMeta.eventSumProbObservedAtMs,
+													}
+												: {}),
 											books: marketSources.books,
 											readRestBookTop: (tokenId) =>
 												restBookTopModule.fetchRestBookTop(
@@ -3252,6 +3262,12 @@ function createContainer(): Container {
 												),
 											readMetadata: marketSources.readMetadata,
 											weatherFloorPort: metarFeed,
+											expectsWeatherFloor: (input) =>
+												metarParserModule.expectsWeatherFloor({
+													resolutionSource: input.resolutionSource ?? null,
+													groupItemTitle: input.groupItemTitle ?? null,
+													question: input.question ?? null,
+												}),
 											parseWeatherSpec: (input) =>
 												metarParserModule.parseWeatherMarketSpec({
 													resolutionSource: input.resolutionSource ?? null,

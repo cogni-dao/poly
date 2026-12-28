@@ -39,6 +39,8 @@ export const MarketMakerRewardsBandSchema = z
 		requoteTicks: z.number().int().min(1).max(10).default(2),
 		minHoursToExpiry: z.number().positive().max(72).default(2),
 		skewEnabled: z.boolean().optional(),
+		dropCancelEager: z.boolean().optional(),
+		maxEventSumProb: z.number().gt(0).lte(2).optional(),
 	})
 	.strict();
 
@@ -49,6 +51,7 @@ export type MarketMakerRewardsBandConfig = z.infer<
 export const MarketMakerWeatherFloorSchema = z
 	.object({
 		enabled: z.boolean().default(true),
+		failClosed: z.boolean().optional(),
 	})
 	.strict();
 
@@ -172,6 +175,16 @@ export const MarketMakerPlannerConfigSchema = z
 				path: ["weatherFloor"],
 				message:
 					'weatherFloor requires rewardsBand or entryPhase "always_open_until_expiry"',
+			});
+		}
+		if (
+			cfg.weatherFloor?.failClosed === true &&
+			cfg.rewardsBand === undefined
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["weatherFloor", "failClosed"],
+				message: "weatherFloor.failClosed requires rewardsBand",
 			});
 		}
 		if (
