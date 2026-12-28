@@ -961,20 +961,20 @@ export function LiveProbabilityCanvas({
 				: 0;
 			const pnlGap = reservePnlSubpane ? 10 : 0;
 			const hasAlgoLines = Boolean(overlay && overlay.lines.length > 0);
+			const hasFutureOverlay =
+				hasAlgoLines ||
+				Boolean(overlay?.zones.some((z) => z.scope === "future"));
 			const hasFutureRegion = Boolean(
-				!compact &&
-					!isMultiMode &&
-					(hasAlgoLines ||
-						Boolean(overlay?.zones.some((z) => z.scope === "future"))),
+				!compact && !isMultiMode && hasFutureOverlay,
 			);
 			const padLeft = 10;
 			const padRight = getPadRight(
 				width,
-				hasAlgoLines,
+				hasFutureOverlay,
 				isMultiMode,
 				accountTraceMode,
 			);
-			const padTop = 24;
+			const padTop = 30;
 			const padBottom = 26;
 			const plotW = Math.max(40, width - padLeft - padRight);
 			const plotH = Math.max(
@@ -990,7 +990,7 @@ export function LiveProbabilityCanvas({
 			const nowX = padLeft + histW;
 			const rightEdgeX = padLeft + plotW;
 			const futureW = rightEdgeX - nowX;
-			const ticksInsidePlot = !compact && hasAlgoLines;
+			const ticksInsidePlot = !compact && hasFutureOverlay;
 
 			// Polymarket-style multi-line event chart branch
 			if (isMultiMode && activeMulti) {
@@ -3003,14 +3003,13 @@ export function LiveProbabilityCanvas({
 
 		if (points.length === 0) return;
 		const hasAlgoLines = Boolean(algoOverlay && algoOverlay.lines.length > 0);
-		const hasFutureRegion = Boolean(
-			!compact &&
-				(hasAlgoLines ||
-					Boolean(algoOverlay?.zones.some((z) => z.scope === "future"))),
-		);
+		const hasFutureOverlay =
+			hasAlgoLines ||
+			Boolean(algoOverlay?.zones.some((z) => z.scope === "future"));
+		const hasFutureRegion = Boolean(!compact && hasFutureOverlay);
 		const padRight = getPadRight(
 			rect.width,
-			hasAlgoLines,
+			hasFutureOverlay,
 			false,
 			isAccountTrace,
 		);
@@ -3109,7 +3108,7 @@ export function LiveProbabilityCanvas({
 				className={cn("block h-full w-full touch-pan-y", cursorClass)}
 			/>
 			<div className="pointer-events-auto absolute top-0 left-2 z-20 flex items-center gap-1 sm:right-1.5 sm:left-auto">
-				{viewportUi.isZoomed || viewportUi.yAuto ? (
+				{viewportUi.isZoomed ? (
 					<button
 						type="button"
 						data-testid="canvas-zoom-reset-btn"

@@ -152,9 +152,12 @@ export function makeVolatilityScannerColumns(): VolatilityScannerColumn[] {
 							</div>
 							<div className="mt-1 flex min-w-0 items-start gap-1 sm:items-center">
 								<div className="min-w-0 flex-1">
-									<span className="block min-w-0 whitespace-normal break-words font-medium text-slate-100 text-sm sm:truncate sm:whitespace-nowrap">
+									<button
+										type="button"
+										className="block w-full min-w-0 cursor-pointer rounded-sm text-left whitespace-normal break-words font-medium text-slate-100 text-sm hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:truncate sm:whitespace-nowrap"
+									>
 										{humanTitle.title}
-									</span>
+									</button>
 									{humanTitle.subtitle ? (
 										<span className="block truncate text-[11px] text-slate-400">
 											{humanTitle.subtitle}
@@ -260,8 +263,9 @@ export function makeVolatilityScannerColumns(): VolatilityScannerColumn[] {
 			},
 			cell: ({ getValue }) => Number(getValue()).toFixed(1),
 		}),
-		col.accessor((row) => row.metrics.oscillationBv ?? -1, {
+		col.accessor((row) => row.metrics.oscillationBv ?? undefined, {
 			id: "oscillationBv",
+			sortUndefined: "last",
 			size: 72,
 			header: ({ column }) => (
 				<div className="flex w-full justify-end">
@@ -279,8 +283,9 @@ export function makeVolatilityScannerColumns(): VolatilityScannerColumn[] {
 					? row.original.metrics.oscillationBv.toFixed(2)
 					: "—",
 		}),
-		col.accessor((row) => row.metrics.jumpShare ?? -1, {
+		col.accessor((row) => row.metrics.jumpShare ?? undefined, {
 			id: "jumpShare",
+			sortUndefined: "last",
 			size: 74,
 			header: ({ column }) => (
 				<div className="flex w-full justify-end">
@@ -298,8 +303,9 @@ export function makeVolatilityScannerColumns(): VolatilityScannerColumn[] {
 					? `${Math.round(row.original.metrics.jumpShare * 100)}%`
 					: "—",
 		}),
-		col.accessor((row) => row.volumeUsd ?? -1, {
+		col.accessor((row) => row.volumeUsd ?? undefined, {
 			id: "volume",
+			sortUndefined: "last",
 			size: 88,
 			header: ({ column }) => (
 				<div className="flex w-full justify-end">

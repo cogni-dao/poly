@@ -168,6 +168,17 @@ describe("canvasViewport", () => {
 		expect(xOnly?.xEndMs).toBeCloseTo(750_000, 1);
 		expect(xOnly?.yMin).toBe(0);
 		expect(xOnly?.yMax).toBe(1);
+		// Full-width horizontal drag while unzoomed stays null/null (not falsely zoomed).
+		const fullWidth = resolveBoxZoomGesture({
+			...base,
+			startX: 10,
+			curX: 410,
+			startY: 100,
+			curY: 106,
+		});
+		expect(fullWidth?.xStartMs).toBeNull();
+		expect(fullWidth?.xEndMs).toBeNull();
+		expect(fullWidth ? isViewportZoomed(fullWidth) : true).toBe(false);
 		// Tall vertical drag zooms Y only and leaves X unzoomed (null).
 		const yOnly = resolveBoxZoomGesture({
 			...base,

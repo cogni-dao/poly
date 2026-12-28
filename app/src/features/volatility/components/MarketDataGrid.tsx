@@ -80,7 +80,7 @@ export function MarketDataGrid<TData extends object>({
 				}}
 				emptyMessage={emptyMessage}
 			>
-				<DataGridContainer className="overflow-x-auto rounded-2xl border border-white/[0.08] bg-[#0b0e14] text-slate-100">
+				<DataGridContainer className="dark overflow-x-auto rounded-2xl border border-white/[0.08] bg-[#0b0e14] text-slate-100">
 					{header ? (
 						<div className="border-white/[0.06] border-b px-4 py-2.5">
 							{header}

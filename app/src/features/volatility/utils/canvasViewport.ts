@@ -437,9 +437,15 @@ export function resolveBoxZoomGesture(args: {
 		...(args.minYSpan !== undefined ? { minYSpan: args.minYSpan } : {}),
 	});
 	if (boxW >= 10 && boxH < 12) {
+		const isFullWidth =
+			full.xStartMs !== null &&
+			full.xEndMs !== null &&
+			(full.xEndMs - full.xStartMs) /
+				Math.max(1, args.visLastTs - args.visFirstTs) >=
+				0.995;
 		return {
-			xStartMs: full.xStartMs,
-			xEndMs: full.xEndMs,
+			xStartMs: isFullWidth ? args.xStartMs : full.xStartMs,
+			xEndMs: isFullWidth ? args.xEndMs : full.xEndMs,
 			yMin: args.yMin,
 			yMax: args.yMax,
 			yAuto: args.yAuto,

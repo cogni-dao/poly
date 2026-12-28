@@ -144,8 +144,8 @@ export function MarketStreamShell({
 				{isMultiLine ? (
 					<div className="min-w-0">{multiLineSummary}</div>
 				) : (
-					<div className="flex items-baseline gap-4">
-						<div className="flex items-baseline gap-1.5">
+					<div className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1.5">
+						<div className="flex min-w-0 max-w-full items-baseline gap-1.5">
 							<span
 								className={cn(
 									"font-bold font-mono text-3xl leading-none tabular-nums sm:text-4xl",
@@ -156,18 +156,18 @@ export function MarketStreamShell({
 							</span>
 							<span
 								className={cn(
-									"font-medium text-xs uppercase tracking-wide",
+									"min-w-0 truncate font-medium text-xs uppercase tracking-wide",
 									isKalshi ? "text-venue-kalshi/80" : "text-slate-400",
 								)}
 							>
 								{shortOutcomeLabel(outcomes[0], 18)}
 							</span>
 						</div>
-						<div className="flex items-baseline gap-1.5 border-white/10 border-l pl-4">
+						<div className="flex min-w-0 max-w-full items-baseline gap-1.5 sm:border-white/10 sm:border-l sm:pl-4">
 							<span className="font-bold font-mono text-2xl text-slate-400 leading-none tabular-nums sm:text-3xl">
 								<AnimatedNumber value={pctB} format={(v) => `${v}%`} />
 							</span>
-							<span className="font-medium text-slate-500 text-xs uppercase tracking-wide">
+							<span className="min-w-0 truncate font-medium text-slate-500 text-xs uppercase tracking-wide">
 								{shortOutcomeLabel(outcomes[1], 18)}
 							</span>
 						</div>
