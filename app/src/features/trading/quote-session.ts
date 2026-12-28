@@ -339,6 +339,7 @@ export type RetainedOrders = Map<
 		readonly clientOrderId: string;
 		readonly tokenId: string;
 		readonly createdAtMs: number;
+		readonly side?: "BUY" | "SELL";
 	}
 >;
 
@@ -492,7 +493,12 @@ export function flooredSellSizeUsdc(
 	) {
 		return 0;
 	}
-	const micro = Math.floor(sellShares * limitPrice * 1e6 + MICRO_FLOOR_EPS);
+	const rawMicro = sellShares * limitPrice * 1e6;
+	const microEps = Math.max(
+		MICRO_FLOOR_EPS,
+		Math.abs(rawMicro) * Number.EPSILON * 16,
+	);
+	const micro = Math.floor(rawMicro + microEps);
 	if (micro <= 0) return 0;
 	let sizeUsdc = micro / 1e6;
 	if (sizeUsdc / limitPrice > maxShares + SELL_SHARE_EPS) {
@@ -1207,7 +1213,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				known.shares === shares &&
 				known.costUsdc !== receipt.filled_size_usdc
 			) {
-				const adverse = receipt.filled_size_usdc > known.costUsdc;
+				// For BUY fills a higher authenticated cost is adverse; for SELL fills
+				// higher proceeds are favorable, so update cost without flagging adverse.
+				const adverse =
+					target.side === "SELL"
+						? false
+						: receipt.filled_size_usdc > known.costUsdc;
 				fills.set(target.clientOrderId, {
 					...known,
 					costUsdc: receipt.filled_size_usdc,
@@ -3069,6 +3080,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			return "unsent";
 		}
+		// Match synchronize's `size_usdc / limit_price` share representation so
+		// post-restart adoption never triggers cancel-replace churn on SELL orders.
+		const restingShares =
+			orderSide === "SELL"
+				? Number((effectiveSizeUsdc / order.limitPrice).toFixed(8))
+				: order.shares;
 		const sentAtMs = deps.now();
 		let receipt: OrderReceipt;
 		try {
@@ -3100,7 +3117,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					token_id: order.tokenId,
 					quote_level: order.level,
 					limit_price: order.limitPrice,
-					shares: order.shares,
+					shares: restingShares,
 					size_usdc: effectiveSizeUsdc,
 					errorCode: code,
 				},
@@ -3126,12 +3143,6 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			(receipt.status === "open" ||
 				receipt.status === "pending" ||
 				receipt.status === "partial");
-		// Match synchronize's `size_usdc / limit_price` share representation so
-		// post-restart adoption never triggers cancel-replace churn on SELL orders.
-		const restingShares =
-			orderSide === "SELL"
-				? Number((effectiveSizeUsdc / order.limitPrice).toFixed(8))
-				: order.shares;
 		// OWN_ON_ACK — the venue order is owned from its ack, before the receipt
 		// write, so a failed write can never leave a resting order nobody owns.
 		const ownedOrder: QuoteSessionOrder | null = rests

@@ -995,7 +995,7 @@ export function createMarketMakerRuntime(
 						})),
 					}
 				: {}),
-			...(v3Plan !== null && v3Plan.sellIntents.length > 0
+			...(sellOrders.length > 0
 				? {
 						sell_intents: sellOrders.map((sell) => ({
 							token_id: sell.tokenId,
@@ -1099,7 +1099,7 @@ export function createMarketMakerRuntime(
 								detail: activePlan.detail,
 								quotes: activePlan.quotes,
 								cancels: activePlan.cancels,
-								...(v3Plan !== null && v3Plan.sellIntents.length > 0
+								...(sellOrders.length > 0 && v3Plan !== null
 									? { sellIntents: v3Plan.sellIntents }
 									: {}),
 								...(plan !== null && plan.takes.length > 0

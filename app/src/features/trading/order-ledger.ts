@@ -687,6 +687,7 @@ interface SellRetirementLot extends TimedMergeableLot {
 interface RetiredSellEvent {
 	readonly tokenId: string;
 	readonly sellAtMs: number;
+	readonly sellInWindow: boolean;
 	readonly retired: SellRetirementLot[];
 	readonly retiredShares: number;
 	readonly retiredCostUsdc: number;
@@ -741,6 +742,7 @@ function retireSellFillsChronologically(
 			sellEvents.push({
 				tokenId: r.tokenId,
 				sellAtMs: atMs,
+				sellInWindow: r.inWindow === true,
 				retired: ret.retired,
 				retiredShares: ret.retiredShares,
 				retiredCostUsdc: ret.retiredCostUsdc,
@@ -2072,9 +2074,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (eligibleJobs.length === 0) continue;
 
 			const holderKey = [...holders][0] as string;
-			// Retire live SELL fills chronologically before merge reduction so
-			// merges only see post-SELL remaining live BUY lots.
-			const sellRetired = retireSellFillsChronologically(condRows);
+			// Retire only this holder's live SELL fills chronologically before merge
+			// reduction so foreign target/algorithm/mode SELLs cannot retire its BUY lots.
+			const holderRows = condRows.filter(
+				(r) =>
+					r.mode === "live" &&
+					`${r.targetId}\0${r.algorithmId ?? ""}` === holderKey,
+			);
+			const sellRetired = retireSellFillsChronologically(holderRows);
 			const lotsByToken = new Map<string, TimedMergeableLot[]>();
 			const liveOrigSharesByToken = new Map<string, number>();
 			for (const [tk, remLots] of sellRetired.remainingByToken) {
@@ -2733,10 +2740,24 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			if (v > 0) map.set(k, (map.get(k) ?? 0) + v);
 		};
 
+		const allowedAlgo = (algoId: string | null) => {
+			const algoNorm = algoId ?? "";
+			return args.include_rewards_maker_open
+				? algoNorm === args.algorithm_id ||
+						algoNorm === REWARDS_MAKER_QUOTE_ALGORITHM_ID
+				: algoNorm === args.algorithm_id;
+		};
+
 		// Dedicated mode-agnostic SELL FIFO retirement pass (paper & live),
 		// executed strictly BEFORE the live-only confirmed-merge pass.
 		if (sellCandidateConds.size > 0) {
 			const sellConds = [...sellCandidateConds];
+			const sellAlgoFilter = args.include_rewards_maker_open
+				? inArray(polyCopyTradeFills.algorithmId, [
+						args.algorithm_id,
+						REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+					])
+				: eq(polyCopyTradeFills.algorithmId, args.algorithm_id);
 			const sellLotRows: SellRetirementFillRow[] = await db
 				.select({
 					marketId: polyCopyTradeFills.marketId,
@@ -2757,29 +2778,74 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					and(
 						eq(polyCopyTradeFills.billingAccountId, billingAccountId),
 						inArray(normalizedMarketConditionSql(), sellConds),
+						sellAlgoFilter,
 						sql`(${windowFilter} OR (${notPositionTerminal} AND ${sharesExpr} > 0))`,
 					),
 				)
 				.orderBy(asc(lotAt), asc(polyCopyTradeFills.clientOrderId));
 
+			// Defense in depth: filter to allowed algorithm(s) and check target
+			// uniqueness per condition before retiring or attributing SELL P/L.
+			const targetsByCond = new Map<string, Set<string>>();
 			const sellParts = new Map<
 				string,
-				{ cond: string; rows: SellRetirementFillRow[] }
+				{
+					cond: string;
+					mode: string;
+					targetId: string;
+					algorithmId: string;
+					rows: SellRetirementFillRow[];
+				}
 			>();
 			for (const r of sellLotRows) {
+				if (!allowedAlgo(r.algorithmId)) continue;
+				const s = Number(r.shares ?? 0);
+				if (!(s > 0) || !Number.isFinite(s)) continue;
 				const cond = normalizeConditionIdFromMarketId(r.marketId);
-				const partKey = `${r.mode}\0${r.targetId}\0${r.algorithmId ?? ""}\0${cond}`;
-				const part = sellParts.get(partKey) ?? { cond, rows: [] };
+				const condTargets = targetsByCond.get(cond) ?? new Set<string>();
+				condTargets.add(r.targetId);
+				targetsByCond.set(cond, condTargets);
+				const algoNorm = r.algorithmId ?? "";
+				const partKey = `${r.mode}\0${r.targetId}\0${algoNorm}\0${cond}`;
+				const part = sellParts.get(partKey) ?? {
+					cond,
+					mode: r.mode,
+					targetId: r.targetId,
+					algorithmId: algoNorm,
+					rows: [],
+				};
 				part.rows.push(r);
 				sellParts.set(partKey, part);
+			}
+
+			const ambiguousSellConds = new Set<string>();
+			for (const [cond, condTargets] of targetsByCond) {
+				if (condTargets.size > 1) {
+					ambiguousSellConds.add(cond);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_LEDGER_MERGE_ATTRIBUTION_AMBIGUOUS,
+							errorCode: "merge_attribution_ambiguous",
+							billing_account_id: billingAccountId,
+							condition_id: cond,
+							target_count: condTargets.size,
+						},
+						"skipping SELL FIFO retirement in algorithmExposureWindows due to multiple targets",
+					);
+				}
 			}
 
 			const sinceMs = args.since.getTime();
 			const nightSinceMs = args.night_since.getTime();
 			for (const part of sellParts.values()) {
+				if (ambiguousSellConds.has(part.cond)) continue;
+				if (!allowedAlgo(part.algorithmId)) continue;
 				if (!part.rows.some((r) => isSellSide(r.side))) continue;
 				const res = retireSellFillsChronologically(part.rows);
 				for (const event of res.sellEvents) {
+					// Pre-window SELLs advance remainingByToken above without leaking
+					// P/L or subtracting in-window holdings.
+					if (!event.sellInWindow || event.sellAtMs < sinceMs) continue;
 					anyApplied = true;
 					const key = `${part.cond}\0${event.tokenId}`;
 					for (const slice of event.retired) {
@@ -2797,7 +2863,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							? Math.max(0, rawSellLoss)
 							: rawSellLoss;
 					if (Number.isFinite(sellLoss)) {
-						if (event.sellAtMs >= sinceMs) mergedRealizedLossUsd += sellLoss;
+						mergedRealizedLossUsd += sellLoss;
 						if (event.sellAtMs >= nightSinceMs)
 							nightMergedRealizedLossUsd += sellLoss;
 					}
@@ -2907,13 +2973,29 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					continue;
 				}
 
-				// Advance live lots past live SELL fills (already accounted above)
-				// so confirmed merges only retire unsold post-SELL live BUY lots.
-				const sellRetired = retireSellFillsChronologically(condRows);
-				const lotsByToken = new Map<string, TimedMergeableLot[]>();
-				for (const [tk, remLots] of sellRetired.remainingByToken) {
-					lotsByToken.set(tk, remLots.slice().sort(compareLotOrder));
+				// Advance each allowed (live, target, algorithm) partition past its own
+				// live SELL fills (already accounted above) so foreign target/algorithm/mode
+				// SELLs never retire another holder's BUY lots before merge reduction.
+				const allowedTarget = [...targets][0] as string;
+				const byAlgo = new Map<string, SellRetirementFillRow[]>();
+				for (const r of condRows) {
+					if (r.mode !== "live" || r.targetId !== allowedTarget) continue;
+					if (!allowedAlgo(r.algorithmId)) continue;
+					const algoNorm = r.algorithmId ?? "";
+					const list = byAlgo.get(algoNorm) ?? [];
+					list.push(r);
+					byAlgo.set(algoNorm, list);
 				}
+				const lotsByToken = new Map<string, TimedMergeableLot[]>();
+				for (const algoRows of byAlgo.values()) {
+					const sellRetired = retireSellFillsChronologically(algoRows);
+					for (const [tk, remLots] of sellRetired.remainingByToken) {
+						const merged = lotsByToken.get(tk) ?? [];
+						merged.push(...remLots);
+						lotsByToken.set(tk, merged);
+					}
+				}
+				for (const lots of lotsByToken.values()) lots.sort(compareLotOrder);
 				const res = applyConfirmedMergesFifo({
 					lotsByToken,
 					jobs: condJobs,

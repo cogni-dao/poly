@@ -6266,12 +6266,16 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 	it("floors SELL size_usdc IEEE-754 safely without exceeding maxShares or dipping below minShares", () => {
 		expect(flooredSellSizeUsdc(5, 0.57, 5)).toBe(2.85);
 		expect(flooredSellSizeUsdc(10, 0.57, 10)).toBe(5.7);
+		expect(flooredSellSizeUsdc(100, 0.57, 100)).toBe(57);
+		expect(flooredSellSizeUsdc(1000, 0.57, 1000)).toBe(570);
 		expect(flooredSellSizeUsdc(5, 0.14, 5)).toBe(0.7);
 		expect(flooredSellSizeUsdc(5.123456, 0.37, 5.123456)).toBe(1.895678);
 		expect(2.85 / 0.57).toBeLessThanOrEqual(5 + 1e-9);
 		expect(2.85 / 0.57).toBeGreaterThanOrEqual(5 - 1e-6);
 		expect(5.7 / 0.57).toBeLessThanOrEqual(10 + 1e-9);
 		expect(5.7 / 0.57).toBeGreaterThanOrEqual(10 - 1e-6);
+		expect(57 / 0.57).toBeLessThanOrEqual(100 + 1e-9);
+		expect(57 / 0.57).toBeGreaterThanOrEqual(100 - 1e-6);
 		expect(1.895678 / 0.37).toBeLessThanOrEqual(5.123456 + 1e-9);
 		expect(flooredSellSizeUsdc(0.001, 0.0001, 0.001)).toBe(0);
 		expect(flooredSellSizeUsdc(Number.NaN, 0.5, 5)).toBe(0);
@@ -6419,6 +6423,10 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 			...quote(A, 0.45),
 			side: "BUY",
 		};
+		// Note: concurrent BUY+SELL on (A, level 0) verifies in-memory executor slot
+		// semantics only; the PG partial unique index `poly_copy_trade_fills_one_open_per_market_token`
+		// still omits `side` until Slice B suppresses BUY(heavyIdx) when emitting SELL(heavyIdx)
+		// (or a future schema migration includes `side`).
 		const h = harness({
 			decide: () =>
 				decision({ signature: "s-buy-sell", orders: [buyIntent, sellIntent] }),
@@ -6444,17 +6452,22 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 		expect(ownedSell?.shares).toBe(Number((2.85 / 0.57).toFixed(8)));
 		await h.session.stop();
 
-		// place_failed logs the floored size_usdc and side.
+		// place_failed logs the floored size_usdc, resting shares, and side.
 		const failH = harness({
 			placeFailureToken: A,
 			placeFailureError: new Error("venue_reject"),
-			decide: () => decision({ signature: "s-fail", orders: [sellIntent] }),
+			decide: () =>
+				decision({
+					signature: "s-fail",
+					orders: [{ ...sellIntent, shares: 5.000001 }],
+				}),
 		});
 		await failH.session.idle();
 		expect(
 			failH.lines.find((line) => line.phase === "place_failed"),
 		).toMatchObject({
 			side: "SELL",
+			shares: Number((2.85 / 0.57).toFixed(8)),
 			size_usdc: 2.85,
 		});
 		await failH.session.stop();
@@ -6559,7 +6572,9 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 			decide: () => decision({ signature: "s-sync", orders: [] }),
 		});
 		await syncH.session.idle();
-		// Both resting BUY and SELL on (A, level 0) adopt side-by-side without clobbering.
+		// Both resting BUY and SELL on (A, level 0) adopt side-by-side in memory without
+		// clobbering. (PG index `poly_copy_trade_fills_one_open_per_market_token` still omits
+		// `side`; Slice B prevents concurrent same-token live placement until migrated.)
 		expect(syncH.inputs[0]?.ownOrders).toHaveLength(2);
 		expect(
 			syncH.inputs[0]?.ownOrders.find((o) => o.orderId === "ord-sell-1"),
@@ -6589,33 +6604,125 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 			market_id: MARKET,
 			token_id: A,
 			created_at: new Date(999_990),
-			mode: "paper",
+			mode: "live",
 			limit_price: 0.57,
 			quote_level: 0,
 			size_usdc: 2.85,
 			side: "SELL",
 		};
+		let reads = 0;
 		const stopH = harness({
+			executionMode: "live",
+			adoptRestingOrders: new Set(["ord-stop-sell"]),
 			openRows: [sellRow],
-			orderReads: {
+			cancelOutcomes: {
 				"ord-stop-sell": {
-					found: {
-						order_id: "ord-stop-sell",
-						client_order_id: "coid-stop-sell",
-						status: "open",
-						filled_size_usdc: 0,
-						total_shares: 0,
-						submitted_at: new Date(999_990).toISOString(),
-					},
+					status: "not_canceled",
+					reason: "order already matched",
 				},
+			},
+			getOrder: async (orderId) => {
+				reads += 1;
+				if (reads === 1) {
+					return {
+						found: {
+							order_id: orderId,
+							client_order_id: "coid-stop-sell",
+							status: "open",
+							filled_size_usdc: 0,
+							total_shares: 0,
+							submitted_at: new Date(999_990).toISOString(),
+						},
+					};
+				}
+				throw Object.assign(new Error("clob matched trade pending"), {
+					name: "FillAccountingPendingError",
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 3,
+				});
 			},
 			decide: () => decision({ signature: "s-stop" }),
 		});
 		await stopH.session.idle();
 		await stopH.session.stop();
 		expect(stopH.log).toContain("cancel:ord-stop-sell");
-		expect(
-			stopH.lines.find((line) => line.phase === "own_fill"),
-		).toBeUndefined();
+		expect(stopH.lines.find((line) => line.phase === "own_fill")).toMatchObject(
+			{
+				side: "SELL",
+				order_id: "ord-stop-sell",
+				filled_shares: 3,
+				filled_usdc: 3 * 0.57,
+			},
+		);
+		expect(stopH.markCanceledCalls[0]).toMatchObject({
+			client_order_id: "coid-stop-sell",
+			cancel_pending_fill_accounting: true,
+			pending_fill: { matched_shares: 3, limit_price: 0.57 },
+		});
+	});
+
+	it("noteProvisionalFill defaults missing SELL price to 0 (never 1) and feeds costUsdc=0 into ownFills", async () => {
+		const provH = harness({
+			executionMode: "live",
+			openRows: [
+				{
+					client_order_id: "coid-prov-sell",
+					fill_id: "session-1:tok-a:0:1",
+					order_id: "ord-prov-sell",
+					status: "open",
+					billing_account_id: "billing-1",
+					target_id: TARGET,
+					market_id: MARKET,
+					token_id: A,
+					created_at: new Date(999_990),
+					mode: "live",
+					limit_price: null,
+					quote_level: 0,
+					size_usdc: 2,
+					side: "SELL",
+				},
+			],
+			cancelOutcomes: {
+				"ord-prov-sell": {
+					status: "not_canceled",
+					reason: "order already matched",
+				},
+			},
+			getOrder: async (orderId) => {
+				throw Object.assign(new Error("clob matched trade pending"), {
+					name: "FillAccountingPendingError",
+					code: "fill_accounting_pending",
+					orderId,
+					matchedShares: 4,
+					limitPrice: Number.NaN,
+				});
+			},
+			decide: () => decision({ signature: "s-prov-cancel", orders: [] }),
+		});
+		await provH.session.idle();
+		expect(provH.lines.find((line) => line.phase === "own_fill")).toMatchObject(
+			{
+				side: "SELL",
+				order_id: "ord-prov-sell",
+				filled_shares: 4,
+				filled_usdc: 0,
+			},
+		);
+		expect(provH.inputs[0]?.ownFills).toMatchObject([
+			{
+				clientOrderId: "coid-prov-sell",
+				tokenId: A,
+				shares: 4,
+				costUsdc: 0,
+				side: "SELL",
+			},
+		]);
+		expect(provH.markCanceledCalls[0]).toMatchObject({
+			client_order_id: "coid-prov-sell",
+			cancel_pending_fill_accounting: true,
+			pending_fill: { matched_shares: 4, limit_price: null },
+		});
+		await provH.session.stop();
 	});
 });
