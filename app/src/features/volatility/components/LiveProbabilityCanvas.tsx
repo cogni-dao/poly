@@ -25,7 +25,6 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/shared/util/cn";
 import type { LiveTradePrint } from "../hooks/usePolymarketLiveFeed";
 import {
-	boxZoomViewport,
 	type CanvasViewportState,
 	computeAutoFitYDomain,
 	computeNicePercentTicks,
@@ -33,6 +32,7 @@ import {
 	formatPercentTick,
 	isViewportZoomed,
 	panViewport,
+	resolveBoxZoomGesture,
 	resolveVisibleXRange,
 	zoomXAround,
 	zoomYAround,
@@ -313,7 +313,7 @@ function getPadRight(
 ): number {
 	if (width < 480) return isMultiSeries ? 68 : isAccountTrace ? 42 : 48;
 	if (isMultiSeries) return 86;
-	if (isAccountTrace) return width < 640 ? 168 : 196;
+	if (isAccountTrace) return hasAlgoLines ? (width < 640 ? 168 : 196) : 44;
 	return hasAlgoLines ? 202 : 128;
 }
 
@@ -605,6 +605,21 @@ export function LiveProbabilityCanvas({
 		}
 		syncViewportUi();
 	};
+
+	const zoomXByButton = (scaleFactor: number) => {
+		const layout = layoutRef.current;
+		if (!layout) return;
+		const nextX = zoomXAround({
+			dataFirstTs: layout.dataFirstTs,
+			dataLastTs: layout.dataLastTs,
+			visFirstTs: layout.visFirstTs,
+			visLastTs: layout.visLastTs,
+			anchorTs: layout.visLastTs,
+			scaleFactor,
+		});
+		viewportRef.current = { ...viewportRef.current, ...nextX };
+		syncViewportUi();
+	};
 	const [hoverInfo, setHoverInfo] = useState<{
 		x: number;
 		y: number;
@@ -711,14 +726,22 @@ export function LiveProbabilityCanvas({
 		const handleWheel = (e: WheelEvent) => {
 			const layout = layoutRef.current;
 			if (!layout) return;
-			if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
-			e.preventDefault();
 			const rect = canvas.getBoundingClientRect();
 			const x = e.clientX - rect.left;
 			const y = e.clientY - rect.top;
+			const zone = hitTestZone(x, y);
+			const wantYZoom =
+				(e.altKey && !e.ctrlKey && !e.metaKey) ||
+				(zone === "y" && !e.ctrlKey && !e.metaKey);
+			const wantXZoom =
+				e.ctrlKey ||
+				e.metaKey ||
+				(zone === "x" && !e.altKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX));
+			if (!wantYZoom && !wantXZoom) return;
+			e.preventDefault();
 			const scaleFactor = Math.exp(e.deltaY * 0.006);
 			const vp = viewportRef.current;
-			if (e.altKey && !e.ctrlKey && !e.metaKey) {
+			if (wantYZoom) {
 				const yFrac = Math.min(
 					1,
 					Math.max(0, (y - layout.padTop) / Math.max(1, layout.plotH)),
@@ -941,10 +964,8 @@ export function LiveProbabilityCanvas({
 			const hasFutureRegion = Boolean(
 				!compact &&
 					!isMultiMode &&
-					(accountTraceMode ||
-						(overlay &&
-							(overlay.lines.some((l) => l.extendsFuture) ||
-								overlay.zones.some((z) => z.scope === "future")))),
+					(hasAlgoLines ||
+						Boolean(overlay?.zones.some((z) => z.scope === "future"))),
 			);
 			const padLeft = 10;
 			const padRight = getPadRight(
@@ -969,7 +990,7 @@ export function LiveProbabilityCanvas({
 			const nowX = padLeft + histW;
 			const rightEdgeX = padLeft + plotW;
 			const futureW = rightEdgeX - nowX;
-			const ticksInsidePlot = !compact && (hasAlgoLines || accountTraceMode);
+			const ticksInsidePlot = !compact && hasAlgoLines;
 
 			// Polymarket-style multi-line event chart branch
 			if (isMultiMode && activeMulti) {
@@ -1046,14 +1067,18 @@ export function LiveProbabilityCanvas({
 
 				// Subtle interactive axis hover rail highlights
 				if (axisHoverRef.current === "y" || dragRef.current.mode === "zoom-y") {
-					ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+					ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
 					ctx.fillRect(rightEdgeX - 38, padTop, 38, plotH);
+					ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+					ctx.fillRect(rightEdgeX - 38, padTop, 1, plotH);
 				} else if (
 					axisHoverRef.current === "x" ||
 					dragRef.current.mode === "zoom-x"
 				) {
-					ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+					ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
 					ctx.fillRect(padLeft, height - padBottom, plotW, padBottom);
+					ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+					ctx.fillRect(padLeft, height - padBottom, plotW, 1);
 				}
 
 				// Horizontal dashed grid + dynamic % ticks (inside right plot edge so right margin belongs strictly to series labels)
@@ -1382,19 +1407,19 @@ export function LiveProbabilityCanvas({
 
 			// Subtle interactive axis hover rail highlights
 			if (axisHoverRef.current === "y" || dragRef.current.mode === "zoom-y") {
-				ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
-				ctx.fillRect(
-					ticksInsidePlot ? rightEdgeX - 42 : width - 44,
-					padTop,
-					42,
-					plotH,
-				);
+				const rx = ticksInsidePlot ? rightEdgeX - 42 : width - 44;
+				ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
+				ctx.fillRect(rx, padTop, ticksInsidePlot ? 42 : 44, plotH);
+				ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+				ctx.fillRect(rx, padTop, 1, plotH);
 			} else if (
 				axisHoverRef.current === "x" ||
 				dragRef.current.mode === "zoom-x"
 			) {
-				ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+				ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
 				ctx.fillRect(padLeft, height - padBottom, histW, padBottom);
+				ctx.fillStyle = "rgba(56, 189, 248, 0.55)";
+				ctx.fillRect(padLeft, height - padBottom, histW, 1);
 			}
 
 			// Future standing/target lane backdrop
@@ -2115,7 +2140,12 @@ export function LiveProbabilityCanvas({
 						ctx.lineWidth = 0.9;
 						ctx.stroke();
 
-						ctx.fillStyle = "#e2e8f0";
+						ctx.fillStyle =
+							item.line.tone === "emerald"
+								? "#bbf7d0"
+								: item.line.tone === "rose"
+									? "#fecdd3"
+									: "#e2e8f0";
 						ctx.fillText(labelText, pillX + 6, item.labelY + 0.5);
 					}
 				} else {
@@ -2525,7 +2555,7 @@ export function LiveProbabilityCanvas({
 
 						const lastPnl = pPts[pPts.length - 1]?.pnl ?? 0;
 						const badgeColor = lastPnl >= 0 ? "#22c55e" : "#f43f5e";
-						if (compact) {
+						if (compact || !hasFutureRegion) {
 							const pnlText = formatSignedUsdCompact(lastPnl);
 							ctx.font =
 								"700 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
@@ -2572,7 +2602,7 @@ export function LiveProbabilityCanvas({
 					ctx.font =
 						"500 9.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 					const placeholder = loadingNow ? "Loading…" : "No fills";
-					if (compact) {
+					if (compact || !hasFutureRegion) {
 						ctx.textAlign = "right";
 						ctx.textBaseline = "top";
 						ctx.fillText(placeholder, rightEdgeX - 7, pTop + 4);
@@ -2748,7 +2778,7 @@ export function LiveProbabilityCanvas({
 				? "zoom-y"
 				: zone === "x"
 					? "zoom-x"
-					: e.shiftKey
+					: e.shiftKey || !isViewportZoomed(viewportRef.current)
 						? "box"
 						: "pan";
 		dragRef.current = {
@@ -2784,18 +2814,27 @@ export function LiveProbabilityCanvas({
 				1,
 				layout.isMultiMode ? layout.plotW : layout.histW,
 			);
-			const nextVp = boxZoomViewport({
+			const nextVp = resolveBoxZoomGesture({
+				startX: drag.startX,
+				curX: drag.curX,
+				startY: drag.startY,
+				curY: drag.curY,
+				padLeft: layout.padLeft,
+				padTop: layout.padTop,
+				xSpanPx,
+				plotH: layout.plotH,
 				visFirstTs: drag.startVisFirstTs,
 				visLastTs: drag.startVisLastTs,
+				xStartMs: drag.startVp.xStartMs,
+				xEndMs: drag.startVp.xEndMs,
 				yMin: drag.startYMin,
 				yMax: drag.startYMax,
-				x0Frac: (drag.startX - layout.padLeft) / xSpanPx,
-				x1Frac: (drag.curX - layout.padLeft) / xSpanPx,
-				y0Frac: (drag.startY - layout.padTop) / Math.max(1, layout.plotH),
-				y1Frac: (drag.curY - layout.padTop) / Math.max(1, layout.plotH),
+				yAuto: drag.startVp.yAuto,
 			});
-			viewportRef.current = nextVp;
-			syncViewportUi();
+			if (nextVp) {
+				viewportRef.current = nextVp;
+				syncViewportUi();
+			}
 		}
 		dragRef.current.mode = "none";
 		dragRef.current.moved = false;
@@ -2848,7 +2887,9 @@ export function LiveProbabilityCanvas({
 		if (drag.mode !== "none" && drag.pointerId === e.pointerId && layout) {
 			const dx = x - drag.startX;
 			const dy = y - drag.startY;
-			if (Math.hypot(dx, dy) >= 3) drag.moved = true;
+			if (Math.hypot(dx, dy) >= (drag.mode === "box" ? 6 : 3)) {
+				drag.moved = true;
+			}
 			drag.curX = x;
 			drag.curY = y;
 			if (!drag.moved) return;
@@ -2964,10 +3005,8 @@ export function LiveProbabilityCanvas({
 		const hasAlgoLines = Boolean(algoOverlay && algoOverlay.lines.length > 0);
 		const hasFutureRegion = Boolean(
 			!compact &&
-				(isAccountTrace ||
-					(algoOverlay &&
-						(algoOverlay.lines.some((l) => l.extendsFuture) ||
-							algoOverlay.zones.some((z) => z.scope === "future")))),
+				(hasAlgoLines ||
+					Boolean(algoOverlay?.zones.some((z) => z.scope === "future"))),
 		);
 		const padRight = getPadRight(
 			rect.width,
@@ -3069,37 +3108,53 @@ export function LiveProbabilityCanvas({
 				aria-label={`Live probability chart for ${outcomes[0]} versus ${outcomes[1]}`}
 				className={cn("block h-full w-full touch-pan-y", cursorClass)}
 			/>
-			{isAccountTrace || viewportUi.isZoomed ? (
-				<div className="pointer-events-auto absolute top-0 left-2 z-20 flex items-center gap-1 sm:right-1.5 sm:left-auto">
-					{viewportUi.isZoomed ? (
-						<button
-							type="button"
-							data-testid="canvas-zoom-reset-btn"
-							onClick={resetViewport}
-							className="rounded border border-white/15 bg-[#0b0e14]/90 px-1.5 py-0.5 font-mono font-medium text-[10px] text-slate-300 transition-colors hover:border-white/30 hover:text-white"
-						>
-							Reset
-						</button>
-					) : null}
-					{isAccountTrace ? (
-						<button
-							type="button"
-							data-testid="canvas-y-auto-btn"
-							aria-pressed={viewportUi.yAuto}
-							onClick={toggleYAuto}
-							title="Toggle auto-fit Y scale (or double-click Y axis)"
-							className={cn(
-								"rounded border px-1.5 py-0.5 font-mono font-medium text-[10px] transition-colors",
-								viewportUi.yAuto
-									? "border-sky-400/50 bg-sky-400/20 text-sky-200"
-									: "border-white/15 bg-[#0b0e14]/90 text-slate-400 hover:border-white/30 hover:text-slate-200",
-							)}
-						>
-							Auto
-						</button>
-					) : null}
-				</div>
-			) : null}
+			<div className="pointer-events-auto absolute top-0 left-2 z-20 flex items-center gap-1 sm:right-1.5 sm:left-auto">
+				{viewportUi.isZoomed || viewportUi.yAuto ? (
+					<button
+						type="button"
+						data-testid="canvas-zoom-reset-btn"
+						onClick={resetViewport}
+						className="rounded border border-white/15 bg-[#0b0e14]/90 px-1.5 py-0.5 font-mono font-medium text-[10px] text-slate-300 transition-colors hover:border-white/30 hover:text-white"
+					>
+						Reset
+					</button>
+				) : null}
+				<button
+					type="button"
+					data-testid="canvas-zoom-out-btn"
+					aria-label="Zoom out"
+					onClick={() => zoomXByButton(1.54)}
+					title="Zoom out time axis"
+					className="rounded border border-white/15 bg-[#0b0e14]/90 px-1.5 py-0.5 font-mono font-medium text-[10px] text-slate-300 transition-colors hover:border-white/30 hover:text-white"
+				>
+					−
+				</button>
+				<button
+					type="button"
+					data-testid="canvas-zoom-in-btn"
+					aria-label="Zoom in"
+					onClick={() => zoomXByButton(0.65)}
+					title="Zoom in time axis"
+					className="rounded border border-white/15 bg-[#0b0e14]/90 px-1.5 py-0.5 font-mono font-medium text-[10px] text-slate-300 transition-colors hover:border-white/30 hover:text-white"
+				>
+					+
+				</button>
+				<button
+					type="button"
+					data-testid="canvas-y-auto-btn"
+					aria-pressed={viewportUi.yAuto}
+					onClick={toggleYAuto}
+					title="Toggle auto-fit Y scale (or double-click Y axis)"
+					className={cn(
+						"rounded border px-1.5 py-0.5 font-mono font-medium text-[10px] transition-colors",
+						viewportUi.yAuto
+							? "border-sky-400/50 bg-sky-400/20 text-sky-200"
+							: "border-white/15 bg-[#0b0e14]/90 text-slate-400 hover:border-white/30 hover:text-slate-200",
+					)}
+				>
+					Auto
+				</button>
+			</div>
 			{timeframe !== "ALL" && earlierFillsCount > 0 && onRequestAllTimeframe ? (
 				<button
 					type="button"

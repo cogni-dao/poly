@@ -194,7 +194,30 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 	});
 
 	it("walks FIFO unmatched lots newest-to-oldest and never fabricates literal SELL orders for buy-only maker", () => {
-		const trace = projectAlgorithmMarketTrace(baseInput());
+		const trace = projectAlgorithmMarketTrace(
+			baseInput({
+				restingOrders: [
+					{
+						orderId: "ord-rest-a",
+						tokenId: TOKEN_A,
+						side: "BUY",
+						limitPrice: 0.51,
+						shares: 5,
+						placedAtMs: 1_766_699_000_000,
+						status: "open",
+					},
+					{
+						orderId: "ord-rest-b",
+						tokenId: TOKEN_B,
+						side: "BUY",
+						limitPrice: 0.38,
+						shares: 3,
+						placedAtMs: 1_766_699_000_000,
+						status: "open",
+					},
+				],
+			}),
+		);
 		const svg = renderAlgorithmMarketTraceSvg(trace);
 
 		expect(trace.exitMechanism).toBe("paired_opposite_buy_to_settlement");
@@ -212,6 +235,45 @@ describe("algorithm market-trace projection and SVG renderer", () => {
 		expect(svg).toContain("Plan Bid B 37¢ (≡63¢)");
 		expect(svg).not.toContain('opacity="0.0"');
 		expect(svg).not.toContain("TARGET HEDGE");
+
+		// Directional Polymarket green/red resting-order tones (Outcome A BUY = emerald, Outcome B BUY = rose).
+		const restA = trace.lines.find((l) => l.id === "rest:ord-rest-a");
+		const restB = trace.lines.find((l) => l.id === "rest:ord-rest-b");
+		expect(restA?.tone).toBe("emerald");
+		expect(restB?.tone).toBe("rose");
+	});
+
+	it("maps resting SELL orders with Polymarket directional polarity (Ask Yes = rose, Ask No = emerald)", () => {
+		const trace = projectAlgorithmMarketTrace(
+			baseInput({
+				restingOrders: [
+					{
+						orderId: "ord-sell-a",
+						tokenId: TOKEN_A,
+						side: "SELL",
+						limitPrice: 0.61,
+						shares: 4,
+						placedAtMs: 1_766_699_000_000,
+						status: "open",
+					},
+					{
+						orderId: "ord-sell-b",
+						tokenId: TOKEN_B,
+						side: "SELL",
+						limitPrice: 0.39,
+						shares: 4,
+						placedAtMs: 1_766_699_000_000,
+						status: "open",
+					},
+				],
+			}),
+		);
+		expect(trace.lines.find((l) => l.id === "rest:ord-sell-a")?.tone).toBe(
+			"rose",
+		);
+		expect(trace.lines.find((l) => l.id === "rest:ord-sell-b")?.tone).toBe(
+			"emerald",
+		);
 	});
 
 	it("falls back honestly to whole_token_vwap_upper_bound when lot sums do not match shares or any lot is invalid", () => {

@@ -7,7 +7,6 @@ import {
 	MAKER_OBSERVATION_TTL_MS,
 	MARKET_MAKER_ALGORITHM_ID,
 	REWARDS_MAKER_ALGORITHM_ID,
-	RewardsMakerControlPolicySchema,
 } from "@cogni/poly-node-contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -568,32 +567,30 @@ describe("AlgorithmControlsPanel", () => {
 		}
 	});
 
-	it("unifies Rewards maker with Config and Turn off/on without raw IDs or rev labels", async () => {
-		const rewardsPolicy = {
+	it("completely purges Rewards maker UI even when API returns legacy poly.rewards-maker and displays rewards_ranked_universe non-blank", async () => {
+		const rewardsRankedPolicy = {
 			market: {
 				kind: "rewards_ranked_universe",
-				version: "rewards-ranker/v1",
+				version: "rewards-ranker/v4",
+				scoringSlotCapUsd: 35,
 			},
 			config: {
-				quoteOffsetFraction: 0.35,
-				maxQuoteOffsetCents: 1.5,
-				sizeShares: 25,
-				marketCapUsd: 50,
-				maxInventorySkewShares: 25,
-				requoteTicks: 1,
-				staleBookMs: 45_000,
-				minMid: 0.1,
-				maxMid: 0.9,
-				minHoursToExpiry: 1.5,
+				engineVersion: "v2",
+				pairSum: 0.99,
+				levels: 1,
+				sizeShares: 20,
+				maxSpreadCents: 6,
+				inventoryCapShares: 40,
+				marketCapUsd: 40,
+				realizedLegCap: true,
 			},
-			maxMarkets: 3,
+			maxMarkets: 4,
 			risk: {
 				nightLossStopUsd: 40,
 				lossBudgetUsd: 100,
 				maxOpenCostUsd: 250,
 			},
 		};
-		let rewardsEnabled = true;
 		const posts: Array<Record<string, unknown>> = [];
 		const fetchMock = vi.fn(
 			async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -604,11 +601,8 @@ describe("AlgorithmControlsPanel", () => {
 				) {
 					const body = JSON.parse(String(init.body)) as Record<string, unknown>;
 					posts.push(body);
-					if (body.action === "disable") {
-						rewardsEnabled = false;
-					}
 					return new Response(
-						JSON.stringify({ revision: 3, status: "accepted" }),
+						JSON.stringify({ revision: 5, status: "accepted" }),
 						{ status: 200, headers: { "Content-Type": "application/json" } },
 					);
 				}
@@ -625,7 +619,7 @@ describe("AlgorithmControlsPanel", () => {
 									desiredEnabled: false,
 									revision: 4,
 									configStatus: "available",
-									effectiveConfig: VALID_POLICY,
+									effectiveConfig: rewardsRankedPolicy,
 									riskStartMs: 1_700_000_000_000,
 									stopStatus: "confirmed",
 									stopObservedAt: new Date().toISOString(),
@@ -642,26 +636,14 @@ describe("AlgorithmControlsPanel", () => {
 								{
 									assignmentId: "rewards-maker:local",
 									algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-									desiredEnabled: rewardsEnabled,
+									desiredEnabled: false,
 									revision: 2,
 									configStatus: "available",
-									effectiveConfig: rewardsPolicy,
+									effectiveConfig: null,
 									riskStartMs: 1_700_000_000_000,
-									stopStatus: rewardsEnabled ? null : "confirmed",
+									stopStatus: "confirmed",
 									stopObservedAt: new Date().toISOString(),
-									observation: {
-										observedRevision: 2,
-										leaderEpoch: 1,
-										buildSha: "e4dc5a42c1bc",
-										status: rewardsEnabled ? "ENABLED" : "STOPPED",
-										observedAt: new Date().toISOString(),
-										freshUntil: rewardsEnabled
-											? new Date(
-													Date.now() + MAKER_OBSERVATION_TTL_MS,
-												).toISOString()
-											: null,
-										availabilityReason: null,
-									},
+									observation: null,
 								},
 							],
 						}),
@@ -684,40 +666,32 @@ describe("AlgorithmControlsPanel", () => {
 
 		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
 
-		// Auto-selects the live algorithm (Rewards maker) with zero raw ID/rev clutter.
-		expect(await screen.findByText("ENABLED")).toBeInTheDocument();
+		// Zero Rewards maker UI anywhere (no switcher button, no fallback card).
+		expect(await screen.findByText("STOPPED")).toBeInTheDocument();
+		expect(screen.queryByText(/Rewards maker/i)).not.toBeInTheDocument();
 		expect(screen.queryByText(/poly\.rewards-maker/i)).not.toBeInTheDocument();
-		expect(screen.queryByText(/rev 2/i)).not.toBeInTheDocument();
 		expect(
-			screen.getByText(/rewards-ranker\/v1.*3 mkts.*\$100 budget/i),
+			screen.getByText(/v2 · rewards-ranker\/v4 · 4 mkts · \$100 budget/i),
 		).toBeInTheDocument();
 
-		// Turn off sends disable for poly.rewards-maker.
-		fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
-		await waitFor(() =>
-			expect(posts[0]).toMatchObject({
-				algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
-				action: "disable",
-				expected_revision: 2,
-			}),
-		);
-		expect(await screen.findByText("STOPPED")).toBeInTheDocument();
-
-		// Edit and save Rewards maker config validates RewardsMakerControlPolicySchema.
+		// Open Config: Market selector shows rewards-ranker/v4 (never blank) and Save preserves version + scoringSlotCapUsd.
 		fireEvent.click(screen.getByRole("button", { name: "Config" }));
-		fireEvent.click(screen.getByRole("button", { name: "Save" }));
-		await waitFor(() => expect(posts).toHaveLength(2));
-		expect(posts[1]).toMatchObject({
-			algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
-			action: "configure",
-		});
 		expect(
-			RewardsMakerControlPolicySchema.safeParse(posts[1]?.config).success,
-		).toBe(true);
-
-		// One-click switch back to Market maker.
-		fireEvent.click(screen.getByRole("button", { name: "Market maker" }));
-		expect(screen.getByText("STOPPED")).toBeInTheDocument();
+			screen.getByRole("combobox", { name: "Market selector" }),
+		).toHaveTextContent("rewards-ranker/v4");
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0]).toMatchObject({
+			algorithm_id: MARKET_MAKER_ALGORITHM_ID,
+			action: "configure",
+			config: {
+				market: {
+					kind: "rewards_ranked_universe",
+					version: "rewards-ranker/v4",
+					scoringSlotCapUsd: 35,
+				},
+			},
+		});
 	});
 
 	it("offers standardized market-ranker versions without legacy presets and strips purged keys on v2 switch", async () => {
@@ -833,158 +807,7 @@ describe("AlgorithmControlsPanel", () => {
 		}
 	});
 
-	it("flips active Rewards maker to UNCONFIRMED when freshUntil expires on a hung fetch", async () => {
-		vi.useFakeTimers();
-		try {
-			const serverNowMs = Date.parse("2026-12-16T00:00:00.000Z");
-			vi.setSystemTime(serverNowMs);
-
-			let callCount = 0;
-			vi.stubGlobal(
-				"fetch",
-				vi.fn(async (input: RequestInfo | URL) => {
-					if (String(input).includes("/api/v1/poly/account/algorithms")) {
-						callCount += 1;
-						if (callCount === 1) {
-							return new Response(
-								JSON.stringify({
-									billing_account_id: "acct-1",
-									environment: "production",
-									evaluatedAt: new Date(serverNowMs).toISOString(),
-									complete: true,
-									algorithms: [
-										{
-											assignmentId: "rewards-maker:production",
-											algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-											desiredEnabled: true,
-											revision: 2,
-											configStatus: "available",
-											effectiveConfig: null,
-											riskStartMs: 1_700_000_000_000,
-											stopStatus: null,
-											stopObservedAt: null,
-											observation: {
-												observedRevision: 2,
-												leaderEpoch: 1,
-												buildSha: "84ce581505",
-												status: "ENABLED",
-												observedAt: new Date(serverNowMs - 5_000).toISOString(),
-												freshUntil: new Date(
-													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
-												).toISOString(),
-												availabilityReason: null,
-											},
-										},
-									],
-								}),
-								{
-									status: 200,
-									headers: { "Content-Type": "application/json" },
-								},
-							);
-						}
-						return await new Promise<Response>(() => {});
-					}
-					return new Response(JSON.stringify({ connected: false }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					});
-				}),
-			);
-
-			renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
-			await act(async () => {
-				await vi.advanceTimersByTimeAsync(100);
-			});
-			expect(screen.getByText("ENABLED")).toBeInTheDocument();
-
-			await act(async () => {
-				await vi.advanceTimersByTimeAsync(26_000);
-			});
-			expect(screen.getByText("UNCONFIRMED")).toBeInTheDocument();
-			expect(screen.getByText("Stale obs (>30s)")).toBeInTheDocument();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("warns inline in Rewards maker when worst-case leg exceeds per-trade cap and stays silent within cap", async () => {
-		const mkRewards = (sizeShares: number, maxMid: number) => ({
-			market: { kind: "rewards_ranked_universe", version: "rewards-ranker/v1" },
-			config: {
-				quoteOffsetFraction: 0.35,
-				maxQuoteOffsetCents: 1.5,
-				sizeShares,
-				marketCapUsd: 50,
-				maxInventorySkewShares: 25,
-				requoteTicks: 1,
-				staleBookMs: 45_000,
-				minMid: 0.1,
-				maxMid,
-				minHoursToExpiry: 1.5,
-			},
-			maxMarkets: 3,
-			risk: { nightLossStopUsd: 40, lossBudgetUsd: 100, maxOpenCostUsd: 250 },
-		});
-		let currentConfig = mkRewards(25, 0.9);
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (input: RequestInfo | URL) => {
-				const url = String(input);
-				if (url.includes("/api/v1/poly/wallet/grants")) {
-					return new Response(
-						JSON.stringify({
-							connected: true,
-							grant: { per_order_usdc_cap: 15, daily_usdc_cap: 5000 },
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				return new Response(
-					JSON.stringify({
-						billing_account_id: "acct-1",
-						environment: "local",
-						complete: true,
-						algorithms: [
-							{
-								assignmentId: "rewards-maker:local",
-								algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-								desiredEnabled: false,
-								revision: 2,
-								configStatus: "available",
-								effectiveConfig: currentConfig,
-								riskStartMs: 1_700_000_000_000,
-								stopStatus: "confirmed",
-								stopObservedAt: new Date().toISOString(),
-								observation: null,
-							},
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}),
-		);
-
-		const { unmount } = renderWithQuery(
-			<AlgorithmControlsPanel principalId="user-1" />,
-		);
-		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
-		expect(
-			await screen.findByText(
-				"Max leg (~$22.50) exceeds $15.00 per-trade cap.",
-			),
-		).toBeInTheDocument();
-		unmount();
-
-		currentConfig = mkRewards(20, 0.73);
-		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
-		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
-		expect(
-			screen.queryByText(/exceeds \$15\.00 per-trade cap/i),
-		).not.toBeInTheDocument();
-	});
-
-	it("still flips active Rewards maker to UNCONFIRMED when another algorithm carries an already-expired freshUntil (bug.5157)", async () => {
+	it("still flips active Market maker to UNCONFIRMED when a hidden legacy row carries an already-expired freshUntil (bug.5157)", async () => {
 		vi.useFakeTimers();
 		try {
 			const serverNowMs = Date.parse("2026-12-16T00:00:00.000Z");
@@ -1007,8 +830,30 @@ describe("AlgorithmControlsPanel", () => {
 										{
 											assignmentId: "market-maker:production",
 											algorithmId: MARKET_MAKER_ALGORITHM_ID,
-											desiredEnabled: false,
+											desiredEnabled: true,
 											revision: 4,
+											configStatus: "available",
+											effectiveConfig: null,
+											riskStartMs: 1_700_000_000_000,
+											stopStatus: null,
+											stopObservedAt: null,
+											observation: {
+												observedRevision: 4,
+												leaderEpoch: 1,
+												buildSha: "84ce581505",
+												status: "ENABLED",
+												observedAt: new Date(serverNowMs - 5_000).toISOString(),
+												freshUntil: new Date(
+													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
+												).toISOString(),
+												availabilityReason: null,
+											},
+										},
+										{
+											assignmentId: "rewards-maker:production",
+											algorithmId: REWARDS_MAKER_ALGORITHM_ID,
+											desiredEnabled: false,
+											revision: 2,
 											configStatus: "available",
 											effectiveConfig: null,
 											riskStartMs: 1_700_000_000_000,
@@ -1017,7 +862,7 @@ describe("AlgorithmControlsPanel", () => {
 												serverNowMs - 120_000,
 											).toISOString(),
 											observation: {
-												observedRevision: 4,
+												observedRevision: 2,
 												leaderEpoch: 1,
 												buildSha: "84ce581505",
 												status: "STOPPED",
@@ -1028,28 +873,6 @@ describe("AlgorithmControlsPanel", () => {
 													serverNowMs - 90_000,
 												).toISOString(),
 												availabilityReason: "stale",
-											},
-										},
-										{
-											assignmentId: "rewards-maker:production",
-											algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-											desiredEnabled: true,
-											revision: 2,
-											configStatus: "available",
-											effectiveConfig: null,
-											riskStartMs: 1_700_000_000_000,
-											stopStatus: null,
-											stopObservedAt: null,
-											observation: {
-												observedRevision: 2,
-												leaderEpoch: 1,
-												buildSha: "84ce581505",
-												status: "ENABLED",
-												observedAt: new Date(serverNowMs - 5_000).toISOString(),
-												freshUntil: new Date(
-													serverNowMs + MAKER_OBSERVATION_TTL_MS - 5_000,
-												).toISOString(),
-												availabilityReason: null,
 											},
 										},
 									],
@@ -1468,7 +1291,7 @@ describe("MakerActivityCard", () => {
 		expect(stalledBadge.className).toContain("text-destructive");
 	});
 
-	it("tracks ?algo= focus in MakerActivityCard instead of hardcoding market-maker (task.1791071362)", async () => {
+	it("normalizes stale ?algo=poly.rewards-maker focus to Market maker in MakerActivityCard", async () => {
 		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
 		const fetchMock = vi.fn(async () => {
 			return new Response(
@@ -1506,14 +1329,14 @@ describe("MakerActivityCard", () => {
 
 		await waitFor(() => {
 			expect(fetchMock).toHaveBeenCalledWith(
-				"/api/v1/poly/copy-trade/attempts?limit=20&algorithm_id=poly.rewards-maker&outcome=all",
+				"/api/v1/poly/copy-trade/attempts?limit=20&algorithm_id=poly.market-maker.two-sided&outcome=all",
 				expect.any(Object),
 			);
 		});
-		expect(screen.getByText("Rewards maker Activity")).toBeInTheDocument();
+		expect(screen.getByText("Market maker Activity")).toBeInTheDocument();
 	});
 
-	it("displays live codeVersion (or Unavailable when absent) instead of hardcoded v0 · Rewards (task.1791071362)", async () => {
+	it("keeps unknown saved rewards-ranker versions visible (never blank) when opening Config", async () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (input: RequestInfo | URL) => {
@@ -1533,35 +1356,17 @@ describe("MakerActivityCard", () => {
 							complete: true,
 							algorithms: [
 								{
-									assignmentId: "rewards-maker:production",
-									algorithmId: REWARDS_MAKER_ALGORITHM_ID,
-									codeVersion: "rewards-maker/v2",
+									assignmentId: "market-maker:production",
+									algorithmId: MARKET_MAKER_ALGORITHM_ID,
+									codeVersion: "market-maker/v2",
 									desiredEnabled: false,
 									revision: 1,
 									configStatus: "available",
 									effectiveConfig: {
+										...VALID_POLICY,
 										market: {
 											kind: "rewards_ranked_universe",
-											version: "rewards-ranker/v1",
-											liveSlots: 3,
-											paperSlots: 0,
-										},
-										config: {
-											sizeShares: 10,
-											marketCapUsd: 25,
-											minMid: 0.15,
-											maxMid: 0.85,
-											maxSpreadCents: 6,
-											offsetFromMidCents: 1,
-											minHoursToExpiry: 2,
-											weatherFloorBufferC: 1,
-											maxWeatherBookAgeSec: 900,
-										},
-										maxMarkets: 3,
-										risk: {
-											nightLossStopUsd: 25,
-											lossBudgetUsd: 100,
-											maxOpenCostUsd: 150,
+											version: "rewards-ranker/v99-future",
 										},
 									},
 									riskStartMs: 1_700_000_000_000,
@@ -1581,8 +1386,8 @@ describe("MakerActivityCard", () => {
 		renderWithQuery(<AlgorithmControlsPanel principalId="user-1" />);
 		fireEvent.click(await screen.findByRole("button", { name: "Config" }));
 		expect(
-			screen.getByRole("status", { name: "Algorithm version" }),
-		).toHaveTextContent("rewards-maker/v2");
-		expect(screen.queryByText("v0 · Rewards")).not.toBeInTheDocument();
+			screen.getByRole("combobox", { name: "Market selector" }),
+		).toHaveTextContent("rewards-ranker/v99-future");
+		expect(screen.queryByText(/Rewards maker/i)).not.toBeInTheDocument();
 	});
 });

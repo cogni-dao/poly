@@ -38,12 +38,7 @@ import {
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
 
-import {
-  DataGrid,
-  DataGridContainer,
-} from "@/components/reui/data-grid/data-grid";
-import { DataGridPagination } from "@/components/reui/data-grid/data-grid-pagination";
-import { DataGridTable } from "@/components/reui/data-grid/data-grid-table";
+import { MarketDataGrid } from "@/features/volatility/components/MarketDataGrid";
 
 import {
   canExpandMarketGroup,
@@ -262,10 +257,23 @@ export function MarketsTable({
     ]
   );
 
+  const rowSelection = useMemo(() => {
+    if (!selectedConditionId) return {};
+    const norm = selectedConditionId.toLowerCase();
+    const match = data.find(
+      (g) =>
+        primaryConditionIdForRow(g) === norm ||
+        g.marketLines?.some((l) => l.conditionId.toLowerCase() === norm) ||
+        g.lines.some((l) => l.conditionId.toLowerCase() === norm)
+    );
+    return match ? { [match.groupKey]: true } : {};
+  }, [data, selectedConditionId]);
+
   const table = useReactTable({
     data,
     columns,
     meta: tableMeta,
+    enableRowSelection: true,
     getRowId: (row) => row.groupKey,
     getRowCanExpand: (row) => canExpandMarketGroup(row.original),
     getIsRowExpanded: (row) =>
@@ -275,48 +283,34 @@ export function MarketsTable({
     getPaginationRowModel: getPaginationRowModel(),
     getSortedRowModel: getSortedRowModel(),
     getExpandedRowModel: getExpandedRowModel(),
-    state: { columnVisibility, pagination, expanded },
+    state: { columnVisibility, pagination, expanded, rowSelection },
     onColumnVisibilityChange,
     onPaginationChange: setPagination,
     onExpandedChange: setExpanded,
   });
 
   return (
-    <div className="flex flex-col gap-2">
-      <DataGrid<MarketsTableRowGroup>
-        table={table}
-        recordCount={data.length}
-        isLoading={isLoading}
-        loadingMode="skeleton"
-        {...(onSelectConditionId
-          ? {
-              onRowClick: (group: MarketsTableRowGroup) => {
-                const cid = primaryConditionIdForRow(group);
-                if (cid) onSelectConditionId(cid);
-              },
-            }
-          : {})}
-        tableLayout={{
-          headerSticky: true,
-          headerBackground: true,
-          rowBorder: true,
-          dense: true,
-          columnsVisibility: true,
-        }}
-        emptyMessage={
-          emptyMessage ??
-          (statusFilter === "closed"
-            ? "No closed markets in this window."
-            : "No live markets.")
-        }
-      >
-        <DataGridContainer className="overflow-x-auto">
-          <DataGridTable />
-        </DataGridContainer>
-        {data.length >= PAGE_SIZE ? (
-          <DataGridPagination sizes={[...PAGE_SIZE_OPTIONS]} />
-        ) : null}
-      </DataGrid>
-    </div>
+    <MarketDataGrid<MarketsTableRowGroup>
+      table={table}
+      recordCount={data.length}
+      isLoading={isLoading}
+      columnsVisibility
+      showPagination={data.length >= PAGE_SIZE}
+      paginationSizes={PAGE_SIZE_OPTIONS}
+      {...(onSelectConditionId
+        ? {
+            onRowClick: (group: MarketsTableRowGroup) => {
+              const cid = primaryConditionIdForRow(group);
+              if (cid) onSelectConditionId(cid);
+            },
+          }
+        : {})}
+      emptyMessage={
+        emptyMessage ??
+        (statusFilter === "closed"
+          ? "No closed markets in this window."
+          : "No live markets.")
+      }
+    />
   );
 }
