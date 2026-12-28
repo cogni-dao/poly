@@ -59,10 +59,13 @@ export interface MarketMakerRewardsBandConfig {
 	readonly requoteTicks: number;
 	readonly minHoursToExpiry: number;
 	readonly skewEnabled?: boolean | undefined;
+	readonly dropCancelEager?: boolean | undefined;
+	readonly maxEventSumProb?: number | undefined;
 }
 
 export interface MarketMakerWeatherFloorConfig {
 	readonly enabled: boolean;
+	readonly failClosed?: boolean | undefined;
 }
 
 export interface MarketMakerRewardsFacts {
@@ -79,6 +82,9 @@ export interface MarketMakerWeatherFloorFact {
 export interface MarketMakerExternalSignals {
 	readonly weatherFloor?: MarketMakerWeatherFloorFact | null | undefined;
 	readonly weatherObservedAtMs?: number | null | undefined;
+	readonly weatherStationExpected?: boolean | undefined;
+	readonly eventSumProb?: number | null | undefined;
+	readonly eventSumProbObservedAtMs?: number | null | undefined;
 }
 
 /** Extended input accepted by `market-maker/definition.ts` when rewards/weather facts are attached. */
@@ -96,6 +102,7 @@ export type MarketMakerRewardsConfig = MarketMakerConfig & {
 
 export const MARKET_MAKER_REWARDS_REASONS = [
 	"weather_floor_eliminated",
+	"weather_floor_unavailable",
 	"near_expiry",
 	"spread_outside_rewards_band",
 	"quote_hold",
@@ -106,6 +113,7 @@ export type MarketMakerRewardsReason =
 
 export const MARKET_MAKER_REWARDS_REASON_CLASSES = Object.freeze({
 	weather_floor_eliminated: "expected_hold",
+	weather_floor_unavailable: "failure",
 	near_expiry: "expected_hold",
 	spread_outside_rewards_band: "expected_hold",
 	quote_hold: "expected_hold",
@@ -142,7 +150,7 @@ function floorTick(price: number, scale: number): number {
 
 function cancelAll(
 	input: MarketMakerInput,
-	reason: MarketMakerReason | MarketMakerRewardsReason,
+	reason: MarketMakerReason | MarketMakerRewardsReason | "stale_bid",
 ): MarketMakerCancel[] {
 	return input.ownOrders
 		.slice()
@@ -209,6 +217,44 @@ function isWeatherFloorEliminated(
 		Number.isFinite(wf.observedHigh) &&
 		wf.observedHigh > wf.bracketMaxInclusive
 	);
+}
+
+function isWeatherFloorUnavailable(
+	input: MarketMakerRewardsInput,
+	config: MarketMakerRewardsConfig,
+): boolean {
+	return (
+		config.weatherFloor?.enabled !== false &&
+		config.weatherFloor?.failClosed === true &&
+		input.externalSignals?.weatherStationExpected === true &&
+		(input.externalSignals?.weatherFloor === null ||
+			input.externalSignals?.weatherFloor === undefined)
+	);
+}
+
+function resolveEventSumProb(
+	signals: MarketMakerExternalSignals | undefined,
+	nowMs: number,
+	staleBookMs: number,
+):
+	| { readonly ok: true; readonly value: number | null }
+	| { readonly ok: false } {
+	const raw = signals?.eventSumProb;
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: null };
+	}
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+		return { ok: false };
+	}
+	const observedAtMs = signals?.eventSumProbObservedAtMs;
+	if (
+		observedAtMs !== undefined &&
+		observedAtMs !== null &&
+		!ageIsFresh(observedAtMs, nowMs, staleBookMs)
+	) {
+		return { ok: true, value: null };
+	}
+	return { ok: true, value: raw };
 }
 
 function validTop(
@@ -332,6 +378,25 @@ export function planRewardsOverlay(
 			},
 		);
 	}
+	if (isWeatherFloorUnavailable(input, config)) {
+		return refuse(
+			input,
+			"refused",
+			"weather_floor_unavailable",
+			"metar_floor_missing",
+			{ weatherStationExpected: true },
+		);
+	}
+
+	const eventSumCheck = resolveEventSumProb(
+		input.externalSignals,
+		input.nowMs,
+		band.staleBookMs,
+	);
+	if (!eventSumCheck.ok) {
+		return refuse(input, "blocked", "invalid_input", "event_sum_prob");
+	}
+	const effectiveEventSumProb = eventSumCheck.value;
 
 	const nowMs = input.nowMs;
 	const metaFresh = (token: MarketMakerTokenFacts) =>
@@ -470,6 +535,16 @@ export function planRewardsOverlay(
 		heavyIdx !== null &&
 		hedgeCapTicks !== null &&
 		!hedgeLotsUnknown;
+	const isEventOverround =
+		band.maxEventSumProb !== undefined &&
+		effectiveEventSumProb !== null &&
+		effectiveEventSumProb > band.maxEventSumProb + EPS;
+	const overroundHedgeOnly =
+		isEventOverround &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
+	const hedgeOnly = extremeOddsHedgeOnly || overroundHedgeOnly;
 
 	if (isExtreme && !extremeOddsHedgeOnly) {
 		return refuse(input, "refused", "extreme_odds", "fair_outside_band", {
@@ -481,7 +556,23 @@ export function planRewardsOverlay(
 		});
 	}
 
-	if (!extremeOddsHedgeOnly && halfSpread >= maxSpreadUsd - EPS) {
+	if (isEventOverround && !overroundHedgeOnly && !extremeOddsHedgeOnly) {
+		return refuse(
+			input,
+			"refused",
+			"spread_outside_rewards_band",
+			"event_sum_prob_exceeded",
+			{
+				eventSumProb: effectiveEventSumProb,
+				maxEventSumProb: band.maxEventSumProb,
+				fairA,
+				heldCostUsdc,
+				unmatchedShares: unmatched,
+			},
+		);
+	}
+
+	if (!hedgeOnly && halfSpread >= maxSpreadUsd - EPS) {
 		return refuse(
 			input,
 			"refused",
@@ -498,13 +589,13 @@ export function planRewardsOverlay(
 			band.quoteOffsetFraction * maxSpreadUsd,
 		),
 	);
-	let bidATicks = extremeOddsHedgeOnly
+	let bidATicks = hedgeOnly
 		? topA.bid
 		: floorTick(
 				Math.min(fairA - targetOffsetUsd, (topA.ask - 1) / scale),
 				scale,
 			);
-	let bidBTicks = extremeOddsHedgeOnly
+	let bidBTicks = hedgeOnly
 		? topB.bid
 		: floorTick(
 				Math.min(fairB - targetOffsetUsd, (topB.ask - 1) / scale),
@@ -512,7 +603,7 @@ export function planRewardsOverlay(
 			);
 
 	// Optional bounded 1-2c skew (rewards-maker/v2 parity) when enabled and two-sided.
-	if (band.skewEnabled === true && !extremeOddsHedgeOnly && heavyIdx !== null) {
+	if (band.skewEnabled === true && !hedgeOnly && heavyIdx !== null) {
 		const skewUnitTicks = Math.max(1, floorTick(0.01, scale));
 		const skewSteps = Math.min(
 			2,
@@ -553,13 +644,19 @@ export function planRewardsOverlay(
 	// Enforce FIFO maxHedgePairSum on light leg (blocks hedge entirely when lots unknown).
 	let hedgeCapBound = false;
 	if (lightIdx !== null && hedgeLotsUnknown) {
-		if (extremeOddsHedgeOnly) {
-			return refuse(input, "refused", "extreme_odds", "hedge_lots_unknown", {
-				fairA,
-				heldCostUsdc,
-				unmatchedShares: unmatched,
-				hedgeLotsUnknown: true,
-			});
+		if (hedgeOnly) {
+			return refuse(
+				input,
+				"refused",
+				extremeOddsHedgeOnly ? "extreme_odds" : "spread_outside_rewards_band",
+				"hedge_lots_unknown",
+				{
+					fairA,
+					heldCostUsdc,
+					unmatchedShares: unmatched,
+					hedgeLotsUnknown: true,
+				},
+			);
 		}
 	} else if (lightIdx !== null && hedgeCapTicks !== null) {
 		if (lightIdx === 0 && bidATicks > hedgeCapTicks) {
@@ -577,7 +674,7 @@ export function planRewardsOverlay(
 	);
 	let tieStep = 0;
 	while (
-		!extremeOddsHedgeOnly &&
+		!hedgeOnly &&
 		bidATicks + bidBTicks > maxPairTicks &&
 		tieStep < scale * 2
 	) {
@@ -606,16 +703,18 @@ export function planRewardsOverlay(
 	};
 
 	const baseShares = Math.max(config.sizeShares, input.rewards.minSizeShares);
-	let includeA = !extremeOddsHedgeOnly || lightIdx === 0;
-	let includeB = !extremeOddsHedgeOnly || lightIdx === 1;
-	let withheldTokenId: string | null = extremeOddsHedgeOnly
+	let includeA = !hedgeOnly || lightIdx === 0;
+	let includeB = !hedgeOnly || lightIdx === 1;
+	let withheldTokenId: string | null = hedgeOnly
 		? heavyIdx === 0
 			? tokenA.tokenId
 			: tokenB.tokenId
 		: null;
 	let detail: string | null = extremeOddsHedgeOnly
 		? "extreme_odds_hedge_only"
-		: null;
+		: overroundHedgeOnly
+			? "event_overround_hedge_only"
+			: null;
 
 	// Hard inventoryCapShares check on heavy leg (0.05-sh CLOB rounding dust).
 	// Also withhold heavy leg when hedgeLotsUnknown is true so unknown cost
@@ -647,11 +746,7 @@ export function planRewardsOverlay(
 	}
 
 	if (includeA && !validSide(0)) {
-		if (
-			extremeOddsHedgeOnly ||
-			heavyIdx === 0 ||
-			(lightIdx === 0 && hedgeLotsUnknown)
-		) {
+		if (hedgeOnly || heavyIdx === 0 || (lightIdx === 0 && hedgeLotsUnknown)) {
 			includeA = false;
 		} else {
 			return refuse(
@@ -669,11 +764,7 @@ export function planRewardsOverlay(
 		}
 	}
 	if (includeB && !validSide(1)) {
-		if (
-			extremeOddsHedgeOnly ||
-			heavyIdx === 1 ||
-			(lightIdx === 1 && hedgeLotsUnknown)
-		) {
+		if (hedgeOnly || heavyIdx === 1 || (lightIdx === 1 && hedgeLotsUnknown)) {
 			includeB = false;
 		} else {
 			return refuse(
@@ -695,7 +786,11 @@ export function planRewardsOverlay(
 		return refuse(
 			input,
 			"refused",
-			extremeOddsHedgeOnly ? "extreme_odds" : "pair_too_dear",
+			extremeOddsHedgeOnly
+				? "extreme_odds"
+				: overroundHedgeOnly
+					? "spread_outside_rewards_band"
+					: "pair_too_dear",
 			hedgeLotsUnknown ? "hedge_lots_unknown" : "no_valid_side",
 			{
 				fairA,
@@ -811,8 +906,13 @@ export function planRewardsOverlay(
 		);
 	for (const open of sortedOpen) {
 		const desired = desiredByToken.get(open.tokenId);
+		const dropNow =
+			band.dropCancelEager === true &&
+			desired !== undefined &&
+			open.limitPrice > desired.limitPrice + EPS;
 		if (
 			desired &&
+			!dropNow &&
 			open.level === desired.level &&
 			!heldTokens.has(open.tokenId) &&
 			Math.abs(open.limitPrice - desired.limitPrice) < deadband - EPS &&
@@ -875,6 +975,9 @@ export function staleOwnedRewardsBids(
 	if (isWeatherFloorEliminated(input, config)) {
 		return cancelAll(input, "weather_floor_eliminated");
 	}
+	if (isWeatherFloorUnavailable(input, config)) {
+		return cancelAll(input, "weather_floor_unavailable");
+	}
 	const band = config.rewardsBand;
 	if (!band || !input.rewards) return [];
 	const [tokenA, tokenB] = input.tokens as [
@@ -907,13 +1010,48 @@ export function staleOwnedRewardsBids(
 		Math.max(0, heldA.shares - heldB.shares),
 		Math.max(0, heldB.shares - heldA.shares),
 	];
-	const { heavyIdx, hedgeCapTicks } = computeFifoHedgeCap(
+	const { heavyIdx, hedgeCapTicks, hedgeLotsUnknown } = computeFifoHedgeCap(
 		[heldA, heldB],
 		unmatched,
 		scale,
 		config.maxHedgePairSum,
 	);
 	const lightIdx = heavyIdx === null ? null : heavyIdx === 0 ? 1 : 0;
+
+	const eventSumCheck = resolveEventSumProb(
+		input.externalSignals,
+		input.nowMs,
+		band.staleBookMs,
+	);
+	const effectiveEventSumProb = eventSumCheck.ok ? eventSumCheck.value : null;
+	const isEventOverround =
+		band.maxEventSumProb !== undefined &&
+		effectiveEventSumProb !== null &&
+		effectiveEventSumProb > band.maxEventSumProb + EPS;
+	if (
+		isEventOverround &&
+		heavyIdx !== null &&
+		(hedgeLotsUnknown || hedgeCapTicks === null)
+	) {
+		return cancelAll(input, "stale_bid");
+	}
+
+	const halfSpread = (topA.ask - topA.bid) / (2 * scale);
+	const targetOffsetUsd = Math.max(
+		halfSpread,
+		Math.min(
+			band.maxQuoteOffsetCents / 100,
+			band.quoteOffsetFraction * maxSpreadUsd,
+		),
+	);
+	const baseTargetBidTicksA = floorTick(
+		Math.min(fairA - targetOffsetUsd, (topA.ask - 1) / scale),
+		scale,
+	);
+	const baseTargetBidTicksB = floorTick(
+		Math.min(fairB - targetOffsetUsd, (topB.ask - 1) / scale),
+		scale,
+	);
 
 	return input.ownOrders
 		.filter((order) => {
@@ -923,7 +1061,15 @@ export function staleOwnedRewardsBids(
 			const orderTicks = toTicks(order.limitPrice, scale);
 			if (orderTicks === null) return false;
 			if (orderTicks >= top.ask) return true;
+			if (isEventOverround && idx !== lightIdx) return true;
 			if (idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) {
+				return true;
+			}
+			if (
+				band.dropCancelEager === true &&
+				idx !== lightIdx &&
+				orderTicks > (idx === 0 ? baseTargetBidTicksA : baseTargetBidTicksB)
+			) {
 				return true;
 			}
 			if (
@@ -949,11 +1095,14 @@ export function staleOwnedRewardsBids(
 export type MarketMakerRewardsFactsV2 = MarketMakerFactsV2 & {
 	readonly rewards?: MarketMakerRewardsFacts;
 	readonly weatherFloor?: MarketMakerWeatherFloorFact | null;
+	readonly weatherStationExpected?: boolean;
+	readonly eventSumProb?: number | null;
 };
 
 export type MarketMakerRewardsRunFactsV2 = MarketMakerRunFactsV2 & {
 	readonly endDateMs?: number | null;
 	readonly weatherObservedAtMs?: number | null;
+	readonly eventSumProbObservedAtMs?: number | null;
 };
 
 /** Wrapper split preserving `planner/input-split.ts` untouched when rewards/weather fields are absent. */
@@ -964,6 +1113,7 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 	const hasRewards = input.rewards !== undefined;
 	const hasSignals = input.externalSignals !== undefined;
 	const hasEndDate = input.endDateMs !== undefined;
+	const signals = input.externalSignals;
 	const base = splitMarketMakerInput(input);
 	if (!hasRewards && !hasSignals && !hasEndDate) {
 		return base;
@@ -971,15 +1121,24 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 	const facts: MarketMakerRewardsFactsV2 = {
 		...base.facts,
 		...(hasRewards ? { rewards: input.rewards } : {}),
-		...(hasSignals && input.externalSignals?.weatherFloor !== undefined
-			? { weatherFloor: input.externalSignals.weatherFloor }
+		...(hasSignals && signals?.weatherFloor !== undefined
+			? { weatherFloor: signals.weatherFloor }
+			: {}),
+		...(hasSignals && signals?.weatherStationExpected !== undefined
+			? { weatherStationExpected: signals.weatherStationExpected }
+			: {}),
+		...(hasSignals && signals?.eventSumProb !== undefined
+			? { eventSumProb: signals.eventSumProb }
 			: {}),
 	};
 	const runFacts: MarketMakerRewardsRunFactsV2 = {
 		...base.runFacts,
 		...(hasEndDate ? { endDateMs: input.endDateMs } : {}),
-		...(hasSignals && input.externalSignals?.weatherObservedAtMs !== undefined
-			? { weatherObservedAtMs: input.externalSignals.weatherObservedAtMs }
+		...(hasSignals && signals?.weatherObservedAtMs !== undefined
+			? { weatherObservedAtMs: signals.weatherObservedAtMs }
+			: {}),
+		...(hasSignals && signals?.eventSumProbObservedAtMs !== undefined
+			? { eventSumProbObservedAtMs: signals.eventSumProbObservedAtMs }
 			: {}),
 	};
 	return { facts, runFacts };
@@ -990,11 +1149,26 @@ export function joinMarketMakerRewardsInput(
 	facts: MarketMakerRewardsFactsV2,
 	runFacts: MarketMakerRewardsRunFactsV2,
 ): MarketMakerRewardsInput {
-	const { rewards, weatherFloor, ...baseFacts } = facts;
-	const { endDateMs, weatherObservedAtMs, ...baseRunFacts } = runFacts;
+	const {
+		rewards,
+		weatherFloor,
+		weatherStationExpected,
+		eventSumProb,
+		...baseFacts
+	} = facts;
+	const {
+		endDateMs,
+		weatherObservedAtMs,
+		eventSumProbObservedAtMs,
+		...baseRunFacts
+	} = runFacts;
 	const base = joinMarketMakerInput(baseFacts, baseRunFacts);
 	const hasSignals =
-		weatherFloor !== undefined || weatherObservedAtMs !== undefined;
+		weatherFloor !== undefined ||
+		weatherObservedAtMs !== undefined ||
+		weatherStationExpected !== undefined ||
+		eventSumProb !== undefined ||
+		eventSumProbObservedAtMs !== undefined;
 	return {
 		...base,
 		...(rewards !== undefined ? { rewards } : {}),
@@ -1005,6 +1179,13 @@ export function joinMarketMakerRewardsInput(
 						...(weatherFloor !== undefined ? { weatherFloor } : {}),
 						...(weatherObservedAtMs !== undefined
 							? { weatherObservedAtMs }
+							: {}),
+						...(weatherStationExpected !== undefined
+							? { weatherStationExpected }
+							: {}),
+						...(eventSumProb !== undefined ? { eventSumProb } : {}),
+						...(eventSumProbObservedAtMs !== undefined
+							? { eventSumProbObservedAtMs }
 							: {}),
 					},
 				}

@@ -21,6 +21,7 @@ import {
 	splitMarketMakerRewardsInput,
 	staleOwnedRewardsBids,
 } from "@/features/algorithms/market-maker";
+import { MARKET_MAKER_REWARDS_REASON_CLASSES } from "@/features/algorithms/market-maker/rewards-overlay";
 import {
 	MARKET_MAKER_PLANNER_DIGEST,
 	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
@@ -236,6 +237,59 @@ describe("P2 rewards convergence digests & schemas (task.1791071363)", () => {
 		expect(MarketMakerConfigSchema.safeParse(badWeatherAlone).success).toBe(
 			false,
 		);
+
+		const badFailClosedWithoutRewardsBand = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			entryPhase: "always_open_until_expiry" as const,
+			weatherFloor: { enabled: true, failClosed: true },
+		};
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse(badFailClosedWithoutRewardsBand)
+				.success,
+		).toBe(false);
+		expect(
+			MarketMakerConfigSchema.safeParse(badFailClosedWithoutRewardsBand)
+				.success,
+		).toBe(false);
+
+		const withShields = baseRewardsConfig({
+			entryPhase: "always_open_until_expiry",
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				dropCancelEager: true,
+				maxEventSumProb: 1.03,
+			},
+			weatherFloor: { enabled: true, failClosed: true },
+		} as never);
+		expect(MarketMakerPlannerConfigSchema.safeParse(withShields)).toEqual(
+			MarketMakerConfigSchema.safeParse(withShields),
+		);
+		expect(MarketMakerConfigSchema.safeParse(withShields).success).toBe(true);
+
+		const badMaxEventSumProbZero = {
+			...withShields,
+			rewardsBand: { ...withShields.rewardsBand, maxEventSumProb: 0 },
+		};
+		const badMaxEventSumProbOver = {
+			...withShields,
+			rewardsBand: { ...withShields.rewardsBand, maxEventSumProb: 2.01 },
+		};
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse(badMaxEventSumProbZero).success,
+		).toBe(false);
+		expect(
+			MarketMakerConfigSchema.safeParse(badMaxEventSumProbZero).success,
+		).toBe(false);
+		expect(
+			MarketMakerPlannerConfigSchema.safeParse(badMaxEventSumProbOver).success,
+		).toBe(false);
+		expect(
+			MarketMakerConfigSchema.safeParse(badMaxEventSumProbOver).success,
+		).toBe(false);
 
 		const sel = MarketMakerMarketSelectorSchema.safeParse({
 			kind: "rewards_ranked_universe",
@@ -493,6 +547,615 @@ describe("planRewardsOverlay & staleOwnedRewardsBids invariants", () => {
 		expect(plan.status).toBe("quoted");
 		expect(plan.intents.map((q) => q.tokenId)).toEqual(["no-1"]);
 		expect(plan.detail).toBe("max_unhedged_cost");
+	});
+});
+
+describe("task.1791071397 opt-in rewards overlay shields", () => {
+	it("classifies weather_floor_unavailable as failure and enforces scoped fail-closed semantics", () => {
+		expect(MARKET_MAKER_REWARDS_REASON_CLASSES.weather_floor_unavailable).toBe(
+			"failure",
+		);
+		const staleTs = NOW - 120_000;
+		const staleBase = baseRewardsInput({
+			tokens: baseRewardsInput().tokens.map((t) => ({
+				...t,
+				book: t.book ? { ...t.book, observedAtMs: staleTs } : null,
+			})),
+			ownOrders: [
+				{
+					orderId: "ord-1",
+					tokenId: "yes-1",
+					level: 1,
+					limitPrice: 0.48,
+					shares: 20,
+				},
+			],
+		});
+		const failClosedCfg = baseRewardsConfig({
+			weatherFloor: { enabled: true, failClosed: true },
+		});
+
+		// Station expected + weatherFloor null -> refuse & cancel even on stale book.
+		const missingFloor = {
+			...staleBase,
+			externalSignals: {
+				weatherFloor: null,
+				weatherObservedAtMs: null,
+				weatherStationExpected: true,
+			},
+		};
+		const plan = planRewardsOverlay(missingFloor, failClosedCfg);
+		expect(plan.status).toBe("refused");
+		expect(plan.reason).toBe("weather_floor_unavailable");
+		expect(plan.detail).toBe("metar_floor_missing");
+		expect(plan.cancels).toEqual([
+			{
+				orderId: "ord-1",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "weather_floor_unavailable",
+			},
+		]);
+		expect(staleOwnedRewardsBids(missingFloor, failClosedCfg)).toEqual(
+			plan.cancels,
+		);
+
+		// Eliminated still takes precedence over unavailable.
+		const eliminatedPlan = planRewardsOverlay(
+			{
+				...missingFloor,
+				externalSignals: {
+					weatherFloor: {
+						unit: "C",
+						bracketMaxInclusive: 15,
+						observedHigh: 16,
+					},
+					weatherObservedAtMs: NOW - 1_000,
+					weatherStationExpected: true,
+				},
+			},
+			failClosedCfg,
+		);
+		expect(eliminatedPlan.reason).toBe("weather_floor_eliminated");
+
+		// Non-temperature pool (weatherStationExpected absent or false) is NOT refused.
+		const nonWeather = baseRewardsInput({
+			externalSignals: {
+				weatherFloor: null,
+				weatherObservedAtMs: null,
+			},
+		});
+		expect(planRewardsOverlay(nonWeather, failClosedCfg).status).toBe("quoted");
+		expect(
+			planRewardsOverlay(
+				{
+					...nonWeather,
+					externalSignals: {
+						weatherFloor: null,
+						weatherObservedAtMs: null,
+						weatherStationExpected: false,
+					},
+				},
+				failClosedCfg,
+			).status,
+		).toBe("quoted");
+
+		// ABSENT_IS_OLD: failClosed absent/false never refuses missing floor.
+		const defaultCfg = baseRewardsConfig({ weatherFloor: { enabled: true } });
+		expect(
+			planRewardsOverlay(
+				baseRewardsInput({
+					externalSignals: {
+						weatherFloor: null,
+						weatherObservedAtMs: null,
+						weatherStationExpected: true,
+					},
+				}),
+				defaultCfg,
+			).status,
+		).toBe("quoted");
+
+		// weatherFloor.enabled: false disables failClosed as well.
+		expect(
+			planRewardsOverlay(
+				baseRewardsInput({
+					externalSignals: {
+						weatherFloor: null,
+						weatherObservedAtMs: null,
+						weatherStationExpected: true,
+					},
+				}),
+				baseRewardsConfig({
+					weatherFloor: { enabled: false, failClosed: true },
+				}),
+			).status,
+		).toBe("quoted");
+	});
+
+	it("eagerly cancels downward bid moves while preserving upward deadband at scale=100 and scale=1000", () => {
+		const [baseA, baseB] = baseRewardsInput().tokens;
+		if (!baseA || !baseB) throw new Error("missing base tokens");
+
+		// scale=100 (tick=0.01), fair=0.50, targetOffset=0.015 => baseTargetBid = floor(0.485)=0.48
+		const input100Down = baseRewardsInput({
+			ownOrders: [
+				{
+					orderId: "o-yes",
+					tokenId: "yes-1",
+					level: 1,
+					limitPrice: 0.49,
+					shares: 20,
+				},
+				{
+					orderId: "o-no",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.48,
+					shares: 20,
+				},
+			],
+		});
+		const cfgHold = baseRewardsConfig();
+		const cfgEager = baseRewardsConfig({
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				dropCancelEager: true,
+			},
+		});
+
+		// Without dropCancelEager: 1c drop inside requoteTicks=2 deadband holds.
+		expect(planRewardsOverlay(input100Down, cfgHold).reason).toBe("quote_hold");
+		expect(staleOwnedRewardsBids(input100Down, cfgHold)).toEqual([]);
+
+		// With dropCancelEager: 1c drop replaces immediately and flags stale_bid.
+		const eagerPlan100 = planRewardsOverlay(input100Down, cfgEager);
+		expect(eagerPlan100.cancels).toEqual([
+			{
+				orderId: "o-yes",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "replaced",
+			},
+		]);
+		expect(
+			eagerPlan100.intents.find((q) => q.tokenId === "yes-1")?.limitPrice,
+		).toBe(0.48);
+		expect(staleOwnedRewardsBids(input100Down, cfgEager)).toEqual([
+			{
+				orderId: "o-yes",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "stale_bid",
+			},
+		]);
+
+		// Upward 1c move (resting 0.47 vs desired 0.48) still respects deadband=0.02.
+		const input100Up = baseRewardsInput({
+			ownOrders: [
+				{
+					orderId: "o-yes",
+					tokenId: "yes-1",
+					level: 1,
+					limitPrice: 0.47,
+					shares: 20,
+				},
+				{
+					orderId: "o-no",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.48,
+					shares: 20,
+				},
+			],
+		});
+		expect(planRewardsOverlay(input100Up, cfgEager).reason).toBe("quote_hold");
+		expect(staleOwnedRewardsBids(input100Up, cfgEager)).toEqual([]);
+
+		// Hedge leg stays exempt from dropCancelEager in staleOwnedRewardsBids
+		// (orderTicks=49 > baseTargetBidTicks=48, yet <= hedgeCapTicks=53).
+		const hedgeInput = baseRewardsInput({
+			account: {
+				holdings: [
+					{
+						tokenId: "yes-1",
+						shares: 20,
+						costUsdc: 9,
+						lots: [{ shares: 20, costUsdc: 9 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+			ownOrders: [
+				{
+					orderId: "h-no",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.49,
+					shares: 20,
+				},
+			],
+		});
+		expect(staleOwnedRewardsBids(hedgeInput, cfgEager)).toEqual([]);
+
+		// scale=1000 (tick=0.001): fair=0.500, targetOffset=0.015 => baseTargetBid = 0.485, deadband = 2 * 0.001 = 0.002.
+		const make1000Input = (yesLimit: number) =>
+			baseRewardsInput({
+				tokens: [
+					{
+						...baseA,
+						book: {
+							bestBid: 0.499,
+							bestAsk: 0.501,
+							bestBidShares: 100,
+							bestAskShares: 100,
+							observedAtMs: NOW - 1_000,
+						},
+						metadata: {
+							tickSize: 0.001,
+							minOrderShares: 5,
+							minOrderUsdc: 1,
+							feeRateBps: 0,
+							negRisk: false,
+							acceptingOrders: true,
+							observedAtMs: NOW - 5_000,
+						},
+					},
+					{
+						...baseB,
+						book: {
+							bestBid: 0.499,
+							bestAsk: 0.501,
+							bestBidShares: 100,
+							bestAskShares: 100,
+							observedAtMs: NOW - 1_000,
+						},
+						metadata: {
+							tickSize: 0.001,
+							minOrderShares: 5,
+							minOrderUsdc: 1,
+							feeRateBps: 0,
+							negRisk: false,
+							acceptingOrders: true,
+							observedAtMs: NOW - 5_000,
+						},
+					},
+				],
+				ownOrders: [
+					{
+						orderId: "o-yes-1k",
+						tokenId: "yes-1",
+						level: 1,
+						limitPrice: yesLimit,
+						shares: 20,
+					},
+					{
+						orderId: "o-no-1k",
+						tokenId: "no-1",
+						level: 1,
+						limitPrice: 0.485,
+						shares: 20,
+					},
+				],
+			});
+		const eager1000Down = planRewardsOverlay(make1000Input(0.486), cfgEager);
+		expect(eager1000Down.cancels).toEqual([
+			{
+				orderId: "o-yes-1k",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "replaced",
+			},
+		]);
+		expect(
+			eager1000Down.intents.find((q) => q.tokenId === "yes-1")?.limitPrice,
+		).toBe(0.485);
+		expect(staleOwnedRewardsBids(make1000Input(0.486), cfgEager)).toEqual([
+			{
+				orderId: "o-yes-1k",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "stale_bid",
+			},
+		]);
+		expect(planRewardsOverlay(make1000Input(0.484), cfgEager).reason).toBe(
+			"quote_hold",
+		);
+		expect(staleOwnedRewardsBids(make1000Input(0.484), cfgEager)).toEqual([]);
+	});
+
+	it("enforces maxEventSumProb with validation order, staleness degrade, hedge-only fallback, and precedence", () => {
+		const cfg = baseRewardsConfig({
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				maxEventSumProb: 1.03,
+			},
+		});
+
+		// Invalid eventSumProb rejected even when timestamp is stale (finite/>0 checked first).
+		for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0, -0.5]) {
+			const res = planRewardsOverlay(
+				baseRewardsInput({
+					externalSignals: {
+						weatherFloor: {
+							unit: "C",
+							bracketMaxInclusive: 15,
+							observedHigh: 12,
+						},
+						weatherObservedAtMs: NOW - 1_000,
+						eventSumProb: bad,
+						eventSumProbObservedAtMs: NOW - 120_000,
+					},
+				}),
+				cfg,
+			);
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.detail).toBe("event_sum_prob");
+		}
+
+		// Values > 2 stay valid and trigger overround refusal on flat book.
+		const over2 = planRewardsOverlay(
+			baseRewardsInput({
+				externalSignals: {
+					weatherFloor: {
+						unit: "C",
+						bracketMaxInclusive: 15,
+						observedHigh: 12,
+					},
+					weatherObservedAtMs: NOW - 1_000,
+					eventSumProb: 2.5,
+					eventSumProbObservedAtMs: NOW - 1_000,
+				},
+				ownOrders: [
+					{
+						orderId: "o1",
+						tokenId: "yes-1",
+						level: 1,
+						limitPrice: 0.48,
+						shares: 20,
+					},
+				],
+			}),
+			cfg,
+		);
+		expect(over2.status).toBe("refused");
+		expect(over2.reason).toBe("spread_outside_rewards_band");
+		expect(over2.detail).toBe("event_sum_prob_exceeded");
+		expect(over2.cancels).toHaveLength(1);
+
+		// Stale eventSumProb degrades to pass-through.
+		const staleSum = planRewardsOverlay(
+			baseRewardsInput({
+				externalSignals: {
+					weatherFloor: {
+						unit: "C",
+						bracketMaxInclusive: 15,
+						observedHigh: 12,
+					},
+					weatherObservedAtMs: NOW - 1_000,
+					eventSumProb: 1.08,
+					eventSumProbObservedAtMs: NOW - 45_001,
+				},
+			}),
+			cfg,
+		);
+		expect(staleSum.status).toBe("quoted");
+
+		// Unmatched heavy leg + known lots + wide halfSpread: enters event_overround_hedge_only.
+		const [baseA, baseB] = baseRewardsInput().tokens;
+		if (!baseA || !baseB) throw new Error("missing base tokens");
+		const overroundHedgeInput = baseRewardsInput({
+			tokens: [
+				{
+					...baseA,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW - 500,
+					},
+				},
+				{
+					...baseB,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW - 500,
+					},
+				},
+			],
+			account: {
+				holdings: [
+					{
+						tokenId: "yes-1",
+						shares: 20,
+						costUsdc: 10.6,
+						lots: [{ shares: 20, costUsdc: 10.6 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+			externalSignals: {
+				weatherFloor: { unit: "C", bracketMaxInclusive: 15, observedHigh: 12 },
+				weatherObservedAtMs: NOW - 1_000,
+				eventSumProb: 1.06,
+				eventSumProbObservedAtMs: NOW - 1_000,
+			},
+			ownOrders: [
+				{
+					orderId: "open-yes",
+					tokenId: "yes-1",
+					level: 1,
+					limitPrice: 0.44,
+					shares: 20,
+				},
+				{
+					orderId: "hedge-no",
+					tokenId: "no-1",
+					level: 1,
+					limitPrice: 0.44,
+					shares: 20,
+				},
+			],
+		});
+		const hedgePlan = planRewardsOverlay(overroundHedgeInput, cfg);
+		expect(hedgePlan.status).toBe("quoted");
+		expect(hedgePlan.detail).toBe("event_overround_hedge_only");
+		expect(hedgePlan.quotes.map((q) => q.tokenId)).toEqual(["no-1"]);
+		expect(hedgePlan.intents).toEqual([]);
+		expect(hedgePlan.cancels.map((c) => c.orderId)).toEqual(["open-yes"]);
+		expect(staleOwnedRewardsBids(overroundHedgeInput, cfg)).toEqual([
+			{
+				orderId: "open-yes",
+				tokenId: "yes-1",
+				level: 1,
+				reason: "stale_bid",
+			},
+		]);
+
+		// Overround hedge-only with no valid hedge side maps to spread_outside_rewards_band (not pair_too_dear).
+		const impossibleCap = planRewardsOverlay(
+			baseRewardsInput({
+				account: {
+					holdings: [
+						{
+							tokenId: "yes-1",
+							shares: 20,
+							costUsdc: 19.8,
+							lots: [{ shares: 20, costUsdc: 19.8 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW - 500,
+				},
+				externalSignals: {
+					weatherFloor: {
+						unit: "C",
+						bracketMaxInclusive: 15,
+						observedHigh: 12,
+					},
+					weatherObservedAtMs: NOW - 1_000,
+					eventSumProb: 1.06,
+					eventSumProbObservedAtMs: NOW - 1_000,
+				},
+			}),
+			cfg,
+		);
+		expect(impossibleCap.status).toBe("refused");
+		expect(impossibleCap.reason).toBe("spread_outside_rewards_band");
+		expect(impossibleCap.detail).toBe("no_valid_side");
+
+		// Overround + unknown FIFO lots refuses and cancels all orders.
+		const unknownLots = {
+			...overroundHedgeInput,
+			account: {
+				holdings: [{ tokenId: "yes-1", shares: 20, costUsdc: 10.6 }],
+				foreignExposure: [],
+				observedAtMs: NOW - 500,
+			},
+		};
+		expect(planRewardsOverlay(unknownLots, cfg).reason).toBe(
+			"spread_outside_rewards_band",
+		);
+		expect(staleOwnedRewardsBids(unknownLots, cfg)).toHaveLength(2);
+
+		// extreme_odds_hedge_only takes precedence over event_overround_hedge_only.
+		const combined = planRewardsOverlay(
+			baseRewardsInput({
+				tokens: [
+					{
+						...baseA,
+						book: {
+							bestBid: 0.8,
+							bestAsk: 0.82,
+							bestBidShares: 50,
+							bestAskShares: 50,
+							observedAtMs: NOW - 500,
+						},
+					},
+					{
+						...baseB,
+						book: {
+							bestBid: 0.18,
+							bestAsk: 0.2,
+							bestBidShares: 50,
+							bestAskShares: 50,
+							observedAtMs: NOW - 500,
+						},
+					},
+				],
+				account: {
+					holdings: [
+						{
+							tokenId: "yes-1",
+							shares: 20,
+							costUsdc: 12,
+							lots: [{ shares: 20, costUsdc: 12 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW - 500,
+				},
+				externalSignals: {
+					weatherFloor: {
+						unit: "C",
+						bracketMaxInclusive: 15,
+						observedHigh: 12,
+					},
+					weatherObservedAtMs: NOW - 1_000,
+					eventSumProb: 1.06,
+					eventSumProbObservedAtMs: NOW - 1_000,
+				},
+			}),
+			cfg,
+		);
+		expect(combined.status).toBe("quoted");
+		expect(combined.detail).toBe("extreme_odds_hedge_only");
+	});
+
+	it("round-trips all 5 externalSignals keys via split/join and marketMakerDefinition.joinInput", () => {
+		const singleKeyCases = [
+			{ weatherStationExpected: true },
+			{ eventSumProb: 1.04 },
+			{ eventSumProbObservedAtMs: NOW - 500 },
+			{
+				weatherFloor: {
+					unit: "F" as const,
+					bracketMaxInclusive: 71,
+					observedHigh: 68,
+				},
+				weatherObservedAtMs: NOW - 2_000,
+				weatherStationExpected: true,
+				eventSumProb: 1.01,
+				eventSumProbObservedAtMs: NOW - 1_000,
+			},
+		];
+		for (const externalSignals of singleKeyCases) {
+			const input = baseRewardsInput({
+				rewards: undefined,
+				endDateMs: undefined,
+				externalSignals,
+			});
+			const { facts, runFacts } = marketMakerDefinition.splitInput(input);
+			expect(marketMakerDefinition.joinInput(facts, runFacts)).toEqual(input);
+			const direct = splitMarketMakerRewardsInput(input);
+			expect(
+				joinMarketMakerRewardsInput(direct.facts, direct.runFacts),
+			).toEqual(input);
+		}
 	});
 });
 

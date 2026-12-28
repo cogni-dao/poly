@@ -85,6 +85,12 @@ export type RewardsWeatherSpecParser = (input: {
 	readonly question?: string | null | undefined;
 }) => RewardsWeatherMarketSpec | null;
 
+export type RewardsWeatherExpectationChecker = (input: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}) => boolean;
+
 export interface RewardsFactsFeedInit {
 	readonly assignment: MarketMakerAssignment;
 	readonly rewardsMeta: MarketMakerRewardsFacts | null;
@@ -92,10 +98,16 @@ export interface RewardsFactsFeedInit {
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
+	readonly eventSumProb?: number | null | undefined;
+	readonly eventSumProbObservedAtMs?: number | null | undefined;
 	readonly books: MarketMakerBookSource;
 	readonly readRestBookTop: RewardsRestBookTopReader;
 	readonly readMetadata: MarketMakerMetadataReader;
 	readonly weatherFloorPort?: RewardsWeatherFloorPort | null | undefined;
+	readonly expectsWeatherFloor?:
+		| RewardsWeatherExpectationChecker
+		| null
+		| undefined;
 	readonly parseWeatherSpec?: RewardsWeatherSpecParser | null | undefined;
 	readonly restBookRefreshMs?: number | undefined;
 	readonly metadataRefreshMs?: number | undefined;
@@ -225,6 +237,13 @@ export function createRewardsFactsFeed(
 					question: init.question,
 				})
 			: null;
+	const weatherStationExpected = init.expectsWeatherFloor
+		? init.expectsWeatherFloor({
+				resolutionSource: init.resolutionSource,
+				groupItemTitle: init.groupItemTitle,
+				question: init.question,
+			})
+		: weatherSpec !== null;
 	const weatherSub =
 		weatherSpec && init.weatherFloorPort
 			? init.weatherFloorPort.register(weatherSpec, (observedAtMs) => {
@@ -281,6 +300,13 @@ export function createRewardsFactsFeed(
 							}
 						: null,
 					weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+					...(weatherStationExpected ? { weatherStationExpected: true } : {}),
+					...(init.eventSumProb !== undefined
+						? { eventSumProb: init.eventSumProb }
+						: {}),
+					...(init.eventSumProbObservedAtMs !== undefined
+						? { eventSumProbObservedAtMs: init.eventSumProbObservedAtMs }
+						: {}),
 				},
 			};
 		},

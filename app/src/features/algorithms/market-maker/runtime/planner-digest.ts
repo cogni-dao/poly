@@ -32,7 +32,7 @@ export const MARKET_MAKER_PLANNER_DIGEST =
  * Verified by `app/tests/unit/features/algorithms/market-maker-rewards-overlay.test.ts`.
  */
 export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
-	"d87d1439916e8a98fd6183b9065365e5042cf1d8";
+	"0196285d1aef424d1488591d50930ba3e7d954a8";
 
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {

@@ -1049,12 +1049,12 @@ describe("rewards-ranker/v6 (append-only coherence, minHours=8, ethics/UMA, Mark
 		expect(REWARDS_PRESELECT_V6_CONFIG.minHoursToExpiry).toBe(8);
 		expect(REWARDS_PRESELECT_V3_CONFIG.minHoursToExpiry).toBe(1.5);
 
-		// Confirm zero planner digest drift.
+		// Confirm sports & rewards-maker digests unchanged; rewards overlay updated (task.1791071397).
 		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"d87d1439916e8a98fd6183b9065365e5042cf1d8",
+			"0196285d1aef424d1488591d50930ba3e7d954a8",
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
 			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",
