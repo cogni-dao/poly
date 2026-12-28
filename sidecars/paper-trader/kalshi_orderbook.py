@@ -11,7 +11,7 @@ Emits bounded, coalesced, globally rate-limited `ExternalSignalRecord` rows
 into the existing `feed_markers` Parquet table (`kind="external_signal"`,
 `provider="kalshi_orderbook"`, `signal_type="orderbook_delta"`).
 
-Pure Python (stdlib + `cryptography` + lazy `httpx`/`websockets`): imports
+Pure Python (stdlib + lazy cryptography/httpx/websockets): imports
 without NautilusTrader so unit tests run directly.
 """
 
@@ -29,11 +29,11 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 from urllib.parse import urlencode, urlparse
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import rsa
 
 from external_signals import (
     EVENT_EXTERNAL_SIGNAL_DISABLED,
@@ -232,6 +232,11 @@ def load_kalshi_private_key(pem_text: str) -> rsa.RSAPrivateKey:
     if not isinstance(pem_text, str) or not pem_text.strip():
         raise ValueError("kalshi_pem_empty")
     try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+    except ImportError:
+        raise ValueError("kalshi_cryptography_missing") from None
+    try:
         loaded = serialization.load_pem_private_key(_normalize_pem_text(pem_text), password=None)
     except Exception:  # noqa: BLE001 - never leak PEM/parser exception details
         raise ValueError("kalshi_pem_invalid") from None
@@ -242,6 +247,11 @@ def load_kalshi_private_key(pem_text: str) -> rsa.RSAPrivateKey:
 
 def sign_kalshi_request(private_key: rsa.RSAPrivateKey, timestamp_ms: str, method: str, path: str) -> str:
     """Sign `<timestamp_ms><METHOD><path>` (no query string) using RSA-PSS SHA-256."""
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError:
+        raise ValueError("kalshi_cryptography_missing") from None
     message = f"{timestamp_ms}{method.upper()}{path}".encode("utf-8")
     signature = private_key.sign(
         message,
@@ -1224,7 +1234,10 @@ class KalshiOrderbookSignalSource:
                 "kalshi orderbook signal disabled",
                 extra={"event": EVENT_EXTERNAL_SIGNAL_DISABLED, "provider": KALSHI_PROVIDER, "reason": code},
             )
-            return cls(enabled=False, reason="invalid_credentials")
+            return cls(
+                enabled=False,
+                reason="cryptography_missing" if code == "kalshi_cryptography_missing" else "invalid_credentials",
+            )
         rest_url = (environ.get("KALSHI_REST_URL") or DEFAULT_KALSHI_REST_URL).strip() or DEFAULT_KALSHI_REST_URL
         ws_url = (environ.get("KALSHI_WS_URL") or DEFAULT_KALSHI_WS_URL).strip() or DEFAULT_KALSHI_WS_URL
         if not _valid_secure_url(rest_url, "https") or not _valid_secure_url(ws_url, "wss"):

@@ -1087,3 +1087,50 @@ def test_exact_half_cent_ieee754_boundary_and_apply_delta_none_guards(
     assert book.apply_delta({"side": "yes", "price_dollars": None, "price": 51, "delta_fp": None, "delta": 5}) is True
     top = book.top_of_book()
     assert top is not None and top.best_bid == 0.51 and top.best_bid_size == 5.0
+
+
+def test_kalshi_orderbook_imports_and_fails_closed_without_cryptography(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import importlib.util
+
+    blocked = {
+        "cryptography",
+        "cryptography.hazmat",
+        "cryptography.hazmat.primitives",
+        "cryptography.hazmat.primitives.asymmetric",
+        *(k for k in sys.modules if k.startswith("cryptography.")),
+    }
+    for name in blocked:
+        monkeypatch.setitem(sys.modules, name, None)
+
+    spec = importlib.util.spec_from_file_location("_kalshi_orderbook_no_crypto", SIDECAR_DIR / "kalshi_orderbook.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_kalshi_orderbook_no_crypto"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop("_kalshi_orderbook_no_crypto", None)
+
+    with pytest.raises(ValueError, match="kalshi_cryptography_missing"):
+        mod.load_kalshi_private_key("dummy-pem")
+    with pytest.raises(ValueError, match="kalshi_cryptography_missing"):
+        mod.sign_kalshi_request(object(), "1798500000000", "GET", "/trade-api/v2/events")
+
+    with caplog.at_level("WARNING"):
+        src = mod.KalshiOrderbookSignalSource.from_environ(
+            {"KALSHI_API_KEY": "k-secret-val", "KALSHI_API_SECRET": "pem-secret-val"}
+        )
+    st = src.status()
+    assert st["enabled"] is False
+    assert st["reason"] == "cryptography_missing"
+    assert st["ws_state"] == "disabled"
+    assert any(
+        getattr(rec, "event", None) == "adapter.paper_sidecar.external_signal_disabled"
+        and getattr(rec, "reason", None) == "kalshi_cryptography_missing"
+        for rec in caplog.records
+    )
+    assert "k-secret-val" not in caplog.text
+    assert "pem-secret-val" not in caplog.text
+    assert mod.KalshiOrderbookSignalSource.from_environ({}).status()["reason"] == "credentials_missing"
