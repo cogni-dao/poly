@@ -244,6 +244,14 @@ describe("dataset-manifest splitting and anti-leakage (task.1791071316)", () => 
 			"tennis_itf",
 		);
 		expect(classifySportClass(null, "egy1-team-a-b-2026-12-25")).toBe("soccer");
+		for (const prefix of ["uae1", "grc", "isp", "aze1", "bel1", "itsb"]) {
+			expect(classifySportClass(null, `${prefix}-team-a-b-2026-12-25`)).toBe(
+				"soccer",
+			);
+			expect(classifySportClass(prefix, "misc-team-a-b-2026-12-25")).toBe(
+				"soccer",
+			);
+		}
 		expect(classifySportClass("cs2", "cs2-a-b-2026-12-25")).toBe("esports");
 		expect(classifySportClass("curl", "curl-a-b-2026-12-25")).toBe("other");
 	});

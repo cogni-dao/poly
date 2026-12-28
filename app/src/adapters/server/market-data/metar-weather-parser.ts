@@ -15,7 +15,193 @@
 
 const RESOLUTION_DATE_OFFSET_MS = 3 * 3_600_000;
 const LOCAL_DAY_MS = 24 * 3_600_000;
+const MIN_LOCAL_DAY_MS = 22 * 3_600_000;
+const MAX_LOCAL_DAY_MS = 26 * 3_600_000;
 const GLITCH_JUMP_TENTHS_C = 50;
+
+/**
+ * Verified IANA timezones for Polymarket daily airport-METAR weather stations.
+ * Unknown ICAOs never guess a zone and fall back safely to fixed 24h windows.
+ */
+const VERIFIED_ICAO_TIMEZONES: Readonly<Record<string, string>> = {
+	CYYZ: "America/Toronto",
+	EDDM: "Europe/Berlin",
+	EFHK: "Europe/Helsinki",
+	EGLC: "Europe/London",
+	EGLL: "Europe/London",
+	EHAM: "Europe/Amsterdam",
+	EPWA: "Europe/Warsaw",
+	KATL: "America/New_York",
+	KAUS: "America/Chicago",
+	KDAL: "America/Chicago",
+	KHOU: "America/Chicago",
+	KLAX: "America/Los_Angeles",
+	KLGA: "America/New_York",
+	KMIA: "America/New_York",
+	KORD: "America/Chicago",
+	KSEA: "America/Los_Angeles",
+	KSFO: "America/Los_Angeles",
+	LEMD: "Europe/Madrid",
+	LFPB: "Europe/Paris",
+	LIMC: "Europe/Rome",
+	LLBG: "Asia/Jerusalem",
+	LTAC: "Europe/Istanbul",
+	MMMX: "America/Mexico_City",
+	NZWN: "Pacific/Auckland",
+	OPKC: "Asia/Karachi",
+	RCSS: "Asia/Taipei",
+	RJTT: "Asia/Tokyo",
+	RKPK: "Asia/Seoul",
+	RKSI: "Asia/Seoul",
+	SAEZ: "America/Argentina/Buenos_Aires",
+	SBGR: "America/Sao_Paulo",
+	UUWW: "Europe/Moscow",
+	VILK: "Asia/Kolkata",
+	WSSS: "Asia/Singapore",
+	ZBAA: "Asia/Shanghai",
+	ZGGG: "Asia/Shanghai",
+	ZHHH: "Asia/Shanghai",
+	ZSPD: "Asia/Shanghai",
+	ZUCK: "Asia/Shanghai",
+	ZUUU: "Asia/Shanghai",
+};
+
+interface LocalDateParts {
+	readonly year: number;
+	readonly month: number;
+	readonly day: number;
+	readonly hour: number;
+	readonly minute: number;
+	readonly second: number;
+}
+
+const LOCAL_PARTS_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function getLocalDateParts(
+	utcMs: number,
+	timeZone: string,
+): LocalDateParts | null {
+	try {
+		let fmt = LOCAL_PARTS_FORMATTERS.get(timeZone);
+		if (!fmt) {
+			fmt = new Intl.DateTimeFormat("en-CA", {
+				timeZone,
+				year: "numeric",
+				month: "2-digit",
+				day: "2-digit",
+				hour: "2-digit",
+				minute: "2-digit",
+				second: "2-digit",
+				hourCycle: "h23",
+			});
+			LOCAL_PARTS_FORMATTERS.set(timeZone, fmt);
+		}
+		const values: Record<string, number> = {};
+		for (const part of fmt.formatToParts(new Date(utcMs))) {
+			if (part.type !== "literal") {
+				values[part.type] = Number(part.value);
+			}
+		}
+		const year = values.year;
+		const month = values.month;
+		const day = values.day;
+		const rawHour = values.hour;
+		const minute = values.minute;
+		const second = values.second;
+		if (
+			year === undefined ||
+			month === undefined ||
+			day === undefined ||
+			rawHour === undefined ||
+			minute === undefined ||
+			second === undefined ||
+			!Number.isInteger(year) ||
+			!Number.isInteger(month) ||
+			!Number.isInteger(day) ||
+			!Number.isInteger(rawHour) ||
+			!Number.isInteger(minute) ||
+			!Number.isInteger(second)
+		) {
+			return null;
+		}
+		return {
+			year,
+			month,
+			day,
+			hour: rawHour === 24 ? 0 : rawHour,
+			minute,
+			second,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function resolveLocalMidnightUtcMs(
+	year: number,
+	month: number,
+	day: number,
+	timeZone: string,
+): number | null {
+	const targetAsUtc = Date.UTC(year, month - 1, day, 0, 0, 0);
+	let candidate = targetAsUtc;
+	for (let i = 0; i < 3; i += 1) {
+		const p = getLocalDateParts(candidate, timeZone);
+		if (!p) return null;
+		const asUtc = Date.UTC(
+			p.year,
+			p.month - 1,
+			p.day,
+			p.hour,
+			p.minute,
+			p.second,
+		);
+		const next = targetAsUtc - (asUtc - candidate);
+		if (next === candidate) break;
+		candidate = next;
+	}
+	const verify = getLocalDateParts(candidate, timeZone);
+	if (
+		!verify ||
+		verify.year !== year ||
+		verify.month !== month ||
+		verify.day !== day ||
+		verify.hour !== 0 ||
+		verify.minute !== 0 ||
+		verify.second !== 0
+	) {
+		return null;
+	}
+	return candidate;
+}
+
+function computeStationDayStartUtcMs(
+	icao: string,
+	dayEndUtcMs: number,
+): number {
+	const fallback = dayEndUtcMs - LOCAL_DAY_MS;
+	if (!Object.hasOwn(VERIFIED_ICAO_TIMEZONES, icao)) return fallback;
+	const timeZone = VERIFIED_ICAO_TIMEZONES[icao];
+	if (!timeZone) return fallback;
+
+	const endParts = getLocalDateParts(dayEndUtcMs, timeZone);
+	if (endParts?.hour !== 0 || endParts.minute !== 0 || endParts.second !== 0) {
+		return fallback;
+	}
+	const prevCivil = new Date(
+		Date.UTC(endParts.year, endParts.month - 1, endParts.day - 1),
+	);
+	const start = resolveLocalMidnightUtcMs(
+		prevCivil.getUTCFullYear(),
+		prevCivil.getUTCMonth() + 1,
+		prevCivil.getUTCDate(),
+		timeZone,
+	);
+	if (start === null) return fallback;
+	const spanMs = dayEndUtcMs - start;
+	if (spanMs < MIN_LOCAL_DAY_MS || spanMs > MAX_LOCAL_DAY_MS) return fallback;
+	return start;
+}
 
 export type WeatherTempUnit = "C" | "F";
 
@@ -156,11 +342,11 @@ export function parseWeatherLocalDayWindow(
 	const dateMs = Date.parse(dateParam);
 	if (!Number.isFinite(dateMs)) return null;
 
-	// Polymarket's resolutionSource uses date = local day end + 3h.
-	// Note: upgrade dayStartUtcMs to station local midnight before March 2027
-	// DST spring-forward so a 23h local day cannot include prior evening 23:00-23:59.
+	// Polymarket's resolutionSource uses date = station local day end + 3h.
+	// Resolve the previous local midnight for verified ICAOs (23h spring-forward,
+	// 25h fall-back), falling back to fixed 24h when unknown or non-midnight.
 	const dayEndUtcMs = dateMs - RESOLUTION_DATE_OFFSET_MS;
-	const dayStartUtcMs = dayEndUtcMs - LOCAL_DAY_MS;
+	const dayStartUtcMs = computeStationDayStartUtcMs(icao, dayEndUtcMs);
 	return { icao, dayStartUtcMs, dayEndUtcMs };
 }
 
