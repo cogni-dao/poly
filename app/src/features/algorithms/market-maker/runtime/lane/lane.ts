@@ -108,6 +108,7 @@ import {
 } from "./entry-journal";
 import {
 	buildMarketMakerUniverse,
+	gamePollPhaseMs,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
 	listLiveNbaMoneylinesAndTotals,
@@ -1407,6 +1408,20 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 	const everyMs = deps.selectEveryMs ?? 60_000;
 	const guard = deps.guard;
 	const tickEveryMs = guard ? Math.min(everyMs, guard.pollEveryMs) : everyMs;
+	const tickPhaseMs =
+		tickEveryMs > 0
+			? gamePollPhaseMs(
+					`${deps.lane.billingAccountId}:${deps.lane.lane}`,
+					tickEveryMs,
+				)
+			: 0;
+	const nextTickInstantAfter = (atMs: number): number =>
+		!(tickEveryMs > 0)
+			? atMs
+			: atMs -
+				((((atMs - tickPhaseMs) % tickEveryMs) + tickEveryMs) % tickEveryMs) +
+				tickEveryMs;
+	let nextTickAtMs = nextTickInstantAfter(now());
 	const selector = deps.lane.market;
 	const isRewardsUniverse = selector.kind === "rewards_ranked_universe";
 	// task.1791071225 — one switch for every live-phase branch; the other selector
@@ -3554,6 +3569,7 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 							type_filtered_by_type: slate.typeFiltered,
 						}),
 				eligible: universe.eligible.length,
+				rank_dropped_count: universe.eligible.length - result.ranked.length,
 				excluded_count: universe.excluded.length,
 				// Lists that hit the page bound: markets past it are not seen.
 				truncated_by_type: read.truncatedByType,
@@ -3996,8 +4012,21 @@ export function startMarketMakerLane(deps: MarketMakerLaneDeps): {
 			release();
 			// A suspended lane is in the boot state: its next enable starts the
 			// loop, and a tick that began before the suspension never reschedules.
-			if (live() && !restoring && epoch === tickEpoch)
-				timer = schedule(() => void tick(), tickEveryMs);
+			if (live() && !restoring && epoch === tickEpoch) {
+				const finishedAtMs = now();
+				nextTickAtMs += tickEveryMs;
+				if (
+					!(tickEveryMs > 0) ||
+					nextTickAtMs <= finishedAtMs ||
+					nextTickAtMs - finishedAtMs > tickEveryMs + tickEveryMs / 10
+				) {
+					nextTickAtMs = nextTickInstantAfter(finishedAtMs);
+				}
+				timer = schedule(
+					() => void tick(),
+					Math.max(0, nextTickAtMs - finishedAtMs),
+				);
+			}
 		}
 	}
 
