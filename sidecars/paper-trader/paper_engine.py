@@ -610,6 +610,9 @@ class AccountEngine:
             price=order_price,
             time_in_force=TimeInForce.FOK if fill_or_kill else TimeInForce.GTC,
             post_only=post_only,
+            # Polymarket spot binary tokens cannot be shorted naked; NT's CASH
+            # account accepts SELL without reduce_only even below cash notional.
+            reduce_only=(side == "SELL"),
         )
         self._seq += 1
         po = PaperOrder(

@@ -11,7 +11,9 @@ import {
 import {
 	AWC_METAR_STREAM_KEY,
 	createExternalSignalCursor,
+	createKalshiOrderbookTimeline,
 	createMetarWeatherTimeline,
+	KALSHI_ORDERBOOK_STREAM_KEY,
 } from "../../../../scripts/quant/external-signals";
 import { resolveRewardsMakerReplayConfig } from "../../../../scripts/quant/replay-config";
 import { parseWeatherMarketSpec } from "../../../src/adapters/server/market-data/metar-weather-parser";
@@ -370,5 +372,204 @@ describe("external-signals PIT cursor and METAR weather timeline", () => {
 				externalSignalCounts: evil,
 			}).success,
 		).toBe(false);
+	});
+});
+
+describe("external-signals Kalshi orderbook timeline", () => {
+	const MIXED_COND = `0x${"AbCdEf01".repeat(8)}`;
+	const LOWER_COND = MIXED_COND.toLowerCase();
+
+	it("enforces strict atMs <= nowMs cursor monotonicity and case-insensitive conditionId lookup", () => {
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[MIXED_COND]: [
+					{
+						atMs: 1_200,
+						obsTimeMs: 1_100,
+						payload: {
+							kalshi_ticker: "KXNFLGAME-26DEC28CHIBUF-CHI",
+							sport: "nfl",
+							market_type: "moneyline",
+							inverted: false,
+							best_bid: 0.45,
+							best_ask: 0.47,
+							best_bid_size: 120,
+							best_ask_size: 80,
+							mid: 0.46,
+							micro_price: 0.465,
+							spread_cents: 2,
+							seq: 1,
+						},
+					},
+					{
+						atMs: 1_500,
+						obsTimeMs: 1_450,
+						payload: {
+							best_bid: 0.46,
+							best_ask: 0.48,
+							micro_price: 0.472,
+							seq: 2,
+						},
+					},
+				],
+			},
+		});
+
+		expect(timeline.streamKey).toBe(KALSHI_ORDERBOOK_STREAM_KEY);
+		expect(timeline.hasEvents).toBe(true);
+		expect(timeline.at(LOWER_COND, 1_199)).toBeNull();
+		expect(timeline.at(`  ${MIXED_COND}  `, 1_200)).toEqual({
+			pStar: 0.465,
+			sigmaModel: null,
+			observedAtMs: 1_100,
+			receivedAtMs: 1_200,
+			sourceId: KALSHI_ORDERBOOK_STREAM_KEY,
+			kalshiTicker: "KXNFLGAME-26DEC28CHIBUF-CHI",
+			sport: "nfl",
+			marketType: "moneyline",
+			inverted: false,
+			bestBid: 0.45,
+			bestAsk: 0.47,
+			bestBidSize: 120,
+			bestAskSize: 80,
+			mid: 0.46,
+			spreadCents: 2,
+			seq: 1,
+		});
+		expect(timeline.at(LOWER_COND, 1_499)?.pStar).toBe(0.465);
+		expect(timeline.at(LOWER_COND, 1_500)?.pStar).toBe(0.472);
+		expect(timeline.at("0x0000", 5_000)).toBeNull();
+	});
+
+	it("never double-inverts polarity when inverted is true", () => {
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				"0xfalse": [
+					{
+						atMs: 1_000,
+						obsTimeMs: 950,
+						payload: {
+							inverted: false,
+							best_bid: 0.45,
+							best_ask: 0.48,
+							mid: 0.465,
+							micro_price: 0.465,
+						},
+					},
+				],
+				"0xtrue": [
+					{
+						atMs: 1_000,
+						obsTimeMs: 950,
+						payload: {
+							// kalshi_orderbook.py:966,1693 already flipped prices to tokens[0] polarity.
+							inverted: true,
+							best_bid: 0.52,
+							best_ask: 0.55,
+							mid: 0.535,
+							micro_price: 0.535,
+						},
+					},
+				],
+			},
+		});
+
+		const nonInverted = timeline.at("0xfalse", 1_000);
+		expect(nonInverted?.pStar).toBe(0.465);
+		expect(nonInverted?.inverted).toBe(false);
+		expect(nonInverted?.bestBid).toBe(0.45);
+		expect(nonInverted?.bestAsk).toBe(0.48);
+
+		const inverted = timeline.at("0xtrue", 1_000);
+		expect(inverted?.pStar).toBe(0.535);
+		expect(inverted?.inverted).toBe(true);
+		expect(inverted?.bestBid).toBe(0.52);
+		expect(inverted?.bestAsk).toBe(0.55);
+		expect(inverted?.mid).toBe(0.535);
+	});
+
+	it("rejects out-of-bounds/crossed/negative-size corrupt frames without overwriting lastValid or observedAtMs", () => {
+		const badFrames = [
+			{ micro_price: Number.NaN },
+			{ micro_price: Number.POSITIVE_INFINITY },
+			{ micro_price: 0 },
+			{ micro_price: 1 },
+			{ micro_price: 0.00005 },
+			{ micro_price: 0.99995 },
+			{ micro_price: 0.5, best_bid: 0.55, best_ask: 0.55 },
+			{ micro_price: 0.5, best_bid: 0.6, best_ask: 0.5 },
+			{ micro_price: 0.5, best_bid: 0.4, best_ask: 0.6, best_bid_size: -1 },
+			{ micro_price: 0.5, best_bid: 0.4, best_ask: 0.6, best_ask_size: -0.01 },
+		];
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[LOWER_COND]: [
+					{
+						atMs: 1_000,
+						obsTimeMs: 900,
+						payload: {
+							best_bid: 0.49,
+							best_ask: 0.51,
+							best_bid_size: 10,
+							best_ask_size: 12,
+							micro_price: 0.502,
+						},
+					},
+					...badFrames.map((payload, idx) => ({
+						atMs: 2_000 + idx * 100,
+						obsTimeMs: 1_950 + idx * 100,
+						payload,
+					})),
+				],
+			},
+		});
+
+		const initial = timeline.at(LOWER_COND, 1_000);
+		expect(initial?.pStar).toBe(0.502);
+		expect(initial?.observedAtMs).toBe(900);
+
+		const afterBad = timeline.at(LOWER_COND, 5_000);
+		expect(afterBad).toEqual(initial);
+		expect(afterBad?.observedAtMs).toBe(900);
+		expect(afterBad?.receivedAtMs).toBe(1_000);
+	});
+
+	it("clamps obsTimeMs > atMs, falls back on null obsTimeMs, and leaves sigmaModel null", () => {
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[LOWER_COND]: [
+					{
+						atMs: 1_000,
+						obsTimeMs: 850,
+						payload: { micro_price: 0.45 },
+					},
+					{
+						atMs: 2_000,
+						obsTimeMs: 2_500,
+						payload: { micro_price: 0.48 },
+					},
+					{
+						atMs: 3_000,
+						obsTimeMs: null,
+						payload: { micro_price: 0.51 },
+					},
+				],
+			},
+		});
+
+		const s1 = timeline.at(LOWER_COND, 1_000);
+		expect(s1?.observedAtMs).toBe(850);
+		expect(s1?.receivedAtMs).toBe(1_000);
+		expect(s1?.sigmaModel).toBeNull();
+
+		const s2 = timeline.at(LOWER_COND, 2_000);
+		expect(s2?.observedAtMs).toBe(2_000);
+		expect(s2?.receivedAtMs).toBe(2_000);
+		expect(s2?.sigmaModel).toBeNull();
+
+		const s3 = timeline.at(LOWER_COND, 3_000);
+		expect(s3?.observedAtMs).toBe(3_000);
+		expect(s3?.receivedAtMs).toBe(3_000);
+		expect(s3?.sigmaModel).toBeNull();
 	});
 });

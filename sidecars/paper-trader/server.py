@@ -211,8 +211,15 @@ class ReplayPlaceMakerCommand(BaseModel):
     request: PlaceOrderRequest
 
 
+class ReplayPlaceTakerFokCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["place_taker_fok"]
+    request: PlaceOrderRequest
+
+
 ReplayCommandItem = Annotated[
-    Union[ReplayCancelCommand, ReplayPlaceMakerCommand],
+    Union[ReplayCancelCommand, ReplayPlaceMakerCommand, ReplayPlaceTakerFokCommand],
     Field(discriminator="op"),
 ]
 
@@ -240,6 +247,7 @@ _CATALOG_ALLOWED_ROUTES = frozenset({
     ("GET", "/replay/state-v1"),
     ("GET", "/replay/health"),
     ("POST", "/place-maker-order-v1"),
+    ("POST", "/place-taker-fok-v1"),
     ("GET", "/orders"),
     ("GET", "/history"),
     ("GET", "/balance"),
@@ -1175,7 +1183,7 @@ def create_app(
                                 "detail": exc.detail,
                             }
                         )
-                else:
+                elif isinstance(cmd, ReplayPlaceMakerCommand):
                     if cmd.request.maker_post_only is not True:
                         results.append(
                             {
@@ -1203,6 +1211,39 @@ def create_app(
                             {
                                 "index": idx,
                                 "op": "place_maker",
+                                "status": exc.status_code,
+                                "boot_id": _active_boot_id(),
+                                "detail": exc.detail,
+                            }
+                        )
+                elif isinstance(cmd, ReplayPlaceTakerFokCommand):
+                    if cmd.request.side != "BUY" or not cmd.request.token_id or cmd.request.maker_post_only:
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_taker_fok",
+                                "status": 422,
+                                "boot_id": _active_boot_id(),
+                                "detail": ERROR_TAKER_REFUSED,
+                            }
+                        )
+                        continue
+                    try:
+                        receipt = await _place_unlocked(cmd.request, TAKER)
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_taker_fok",
+                                "status": 200,
+                                "boot_id": _active_boot_id(),
+                                "body": receipt,
+                            }
+                        )
+                    except HTTPException as exc:
+                        results.append(
+                            {
+                                "index": idx,
+                                "op": "place_taker_fok",
                                 "status": exc.status_code,
                                 "boot_id": _active_boot_id(),
                                 "detail": exc.detail,
