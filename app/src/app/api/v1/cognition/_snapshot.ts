@@ -4,17 +4,19 @@
 /**
  * Module: `@app/api/v1/cognition/_snapshot`
  * Purpose: Pure parsers and formatter for Poly's live session-start context
- *   (top strategy rows, live goal KPI statuses, and roadmap + top open queue).
+ *   (top strategy rows, active score-0 research priors, live goal KPI statuses,
+ *   and roadmap + top open queue).
  * Scope: Pure string/data transforms only. No I/O, no env, no rule prose.
  * Invariants:
  *   - NO_COGNITION_IN_CODE: formats live hub/store facts only; never embeds
- *     behavioral rules or directives.
+ *     behavioral rules, directives, or hardcoded spike IDs.
  *   - UNKNOWN_IS_UNAVAILABLE: missing, timed-out, or unparseable slices render
- *     explicitly as `unavailable (<reason>)`, never `0` or silent omission.
+ *     explicitly as `unavailable (<reason>)`, never `0` or silent omission;
+ *     cached `progress.stale` responses render an explicit `Stale:` line.
  *   - SNAPSHOT_BYTE_CAP: output stays <= SNAPSHOT_MAX_BYTES so the full bundle
- *     fits comfortably inside Claude's SessionStart part budget.
+ *     fits comfortably inside Claude's SessionStart part budget without truncation.
  * Side-effects: none
- * Links: poly-cognition-expert, app/src/app/api/v1/cognition/route.ts
+ * Links: poly-cognition-expert, app/src/app/api/v1/cognition/route.ts, work/items/task.1791071384
  * @internal
  */
 
@@ -22,6 +24,8 @@ import type { GoalsProgress } from "@cogni-dao/metrics/contracts";
 
 export const SNAPSHOT_MAX_BYTES = 4096;
 export const SNAPSHOT_READ_BUDGET_MS = 1800;
+export const GOAL_PROGRESS_FOREGROUND_BUDGET_MS = 2200;
+export const GOAL_PROGRESS_BACKGROUND_BUDGET_MS = 6000;
 
 export const OPEN_WORK_ITEM_STATUSES = [
 	"needs_triage",
@@ -56,6 +60,7 @@ export type SnapshotSlice<T> =
 
 export interface PolyFoundationalSnapshotInput {
 	readonly strategy: SnapshotSlice<readonly StrategyRowSummary[]>;
+	readonly researchPriors?: SnapshotSlice<readonly StrategyRowSummary[]>;
 	readonly goalProgress: SnapshotSlice<GoalsProgress>;
 	readonly roadmapPhases: SnapshotSlice<readonly string[]>;
 	readonly queue: SnapshotSlice<readonly QueueItemSummary[]>;
@@ -68,8 +73,8 @@ export interface RenderedPolySnapshot {
 }
 
 /**
- * Truncate markdown text without slicing inside a `[label](url)` link or
- * breaking multi-byte characters.
+ * Truncate markdown text without slicing inside a `[label](url)` link, leaving
+ * an unclosed inline backtick span, or breaking multi-byte characters.
  */
 export function truncateSafeMarkdown(text: string, maxChars: number): string {
 	const normalized = text.replace(/\s+/g, " ").trim();
@@ -84,6 +89,15 @@ export function truncateSafeMarkdown(text: string, maxChars: number): string {
 		if (start < cut && cut < end) {
 			cut = start;
 			break;
+		}
+	}
+	// If cut leaves an odd number of inline backticks, step back before the opening backtick.
+	const prefix = normalized.slice(0, cut);
+	const backtickCount = (prefix.match(/`/g) ?? []).length;
+	if (backtickCount % 2 === 1) {
+		const lastBacktick = prefix.lastIndexOf("`");
+		if (lastBacktick > 0) {
+			cut = lastBacktick;
 		}
 	}
 	const sliced = normalized.slice(0, cut).trimEnd();
@@ -122,30 +136,41 @@ function isSeparatorRow(cells: readonly string[]): boolean {
 	return cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
-function extractStrategyTitle(cell: string): string {
-	const boldMatch = /\*\*([^*]+)\*\*/.exec(cell);
+function extractStrategyTitle(cell: string, maxChars: number): string {
+	// Lazy `.+?` allows literal `*` inside bold titles (e.g. `KXEARNINGSMENTION*`).
+	const boldMatch = /\*\*(.+?)\*\*/.exec(cell);
 	const raw = boldMatch?.[1]
 		? cell.slice(boldMatch.index).replace(/\*\*/g, "")
 		: cell;
 	const firstSentence = raw.split(/\.\s+/)[0] ?? raw;
-	return truncateSafeMarkdown(firstSentence, 120);
+	return truncateSafeMarkdown(firstSentence, maxChars);
 }
 
-/**
- * Parse top open ranked strategy rows from `poly-strategy-index` markdown.
- * Excludes `REJECTED` rows, score-`0` rows, and the ~5 KB `evidence today` column.
- */
-export function parseTopStrategyRows(
-	markdown: string,
-	limit = 3,
-): StrategyRowSummary[] {
+function extractProofLevel(cell: string): string {
+	const trimmed = cell.trim();
+	const leading = /^(\d+)/.exec(trimmed);
+	if (leading?.[1]) return leading[1];
+	return truncateSafeMarkdown(trimmed, 16) || "unknown";
+}
+
+interface ParsedStrategyTableRow {
+	readonly rank: string;
+	readonly strategyCell: string;
+	readonly proofCell: string;
+	readonly scoreStr: string;
+	readonly agentDaysCell: string;
+	readonly itemsCell: string;
+	readonly numericScore: number;
+}
+
+function parseStrategyIndexTable(markdown: string): ParsedStrategyTableRow[] {
 	const lines = markdown.split(/\r?\n/);
 	const indexHeading = lines.findIndex((l) => /^##\s+The index\b/i.test(l));
 	if (indexHeading < 0) return [];
 
 	let header: string[] | null = null;
 	let sawSeparator = false;
-	const rows: StrategyRowSummary[] = [];
+	const rows: ParsedStrategyTableRow[] = [];
 
 	for (let i = indexHeading + 1; i < lines.length; i += 1) {
 		const line = lines[i] ?? "";
@@ -173,31 +198,84 @@ export function parseTopStrategyRows(
 		};
 		const rank = col("rank");
 		const strategyCell = col("strategy");
-		const proofLevel = truncateSafeMarkdown(col("proof"), 40);
 		const scoreStr = col("score");
-		const itemsCell = col("research");
 		const numericScore = Number.parseFloat(scoreStr);
 
-		if (
-			!rank ||
-			!strategyCell ||
-			/\bREJECTED\b/i.test(strategyCell) ||
-			!Number.isFinite(numericScore) ||
-			numericScore <= 0
-		) {
+		if (!rank || !strategyCell || !Number.isFinite(numericScore)) {
 			continue;
 		}
 
 		rows.push({
 			rank,
-			strategy: extractStrategyTitle(strategyCell),
-			score: scoreStr,
-			proofLevel: proofLevel || "unknown",
-			items: itemsCell ? truncateSafeMarkdown(itemsCell, 140) : "none",
+			strategyCell,
+			proofCell: col("proof"),
+			scoreStr,
+			agentDaysCell: col("agent-days"),
+			itemsCell: col("research"),
+			numericScore,
+		});
+	}
+
+	return rows;
+}
+
+const INACTIVE_RESEARCH_PATTERN =
+	/\b(REJECTED|REFUTED|HALTED|PARKED|blocked|closed|no item yet)\b/i;
+
+/**
+ * Parse top open ranked strategy rows (`score > 0`) from `poly-strategy-index`.
+ * Excludes `REJECTED` rows, score-`0` rows, and the huge `evidence today` column.
+ */
+export function parseTopStrategyRows(
+	markdown: string,
+	limit = 3,
+): StrategyRowSummary[] {
+	const rows: StrategyRowSummary[] = [];
+	for (const row of parseStrategyIndexTable(markdown)) {
+		if (/\bREJECTED\b/i.test(row.strategyCell) || row.numericScore <= 0) {
+			continue;
+		}
+		rows.push({
+			rank: row.rank,
+			strategy: extractStrategyTitle(row.strategyCell, 85),
+			score: row.scoreStr,
+			proofLevel: extractProofLevel(row.proofCell),
+			items: row.itemsCell ? truncateSafeMarkdown(row.itemsCell, 96) : "none",
 		});
 		if (rows.length >= limit) break;
 	}
+	return rows;
+}
 
+/**
+ * Parse active unverified `score === 0` research-first spike rows from
+ * `poly-strategy-index` purely from table columns (zero hardcoded spike IDs).
+ */
+export function parseActiveResearchStrategyRows(
+	markdown: string,
+	limit = 3,
+): StrategyRowSummary[] {
+	const rows: StrategyRowSummary[] = [];
+	for (const row of parseStrategyIndexTable(markdown)) {
+		if (row.numericScore !== 0) continue;
+		if (!/^research first\b/i.test(row.agentDaysCell)) continue;
+		if (!/\[spike\.\d+\]\(/i.test(row.itemsCell)) continue;
+		if (
+			INACTIVE_RESEARCH_PATTERN.test(row.strategyCell) ||
+			INACTIVE_RESEARCH_PATTERN.test(row.agentDaysCell) ||
+			INACTIVE_RESEARCH_PATTERN.test(row.itemsCell)
+		) {
+			continue;
+		}
+		rows.push({
+			rank: row.rank,
+			strategy: extractStrategyTitle(row.strategyCell, 80),
+			score: row.scoreStr,
+			proofLevel: extractProofLevel(row.proofCell),
+			items: truncateSafeMarkdown(row.itemsCell, 75),
+		});
+		if (rows.length >= limit) break;
+	}
 	return rows;
 }
 
@@ -210,24 +288,50 @@ export function parseRoadmapPhases(markdown: string, limit = 4): string[] {
 	for (const line of markdown.split(/\r?\n/)) {
 		const match = /^###\s+(P\d+\b.*)$/.exec(line.trim());
 		if (match?.[1]) {
-			phases.push(truncateSafeMarkdown(match[1], 110));
+			phases.push(truncateSafeMarkdown(match[1], 65));
 			if (phases.length >= limit) break;
 		}
 	}
 	return phases;
 }
 
+function formatCompactMetricValue(value: number): string {
+	if (Number.isInteger(value)) return String(value);
+	if (value !== 0 && Math.abs(value) < 0.01) {
+		return String(Number(value.toPrecision(2)));
+	}
+	return String(Number(value.toFixed(2)));
+}
+
+function formatComparator(comparator: string): string {
+	switch (comparator) {
+		case "lte":
+			return "<=";
+		case "gte":
+			return ">=";
+		case "lt":
+			return "<";
+		case "gt":
+			return ">";
+		default:
+			return comparator;
+	}
+}
+
 function formatGoalStatusLines(progress: GoalsProgress): string[] {
 	const lines: string[] = [];
+	if (progress.stale) {
+		lines.push(
+			`- Stale: ${progress.stale.reason} (${progress.stale.ageSeconds}s old)`,
+		);
+	}
 	if (progress.goals.length === 0) {
 		lines.push("- Active goals: none returned by `goalProgress`");
 	} else {
 		for (const goal of progress.goals) {
 			const due = goal.evaluateAt ? goal.evaluateAt.slice(0, 10) : "none";
 			if (goal.configurationError) {
-				lines.push(
-					`- \`${goal.id}\` (by ${due}): configuration error`,
-				);
+				lines.push(`- \`${goal.id}\` (by ${due}): configuration error`);
 				continue;
 			}
 			if (goal.kpis.length === 0) {
@@ -237,9 +341,9 @@ function formatGoalStatusLines(progress: GoalsProgress): string[] {
 			const kpiParts = goal.kpis.map((k) => {
 				const val =
 					k.assessment.value !== null
-						? `${k.assessment.value} ${k.assessment.unit}`
+						? `${formatCompactMetricValue(k.assessment.value)} ${k.assessment.unit}`
 						: "no_value";
-				return `${k.binding.metricId}=${k.assessment.status} (${val}, target ${k.binding.comparator} ${k.binding.target.value} ${k.binding.target.unit})`;
+				return `${k.binding.metricId}=${k.assessment.status} (${val}, target ${formatComparator(k.binding.comparator)} ${formatCompactMetricValue(k.binding.target.value)} ${k.binding.target.unit})`;
 			});
 			lines.push(`- \`${goal.id}\` (by ${due}): ${kpiParts.join("; ")}`);
 		}
@@ -247,13 +351,17 @@ function formatGoalStatusLines(progress: GoalsProgress): string[] {
 
 	const unbound = progress.unbound ?? [];
 	if (unbound.length > 0) {
-		const preview = unbound.slice(0, 5).map((u) => {
+		const preview = unbound.slice(0, 4).map((u) => {
 			const val =
-				u.latest.value !== null ? `${u.latest.value} ${u.latest.unit}` : "null";
+				u.latest.value !== null
+					? `${formatCompactMetricValue(u.latest.value)} ${u.latest.unit}`
+					: "null";
 			return `\`${u.metric.id}\`=${u.latest.viewState}(${val})`;
 		});
-		const extra = unbound.length > 5 ? ` (+${unbound.length - 5} more)` : "";
-		lines.push(`- Unbound metrics (${unbound.length}): ${preview.join(", ")}${extra}`);
+		const extra = unbound.length > 4 ? ` (+${unbound.length - 4} more)` : "";
+		lines.push(
+			`- Unbound metrics (${unbound.length}): ${preview.join(", ")}${extra}`,
+		);
 	}
 
 	const orphans = progress.orphans ?? [];
@@ -295,7 +403,28 @@ export function renderPolyFoundationalSnapshot(
 		}
 	}
 
-	lines.push("", "### Goal statuses (`goalProgress` vs static `## Goals` above)");
+	if (input.researchPriors) {
+		lines.push(
+			"",
+			"### Active research priors (`poly-strategy-index`, score 0)",
+		);
+		if (input.researchPriors.status === "unavailable") {
+			lines.push(`- unavailable (${input.researchPriors.reason})`);
+		} else if (input.researchPriors.data.length === 0) {
+			lines.push("- none");
+		} else {
+			for (const row of input.researchPriors.data) {
+				lines.push(
+					`- #${row.rank} (score 0, level ${row.proofLevel}): ${row.strategy} · items: ${row.items}`,
+				);
+			}
+		}
+	}
+
+	lines.push(
+		"",
+		"### Goal statuses (`goalProgress` vs static `## Goals` above)",
+	);
 	if (input.goalProgress.status === "unavailable") {
 		lines.push(`- unavailable (${input.goalProgress.reason})`);
 	} else {
@@ -322,7 +451,7 @@ export function renderPolyFoundationalSnapshot(
 					? `, rank ${Number(item.rankScore.toFixed(2))}`
 					: "";
 			lines.push(
-				`- \`${item.id}\` [${item.status}${score}]: ${truncateSafeMarkdown(item.title, 100)}`,
+				`- \`${item.id}\` [${item.status}${score}]: ${truncateSafeMarkdown(item.title, 78)}`,
 			);
 		}
 	}
