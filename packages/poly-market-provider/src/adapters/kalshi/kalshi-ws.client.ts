@@ -40,7 +40,7 @@ const TICKER_NO_PING_IDLE_WATCHDOG_MS = 120_000;
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
 const UPDATE_ACK_TIMEOUT_MS = 5_000;
-const ADD_ERROR_COOLDOWN_MS = 5_000;
+const UPDATE_ERROR_COOLDOWN_MS = 5_000;
 const RESYNC_FALLBACK_TIMEOUT_MS = 2_000;
 const SEQ_GAP_ESCALATION_COUNT = 3;
 const SEQ_GAP_ESCALATION_WINDOW_MS = 30_000;
@@ -249,6 +249,7 @@ export class KalshiWsClient implements VenueStreamPort {
 	private resyncFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 	private seqGapTimesMs: number[] = [];
 	private addErrorCooldownUntilMs = new Map<string, number>();
+	private deleteErrorCooldownUntilMs = new Map<string, number>();
 	private desiredTickers = new Set<string>();
 	private subscribedTickers = new Set<string>();
 	private readonly latestQuotes = new Map<string, VenueTickerUpdate>();
@@ -323,6 +324,11 @@ export class KalshiWsClient implements VenueStreamPort {
 		for (const existing of [...this.addErrorCooldownUntilMs.keys()]) {
 			if (!next.has(existing)) {
 				this.addErrorCooldownUntilMs.delete(existing);
+			}
+		}
+		for (const existing of [...this.deleteErrorCooldownUntilMs.keys()]) {
+			if (next.has(existing)) {
+				this.deleteErrorCooldownUntilMs.delete(existing);
 			}
 		}
 		if (this.socket && this.socket.readyState === 1) {
@@ -488,6 +494,7 @@ export class KalshiWsClient implements VenueStreamPort {
 		this.clearPendingUpdate();
 		this.clearResyncState();
 		this.addErrorCooldownUntilMs.clear();
+		this.deleteErrorCooldownUntilMs.clear();
 		this.subscribedTickers.clear();
 	}
 
@@ -795,7 +802,13 @@ export class KalshiWsClient implements VenueStreamPort {
 		}
 		const toRemove: string[] = [];
 		for (const ticker of this.subscribedTickers) {
-			if (!this.desiredTickers.has(ticker)) toRemove.push(ticker);
+			if (this.desiredTickers.has(ticker)) continue;
+			const cooldownUntil = this.deleteErrorCooldownUntilMs.get(ticker);
+			if (cooldownUntil !== undefined) {
+				if (cooldownUntil > nowMs) continue;
+				this.deleteErrorCooldownUntilMs.delete(ticker);
+			}
+			toRemove.push(ticker);
 		}
 
 		if (toAdd.length === 0 && toRemove.length === 0) return;
@@ -834,7 +847,15 @@ export class KalshiWsClient implements VenueStreamPort {
 			} catch {
 				// Isolate listener failures.
 			}
-			if (this.stopped || this.pendingCloseCode !== null) return;
+			if (
+				this.stopped ||
+				this.pendingCloseCode !== null ||
+				this.socket !== sock ||
+				this.sid !== pendingSid ||
+				this.resyncingSid !== null
+			) {
+				return;
+			}
 			this.beginInPlaceResyncOrClose({
 				errorCode: "update_subscription_timeout",
 				sid: pendingSid,
@@ -902,10 +923,12 @@ export class KalshiWsClient implements VenueStreamPort {
 				this.clearPendingUpdate();
 				if (matchingUpdate.action === "add_markets") {
 					for (const ticker of matchingUpdate.tickers) {
+						this.addErrorCooldownUntilMs.delete(ticker);
 						this.subscribedTickers.add(ticker);
 					}
 				} else {
 					for (const ticker of matchingUpdate.tickers) {
+						this.deleteErrorCooldownUntilMs.delete(ticker);
 						this.subscribedTickers.delete(ticker);
 					}
 				}
@@ -937,6 +960,24 @@ export class KalshiWsClient implements VenueStreamPort {
 			const code = strictInt(msg?.code);
 			const errorCode =
 				code !== null ? `kalshi_ws_error_${code}` : "kalshi_ws_error_unknown";
+			if (
+				this.resyncingSid !== null &&
+				frameId !== null &&
+				frameId === this.resyncUnsubCmdId
+			) {
+				this.emitDiagnostic(errorCode, { sid: this.resyncingSid });
+				const sock = this.socket;
+				this.lastSeq = null;
+				this.clearPendingUpdate();
+				this.clearResyncState();
+				this.pendingCloseCode = "seq_gap";
+				try {
+					sock?.close(4001, "seq_gap");
+				} catch {
+					// Close handler covers dead sockets.
+				}
+				return;
+			}
 			const matchingUpdate =
 				this.pendingUpdate !== null && frameId === this.pendingUpdate.id
 					? this.pendingUpdate
@@ -950,11 +991,20 @@ export class KalshiWsClient implements VenueStreamPort {
 			);
 			if (matchingUpdate !== null) {
 				this.clearPendingUpdate();
+				const cooldownUntil = this.now() + UPDATE_ERROR_COOLDOWN_MS;
 				if (matchingUpdate.action === "add_markets") {
-					const cooldownUntil = this.now() + ADD_ERROR_COOLDOWN_MS;
 					for (const ticker of matchingUpdate.tickers) {
 						if (this.desiredTickers.has(ticker)) {
 							this.addErrorCooldownUntilMs.set(ticker, cooldownUntil);
+						}
+					}
+				} else {
+					for (const ticker of matchingUpdate.tickers) {
+						if (
+							!this.desiredTickers.has(ticker) &&
+							this.subscribedTickers.has(ticker)
+						) {
+							this.deleteErrorCooldownUntilMs.set(ticker, cooldownUntil);
 						}
 					}
 				}
@@ -980,6 +1030,7 @@ export class KalshiWsClient implements VenueStreamPort {
 				if (this.lastSeq !== null && seq !== this.lastSeq + 1) {
 					const expectedSeq = this.lastSeq + 1;
 					const sid = this.sid;
+					const sock = this.socket;
 					const updateInFlight = this.pendingUpdate?.action ?? null;
 					const frameType = frame.type;
 					try {
@@ -987,7 +1038,15 @@ export class KalshiWsClient implements VenueStreamPort {
 					} catch {
 						// Isolate listener failures.
 					}
-					if (this.stopped || this.pendingCloseCode !== null) return;
+					if (
+						this.stopped ||
+						this.pendingCloseCode !== null ||
+						this.socket !== sock ||
+						this.sid !== sid ||
+						this.resyncingSid !== null
+					) {
+						return;
+					}
 					this.beginInPlaceResyncOrClose({
 						errorCode: "seq_gap",
 						expectedSeq,
