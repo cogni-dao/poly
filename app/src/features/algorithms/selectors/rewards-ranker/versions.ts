@@ -33,6 +33,7 @@ import {
 export const REWARDS_RANKER_V2_VERSION = "rewards-ranker/v2";
 export const REWARDS_RANKER_V3_VERSION = "rewards-ranker/v3";
 export const REWARDS_RANKER_V4_VERSION = "rewards-ranker/v4";
+export const REWARDS_RANKER_V5_VERSION = "rewards-ranker/v5";
 
 export interface RewardsRankerVersionConfig extends RewardsRankerConfig {
 	/** Optional pure pre-enrichment seed selection rules (`rewards-ranker/v3+`). */
@@ -75,6 +76,23 @@ export const REWARDS_RANKER_V4_CONFIG: RewardsRankerVersionConfig =
 		minDailyRewardUsd: 2.0,
 	});
 
+/**
+ * Append-only selector version (`task.1791071387`): same preselect, 6h jump
+ * screen, whale-skew guard (`maxBookImbalanceRatio: 5`), and $2.00/d gross
+ * floor as `v4`, adding calm-pool turnover `EV_slot` filtering and ranking
+ * (`estRew = 0.75 * gross`, `5%` turnover capture adverse cost with taker fee
+ * curve when `feesEnabled !== false`, requiring unrounded `EV_slot > 0`).
+ */
+export const REWARDS_RANKER_V5_CONFIG: RewardsRankerVersionConfig =
+	Object.freeze({
+		...REWARDS_RANKER_V4_CONFIG,
+		rewardUptimeFactor: 0.75,
+		turnoverCaptureRate: 0.05,
+		turnoverAdverseBaseRate: 0.01,
+		turnoverFeeRateWhenEnabled: 0.01,
+		minTurnoverEvDailyUsd: 0,
+	});
+
 export const REWARDS_RANKER_VERSIONS: Readonly<
 	Record<string, RewardsRankerVersionConfig>
 > = Object.freeze({
@@ -82,6 +100,7 @@ export const REWARDS_RANKER_VERSIONS: Readonly<
 	[REWARDS_RANKER_V2_VERSION]: REWARDS_RANKER_V2_CONFIG,
 	[REWARDS_RANKER_V3_VERSION]: REWARDS_RANKER_V3_CONFIG,
 	[REWARDS_RANKER_V4_VERSION]: REWARDS_RANKER_V4_CONFIG,
+	[REWARDS_RANKER_V5_VERSION]: REWARDS_RANKER_V5_CONFIG,
 });
 
 export const REWARDS_RANKER_ABSENT_VERSION = REWARDS_RANKER_VERSION;

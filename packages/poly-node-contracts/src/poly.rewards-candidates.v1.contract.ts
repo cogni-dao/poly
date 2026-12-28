@@ -34,6 +34,7 @@ export const PolyRewardsExclusionReasonSchema = z.enum([
 	"missing_field",
 	"secondary_event_market",
 	"book_imbalanced",
+	"turnover_ev_negative",
 ]);
 export type PolyRewardsExclusionReason = z.infer<
 	typeof PolyRewardsExclusionReasonSchema
@@ -77,6 +78,12 @@ export const PolyRewardsCandidateMetricsSchema = z.object({
 	spreadCents: z.number().finite().nonnegative(),
 	/** Hours remaining until event endDate; null when unavailable. */
 	hoursToExpiry: z.number().finite().nullable(),
+	/** Modeled daily passive turnover adverse-selection + fee cost (`rewards-ranker/v5+`). */
+	turnoverAdverseCostUsd: z.number().finite().nonnegative().optional(),
+	/** Modeled slot EV after uptime discount and turnover adverse cost (`rewards-ranker/v5+`). */
+	evSlotNetDailyUsd: z.number().finite().optional(),
+	/** Break-even volume capture percentage (`estRew / unitAdv * 100`, null when `unitAdv === 0`, `rewards-ranker/v5+`). */
+	breakEvenCapturePct: z.number().finite().nonnegative().nullable().optional(),
 });
 export type PolyRewardsCandidateMetrics = z.infer<
 	typeof PolyRewardsCandidateMetricsSchema
@@ -108,7 +115,8 @@ export type PolyRewardsCandidate = z.infer<typeof PolyRewardsCandidateSchema>;
 /**
  * Non-breaking exclusion counts schema (`zod ^4.1.12`): the 10 legacy keys
  * remain required so rolling-deploy SWR payloads stay valid, while
- * `book_imbalanced` is optional (emitted only when `maxBookImbalanceRatio` is active).
+ * `book_imbalanced` (v4+) and `turnover_ev_negative` (v5+) are optional and
+ * emitted only when their respective config gates are active.
  */
 export const PolyRewardsExclusionCountsSchema = z.object({
 	sports_excluded: z.number().int().nonnegative(),
@@ -122,6 +130,7 @@ export const PolyRewardsExclusionCountsSchema = z.object({
 	missing_field: z.number().int().nonnegative(),
 	secondary_event_market: z.number().int().nonnegative(),
 	book_imbalanced: z.number().int().nonnegative().optional(),
+	turnover_ev_negative: z.number().int().nonnegative().optional(),
 });
 
 export const PolyRewardsCandidatesStatusSchema = z.enum([

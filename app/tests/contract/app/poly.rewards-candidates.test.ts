@@ -130,7 +130,7 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		mockGetCandidates.mockReset();
 	});
 
-	it("returns 200 with contract-valid ranked candidates for both 10-key legacy and 11-key v4 payloads", async () => {
+	it("returns 200 with contract-valid ranked candidates for 10-key legacy, 11-key v4, and 12-key v5 payloads", async () => {
 		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: SAMPLE_OK });
 		const res = await GET(
 			new NextRequest(
@@ -142,6 +142,15 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		expect(body.candidates[0]?.conditionId).toBe("0xweather1");
 		expect(
 			Object.hasOwn(body.universeCounts.excludedByReason, "book_imbalanced"),
+		).toBe(false);
+		expect(
+			Object.hasOwn(
+				body.universeCounts.excludedByReason,
+				"turnover_ev_negative",
+			),
+		).toBe(false);
+		expect(
+			Object.hasOwn(body.candidates[0]?.metrics ?? {}, "evSlotNetDailyUsd"),
 		).toBe(false);
 		expect(mockGetCandidates).toHaveBeenCalledWith({
 			version: "rewards-ranker/v1",
@@ -172,6 +181,69 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		);
 		expect(bodyV4.selectorVersion).toBe("rewards-ranker/v4");
 		expect(bodyV4.universeCounts.excludedByReason.book_imbalanced).toBe(2);
+		expect(
+			Object.hasOwn(
+				bodyV4.universeCounts.excludedByReason,
+				"turnover_ev_negative",
+			),
+		).toBe(false);
+		expect(
+			Object.hasOwn(bodyV4.candidates[0]?.metrics ?? {}, "evSlotNetDailyUsd"),
+		).toBe(false);
+
+		const sampleV5 = {
+			...sampleV4,
+			selectorVersion: "rewards-ranker/v5",
+			universeCounts: {
+				...sampleV4.universeCounts,
+				eligible: 2,
+				returned: 2,
+				excludedByReason: {
+					...sampleV4.universeCounts.excludedByReason,
+					turnover_ev_negative: 4,
+				},
+			},
+			candidates: [
+				{
+					...SAMPLE_OK.candidates[0],
+					metrics: {
+						...SAMPLE_OK.candidates[0].metrics,
+						turnoverAdverseCostUsd: 1.5,
+						evSlotNetDailyUsd: 1.5,
+						breakEvenCapturePct: 10,
+					},
+				},
+				{
+					...SAMPLE_OK.candidates[0],
+					conditionId: "0xweather2",
+					rank: 2,
+					volume24hUsd: 0,
+					metrics: {
+						...SAMPLE_OK.candidates[0].metrics,
+						turnoverAdverseCostUsd: 0,
+						evSlotNetDailyUsd: 3,
+						breakEvenCapturePct: null,
+					},
+				},
+			],
+		};
+		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: sampleV5 });
+		const resV5 = await GET(
+			new NextRequest(
+				"http://localhost/api/v1/public/poly/rewards-candidates?version=rewards-ranker/v5&slotCapUsd=20&limit=10",
+			),
+		);
+		expect(resV5.status).toBe(200);
+		const bodyV5 = PolyRewardsCandidatesResponseSchema.parse(
+			await resV5.json(),
+		);
+		expect(bodyV5.selectorVersion).toBe("rewards-ranker/v5");
+		expect(bodyV5.universeCounts.excludedByReason.book_imbalanced).toBe(2);
+		expect(bodyV5.universeCounts.excludedByReason.turnover_ev_negative).toBe(4);
+		expect(bodyV5.candidates[0]?.metrics.turnoverAdverseCostUsd).toBe(1.5);
+		expect(bodyV5.candidates[0]?.metrics.evSlotNetDailyUsd).toBe(1.5);
+		expect(bodyV5.candidates[0]?.metrics.breakEvenCapturePct).toBe(10);
+		expect(bodyV5.candidates[1]?.metrics.breakEvenCapturePct).toBeNull();
 	});
 
 	it("returns 400 with no-store on unknown version or invalid query", async () => {
