@@ -38,6 +38,10 @@ const DEFAULT_TIMEOUT_MS = 6_000;
 const DEFAULT_MAX_ENRICH = 72;
 const DEFAULT_CONCURRENCY = 4;
 const GAMMA_HYDRATE_CHUNK_SIZE = 20;
+export const GAMMA_DEAD_TAIL_MAX_ASK = 0.02;
+const DEFAULT_EVENT_PROB_SUM_TTL_MS = 20_000;
+const DEFAULT_EVENT_PROB_SUM_TIMEOUT_MS = 5_000;
+const DEFAULT_EVENT_PROB_SUM_MAX_ENTRIES = 128;
 
 const SPORTS_PREFIXES = [
 	"nba-",
@@ -253,6 +257,7 @@ function toFiniteNumber(
 	val: number | string | null | undefined,
 ): number | null {
 	if (val === null || val === undefined) return null;
+	if (typeof val === "string" && val.trim().length === 0) return null;
 	const n = typeof val === "number" ? val : Number(val);
 	return Number.isFinite(n) ? n : null;
 }
@@ -297,10 +302,12 @@ function parseUmaStatuses(
  * Pure metadata passthrough computing Gamma weather event probability sum over
  * raw `ev.markets` before `parseGammaMarketSeed` filters. Gated on `negRisk`;
  * returns `null` when `< 2` unique active markets, any active market has
- * `acceptingOrders === false`, or any active market lacks `[0, 1]` inclusive
- * `bestBid`/`bestAsk` with `bestAsk >= bestBid`. Zero thresholds or decisions.
+ * `acceptingOrders === false`, or any active market lacks valid `[0, 1]`
+ * inclusive quotes (`bestBid: null | undefined` falls back to `bid = 0`
+ * strictly when `0 < bestAsk <= GAMMA_DEAD_TAIL_MAX_ASK` to handle dead
+ * far-tail brackets; blank strings always fail safe as `null`).
  */
-function computeGammaEventProbSum(
+export function computeGammaEventProbSum(
 	ev: z.infer<typeof GammaEventSchema>,
 ): number | null {
 	const uniqueActive = new Map<string, z.infer<typeof GammaMarketSchema>>();
@@ -323,14 +330,134 @@ function computeGammaEventProbSum(
 	let sum = 0;
 	for (const m of activeList) {
 		if (m.acceptingOrders === false) return null;
-		const bid = toFiniteNumber(m.bestBid);
 		const ask = toFiniteNumber(m.bestAsk);
-		if (bid === null || ask === null || bid < 0 || ask > 1 || ask < bid) {
+		if (ask === null || ask < 0 || ask > 1) {
 			return null;
+		}
+		let bid: number;
+		if (m.bestBid === null || m.bestBid === undefined) {
+			if (!(ask > 0 && ask <= GAMMA_DEAD_TAIL_MAX_ASK)) {
+				return null;
+			}
+			bid = 0;
+		} else {
+			const parsedBid = toFiniteNumber(m.bestBid);
+			if (parsedBid === null || parsedBid < 0 || ask < parsedBid) {
+				return null;
+			}
+			bid = parsedBid;
 		}
 		sum += (bid + ask) / 2;
 	}
 	return Number.isFinite(sum) ? sum : null;
+}
+
+export interface GammaEventProbSumReading {
+	readonly eventSumProb: number | null;
+	readonly observedAtMs: number;
+}
+
+export interface GammaEventProbSumReader {
+	read(eventSlug: string): Promise<GammaEventProbSumReading | null>;
+}
+
+export interface GammaEventProbSumReaderOptions {
+	readonly fetchFn?: typeof fetch;
+	readonly gammaBaseUrl?: string;
+	readonly timeoutMs?: number;
+	readonly ttlMs?: number;
+	readonly maxEntries?: number;
+	readonly now?: () => number;
+}
+
+/**
+ * Single-flight, TTL-cached Gamma `/events?slug=...` probability-sum reader
+ * (`task.1791071402`). Cache hits preserve the original fetch's `observedAtMs`;
+ * transport/schema/slug-miss errors return `null` without caching failure.
+ */
+export function createGammaEventProbSumReader(
+	options: GammaEventProbSumReaderOptions = {},
+): GammaEventProbSumReader {
+	const fetchFn = options.fetchFn ?? fetch;
+	const gammaBaseUrl = options.gammaBaseUrl ?? DEFAULT_GAMMA_URL;
+	const timeoutMs = options.timeoutMs ?? DEFAULT_EVENT_PROB_SUM_TIMEOUT_MS;
+	const ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_EVENT_PROB_SUM_TTL_MS);
+	const maxEntries = Math.max(
+		1,
+		Math.floor(options.maxEntries ?? DEFAULT_EVENT_PROB_SUM_MAX_ENTRIES),
+	);
+	const now = options.now ?? Date.now;
+
+	const cache = new Map<string, GammaEventProbSumReading>();
+	const inFlight = new Map<string, Promise<GammaEventProbSumReading | null>>();
+
+	const evictBeforeInsert = (atMs: number) => {
+		for (const [key, entry] of cache) {
+			if (atMs - entry.observedAtMs >= ttlMs) {
+				cache.delete(key);
+			}
+		}
+		while (cache.size >= maxEntries) {
+			const oldestKey = cache.keys().next().value;
+			if (oldestKey === undefined) break;
+			cache.delete(oldestKey);
+		}
+	};
+
+	return {
+		async read(eventSlug: string): Promise<GammaEventProbSumReading | null> {
+			const slug = eventSlug.trim().toLowerCase();
+			if (slug.length === 0) return null;
+
+			const cached = cache.get(slug);
+			if (cached) {
+				if (now() - cached.observedAtMs < ttlMs) {
+					return cached;
+				}
+				cache.delete(slug);
+			}
+
+			const pending = inFlight.get(slug);
+			if (pending) return pending;
+
+			const promise = (async (): Promise<GammaEventProbSumReading | null> => {
+				try {
+					const raw = await fetchJsonWithTimeout(
+						fetchFn,
+						`${gammaBaseUrl}/events?slug=${encodeURIComponent(slug)}`,
+						timeoutMs,
+					);
+					if (!Array.isArray(raw)) return null;
+					let matched: z.infer<typeof GammaEventSchema> | null = null;
+					for (const item of raw) {
+						const parsed = GammaEventSchema.safeParse(item);
+						if (
+							parsed.success &&
+							parsed.data.slug.trim().toLowerCase() === slug
+						) {
+							matched = parsed.data;
+							break;
+						}
+					}
+					if (!matched) return null;
+					const observedAtMs = now();
+					const reading: GammaEventProbSumReading = {
+						eventSumProb: computeGammaEventProbSum(matched),
+						observedAtMs,
+					};
+					evictBeforeInsert(observedAtMs);
+					cache.set(slug, reading);
+					return reading;
+				} catch {
+					return null;
+				} finally {
+					inFlight.delete(slug);
+				}
+			})();
+			inFlight.set(slug, promise);
+			return promise;
+		},
+	};
 }
 
 function parseJsonStringTuple(

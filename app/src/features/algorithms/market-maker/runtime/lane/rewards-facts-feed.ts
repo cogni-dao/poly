@@ -17,7 +17,8 @@
  *     WS book update received while the HTTP request was in flight.
  *   - FAIL_SAFE_WEATHER — unparseable stations or missing weather state yield
  *     `weatherFloor: null`; METAR errors never crash the feed.
- * Side-effects: one WS book subscription, two unref'd refresh timers.
+ * Side-effects: one WS book subscription, two unref'd refresh timers (three
+ *   when `readEventSumProb` is supplied).
  * Links: https://poly.cognidao.org/knowledge/rewards-maker-design,
  *   work/items/task.1791071367
  * @public
@@ -42,7 +43,16 @@ import type {
 export const REWARDS_FACTS_FEED_DEFAULTS = {
 	restBookRefreshMs: 15_000,
 	metadataRefreshMs: 25_000,
+	eventSumProbRefreshMs: 20_000,
 } as const;
+
+export interface RewardsEventSumProbReading {
+	readonly eventSumProb: number | null;
+	readonly observedAtMs: number;
+}
+
+export type RewardsEventSumProbReader =
+	() => Promise<RewardsEventSumProbReading | null>;
 
 export interface RewardsRestBookTop {
 	readonly bestBid: number;
@@ -100,6 +110,8 @@ export interface RewardsFactsFeedInit {
 	readonly question?: string | null | undefined;
 	readonly eventSumProb?: number | null | undefined;
 	readonly eventSumProbObservedAtMs?: number | null | undefined;
+	readonly readEventSumProb?: RewardsEventSumProbReader | null | undefined;
+	readonly eventSumProbRefreshMs?: number | undefined;
 	readonly books: MarketMakerBookSource;
 	readonly readRestBookTop: RewardsRestBookTopReader;
 	readonly readMetadata: MarketMakerMetadataReader;
@@ -135,6 +147,19 @@ export function createRewardsFactsFeed(
 		init.restBookRefreshMs ?? REWARDS_FACTS_FEED_DEFAULTS.restBookRefreshMs;
 	const metadataRefreshMs =
 		init.metadataRefreshMs ?? REWARDS_FACTS_FEED_DEFAULTS.metadataRefreshMs;
+	const eventSumProbRefreshMs =
+		init.eventSumProbRefreshMs ??
+		REWARDS_FACTS_FEED_DEFAULTS.eventSumProbRefreshMs;
+
+	const cleanRewardsMeta: MarketMakerRewardsFacts | null = init.rewardsMeta
+		? {
+				maxSpreadCents: init.rewardsMeta.maxSpreadCents,
+				minSizeShares: init.rewardsMeta.minSizeShares,
+			}
+		: null;
+	let eventSumProb: number | null | undefined = init.eventSumProb;
+	let eventSumProbObservedAtMs: number | null | undefined =
+		init.eventSumProbObservedAtMs;
 
 	const slots: TokenSlotState[] = init.assignment.tokens.map((t) => ({
 		tokenId: t.tokenId,
@@ -215,6 +240,38 @@ export function createRewardsFactsFeed(
 		if (latestObservedAtMs !== null) emit(latestObservedAtMs);
 	};
 
+	const refreshEventSumProb = async () => {
+		if (stopped || !init.readEventSumProb) return;
+		const result = await init.readEventSumProb().catch(() => null);
+		if (stopped || result === null) return;
+		if (!Number.isFinite(result.observedAtMs)) return;
+		if (
+			eventSumProbObservedAtMs !== undefined &&
+			eventSumProbObservedAtMs !== null &&
+			result.observedAtMs < eventSumProbObservedAtMs
+		) {
+			return;
+		}
+		const prevSum = eventSumProb;
+		const prevObsMs = eventSumProbObservedAtMs;
+		eventSumProb = result.eventSumProb;
+		eventSumProbObservedAtMs = result.observedAtMs;
+		const becameFresh =
+			prevObsMs === undefined ||
+			prevObsMs === null ||
+			result.observedAtMs - prevObsMs > eventSumProbRefreshMs * 1.5;
+		const sumChanged =
+			(prevSum === undefined || prevSum === null) !==
+				(result.eventSumProb === null) ||
+			(prevSum !== undefined &&
+				prevSum !== null &&
+				result.eventSumProb !== null &&
+				Math.abs(result.eventSumProb - prevSum) > 1e-9);
+		if (becameFresh || sumChanged) {
+			emit(result.observedAtMs);
+		}
+	};
+
 	// Seed immediately from cached WS state if present before subscribing.
 	const tokenIds = slots.map((s) => s.tokenId);
 	if (init.books.current) {
@@ -259,11 +316,24 @@ export function createRewardsFactsFeed(
 		void refreshMetadata();
 	}, metadataRefreshMs);
 	(metaTimer as { unref?: () => void }).unref?.();
+	const eventSumProbTimer = init.readEventSumProb
+		? setIntervalFn(() => {
+				void refreshEventSumProb();
+			}, eventSumProbRefreshMs)
+		: null;
+	if (eventSumProbTimer !== null) {
+		(eventSumProbTimer as { unref?: () => void }).unref?.();
+	}
 
 	let inFlightRefresh: Promise<void> | null = null;
 	const refresh = (): Promise<void> => {
 		if (inFlightRefresh) return inFlightRefresh;
-		inFlightRefresh = Promise.all([refreshRestBooks(), refreshMetadata()]).then(
+		const tasks: Array<Promise<void>> = [
+			refreshRestBooks(),
+			refreshMetadata(),
+		];
+		if (init.readEventSumProb) tasks.push(refreshEventSumProb());
+		inFlightRefresh = Promise.all(tasks).then(
 			() => {
 				inFlightRefresh = null;
 			},
@@ -287,7 +357,7 @@ export function createRewardsFactsFeed(
 					metadata: s.metadata,
 				})),
 				game: null,
-				...(init.rewardsMeta ? { rewards: init.rewardsMeta } : {}),
+				...(cleanRewardsMeta ? { rewards: cleanRewardsMeta } : {}),
 				...(init.endDateMs !== null && Number.isFinite(init.endDateMs)
 					? { endDateMs: init.endDateMs }
 					: {}),
@@ -301,11 +371,9 @@ export function createRewardsFactsFeed(
 						: null,
 					weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 					...(weatherStationExpected ? { weatherStationExpected: true } : {}),
-					...(init.eventSumProb !== undefined
-						? { eventSumProb: init.eventSumProb }
-						: {}),
-					...(init.eventSumProbObservedAtMs !== undefined
-						? { eventSumProbObservedAtMs: init.eventSumProbObservedAtMs }
+					...(eventSumProb !== undefined ? { eventSumProb } : {}),
+					...(eventSumProbObservedAtMs !== undefined
+						? { eventSumProbObservedAtMs }
 						: {}),
 				},
 			};
@@ -328,6 +396,7 @@ export function createRewardsFactsFeed(
 			stopped = true;
 			clearIntervalFn(restTimer);
 			clearIntervalFn(metaTimer);
+			if (eventSumProbTimer !== null) clearIntervalFn(eventSumProbTimer);
 			unsubBooks();
 			weatherSub?.stop();
 			listeners.clear();

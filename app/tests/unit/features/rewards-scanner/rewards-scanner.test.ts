@@ -13,7 +13,10 @@ import {
 } from "@/adapters/server/market-data/metar-weather-feed";
 import {
 	classifyCategory,
+	computeGammaEventProbSum,
+	createGammaEventProbSumReader,
 	createRewardsUniverseSource,
+	GAMMA_DEAD_TAIL_MAX_ASK,
 	isSportsMarket,
 	type RawRewardSeed,
 	resolveEffectiveEndDateMs,
@@ -729,5 +732,197 @@ describe("selectSeedsToEnrich (Wave 7 pre-filter, round-robin, non-weather reser
 		expect(
 			selectSeedsToEnrich(seeds, { maxEnrich: 0, nowMs: BASE_NOW }),
 		).toEqual([]);
+	});
+});
+
+describe("computeGammaEventProbSum & createGammaEventProbSumReader (task.1791071402)", () => {
+	it("computes dead-tail sum with bid=0 strictly when 0 < bestAsk <= GAMMA_DEAD_TAIL_MAX_ASK and rejects blank/non-tail quotes", () => {
+		expect(GAMMA_DEAD_TAIL_MAX_ASK).toBe(0.02);
+		const mk = (
+			conditionId: string,
+			bestBid: number | string | null | undefined,
+			bestAsk: number | string | null | undefined,
+			extra: Record<string, unknown> = {},
+		) => ({
+			conditionId,
+			closed: false,
+			acceptingOrders: true,
+			negRisk: true,
+			bestBid,
+			bestAsk,
+			...extra,
+		});
+
+		// Matches live Gamma Dallas/Warsaw shape: dead tails (bestBid null, bestAsk <= 0.02)
+		const validDeadTail = computeGammaEventProbSum({
+			slug: "highest-temperature-in-dallas-on-december-28-2026",
+			negRisk: true,
+			markets: [
+				mk("0x1", null, 0.002),
+				mk("0x2", undefined, 0.02),
+				mk("0x3", 0.48, 0.5),
+				mk("0x4", 0.49, 0.51),
+			],
+		});
+		expect(validDeadTail).toBeCloseTo(0.001 + 0.01 + 0.49 + 0.5, 10);
+
+		// Overround event sum (> 1.03) is passed through faithfully.
+		const overround = computeGammaEventProbSum({
+			slug: "overround-ev",
+			negRisk: true,
+			markets: [mk("0x1", 0.53, 0.54), mk("0x2", 0.53, 0.54)],
+		});
+		expect(overround).toBeCloseTo(1.07, 10);
+
+		// Non-tail one-sided (bestAsk > 0.02 with bestBid null) fails safe to null.
+		expect(
+			computeGammaEventProbSum({
+				slug: "non-tail-null-bid",
+				negRisk: true,
+				markets: [mk("0x1", null, 0.021), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// Blank-string bestBid must NOT coerce to 0.
+		expect(
+			computeGammaEventProbSum({
+				slug: "blank-bid",
+				negRisk: true,
+				markets: [mk("0x1", "", 0.002), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// Blank-string bestAsk must NOT coerce to 0.
+		expect(
+			computeGammaEventProbSum({
+				slug: "blank-ask",
+				negRisk: true,
+				markets: [mk("0x1", 0.48, "  "), mk("0x2", 0.48, 0.5)],
+			}),
+		).toBeNull();
+
+		// acceptingOrders === false or non-negRisk returns null.
+		expect(
+			computeGammaEventProbSum({
+				slug: "not-accepting",
+				negRisk: true,
+				markets: [
+					mk("0x1", 0.48, 0.5, { acceptingOrders: false }),
+					mk("0x2", 0.48, 0.5),
+				],
+			}),
+		).toBeNull();
+		expect(
+			computeGammaEventProbSum({
+				slug: "non-negrisk",
+				negRisk: false,
+				markets: [
+					mk("0x1", 0.48, 0.5, { negRisk: false }),
+					mk("0x2", 0.48, 0.5, { negRisk: false }),
+				],
+			}),
+		).toBeNull();
+	});
+
+	it("coalesces single-flight fetches, preserves original cache timestamp, matches exact slug, ignores failures, and evicts FIFO", async () => {
+		let nowMs = BASE_NOW;
+		const eventBody = (slug: string, bid = 0.5, ask = 0.52) => [
+			{
+				slug: "wrong-slug-first",
+				negRisk: true,
+				markets: [
+					{
+						conditionId: "0xw1",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: 0.9,
+						bestAsk: 0.95,
+					},
+					{
+						conditionId: "0xw2",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: 0.9,
+						bestAsk: 0.95,
+					},
+				],
+			},
+			{
+				slug,
+				negRisk: true,
+				markets: [
+					{
+						conditionId: "0x1",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: null,
+						bestAsk: 0.002,
+					},
+					{
+						conditionId: "0x2",
+						closed: false,
+						acceptingOrders: true,
+						bestBid: bid,
+						bestAsk: ask,
+					},
+				],
+			},
+		];
+
+		let calls = 0;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			calls += 1;
+			const url = String(input);
+			if (url.includes("err-event")) {
+				return new Response("boom", { status: 500 });
+			}
+			if (url.includes("miss-event")) {
+				return jsonResponse([{ slug: "other-event", negRisk: true, markets: [] }]);
+			}
+			await new Promise((r) => setTimeout(r, 10));
+			const match = /slug=([^&]+)/.exec(url);
+			const slug = match?.[1] ? decodeURIComponent(match[1]) : "";
+			return jsonResponse(eventBody(slug));
+		});
+
+		const reader = createGammaEventProbSumReader({
+			fetchFn,
+			ttlMs: 20_000,
+			maxEntries: 2,
+			now: () => nowMs,
+		});
+
+		expect(await reader.read("   ")).toBeNull();
+		expect(calls).toBe(0);
+
+		// Concurrent calls coalesce into one HTTP read.
+		const [r1, r2] = await Promise.all([
+			reader.read("Event-A"),
+			reader.read("  event-a "),
+		]);
+		expect(calls).toBe(1);
+		expect(r1?.eventSumProb).toBeCloseTo(0.001 + 0.51, 10);
+		expect(r1?.observedAtMs).toBe(BASE_NOW);
+		expect(r2).toEqual(r1);
+
+		// Cache hit advances clock but preserves ORIGINAL fetch observedAtMs.
+		nowMs = BASE_NOW + 10_000;
+		const rHit = await reader.read("event-a");
+		expect(calls).toBe(1);
+		expect(rHit?.observedAtMs).toBe(BASE_NOW);
+
+		// Error & slug-miss return null and do NOT cache.
+		expect(await reader.read("err-event")).toBeNull();
+		expect(await reader.read("miss-event")).toBeNull();
+		expect(calls).toBe(3);
+
+		// FIFO eviction at maxEntries=2: adding event-b and event-c evicts event-a.
+		nowMs = BASE_NOW + 11_000;
+		await reader.read("event-b");
+		nowMs = BASE_NOW + 12_000;
+		await reader.read("event-c");
+		const beforeRefetch = calls;
+		await reader.read("event-a");
+		expect(calls).toBe(beforeRefetch + 1);
 	});
 });

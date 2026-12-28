@@ -426,6 +426,96 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			});
 			fallbackSpecFeed.stop();
 		});
+
+		it("strips eventSumProb fields from facts.rewards, refreshes monotonically, clears on null, keeps on error, and avoids jitter wakes", async () => {
+			let nextPoll: Promise<{
+				eventSumProb: number | null;
+				observedAtMs: number;
+			} | null> = Promise.resolve({
+				eventSumProb: 1.005,
+				observedAtMs: NOW + 1_000,
+			});
+			const readEventSumProb = vi.fn(() => nextPoll);
+			const clearIntervalFn = vi.fn();
+			const wakes: number[] = [];
+
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: {
+					maxSpreadCents: 4,
+					minSizeShares: 5,
+					eventSumProb: 1.005,
+					eventSumProbObservedAtMs: NOW,
+				},
+				eventSumProb: 1.005,
+				eventSumProbObservedAtMs: NOW,
+				readEventSumProb,
+				eventSumProbRefreshMs: 20_000,
+				endDateMs: FUTURE_END,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+				clearInterval:
+					clearIntervalFn as unknown as typeof globalThis.clearInterval,
+			});
+			feed.subscribe((at) => wakes.push(at));
+
+			// facts.rewards MUST stay free of eventSumProb / eventSumProbObservedAtMs.
+			expect(feed.current()?.rewards).toEqual({
+				maxSpreadCents: 4,
+				minSizeShares: 5,
+			});
+
+			// Sub-1e-9 jitter does NOT emit a wake.
+			await feed.refresh();
+			expect(wakes).toEqual([]);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 1_000,
+			);
+
+			// Out-of-order older timestamp is ignored (monotonic guard).
+			nextPoll = Promise.resolve({
+				eventSumProb: 1.09,
+				observedAtMs: NOW + 500,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.005);
+			expect(wakes).toEqual([]);
+
+			// Material change updates state and wakes subscribers.
+			nextPoll = Promise.resolve({
+				eventSumProb: 1.06,
+				observedAtMs: NOW + 2_000,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(wakes).toEqual([NOW + 2_000]);
+
+			// Transport/schema failure (null or reject) preserves last good reading.
+			nextPoll = Promise.resolve(null);
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			nextPoll = Promise.reject(new Error("gamma_down"));
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(wakes).toEqual([NOW + 2_000]);
+
+			// Successful Gamma response with { eventSumProb: null } clears value.
+			nextPoll = Promise.resolve({
+				eventSumProb: null,
+				observedAtMs: NOW + 3_000,
+			});
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 3_000,
+			);
+			expect(wakes).toEqual([NOW + 2_000, NOW + 3_000]);
+
+			feed.stop();
+			expect(clearIntervalFn).toHaveBeenCalledTimes(3);
+		});
 	});
 
 	describe("evaluateCandidateObservation & evaluateInitialBatchDispatch (rewardsEntry)", () => {
