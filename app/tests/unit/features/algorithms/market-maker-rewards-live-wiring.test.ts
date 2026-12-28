@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import { describe, expect, it, vi } from "vitest";
+import { expectsWeatherFloor } from "@/adapters/server/market-data/metar-weather-parser";
 import { parseTopFromRestBook } from "@/bootstrap/jobs/rest-book-top";
 import type { MarketMakerEntryConfig } from "@/features/algorithms/market-maker/entry-config";
 import {
@@ -295,6 +296,135 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			expect(unsubBooks).toHaveBeenCalledOnce();
 			expect(stopWeather).toHaveBeenCalledOnce();
 			expect(clearIntervalFn).toHaveBeenCalledTimes(2);
+		});
+
+		it("wires expectsWeatherFloor (top-tail false, malformed METAR true) and forwards eventSumProb", () => {
+			expect(
+				expectsWeatherFloor({
+					resolutionSource:
+						"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-28T08:00:00Z",
+					groupItemTitle: "70-71°F",
+					question: "Will NYC hit 70-71°F?",
+				}),
+			).toBe(true);
+			expect(
+				expectsWeatherFloor({
+					resolutionSource:
+						"https://www.aviationweather.gov/api/data/metar?ids=BAD&date=not-a-date",
+					groupItemTitle: "70-71°F",
+				}),
+			).toBe(true);
+			expect(
+				expectsWeatherFloor({
+					resolutionSource:
+						"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-28T08:00:00Z",
+					groupItemTitle: "80°F or higher",
+				}),
+			).toBe(false);
+			expect(
+				expectsWeatherFloor({
+					resolutionSource:
+						"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-28T08:00:00Z",
+					groupItemTitle: "   ",
+					question: "Will NYC be 80°F or higher?",
+				}),
+			).toBe(false);
+			expect(
+				expectsWeatherFloor({
+					resolutionSource: "https://polymarket.com/event/calm-pool",
+					groupItemTitle: "Yes",
+				}),
+			).toBe(false);
+			expect(
+				expectsWeatherFloor({
+					resolutionSource:
+						"http://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-28T08:00:00Z",
+					groupItemTitle: "70-71°F",
+				}),
+			).toBe(false);
+
+			const makeFeed = (opts: {
+				resolutionSource?: string | null;
+				groupItemTitle?: string | null;
+				question?: string | null;
+				eventSumProb?: number | null;
+				eventSumProbObservedAtMs?: number | null;
+				withChecker?: boolean;
+				withSpec?: boolean;
+			}) =>
+				createRewardsFactsFeed({
+					assignment: BASE_ASSIGNMENT,
+					rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+					endDateMs: FUTURE_END,
+					resolutionSource: opts.resolutionSource,
+					groupItemTitle: opts.groupItemTitle,
+					question: opts.question,
+					...(opts.eventSumProb !== undefined
+						? { eventSumProb: opts.eventSumProb }
+						: {}),
+					...(opts.eventSumProbObservedAtMs !== undefined
+						? { eventSumProbObservedAtMs: opts.eventSumProbObservedAtMs }
+						: {}),
+					books: { subscribe: () => () => {} },
+					readRestBookTop: () => Promise.resolve(null),
+					readMetadata: () => Promise.resolve(null),
+					...(opts.withChecker !== false ? { expectsWeatherFloor } : {}),
+					...(opts.withSpec
+						? {
+								weatherFloorPort: {
+									register: () => ({ current: () => null, stop: () => {} }),
+								},
+								parseWeatherSpec: () => ({
+									icao: "KLGA",
+									dayStartUtcMs: NOW - 3_600_000,
+									dayEndUtcMs: FUTURE_END,
+									unit: "F",
+									bracketMaxInclusive: 71,
+								}),
+							}
+						: {}),
+					setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+					clearInterval:
+						(() => {}) as unknown as typeof globalThis.clearInterval,
+				});
+
+			const malformedFeed = makeFeed({
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=INVALID&date=bad",
+				groupItemTitle: "70-71°F",
+				eventSumProb: 1.02,
+				eventSumProbObservedAtMs: NOW - 500,
+			});
+			expect(malformedFeed.current()?.externalSignals).toEqual({
+				weatherFloor: null,
+				weatherObservedAtMs: null,
+				weatherStationExpected: true,
+				eventSumProb: 1.02,
+				eventSumProbObservedAtMs: NOW - 500,
+			});
+			malformedFeed.stop();
+
+			const topTailFeed = makeFeed({
+				resolutionSource:
+					"https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-28T08:00:00Z",
+				groupItemTitle: "80°F or higher",
+			});
+			expect(topTailFeed.current()?.externalSignals).toEqual({
+				weatherFloor: null,
+				weatherObservedAtMs: null,
+			});
+			topTailFeed.stop();
+
+			const fallbackSpecFeed = makeFeed({
+				withChecker: false,
+				withSpec: true,
+			});
+			expect(fallbackSpecFeed.current()?.externalSignals).toEqual({
+				weatherFloor: null,
+				weatherObservedAtMs: null,
+				weatherStationExpected: true,
+			});
+			fallbackSpecFeed.stop();
 		});
 	});
 

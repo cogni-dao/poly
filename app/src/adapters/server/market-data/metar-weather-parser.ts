@@ -316,9 +316,9 @@ function parseBracketUpperBound(
 	return null;
 }
 
-export function parseWeatherLocalDayWindow(
+function isAviationWeatherMetarUrl(
 	resolutionSource?: string | null | undefined,
-): WeatherLocalDayWindow | null {
+): URL | null {
 	const rawUrl = resolutionSource?.trim();
 	if (!rawUrl) return null;
 	let parsedUrl: URL;
@@ -335,6 +335,14 @@ export function parseWeatherLocalDayWindow(
 	) {
 		return null;
 	}
+	return parsedUrl;
+}
+
+export function parseWeatherLocalDayWindow(
+	resolutionSource?: string | null | undefined,
+): WeatherLocalDayWindow | null {
+	const parsedUrl = isAviationWeatherMetarUrl(resolutionSource);
+	if (!parsedUrl) return null;
 	const icao = parsedUrl.searchParams.get("ids")?.trim().toUpperCase() ?? "";
 	if (!ICAO_RE.test(icao)) return null;
 	const dateParam = parsedUrl.searchParams.get("date")?.trim() ?? "";
@@ -348,6 +356,23 @@ export function parseWeatherLocalDayWindow(
 	const dayEndUtcMs = dateMs - RESOLUTION_DATE_OFFSET_MS;
 	const dayStartUtcMs = computeStationDayStartUtcMs(icao, dayEndUtcMs);
 	return { icao, dayStartUtcMs, dayEndUtcMs };
+}
+
+/**
+ * Returns `true` when `resolutionSource` targets aviationweather.gov's METAR
+ * endpoint (even if `ids` or `date` is malformed, so fail-closed guards still
+ * refuse) and the bracket is not a top-tail (`or higher`, `above`, `+`) market
+ * where `parseWeatherMarketSpec` intentionally returns `null`.
+ */
+export function expectsWeatherFloor(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}): boolean {
+	if (!isAviationWeatherMetarUrl(args.resolutionSource)) return false;
+	const text = args.groupItemTitle?.trim() || args.question?.trim() || "";
+	if (text && TOP_TAIL_RE.test(text)) return false;
+	return true;
 }
 
 export function parseWeatherMarketSpec(args: {

@@ -73,6 +73,9 @@ _SLIM_MARKET_KEYS = (
     "volumeNum",
     "volume",
     "slug",
+    "question",
+    "endDate",
+    "events",
 )
 
 # First default: half of the 120 markets measured locally. Preview's paper-trader
@@ -257,6 +260,10 @@ class Candidate:
     daily_rate_usd: Optional[float] = None
     mid: Optional[float] = None
     rewards_meta: Optional[dict[str, Any]] = None
+    question: str = ""
+    end_date: Optional[str] = None
+    series_slug: str = ""
+    event_title: str = ""
 
 
 def parse_ts(value: Any) -> Optional[float]:
@@ -325,8 +332,29 @@ def candidates_from_events(events: list[Any], now_s: float, cfg: SlateConfig) ->
                 volume = float(market.get("volumeNum") if market.get("volumeNum") is not None else market.get("volume") or 0)
             except (TypeError, ValueError):
                 volume = 0.0
+            ev_slug = _extract_event_slug(market, str(event.get("slug") or "").strip())
+            mkt_slug = market.get("slug").strip() if isinstance(market.get("slug"), str) else ""
+            raw_events = market.get("events")
+            first_ev = raw_events[0] if isinstance(raw_events, list) and raw_events and isinstance(raw_events[0], dict) else {}
+            series_raw = event.get("seriesSlug") if isinstance(event.get("seriesSlug"), str) else first_ev.get("seriesSlug")
+            series_slug = series_raw.strip() if isinstance(series_raw, str) else ""
+            title_raw = event.get("title") if isinstance(event.get("title"), str) else first_ev.get("title")
+            event_title = title_raw.strip() if isinstance(title_raw, str) else ""
+            question = market.get("question").strip() if isinstance(market.get("question"), str) else ""
+            end_date = market.get("endDate").strip() if isinstance(market.get("endDate"), str) else None
             out[cid.lower()] = Candidate(
-                cid.lower(), (tokens[0], tokens[1]), (outcomes[0], outcomes[1]), start, kind, volume, str(event.get("slug") or "")
+                cid.lower(),
+                (tokens[0], tokens[1]),
+                (outcomes[0], outcomes[1]),
+                start,
+                kind,
+                volume,
+                mkt_slug or ev_slug,
+                event_slug=ev_slug or mkt_slug,
+                question=question,
+                end_date=end_date,
+                series_slug=series_slug,
+                event_title=event_title,
             )
     return list(out.values())
 
@@ -639,7 +667,22 @@ def _slim_markets_page(raw: bytes, now_s: float, cfg: SlateConfig) -> tuple[list
         start = parse_ts(market.get("gameStartTime"))
         if start is None or not (start - cfg.lead_seconds <= now_s <= start + cfg.window_seconds):
             continue
-        slim.append({k: market[k] for k in _SLIM_MARKET_KEYS if k in market})
+        slim_item: dict[str, Any] = {k: market[k] for k in _SLIM_MARKET_KEYS if k in market}
+        if isinstance(slim_item.get("events"), list):
+            slim_events: list[dict[str, str]] = []
+            for ev in slim_item["events"]:
+                if not isinstance(ev, dict):
+                    continue
+                ev_slim = {
+                    k: ev[k].strip()
+                    for k in ("slug", "seriesSlug", "title")
+                    if isinstance(ev.get(k), str) and ev[k].strip()
+                }
+                if ev_slim:
+                    slim_events.append(ev_slim)
+                    break
+            slim_item["events"] = slim_events
+        slim.append(slim_item)
     return slim, len(body)
 
 
@@ -870,6 +913,7 @@ class Slate:
         self._fetch_lock = asyncio.Lock()
         self._wall = wall
         self.sports_markets: dict[str, Any] = {}  # condition id -> Market (sports pool)
+        self._sports_meta: dict[str, dict[str, Any]] = {}
         self.rewards_markets: dict[str, Any] = {}  # condition id -> Market (rewards/weather pool)
         self._rewards_event_slugs: dict[str, str] = {}
         self._rewards_last_meta: dict[str, tuple[dict[str, Any], float]] = {}
@@ -1173,6 +1217,17 @@ class Slate:
         if not self.venue.slate_hold(market, hold_seconds=cand.hold_seconds):
             return False
         self.sports_markets[cand.condition_id] = market
+        self._sports_meta[cand.condition_id] = {
+            "slug": cand.slug,
+            "event_slug": cand.event_slug or cand.slug,
+            "series_slug": cand.series_slug,
+            "event_title": cand.event_title,
+            "question": cand.question,
+            "outcomes": list(cand.outcomes),
+            "sports_market_type": cand.kind,
+            "game_start_s": cand.start_s,
+            "end_date": cand.end_date,
+        }
         self._pending[cand.condition_id] = time.monotonic()
         return True
 
@@ -1209,6 +1264,7 @@ class Slate:
         """Called by `Venue.recorder_released`. Returns the slate's Market."""
         self._pending.pop(condition_id, None)
         sports_market = self.sports_markets.pop(condition_id, None)
+        self._sports_meta.pop(condition_id, None)
         rewards_market = self.rewards_markets.pop(condition_id, None)
         self._rewards_event_slugs.pop(condition_id, None)
         self._rewards_last_meta.pop(condition_id, None)
@@ -1247,9 +1303,17 @@ class Slate:
         ]
 
     def held_sports_metadata(self) -> list[dict[str, Any]]:
-        """Read-only snapshot of currently held sports markets for future sports
+        """Read-only snapshot of currently held sports markets for sports
         `ExternalSignalSource` plugins."""
-        return [{"condition_id": cid} for cid in self.sports_markets]
+        out: list[dict[str, Any]] = []
+        for cid, market in self.sports_markets.items():
+            meta = dict(self._sports_meta.get(cid) or {})
+            if "outcomes" not in meta:
+                outcomes = getattr(market, "outcomes", None)
+                if outcomes is not None:
+                    meta["outcomes"] = list(outcomes)
+            out.append({"condition_id": cid, "meta": meta})
+        return out
 
     def status(self) -> dict[str, Any]:
         return {

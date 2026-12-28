@@ -334,9 +334,32 @@ describe("external-signals PIT cursor and METAR weather timeline", () => {
 		expect(
 			BacktestSummarySchema.safeParse({
 				...base,
-				externalSignalCounts: { "awc_metar:metar_obs": 12 },
+				externalSignalCounts: {
+					"awc_metar:metar_obs": 12,
+					"kalshi_orderbook:orderbook_delta": 5,
+				},
 			}).success,
 		).toBe(true);
+
+		const cursor = createExternalSignalCursor([
+			{
+				atMs: 1_200,
+				obsTimeMs: 1_100,
+				payload: { best_bid: 0.45, best_ask: 0.47, micro_price: 0.465 },
+			},
+			{
+				atMs: 1_500,
+				obsTimeMs: 1_450,
+				payload: { best_bid: 0.46, best_ask: 0.48, micro_price: 0.472 },
+			},
+		]);
+		expect(cursor.seenAt(1_199)).toEqual([]);
+		expect(cursor.seenAt(1_200).map((e) => e.payload.micro_price)).toEqual([
+			0.465,
+		]);
+		expect(cursor.drainUntil(1_500).map((e) => e.payload.micro_price)).toEqual([
+			0.472,
+		]);
 
 		const evil = JSON.parse(
 			'{"__proto__": 1, "awc_metar:metar_obs": 2}',

@@ -35,7 +35,7 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 }
 ```
 
-**External deps:** `nautilus_trader[polymarket]` (pinned), `fastapi`, `uvicorn`, `pydantic`, `httpx`, `s3fs` (recorder object store).
+**External deps:** `nautilus_trader[polymarket]` (pinned), `fastapi`, `uvicorn`, `pydantic`, `httpx`, `s3fs` (recorder object store), `cryptography`, `websockets` (optional Kalshi `orderbook_delta` signal stream).
 
 ## Public Surface
 
@@ -46,7 +46,7 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 - `recorder.py` — market-tape recorder (task.1791071223, hub `hosted-market-tape`); see Recorder below.
 - `catalog_feed.py` — `CatalogFeed`, a `MarketFeed` over recorded tape roots (local or fsspec/s3) with a simulated clock; see Replay below.
 - `replay_tape.py` — CLI: replays recorded `paper_commands` through `Venue` and scores them against `paper_fills`.
-- `slate.py` — record-only market slate (preview only); see Slate below. `export_tape.py` — slice the tape into a directory (Export below). Both are in the image (the `test` stage imports them).
+- `slate.py` — record-only market slate (preview only); see Slate below. `export_tape.py` — slice the tape into a directory (Export below). `external_signals.py` + `kalshi_orderbook.py` — pluggable external signal recorder (`awc_metar:metar_obs` polling and optional `kalshi_orderbook:orderbook_delta` stream for `sd=1s` NFL/CFB/NHL, excluding `sd=0s` NBA; fails closed when `KALSHI_API_KEY`/`KALSHI_API_SECRET` are absent). All are in the image (the `test` stage imports them).
 - `tests/` — hosted-engine and HTTP-contract suites on a recorded real public market-WS tape (`tests/fixtures/*.market-ws.json.gz`, decoded by NT's own parsers in `tests/tape_feed.py`). One opt-in live test (`PAPER_LIVE_TEST=1`, optional `PAPER_LIVE_CONDITION`). The image `test` stage runs the suite; `base` copies its proof, so red tests block publication.
 
 ## Matching (all NautilusTrader, none in Poly)
