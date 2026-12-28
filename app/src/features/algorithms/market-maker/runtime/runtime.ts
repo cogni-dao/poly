@@ -111,6 +111,8 @@ type MarketMakerCombinedConfig = Omit<
 		| "sellUnwindEnabled"
 	>;
 
+export type { MarketMakerExternalFairFact };
+
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {
 	readonly conditionId: string;

@@ -60,7 +60,6 @@ export function resolveMarketMakerEntryConfig(
 	venue: "live" | "paper",
 ): MarketMakerEntryConfig | null {
 	const { engineVersion, ...restPolicyConfig } = policyConfig;
-	if (engineVersion === "v3") return null;
 	const observationDefault = marketMakerSlateSize(
 		maxMarkets ??
 			(market.kind === "ranked_universe" ? market.liveSlots : undefined),

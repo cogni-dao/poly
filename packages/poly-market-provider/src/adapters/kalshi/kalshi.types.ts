@@ -48,3 +48,47 @@ export const KalshiMarketsResponseSchema = z.object({
   cursor: z.string().optional().nullable(),
 });
 export type KalshiMarketsResponse = z.infer<typeof KalshiMarketsResponseSchema>;
+
+/** Nested market shape returned by GET /trade-api/v2/events?with_nested_markets=true */
+export const KalshiRawEventMarketSchema = z.object({
+  ticker: z.string(),
+  status: z.string(),
+  title: z.string().optional().nullable(),
+  yes_sub_title: z.string().optional().nullable(),
+  floor_strike: z.number().finite().optional().nullable(),
+  expected_expiration_time: z.string().optional().nullable(),
+  close_time: z.string().optional().nullable(),
+});
+export type KalshiRawEventMarket = z.infer<typeof KalshiRawEventMarketSchema>;
+
+/** Event shape returned by GET /trade-api/v2/events?with_nested_markets=true */
+export const KalshiRawEventSchema = z.object({
+  event_ticker: z.string(),
+  series_ticker: z.string().optional().nullable(),
+  title: z.string().optional().nullable(),
+  sub_title: z.string().optional().nullable(),
+  markets: z.array(KalshiRawEventMarketSchema).optional().nullable(),
+});
+export type KalshiRawEvent = z.infer<typeof KalshiRawEventSchema>;
+
+/** Kalshi paginated events response envelope */
+export const KalshiEventsResponseSchema = z.object({
+  events: z.array(KalshiRawEventSchema),
+  cursor: z.string().optional().nullable(),
+});
+export type KalshiEventsResponse = z.infer<typeof KalshiEventsResponseSchema>;
+
+/** Flattened active/open event market used by strict sd=1s matching. */
+export interface KalshiEventMarket {
+  readonly ticker: string;
+  readonly eventTicker: string;
+  readonly seriesTicker: string;
+  readonly status: string;
+  readonly eventTitle: string;
+  readonly eventSubTitle: string;
+  readonly title: string;
+  readonly yesSubTitle: string;
+  readonly floorStrike: number | null;
+  readonly expectedExpirationMs: number | null;
+  readonly closeTimeMs: number | null;
+}

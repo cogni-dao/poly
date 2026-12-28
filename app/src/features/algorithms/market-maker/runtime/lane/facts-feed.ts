@@ -52,6 +52,7 @@ import {
 } from "../../planner/plan";
 import type {
 	MarketMakerAssignment,
+	MarketMakerExternalFairFact,
 	MarketMakerFactsFeed,
 	MarketMakerMarketFacts,
 } from "../runtime";
@@ -153,6 +154,36 @@ export interface MarketMakerGameMarket {
 	readonly resolutionSource?: string | null;
 	readonly groupItemTitle?: string | null;
 	readonly question?: string | null;
+	/** Optional titles used by strict external fair-value matching (`task.1791071406`). */
+	readonly eventTitle?: string | null;
+	readonly marketTitle?: string | null;
+}
+
+/** Pure market metadata passed into an optional `MarketMakerExternalFairPort` (`task.1791071406`). */
+export interface MarketMakerExternalFairMarketInfo {
+	readonly conditionId: string;
+	readonly eventSlug: string | null;
+	readonly marketSlug?: string | null;
+	readonly seriesSlug?: string | null;
+	readonly eventTitle?: string | null;
+	readonly marketTitle?: string | null;
+	readonly sportsMarketType: string | null;
+	readonly outcomes: readonly [string, string];
+	readonly gameStartMs: number | null;
+	readonly endDate?: string | null;
+}
+
+export interface MarketMakerExternalFairSubscription {
+	current(): MarketMakerExternalFairFact | null;
+	stop(): void;
+}
+
+export interface MarketMakerExternalFairPort {
+	register(
+		conditionId: string,
+		market: MarketMakerExternalFairMarketInfo | null,
+		onUpdate: (observedAtMs: number) => void,
+	): MarketMakerExternalFairSubscription;
 }
 
 function normalizeScore(score: string | null | undefined): string | null {
@@ -623,6 +654,11 @@ export interface MarketMakerFactsFeedDeps {
 	/** Optional telemetry tags for shadow-only observations (task.1791071296). */
 	readonly lane?: string;
 	readonly mode?: "paper" | "live";
+	/** Optional external fair-value port attached strictly for opt-in engines (`task.1791071406`). */
+	readonly externalFair?: {
+		readonly port: MarketMakerExternalFairPort;
+		readonly market: MarketMakerExternalFairMarketInfo | null;
+	};
 }
 
 export const MARKET_MAKER_FEED_DEFAULTS = Object.freeze({
@@ -804,6 +840,16 @@ export function createMarketMakerFactsFeed(
 		}
 		notify(update.observedAtMs);
 	});
+
+	const externalFairSub = deps.externalFair
+		? deps.externalFair.port.register(
+				assignment.conditionId,
+				deps.externalFair.market,
+				(observedAtMs) => {
+					if (!stopped) notify(observedAtMs);
+				},
+			)
+		: null;
 
 	async function refreshMetadata(): Promise<void> {
 		let changed = false;
@@ -1059,6 +1105,9 @@ export function createMarketMakerFactsFeed(
 					};
 				}),
 				game,
+				...(externalFairSub
+					? { externalFair: externalFairSub.current() ?? null }
+					: {}),
 			};
 		},
 		subscribe(onChange) {
@@ -1091,6 +1140,7 @@ export function createMarketMakerFactsFeed(
 			cancelInterval(metadataTimer);
 			if (gamePhaseTimer !== null) cancelTimeout(gamePhaseTimer);
 			unsubscribeBooks();
+			externalFairSub?.stop();
 			listeners.clear();
 			gameListeners.clear();
 			metadataListeners.clear();
