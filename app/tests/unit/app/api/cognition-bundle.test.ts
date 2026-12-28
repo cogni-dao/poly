@@ -5,9 +5,10 @@
  * Module: `@tests/unit/app/api/cognition-bundle`
  * Purpose: Unit tests for the cognition bundle markdown renderer.
  * Scope: Pure rendering only; route IO and hub reads are validated separately.
- * Invariants: Session-start heading is human node identity first, deploy SHA as metadata.
+ * Invariants: Session-start heading is human node identity first, deploy SHA as metadata,
+ *   and NO_COGNITION_IN_CODE (no code-owned invariants, watch gate, or legacy directive tails).
  * Side-effects: none
- * Links: src/app/api/v1/cognition/_bundle.ts
+ * Links: src/app/api/v1/cognition/_bundle.ts, subtask.5020
  * @public
  */
 
@@ -15,9 +16,6 @@ import { describe, expect, it } from "vitest";
 import {
 	hasAgentContract,
 	renderBundleMarkdown,
-	resolveOrientation,
-	SESSION_BOOTSTRAP_INVARIANTS,
-	SESSION_WATCH_GATE,
 } from "@/app/api/v1/cognition/_bundle";
 
 const baseInput = {
@@ -27,7 +25,6 @@ const baseInput = {
 	generatedAt: "2026-06-16T19:31:02.838Z",
 	origin: "https://test.cognidao.org",
 	buildSha: "f52036b33ffecdf5244662e673a0d6d174c50150",
-	toolingInvariants: ["Adopt one production work item."],
 	skillsIndex: [
 		{
 			id: "node-launch-handoff",
@@ -100,37 +97,18 @@ describe("renderBundleMarkdown", () => {
 		);
 	});
 
-	it("serves the old work-queue rules through the one invariant list (task.0223)", () => {
-		// No `toolingInvariants` passed: the adapter defaults to the one list that
-		// also feeds the route's JSON field.
-		const { toolingInvariants: _own, ...withoutInvariants } = baseInput;
+	it("omits code-owned invariants, watch gate, and legacy directive tails (NO_COGNITION_IN_CODE, subtask.5020)", () => {
 		const markdown = renderBundleMarkdown({
-			...withoutInvariants,
+			...baseInput,
 			origin: "https://poly.cognidao.org",
 		});
 
-		for (const line of SESSION_BOOTSTRAP_INVARIANTS) {
-			expect(markdown).toContain(line);
-		}
-		expect(markdown).toContain("there is no central ledger to fall back to");
-		expect(markdown).toContain("the server allocates the id, never send one");
-		expect(markdown).toContain(
-			'`{op:"cite", citingId, citedId, citationType}`',
-		);
-		// Carried lines are relative paths: no invariant bakes in an origin.
-		for (const line of SESSION_BOOTSTRAP_INVARIANTS) {
-			expect(line).not.toMatch(/https?:\/\//);
-		}
-		// The dropped lines stay dropped: the stale status list and the
-		// close-with-done line contradict the closeout gate.
-		expect(markdown).not.toContain("Close with");
-		expect(markdown).not.toContain(
-			"needs_design|needs_implement|needs_closeout|needs_merge|done|blocked|cancelled",
-		);
-		// The three directive slots render from the adapter.
-		expect(markdown).toContain("Recall the hub");
-		expect(markdown).toContain("refine in place > write new");
-		expect(markdown).toContain("Adopt over create.");
+		expect(markdown).not.toContain("## Tooling invariants");
+		expect(markdown).not.toContain("## Watch an async gate");
+		expect(markdown).not.toContain("<watch-gate");
+		expect(markdown).not.toContain("Recall the hub");
+		expect(markdown).not.toContain("refine in place > write new");
+		expect(markdown).not.toContain("Adopt over create.");
 	});
 
 	it("links the lean goals read and drops the flat skills table (task.0223)", () => {
@@ -141,7 +119,7 @@ describe("renderBundleMarkdown", () => {
 		expect(markdown).toContain("## Operator guidance — explicit reads");
 	});
 
-	it("renders the current-node orientation entry IN FULL above the tooling invariants", () => {
+	it("renders the current-node orientation entry IN FULL before goals and navigation", () => {
 		const fullOrientation = [
 			"**USE WHEN:** first read of every operator session.",
 			"",
@@ -167,65 +145,10 @@ describe("renderBundleMarkdown", () => {
 		expect(markdown).toContain("- Recall before write, refine over extend.");
 		// No second-recall footer: the bootstrap IS the orientation.
 		expect(markdown).not.toContain("for the full context");
-		// Map comes before the constitution.
+		// Map comes before navigation frame.
 		expect(markdown.indexOf("## Orientation — recall this first")).toBeLessThan(
-			markdown.indexOf("## Tooling invariants"),
+			markdown.indexOf("## Operator guidance — explicit reads"),
 		);
-	});
-
-	// The bundle is served to every harness (Claude Code, Codex, OpenAI, plain
-	// shell) and auto-injected into a fresh session. So the "how to watch an async
-	// gate" contract must be (a) portable — one blocking shell command, no
-	// Claude-only Monitor/background primitive — and (b) XML-tagged so any model
-	// parses + recalls the exact command without prose parsing. Pin both here.
-	it("exposes a portable, XML-tagged watch-gate the render inlines", () => {
-		const g = SESSION_WATCH_GATE;
-		// Tag-structured: five parseable atoms, not a prose run-on.
-		expect(g).toContain("<watch-gate");
-		expect(g).toContain("</watch-gate>");
-		expect(g).toContain("<ci-green>");
-		expect(g).toContain("<flight-landed>");
-		expect(g).toContain("<deploy-landed>");
-		expect(g).toContain("<truth>");
-		// Portable, harness-neutral rule lives on the opening tag.
-		expect(g).toContain("ONE blocking command");
-		expect(g).toContain("no harness-specific monitor/background");
-		// (1) CI: exact one-liner + the --required trap.
-		expect(g).toContain("gh pr checks {PR} --watch --fail-fast");
-		expect(g).toContain("NOT --required");
-		// Verified against PR #2075: `static` IS a required check, so the reason to
-		// avoid --required is the gates it OMITS (e.g. build), not static. Don't let
-		// the stale "build/static live outside required" claim creep back.
-		expect(g).not.toMatch(/build\/static/);
-		// --watch blocks to a terminal state and never returns 8; exit 8 (pending)
-		// belongs only to the one-shot re-read. Guard against re-mislabeling it.
-		expect(g).toMatch(/one-shot 8=pending/);
-		// Poll must be bounded + fail loud — never an unbounded/​silent hang.
-		expect(g).toMatch(/[Bb]ound/);
-		expect(g).toContain("FAILED");
-		// Placeholders are brace-form so the ONLY angle brackets are real tags —
-		// an angle-bracket placeholder (<PR>) would collide with the tag grammar.
-		expect(g).not.toMatch(/<(PR|candidate|target|node)>/);
-		// (2)/(3) flight + deploy: /version.buildSha is the ground-truth verdict.
-		expect(g).toContain(".buildSha");
-		expect(g).toContain("only ground truth");
-		// Terse by contract: the whole block must stay short enough to recall.
-		expect(g.length).toBeLessThan(1000);
-		// The render actually inlines it under a discoverable header.
-		const markdown = renderBundleMarkdown(baseInput);
-		expect(markdown).toContain("## Watch an async gate — CI · flight · deploy");
-		expect(markdown).toContain(SESSION_WATCH_GATE);
-	});
-
-	it("keeps the CICD-sequence invariant free of the watch mechanics it delegates", () => {
-		const cicd = SESSION_BOOTSTRAP_INVARIANTS.find((line) =>
-			line.startsWith("Ship via PR"),
-		);
-		// The step order lives in the invariant; the *how to watch* lives in the
-		// <watch-gate> block. The invariant points at it, never duplicates the cmd.
-		expect(cicd).toBeDefined();
-		expect(cicd).not.toContain("--fail-fast");
-		expect(cicd).toContain("<watch-gate>");
 	});
 
 	it("prompts seeding an orientation entry when none exists", () => {
@@ -233,53 +156,6 @@ describe("renderBundleMarkdown", () => {
 
 		expect(markdown).toContain("## Orientation — recall this first");
 		expect(markdown).toContain("No `operator-agent-orientation` entry yet");
-	});
-});
-
-describe("resolveOrientation", () => {
-	const port = (rows: Record<string, string>) => ({
-		getKnowledge: async (id: string) =>
-			id in rows ? { id, content: rows[id] } : null,
-	});
-
-	it("finds the exact-id entry even when the domain scan missed it (bug.5280)", async () => {
-		// Repro: domain outgrew PER_DOMAIN_LIMIT, so the scan never saw the old
-		// orientation row and passed scannedOrientationId=null. Direct lookup
-		// must still resolve it.
-		const result = await resolveOrientation(
-			port({ "operator-agent-orientation": "the map" }),
-			"operator-agent-orientation",
-			null,
-		);
-		expect(result).toEqual({
-			id: "operator-agent-orientation",
-			content: "the map",
-		});
-	});
-
-	it("falls back to the scan-found suffix entry when the exact id is absent", async () => {
-		const result = await resolveOrientation(
-			port({ "legacy-agent-orientation": "older map" }),
-			"operator-agent-orientation",
-			"legacy-agent-orientation",
-		);
-		expect(result?.id).toBe("legacy-agent-orientation");
-	});
-
-	it("falls back to the generic starter seed last, else null", async () => {
-		const seeded = await resolveOrientation(
-			port({ "cogni-agent-orientation": "starter" }),
-			"operator-agent-orientation",
-			null,
-		);
-		expect(seeded?.id).toBe("cogni-agent-orientation");
-
-		const empty = await resolveOrientation(
-			port({}),
-			"operator-agent-orientation",
-			null,
-		);
-		expect(empty).toBeNull();
 	});
 });
 
