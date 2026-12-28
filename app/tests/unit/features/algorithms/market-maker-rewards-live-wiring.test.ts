@@ -4,14 +4,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { expectsWeatherFloor } from "@/adapters/server/market-data/metar-weather-parser";
 import { parseTopFromRestBook } from "@/bootstrap/jobs/rest-book-top";
+import {
+	planRewardsOverlay,
+	staleOwnedRewardsBids,
+} from "@/features/algorithms/market-maker";
 import type { MarketMakerEntryConfig } from "@/features/algorithms/market-maker/entry-config";
 import {
 	createRewardsFactsFeed,
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
+	isSportsRewardsMarket,
 	type MarketMakerAssignment,
 	type MarketMakerGameMarket,
 	type MarketMakerMarketFacts,
+	type RewardsEventProbSumResult,
 	type RewardsWeatherFloorPort,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
@@ -954,6 +960,477 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			await new Promise((resolve) => setTimeout(resolve, 25));
 			expect(closedStarted).toEqual([]);
 			await closedLane.stop();
+		});
+	});
+
+	describe("task.1791071401 weather-agnostic sports exclusion and live eventSumProb feed", () => {
+		it("detects sports markets regardless of weather tokens or mislabeled isSports: false", () => {
+			const base: MarketMakerGameMarket = makeRewardsMarket();
+			expect(isSportsRewardsMarket(base)).toBe(false);
+
+			const sportsSamples: Array<Partial<MarketMakerGameMarket>> = [
+				{ sportTag: "nba" },
+				{ sportsMarketType: "moneyline" },
+				{
+					state: {
+						period: "Q1",
+						ended: false,
+						startedAt: new Date(NOW).toISOString(),
+					},
+				},
+				{ isSports: true },
+				{ eventSlug: "nba-lal-bos-2026-12-28" },
+				{ eventSlug: "epl-ars-che-2026-12-28" },
+				{ eventSlug: "uae1-sha-ain-2026-12-28" },
+				{ eventSlug: "grc-oly-pao-2026-12-28" },
+				{ eventSlug: "isp-juv-int-2026-12-28" },
+				{ eventSlug: "aze1-qar-nef-2026-12-28" },
+				{ eventSlug: "bel1-bru-and-2026-12-28" },
+				{ eventSlug: "itsb-pal-bar-2026-12-28" },
+				{ marketSlug: "kxnba-26dec28-lal-bos" },
+				{
+					eventSlug: "nba-rain-delay",
+					question: "Will it rain during the NYC temperature NBA game?",
+					isSports: false,
+				},
+				{
+					eventSlug: "weather-check",
+					question: "Will it rain during the Super Bowl?",
+					isSports: false,
+				},
+			];
+			for (const patch of sportsSamples) {
+				expect(isSportsRewardsMarket({ ...base, ...patch })).toBe(true);
+			}
+		});
+
+		it("excludes sports in evaluateCandidateObservation, evaluateInitialBatchDispatch, and lane prepare/restore", async () => {
+			const sportsMarket = makeRewardsMarket({
+				conditionId: "cond-sports",
+				eventSlug: "nba-lal-bos-2026-12-28",
+				question: "Will Lakers beat Celtics?",
+				isSports: false,
+			});
+			expect(
+				evaluateCandidateObservation({
+					conditionId: "cond-sports",
+					candidate: {
+						eventId: "nba-lal-bos-2026-12-28",
+						eventSlug: "nba-lal-bos-2026-12-28",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						endMs: FUTURE_END,
+						ready: false,
+						tokens: [...TOKENS],
+					},
+					market: sportsMarket,
+					observedAtMs: NOW,
+					previousReadMs: null,
+					gameGapLimitMs: 20_000,
+					factsFailure: null,
+					entryPhase: "always_open_until_expiry",
+				}),
+			).toEqual({
+				lifecycle: "dropped",
+				reason: "sports_excluded",
+			});
+
+			expect(
+				evaluateInitialBatchDispatch({
+					structuralValid: true,
+					runtimeActive: true,
+					windowOpen: true,
+					metadataStale: false,
+					conditionId: "cond-sports",
+					candidate: {
+						eventId: "nba-lal-bos-2026-12-28",
+						eventSlug: "nba-lal-bos-2026-12-28",
+						requiresLivePeriod: false,
+						startMs: NOW,
+						tokens: [...TOKENS],
+					},
+					gameObservation: undefined,
+					previousReadMs: null,
+					previousSequence: null,
+					gameGapLimitMs: 20_000,
+					observedAtMs: NOW,
+					factsFailure: null,
+					rewardsEntry: true,
+					isSports: true,
+					endMs: FUTURE_END,
+					marketEnded: false,
+					acceptingOrders: true,
+				}),
+			).toEqual({
+				allowed: false,
+				structuralValid: false,
+				reason: "sports_excluded",
+			});
+
+			// Lane prepare + restore with rewardsBand active and entryPhase omitted.
+			const startedIds: string[] = [];
+			const listeners = new Map<string, (at: number) => void>();
+			const legacySportsEntry: MakerEntry = {
+				conditionId: "cond-legacy-sports",
+				revision: 1,
+				phase: "active",
+				eventId: "epl-ars-che-2026-12-28",
+				eventSlug: "epl-ars-che-2026-12-28",
+				sport: "rewards",
+				requiresLivePeriod: false,
+				startMs: NOW - 1_000,
+				endMs: FUTURE_END,
+				tokens: [...TOKENS],
+				armedAtMs: NOW - 1_000,
+				enteredAtMs: NOW - 500,
+				expiresAtMs: FUTURE_END + 60_000,
+			};
+			const postRehydrateSportsEntry: MakerEntry = {
+				...legacySportsEntry,
+				conditionId: "cond-rehydrate-sports",
+				eventId: "neutral-event-id",
+				eventSlug: "neutral-event-slug",
+			};
+			const rehydrateSpy = vi.fn(async (id: string) =>
+				id === "cond-rehydrate-sports"
+					? makeRewardsMarket({
+							conditionId: "cond-rehydrate-sports",
+							eventSlug: "neutral-event-slug",
+							sportsMarketType: "moneyline",
+							rewardsMeta: null,
+						})
+					: null,
+			);
+			// (a) Restore seam with rewardsBand active and entryPhase omitted:
+			// both pre-rehydrate and post-rehydrate sports entries drop as sports_excluded
+			// while staying visible in recoveryMarkets() for orphan cancel sweeps.
+			const configWithoutEntryPhase: MarketMakerEntryConfig = {
+				...REWARDS_CONFIG,
+				entryPhase: undefined,
+			};
+			const restoreOnlyLane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r103-sports-restore",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: configWithoutEntryPhase,
+					maxMarkets: 2,
+				},
+				restoreEntries: [legacySportsEntry, postRehydrateSportsEntry],
+				rehydrateRewardsMarket: rehydrateSpy,
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [sportsMarket],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => makeValidFacts(assignment.conditionId, NOW),
+					subscribe: () => () => {},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					startedIds.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await restoreOnlyLane.recoveryReady;
+			// Pre-rehydrate sports entry never calls rehydrateRewardsMarket; post-rehydrate calls it once.
+			expect(rehydrateSpy).toHaveBeenCalledTimes(1);
+			expect(rehydrateSpy).toHaveBeenCalledWith("cond-rehydrate-sports");
+			// Both active dropped sports IDs remain visible for orphan cancel sweeps.
+			expect(restoreOnlyLane.recoveryMarkets().has("cond-legacy-sports")).toBe(
+				true,
+			);
+			expect(
+				restoreOnlyLane.recoveryMarkets().has("cond-rehydrate-sports"),
+			).toBe(true);
+			await restoreOnlyLane.stop();
+
+			// (b) Prepare seam with always_open_until_expiry: sportsMarket excluded,
+			// legitimate weather market enters cleanly.
+			const lane = startMarketMakerLane({
+				lane: {
+					lane: "candidate-a:r103-sports-prepare",
+					billingAccountId: "acct-1",
+					createdByUserId: "user-1",
+					venue: "paper",
+					market: {
+						kind: "rewards_ranked_universe",
+						version: "rewards-ranker/v3",
+						scoringSlotCapUsd: 50,
+					},
+					config: REWARDS_CONFIG,
+					maxMarkets: 2,
+				},
+				listGameMarkets: async () => [],
+				listUniverse: async () => ({
+					markets: [
+						sportsMarket,
+						makeRewardsMarket({
+							conditionId: "cond-weather-ok",
+							eventSlug: "nyc-temp",
+						}),
+					],
+					truncatedByType: {},
+					pageCapRows: null,
+				}),
+				readConditionTokens: async () => [...TOKENS],
+				createFeed: (assignment) => ({
+					current: () => makeValidFacts(assignment.conditionId, NOW),
+					subscribe: (onChange) => {
+						listeners.set(assignment.conditionId, onChange);
+						return () => listeners.delete(assignment.conditionId);
+					},
+					bookQuality: () => ({ "yes-1": null, "no-1": null }),
+					refresh: async () => {
+						listeners.get(assignment.conditionId)?.(NOW);
+					},
+					stop: () => {},
+				}),
+				captureExecution: () => () => true,
+				startJob: (assignment) => {
+					startedIds.push(assignment.conditionId);
+					return { stop: async () => {} };
+				},
+				logger: noopLogger,
+				now: () => NOW,
+				monotonicNow: () => 0,
+				selectEveryMs: 60_000,
+			});
+
+			await lane.recoveryReady;
+			await lane.setExecution(true);
+			await vi.waitFor(() => expect(startedIds).toEqual(["cond-weather-ok"]));
+			await lane.stop();
+		});
+
+		it("wires live readEventSumProb with seed replacement, ordering guard, timer piggyback, and error safety", async () => {
+			const timerCallbacks: Array<() => void> = [];
+			const clearIntervalFn = vi.fn();
+			const onUpdate = vi.fn();
+			const pendingResolvers: Array<(res: RewardsEventProbSumResult) => void> =
+				[];
+			let nextBehavior: (() => Promise<RewardsEventProbSumResult>) | undefined;
+			const readEventSumProb = vi.fn(() => {
+				if (nextBehavior) return nextBehavior();
+				return new Promise<RewardsEventProbSumResult>((resolve) => {
+					pendingResolvers.push(resolve);
+				});
+			});
+
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				eventSlug: "nyc-high-temp",
+				eventSumProb: 1.0,
+				eventSumProbObservedAtMs: NOW + 500,
+				readEventSumProb,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				now: () => NOW,
+				setInterval: ((cb: () => void) => {
+					timerCallbacks.push(cb);
+					return timerCallbacks.length;
+				}) as unknown as typeof globalThis.setInterval,
+				clearInterval:
+					clearIntervalFn as unknown as typeof globalThis.clearInterval,
+			});
+			feed.subscribe(onUpdate);
+			expect(timerCallbacks).toHaveLength(2);
+
+			// First live read replaces static init seed even if observedAtMs < init timestamp.
+			const refresh1 = feed.refresh();
+			pendingResolvers.shift()?.({
+				ok: true,
+				value: 1.06,
+				observedAtMs: NOW + 100,
+			});
+			await refresh1;
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 100,
+			);
+			expect(onUpdate).toHaveBeenCalledWith(NOW + 100);
+
+			// Feed live output into planRewardsOverlay / staleOwnedRewardsBids: 1.06 > 1.03 triggers shield.
+			const shieldCfg = {
+				...REWARDS_CONFIG,
+				rewardsBand: {
+					...REWARDS_CONFIG.rewardsBand,
+					maxEventSumProb: 1.03,
+				},
+			};
+			const overroundFacts = feed.current();
+			if (!overroundFacts) throw new Error("missing facts");
+			const overroundInput = {
+				nowMs: NOW + 200,
+				conditionId: "cond-1",
+				tokens: TOKENS.map((t) => ({
+					tokenId: t.tokenId,
+					outcome: t.outcome,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW + 100,
+					},
+					metadata: {
+						tickSize: 0.01,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						feeRateBps: 0,
+						negRisk: false,
+						acceptingOrders: true,
+						observedAtMs: NOW + 100,
+					},
+				})),
+				game: null,
+				account: {
+					holdings: [
+						{
+							tokenId: "yes-1",
+							shares: 10,
+							costUsdc: 5,
+							lots: [{ shares: 10, costUsdc: 5 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW + 100,
+				},
+				ownOrders: [
+					{
+						orderId: "open-yes",
+						tokenId: "yes-1",
+						level: 1,
+						limitPrice: 0.44,
+						shares: 10,
+					},
+					{
+						orderId: "hedge-no",
+						tokenId: "no-1",
+						level: 1,
+						limitPrice: 0.44,
+						shares: 10,
+					},
+				],
+				rewards: overroundFacts.rewards,
+				endDateMs: overroundFacts.endDateMs,
+				externalSignals: overroundFacts.externalSignals,
+			};
+			expect(
+				staleOwnedRewardsBids(overroundInput, shieldCfg as never).map(
+					(c) => c.orderId,
+				),
+			).toEqual(["open-yes"]);
+
+			// Out-of-order / older live response after a newer one is ignored.
+			nextBehavior = undefined;
+			const metaTimer = timerCallbacks[1];
+			if (!metaTimer) throw new Error("missing metaTimer");
+			metaTimer();
+			metaTimer();
+			const olderReq = pendingResolvers.shift();
+			const newerReq = pendingResolvers.shift();
+			newerReq?.({ ok: true, value: 1.01, observedAtMs: NOW + 300 });
+			await Promise.resolve();
+			olderReq?.({ ok: true, value: 1.2, observedAtMs: NOW + 400 });
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 300,
+			);
+
+			// Dropping back to 1.01 <= 1.03 resumes two-sided quoting.
+			const healthyPlan = planRewardsOverlay(
+				{
+					...overroundInput,
+					tokens: overroundInput.tokens.map((t) => ({
+						...t,
+						book: t.book ? { ...t.book, bestBid: 0.49, bestAsk: 0.51 } : null,
+					})),
+					account: {
+						holdings: [],
+						foreignExposure: [],
+						observedAtMs: NOW + 200,
+					},
+					ownOrders: [],
+					externalSignals: feed.current()?.externalSignals,
+				},
+				shieldCfg as never,
+			);
+			expect(healthyPlan.status).toBe("quoted");
+			expect(healthyPlan.intents).toHaveLength(2);
+
+			// Throw and { ok: false } never reject refresh() or overwrite cached value.
+			nextBehavior = () => Promise.reject(new Error("gamma_down"));
+			await expect(feed.refresh()).resolves.toBeUndefined();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			nextBehavior = () => Promise.resolve({ ok: false });
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			// Older observedAtMs on subsequent live read is ignored.
+			nextBehavior = () =>
+				Promise.resolve({ ok: true, value: 1.09, observedAtMs: NOW + 200 });
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			// { ok: true, value: null } clears cleanly.
+			nextBehavior = () =>
+				Promise.resolve({ ok: true, value: null, observedAtMs: NOW + 500 });
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 500,
+			);
+
+			// Stopped feed ignores late in-flight read.
+			nextBehavior = undefined;
+			metaTimer();
+			const lateReq = pendingResolvers.shift();
+			feed.stop();
+			expect(clearIntervalFn).toHaveBeenCalledTimes(2);
+			lateReq?.({ ok: true, value: 1.5, observedAtMs: NOW + 999 });
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+
+			// Blank eventSlug never invokes readEventSumProb.
+			const blankSpy = vi.fn();
+			const blankFeed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				eventSlug: "   ",
+				readEventSumProb: blankSpy,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+				clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+			});
+			await blankFeed.refresh();
+			expect(blankSpy).not.toHaveBeenCalled();
+			blankFeed.stop();
 		});
 	});
 });

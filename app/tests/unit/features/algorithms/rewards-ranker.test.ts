@@ -1054,7 +1054,7 @@ describe("rewards-ranker/v6 (append-only coherence, minHours=8, ethics/UMA, Mark
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"0196285d1aef424d1488591d50930ba3e7d954a8",
+			"99d308f61733e2727bebd977c811090006db667b",
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
 			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",

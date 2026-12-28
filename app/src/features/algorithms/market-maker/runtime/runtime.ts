@@ -95,6 +95,9 @@ export interface MarketMakerMarketFacts {
 	readonly externalSignals?: MarketMakerExternalSignals | undefined;
 	/** Optional market expiry ms for non-sports expiry entry mode. */
 	readonly endDateMs?: number | null | undefined;
+	/** Optional sports classification metadata forwarded to rewards overlay (`task.1791071401`). */
+	readonly sport?: string | null | undefined;
+	readonly isSports?: boolean | undefined;
 }
 
 /**
@@ -782,6 +785,16 @@ export function createMarketMakerRuntime(
 				facts.conditionId === deps.assignment.conditionId &&
 				facts.endDateMs !== undefined
 					? { endDateMs: facts.endDateMs }
+					: {}),
+				...(facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.sport !== undefined
+					? { sport: facts.sport }
+					: {}),
+				...(facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.isSports !== undefined
+					? { isSports: facts.isSports }
 					: {}),
 			} as MarketMakerRewardsInput,
 		};

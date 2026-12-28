@@ -13,8 +13,11 @@ import {
 } from "@/adapters/server/market-data/metar-weather-feed";
 import {
 	classifyCategory,
+	computeGammaEventProbSum,
+	createGammaEventProbSumReader,
 	createRewardsUniverseSource,
 	isSportsMarket,
+	ONE_SIDED_TAIL_MAX_SPREAD,
 	type RawRewardSeed,
 	resolveEffectiveEndDateMs,
 } from "@/adapters/server/market-data/rewards-universe-source";
@@ -729,5 +732,362 @@ describe("selectSeedsToEnrich (Wave 7 pre-filter, round-robin, non-weather reser
 		expect(
 			selectSeedsToEnrich(seeds, { maxEnrich: 0, nowMs: BASE_NOW }),
 		).toEqual([]);
+	});
+});
+
+describe("task.1791071401 computeGammaEventProbSum, createGammaEventProbSumReader, and sportsMarketType", () => {
+	it("computes bounded one-sided tail sums and fails closed on invalid or incomplete quotes", () => {
+		expect(ONE_SIDED_TAIL_MAX_SPREAD).toBe(0.02);
+
+		// Two-sided NegRisk event.
+		expect(
+			computeGammaEventProbSum({
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0.4, bestAsk: 0.44 },
+					{ conditionId: "0xb", bestBid: 0.56, bestAsk: 0.6 },
+				],
+			}),
+		).toBeCloseTo(1.0, 10);
+
+		// Ask-only dead/tail bracket (0 < ask <= 0.02 -> ask / 2) and bid-only tail (0.98 <= bid < 1 -> (bid + 1) / 2).
+		expect(
+			computeGammaEventProbSum({
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: null, bestAsk: 0.02 },
+					{ conditionId: "0xb", bestBid: 0.98, bestAsk: null },
+					{ conditionId: "0xc", bestBid: null, bestAsk: "0.002" },
+				],
+			}),
+		).toBeCloseTo(0.01 + 0.99 + 0.001, 10);
+
+		// Fail-closed cases.
+		const nullCases = [
+			// Non-NegRisk
+			{
+				negRisk: false,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0.4, bestAsk: 0.5 },
+					{ conditionId: "0xb", bestBid: 0.5, bestAsk: 0.6 },
+				],
+			},
+			// < 2 unique active markets
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0.4, bestAsk: 0.5 },
+					{ conditionId: "0xa", bestBid: 0.4, bestAsk: 0.5 },
+				],
+			},
+			// acceptingOrders === false
+			{
+				negRisk: true,
+				markets: [
+					{
+						conditionId: "0xa",
+						bestBid: 0.4,
+						bestAsk: 0.5,
+						acceptingOrders: false,
+					},
+					{ conditionId: "0xb", bestBid: 0.5, bestAsk: 0.6 },
+				],
+			},
+			// Malformed strings
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: "", bestAsk: 0.01 },
+					{ conditionId: "0xb", bestBid: 0.99, bestAsk: 1 },
+				],
+			},
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: "   ", bestAsk: 0.01 },
+					{ conditionId: "0xb", bestBid: 0.99, bestAsk: 1 },
+				],
+			},
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: "NaN", bestAsk: 0.01 },
+					{ conditionId: "0xb", bestBid: 0.99, bestAsk: 1 },
+				],
+			},
+			// Out-of-bounds one-sided tails
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: null, bestAsk: 0 },
+					{ conditionId: "0xb", bestBid: 0.99, bestAsk: 1 },
+				],
+			},
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: null, bestAsk: 0.021 },
+					{ conditionId: "0xb", bestBid: 0.99, bestAsk: 1 },
+				],
+			},
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0.979, bestAsk: null },
+					{ conditionId: "0xb", bestBid: 0.01, bestAsk: 0.02 },
+				],
+			},
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 1, bestAsk: null },
+					{ conditionId: "0xb", bestBid: 0.01, bestAsk: 0.02 },
+				],
+			},
+			// Both-null
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: null, bestAsk: null },
+					{ conditionId: "0xb", bestBid: 0.5, bestAsk: 0.6 },
+				],
+			},
+			// Crossed book
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0.55, bestAsk: 0.5 },
+					{ conditionId: "0xb", bestBid: 0.4, bestAsk: 0.5 },
+				],
+			},
+			// Total sum <= 0
+			{
+				negRisk: true,
+				markets: [
+					{ conditionId: "0xa", bestBid: 0, bestAsk: 0 },
+					{ conditionId: "0xb", bestBid: 0, bestAsk: 0 },
+				],
+			},
+		];
+		for (const ev of nullCases) {
+			expect(computeGammaEventProbSum(ev)).toBeNull();
+		}
+	});
+
+	it("marks sportsMarketType markets as isSports: true and filters them out including through sampling hydration", async () => {
+		const requestedUrls: string[] = [];
+		const seenSeedSports = new Map<string, boolean>();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			requestedUrls.push(url);
+			if (url.includes("/events?")) return jsonResponse([]);
+			if (url.includes("/markets?active=true") && url.includes("offset=0")) {
+				return jsonResponse([
+					{
+						conditionId: "0xsport1",
+						slug: "neutral-match-slug",
+						question: "Neutral title?",
+						sportsMarketType: "moneyline",
+						outcomes: '["Yes","No"]',
+						clobTokenIds: '["ts1-y","ts1-n"]',
+						closed: false,
+						acceptingOrders: true,
+						rewardsMaxSpread: 4.5,
+						rewardsMinSize: 20,
+						clobRewards: [{ rewardsDailyRate: 30 }],
+						events: [{ slug: "neutral-event" }],
+					},
+					{
+						conditionId: "0xok",
+						slug: "neutral-macro-slug",
+						question: "Will neutral macro outcome happen?",
+						outcomes: '["Yes","No"]',
+						clobTokenIds: '["tok-y","tok-n"]',
+						closed: false,
+						acceptingOrders: true,
+						rewardsMaxSpread: 4.5,
+						rewardsMinSize: 20,
+						clobRewards: [{ rewardsDailyRate: 20 }],
+						events: [{ slug: "neutral-macro-event" }],
+					},
+				]);
+			}
+			if (url.includes("/markets?active=true")) return jsonResponse([]);
+			if (url.includes("/sampling-markets")) {
+				return jsonResponse({
+					data: [
+						{
+							condition_id: "0xsport2",
+							market_slug: "neutral-sampling-slug",
+							question: "Neutral sampling question?",
+							closed: false,
+							accepting_orders: true,
+							tokens: [
+								{ token_id: "ts2-y", outcome: "Yes" },
+								{ token_id: "ts2-n", outcome: "No" },
+							],
+							rewards: {
+								min_size: 20,
+								max_spread: 4.5,
+								rates: [{ rewards_daily_rate: 25 }],
+							},
+						},
+					],
+				});
+			}
+			if (url.includes("/markets?condition_ids=")) {
+				return jsonResponse([
+					{
+						conditionId: "0xsport2",
+						slug: "neutral-sampling-slug",
+						sportsMarketType: "spreads",
+						events: [{ slug: "neutral-sampling-event" }],
+					},
+				]);
+			}
+			if (url.includes("/book?")) {
+				return jsonResponse({
+					bids: [{ price: "0.48", size: "30" }],
+					asks: [{ price: "0.52", size: "30" }],
+				});
+			}
+			if (url.includes("/v2/prices-history?"))
+				return jsonResponse({ data: [] });
+			throw new Error(`unexpected url: ${url}`);
+		});
+
+		const res = await createRewardsUniverseSource({
+			fetchFn,
+			selectSeeds: (seeds, opts) => {
+				for (const s of seeds) seenSeedSports.set(s.conditionId, s.isSports);
+				return selectSeedsToEnrich(seeds, opts);
+			},
+		}).read();
+		expect(seenSeedSports.get("0xsport1")).toBe(true);
+		expect(seenSeedSports.get("0xok")).toBe(false);
+		expect(res.candidates.some((c) => c.conditionId === "0xsport1")).toBe(
+			false,
+		);
+		expect(res.candidates.some((c) => c.conditionId === "0xsport2")).toBe(
+			false,
+		);
+		expect(res.candidates.find((c) => c.conditionId === "0xok")?.isSports).toBe(
+			false,
+		);
+		expect(requestedUrls.some((u) => u.includes("token_id=ts1-y"))).toBe(false);
+		expect(requestedUrls.some((u) => u.includes("token_id=ts2-y"))).toBe(false);
+	});
+
+	it("caches ok:true/null anchored to startedAtMs, bypasses CDN with _cb, dedupes in-flight, never caches ok:false, and evicts FIFO", async () => {
+		let clock = 1_000_000;
+		const seenUrls: string[] = [];
+		let responseMode: "valid" | "null" | "error" | "mismatch" = "valid";
+		let releaseDeferred: (() => void) | null = null;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			seenUrls.push(String(input));
+			if (releaseDeferred) {
+				await new Promise<void>((resolve) => {
+					const done = releaseDeferred;
+					releaseDeferred = null;
+					setTimeout(() => {
+						done?.();
+						resolve();
+					}, 10);
+				});
+			}
+			if (responseMode === "error") {
+				throw new Error("network_down");
+			}
+			if (responseMode === "mismatch") {
+				return jsonResponse([
+					{ slug: "other-event", negRisk: true, markets: [] },
+				]);
+			}
+			if (responseMode === "null") {
+				return jsonResponse([
+					{
+						slug: "null-slug",
+						negRisk: false,
+						markets: [],
+					},
+				]);
+			}
+			const url = new URL(String(input));
+			const slug = url.searchParams.get("slug") ?? "";
+			return jsonResponse([
+				{
+					slug,
+					negRisk: true,
+					markets: [
+						{ conditionId: "0xa", bestBid: 0.5, bestAsk: 0.54 },
+						{ conditionId: "0xb", bestBid: 0.5, bestAsk: 0.54 },
+					],
+				},
+			]);
+		});
+
+		const reader = createGammaEventProbSumReader({
+			fetchFn,
+			ttlMs: 15_000,
+			maxCacheEntries: 2,
+			now: () => clock,
+			cacheBust: () => "cb1",
+		});
+
+		// Normalizes slug, appends &_cb=, and dedupes concurrent calls.
+		releaseDeferred = () => {};
+		const [r1, r2] = await Promise.all([
+			reader.read("  NYC-Temp "),
+			reader.read("nyc-temp"),
+		]);
+		expect(fetchFn).toHaveBeenCalledTimes(1);
+		expect(seenUrls[0]).toContain("slug=nyc-temp");
+		expect(seenUrls[0]).toContain("&_cb=cb1");
+		expect(r1).toEqual({
+			ok: true,
+			value: 1.04,
+			observedAtMs: 1_000_000,
+		});
+		expect(r2).toEqual(r1);
+
+		// TTL hit returns request-start observedAtMs verbatim.
+		clock = 1_014_999;
+		const hit = await reader.read("nyc-temp");
+		expect(fetchFn).toHaveBeenCalledTimes(1);
+		expect(hit).toEqual({ ok: true, value: 1.04, observedAtMs: 1_000_000 });
+
+		// TTL expiry refetches at exact boundary (clock === startedAtMs + ttlMs).
+		clock = 1_015_000;
+		const miss = await reader.read("nyc-temp");
+		expect(fetchFn).toHaveBeenCalledTimes(2);
+		expect(miss).toEqual({ ok: true, value: 1.04, observedAtMs: 1_015_000 });
+
+		// { ok: true, value: null } IS cached.
+		responseMode = "null";
+		const n1 = await reader.read("null-slug");
+		expect(n1).toEqual({ ok: true, value: null, observedAtMs: 1_015_000 });
+		const n2 = await reader.read("null-slug");
+		expect(n2).toEqual(n1);
+		expect(fetchFn).toHaveBeenCalledTimes(3);
+
+		// { ok: false } (network error / slug mismatch) is NOT cached.
+		responseMode = "error";
+		expect(await reader.read("err-slug")).toEqual({ ok: false });
+		expect(await reader.read("err-slug")).toEqual({ ok: false });
+		expect(fetchFn).toHaveBeenCalledTimes(5);
+
+		responseMode = "mismatch";
+		expect(await reader.read("wrong-slug")).toEqual({ ok: false });
+		expect(fetchFn).toHaveBeenCalledTimes(6);
+
+		// FIFO eviction at maxCacheEntries=2: cache holds ["nyc-temp", "null-slug"]; adding "third-slug" evicts "nyc-temp".
+		responseMode = "valid";
+		await reader.read("third-slug");
+		expect(fetchFn).toHaveBeenCalledTimes(7);
+		// "null-slug" still cached, "nyc-temp" evicted -> triggers refetch.
+		await reader.read("null-slug");
+		expect(fetchFn).toHaveBeenCalledTimes(7);
+		await reader.read("nyc-temp");
+		expect(fetchFn).toHaveBeenCalledTimes(8);
 	});
 });

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import {
+	MarketMakerControlPolicySchema,
 	MarketMakerMarketSelectorSchema,
 	MarketMakerPlannerConfigSchema,
 	marketMakerTargetLiveSlots,
@@ -12,12 +13,14 @@ import {
 import { describe, expect, it } from "vitest";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
+	isSportsRewardsInput,
 	joinMarketMakerRewardsInput,
 	MarketMakerConfigSchema,
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsInput,
 	marketMakerDefinition,
 	planRewardsOverlay,
+	splitMarketMakerInput,
 	splitMarketMakerRewardsInput,
 	staleOwnedRewardsBids,
 } from "@/features/algorithms/market-maker";
@@ -1241,5 +1244,215 @@ describe("rewards-ranker/v3, guard seam, and ledger sweep guards", () => {
 		expect(re.test("2026-12-28T16:00:00+00:00")).toBe(true);
 		expect(re.test("not-a-date")).toBe(false);
 		expect(re.test("2026-12-28")).toBe(false);
+	});
+});
+
+describe("task.1791071401 hard sports exclusion and policy schema guard", () => {
+	it("classifies sports_excluded as expected_hold and refuses/cancels all sports inputs regardless of minHoursToExpiry or tick scale", () => {
+		expect(MARKET_MAKER_REWARDS_REASON_CLASSES.sports_excluded).toBe(
+			"expected_hold",
+		);
+		const staleTs = NOW - 120_000;
+		const orders = [
+			{
+				orderId: "ord-yes",
+				tokenId: "yes-1",
+				level: 1,
+				limitPrice: 0.48,
+				shares: 20,
+			},
+			{
+				orderId: "ord-no",
+				tokenId: "no-1",
+				level: 1,
+				limitPrice: 0.48,
+				shares: 20,
+			},
+		];
+		const sportsCases: Array<Partial<MarketMakerRewardsInput>> = [
+			{ sport: "nba" },
+			{ sport: "soccer" },
+			{ isSports: true },
+			{
+				game: {
+					sport: "nba",
+					period: "Q2",
+					ended: false,
+					startedAtMs: NOW - 600_000,
+					observedAtMs: NOW - 1_000,
+					sequence: 1,
+				},
+			},
+		];
+		for (const tickSize of [0.01, 0.001]) {
+			const cfg = baseRewardsConfig({
+				entryPhase: "always_open_until_expiry",
+				rewardsBand: {
+					quoteOffsetFraction: 0.35,
+					maxQuoteOffsetCents: 1.5,
+					staleBookMs: 45_000,
+					requoteTicks: 2,
+					minHoursToExpiry: 0.5,
+				},
+			} as never);
+			const baseTokens = baseRewardsInput().tokens.map((t) => ({
+				...t,
+				book: t.book ? { ...t.book, observedAtMs: staleTs } : null,
+				metadata: t.metadata ? { ...t.metadata, tickSize } : null,
+			}));
+			for (const sportsOverride of sportsCases) {
+				const input = baseRewardsInput({
+					tokens: baseTokens,
+					ownOrders: orders,
+					...sportsOverride,
+				});
+				expect(isSportsRewardsInput(input)).toBe(true);
+				const plan = planRewardsOverlay(input, cfg);
+				expect(plan.status).toBe("refused");
+				expect(plan.reason).toBe("sports_excluded");
+				expect(plan.intents).toEqual([]);
+				expect(plan.cancels).toEqual([
+					{
+						orderId: "ord-no",
+						tokenId: "no-1",
+						level: 1,
+						reason: "sports_excluded",
+					},
+					{
+						orderId: "ord-yes",
+						tokenId: "yes-1",
+						level: 1,
+						reason: "sports_excluded",
+					},
+				]);
+				expect(staleOwnedRewardsBids(input, cfg)).toEqual(plan.cancels);
+			}
+
+			// Non-sports market with fresh book continues to quote normally.
+			const nonSports = baseRewardsInput({
+				sport: null,
+				isSports: false,
+				game: null,
+				tokens: baseRewardsInput().tokens.map((t) => ({
+					...t,
+					metadata: t.metadata ? { ...t.metadata, tickSize } : null,
+				})),
+			});
+			expect(isSportsRewardsInput(nonSports)).toBe(false);
+			expect(planRewardsOverlay(nonSports, cfg).status).toBe("quoted");
+		}
+	});
+
+	it("round-trips sport and isSports losslessly without altering splitMarketMakerInput when omitted", () => {
+		const omitted = baseRewardsInput({
+			rewards: undefined,
+			externalSignals: undefined,
+			endDateMs: undefined,
+		});
+		expect(splitMarketMakerRewardsInput(omitted)).toEqual(
+			splitMarketMakerInput(omitted),
+		);
+		expect(marketMakerDefinition.splitInput(omitted)).toEqual(
+			splitMarketMakerInput(omitted),
+		);
+
+		const cases: Array<Partial<MarketMakerRewardsInput>> = [
+			{ sport: null },
+			{ sport: "nba" },
+			{ isSports: false },
+			{ isSports: true },
+			{ sport: "soccer", isSports: true },
+		];
+		for (const patch of cases) {
+			const input = baseRewardsInput({
+				rewards: undefined,
+				externalSignals: undefined,
+				endDateMs: undefined,
+				...patch,
+			});
+			const direct = splitMarketMakerRewardsInput(input);
+			expect(
+				joinMarketMakerRewardsInput(direct.facts, direct.runFacts),
+			).toEqual(input);
+			const def = marketMakerDefinition.splitInput(input);
+			expect(marketMakerDefinition.joinInput(def.facts, def.runFacts)).toEqual(
+				input,
+			);
+		}
+	});
+
+	it("rejects non-rewards_ranked_universe selectors paired with rewardsBand or always_open_until_expiry", () => {
+		const basePolicy = {
+			maxMarkets: 2,
+			risk: {
+				nightLossStopUsd: 25,
+				lossBudgetUsd: 50,
+				maxOpenCostUsd: 100,
+			},
+		};
+		const rewardsCfg = baseRewardsConfig({
+			entryPhase: "always_open_until_expiry",
+		} as never);
+		const expiryOnlyCfg = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			entryPhase: "always_open_until_expiry" as const,
+		};
+		const rewardsBandOnlyCfg = baseRewardsConfig();
+
+		const disallowedSelectors = [
+			{ kind: "ranked_universe" as const, liveSlots: 2, paperSlots: 0 },
+			{ kind: "live_soccer_then_nba" as const },
+			{ kind: "first_live_nba_moneyline" as const },
+			{ kind: "live_nba_moneyline_and_total" as const },
+			{ kind: "condition" as const, conditionId: "0xabc123" },
+		];
+		for (const market of disallowedSelectors) {
+			for (const config of [rewardsCfg, expiryOnlyCfg, rewardsBandOnlyCfg]) {
+				const parsed = MarketMakerControlPolicySchema.safeParse({
+					...basePolicy,
+					market,
+					config,
+				});
+				expect(parsed.success).toBe(false);
+				if (!parsed.success) {
+					expect(
+						parsed.error.issues.some((i) => i.path.join(".") === "market.kind"),
+					).toBe(true);
+				}
+			}
+		}
+
+		// Allowed: rewards_ranked_universe with rewards/expiry config.
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: {
+					kind: "rewards_ranked_universe",
+					version: REWARDS_RANKER_V3_VERSION,
+					scoringSlotCapUsd: 40,
+				},
+				config: rewardsCfg,
+			}).success,
+		).toBe(true);
+
+		// Allowed: condition and ranked_universe without rewardsBand / always_open_until_expiry.
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: { kind: "condition", conditionId: "0xabc123" },
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			}).success,
+		).toBe(true);
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: 2,
+					paperSlots: 0,
+				},
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			}).success,
+		).toBe(true);
 	});
 });

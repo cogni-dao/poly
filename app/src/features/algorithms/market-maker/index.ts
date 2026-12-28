@@ -90,6 +90,7 @@ export { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 export {
 	DEFAULT_BOOST_BAND_MAX,
 	DEFAULT_BOOST_BAND_MIN,
+	isSportsRewardsInput,
 	joinMarketMakerRewardsInput,
 	MARKET_MAKER_REWARDS_REASON_CLASSES,
 	MARKET_MAKER_REWARDS_REASONS,

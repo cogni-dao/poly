@@ -3,12 +3,16 @@
 
 /**
  * Module: `@adapters/server/market-data/rewards-universe-source`
- * Purpose: Read-only, CDN-cached, rate-limit-safe reader for non-sports
- *   Polymarket Liquidity Rewards pools (daily weather events + Gamma active
- *   reward markets + CLOB `/sampling-markets`), enriched with live CLOB L2
- *   `/book` depth and Data-API v2 `prices-history?interval=1d`.
- * Scope: Public HTTP GET reads + Zod validation. Zero DB, zero auth, zero
- *   `_cb` nonce. Bounded concurrency (`<= 6`) and per-request timeouts.
+ * Purpose: Read-only, rate-limit-safe reader for non-sports Polymarket
+ *   Liquidity Rewards pools (daily weather events + Gamma active reward
+ *   markets + CLOB `/sampling-markets`), enriched with live CLOB L2 `/book`
+ *   depth and Data-API v2 `prices-history?interval=1d`, plus an active-slot
+ *   single-flight Gamma `eventProbSum` reader (`task.1791071401`).
+ * Scope: Public HTTP GET reads + Zod validation. Zero DB, zero auth. Bulk
+ *   3-source universe scans stay CDN-cached (zero `_cb`); active-slot
+ *   `createGammaEventProbSumReader` uses single-flight `_cb` (matching
+ *   `bug.5338` because Gamma CloudFront serves `public, max-age=300`).
+ *   Bounded concurrency (`<= 6`) and per-request timeouts.
  * Invariants:
  *   - RATE_LIMIT_SAFE — caps enrichment to `maxEnrichMarkets` (72) with at most
  *     6 concurrent fetches; never bursts Polymarket APIs.
@@ -63,6 +67,16 @@ const SPORTS_PREFIXES = [
 	"lol-",
 	"dota",
 	"val-",
+	"uae1-",
+	"grc-",
+	"isp-",
+	"aze1-",
+	"bel1-",
+	"itsb-",
+	"kxnba",
+	"kxnfl",
+	"kxnhl",
+	"kxmlb",
 ] as const;
 
 const SPORTS_TOKEN_RE =
@@ -106,6 +120,7 @@ const GammaMarketSchema = z
 		feesEnabled: z.boolean().nullish(),
 		negRisk: z.boolean().nullish(),
 		neg_risk: z.boolean().nullish(),
+		sportsMarketType: z.string().nullish(),
 		umaResolutionStatus: z.string().nullish(),
 		umaResolutionStatuses: z.union([z.string(), z.array(z.string())]).nullish(),
 		rewardsMaxSpread: z.union([z.number(), z.string()]).nullish(),
@@ -294,16 +309,69 @@ function parseUmaStatuses(
 }
 
 /**
- * Pure metadata passthrough computing Gamma weather event probability sum over
- * raw `ev.markets` before `parseGammaMarketSeed` filters. Gated on `negRisk`;
- * returns `null` when `< 2` unique active markets, any active market has
- * `acceptingOrders === false`, or any active market lacks `[0, 1]` inclusive
- * `bestBid`/`bestAsk` with `bestAsk >= bestBid`. Zero thresholds or decisions.
+ * Maximum one-sided Gamma quote spread (`2¢`) permitted for tail-bracket
+ * midpoint estimation in `computeGammaEventProbSum` (`task.1791071401`).
+ * Bounds worst-case per-bracket half-spread error to `<= 0.01` (`< 1/3` of
+ * `0.03` `maxEventSumProb` tolerance) while recovering `93/98` live NegRisk
+ * weather events where Polymarket omits `bestBid` on dead/tail brackets.
  */
-function computeGammaEventProbSum(
-	ev: z.infer<typeof GammaEventSchema>,
+export const ONE_SIDED_TAIL_MAX_SPREAD = 0.02;
+
+const DEFAULT_EVENT_PROB_SUM_TTL_MS = 15_000;
+const DEFAULT_EVENT_PROB_SUM_MAX_CACHE_ENTRIES = 256;
+
+type OptionalQuotePrice =
+	| { readonly kind: "absent" }
+	| { readonly kind: "invalid" }
+	| { readonly kind: "present"; readonly value: number };
+
+function parseOptionalQuotePrice(
+	val: number | string | null | undefined,
+): OptionalQuotePrice {
+	if (val === null || val === undefined) return { kind: "absent" };
+	if (typeof val === "number") {
+		return Number.isFinite(val)
+			? { kind: "present", value: val }
+			: { kind: "invalid" };
+	}
+	const trimmed = val.trim();
+	if (trimmed.length === 0) return { kind: "invalid" };
+	const n = Number(trimmed);
+	return Number.isFinite(n)
+		? { kind: "present", value: n }
+		: { kind: "invalid" };
+}
+
+export interface GammaEventProbSumMarketInput {
+	readonly conditionId: string;
+	readonly closed?: boolean | null | undefined;
+	readonly acceptingOrders?: boolean | null | undefined;
+	readonly negRisk?: boolean | null | undefined;
+	readonly neg_risk?: boolean | null | undefined;
+	readonly bestBid?: number | string | null | undefined;
+	readonly bestAsk?: number | string | null | undefined;
+}
+
+export interface GammaEventProbSumEventInput {
+	readonly negRisk?: boolean | null | undefined;
+	readonly neg_risk?: boolean | null | undefined;
+	readonly markets?: readonly GammaEventProbSumMarketInput[] | null | undefined;
+}
+
+/**
+ * Compute Gamma NegRisk event probability sum over unique non-closed
+ * `ev.markets` (`task.1791071401`). Two-sided brackets add `(bid + ask) / 2`
+ * for `0 <= bid <= ask <= 1`; bounded one-sided tail brackets add `ask / 2`
+ * (`0 < ask <= ONE_SIDED_TAIL_MAX_SPREAD`) or `(bid + 1) / 2`
+ * (`1 - ONE_SIDED_TAIL_MAX_SPREAD <= bid < 1`). Fails closed (`null`) on
+ * `< 2` unique active markets, non-NegRisk events, `acceptingOrders === false`,
+ * malformed strings (`""`, `"NaN"`), both-null quotes, wide one-sided quotes,
+ * crossed quotes, or total `sum <= 0`.
+ */
+export function computeGammaEventProbSum(
+	ev: GammaEventProbSumEventInput,
 ): number | null {
-	const uniqueActive = new Map<string, z.infer<typeof GammaMarketSchema>>();
+	const uniqueActive = new Map<string, GammaEventProbSumMarketInput>();
 	for (const m of ev.markets ?? []) {
 		if (m.closed === true) continue;
 		const cid = m.conditionId.trim();
@@ -323,14 +391,145 @@ function computeGammaEventProbSum(
 	let sum = 0;
 	for (const m of activeList) {
 		if (m.acceptingOrders === false) return null;
-		const bid = toFiniteNumber(m.bestBid);
-		const ask = toFiniteNumber(m.bestAsk);
-		if (bid === null || ask === null || bid < 0 || ask > 1 || ask < bid) {
+		const bid = parseOptionalQuotePrice(m.bestBid);
+		const ask = parseOptionalQuotePrice(m.bestAsk);
+		if (bid.kind === "invalid" || ask.kind === "invalid") return null;
+		if (bid.kind === "present" && ask.kind === "present") {
+			if (bid.value < 0 || ask.value > 1 || ask.value < bid.value) return null;
+			sum += (bid.value + ask.value) / 2;
+		} else if (bid.kind === "absent" && ask.kind === "present") {
+			if (ask.value <= 0 || ask.value > ONE_SIDED_TAIL_MAX_SPREAD) {
+				return null;
+			}
+			sum += ask.value / 2;
+		} else if (bid.kind === "present" && ask.kind === "absent") {
+			if (bid.value < 1 - ONE_SIDED_TAIL_MAX_SPREAD || bid.value >= 1) {
+				return null;
+			}
+			sum += (bid.value + 1) / 2;
+		} else {
 			return null;
 		}
-		sum += (bid + ask) / 2;
 	}
-	return Number.isFinite(sum) ? sum : null;
+	return Number.isFinite(sum) && sum > 0 ? sum : null;
+}
+
+export type GammaEventProbSumReadResult =
+	| {
+			readonly ok: true;
+			readonly value: number | null;
+			readonly observedAtMs: number;
+	  }
+	| { readonly ok: false };
+
+export interface GammaEventProbSumReader {
+	read(eventSlug: string): Promise<GammaEventProbSumReadResult>;
+}
+
+export interface GammaEventProbSumReaderOptions {
+	readonly fetchFn?: typeof fetch;
+	readonly gammaBaseUrl?: string;
+	readonly timeoutMs?: number;
+	readonly ttlMs?: number;
+	readonly maxCacheEntries?: number;
+	readonly now?: () => number;
+	readonly cacheBust?: () => string;
+}
+
+/**
+ * Active-slot single-flight Gamma `/events?slug=...&_cb=...` reader
+ * (`task.1791071401`). Bypasses CloudFront `public, max-age=300` (matching
+ * `bug.5338`), anchors TTL strictly to request start (`startedAtMs`), caches
+ * `{ ok: true, value: null }`, and never caches `{ ok: false }`.
+ */
+export function createGammaEventProbSumReader(
+	options: GammaEventProbSumReaderOptions = {},
+): GammaEventProbSumReader {
+	const fetchFn = options.fetchFn ?? fetch;
+	const gammaBaseUrl = options.gammaBaseUrl ?? DEFAULT_GAMMA_URL;
+	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+	const ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_EVENT_PROB_SUM_TTL_MS);
+	const maxCacheEntries = Math.max(
+		1,
+		Math.floor(
+			options.maxCacheEntries ?? DEFAULT_EVENT_PROB_SUM_MAX_CACHE_ENTRIES,
+		),
+	);
+	const now = options.now ?? Date.now;
+	let nonce = 0;
+	const cacheBust =
+		options.cacheBust ??
+		(() => `${now().toString(36)}-${(++nonce).toString(36)}`);
+
+	const cache = new Map<
+		string,
+		Extract<GammaEventProbSumReadResult, { readonly ok: true }>
+	>();
+	const inFlight = new Map<string, Promise<GammaEventProbSumReadResult>>();
+
+	const sweepAndStore = (
+		slug: string,
+		entry: Extract<GammaEventProbSumReadResult, { readonly ok: true }>,
+		atMs: number,
+	) => {
+		cache.delete(slug);
+		for (const [k, v] of cache) {
+			if (atMs >= v.observedAtMs + ttlMs) {
+				cache.delete(k);
+			}
+		}
+		while (cache.size >= maxCacheEntries) {
+			const oldestKey = cache.keys().next().value;
+			if (oldestKey === undefined) break;
+			cache.delete(oldestKey);
+		}
+		cache.set(slug, entry);
+	};
+
+	return {
+		async read(eventSlug: string): Promise<GammaEventProbSumReadResult> {
+			const slug = eventSlug.trim().toLowerCase();
+			if (slug.length === 0) return { ok: false };
+			const cached = cache.get(slug);
+			if (cached && now() < cached.observedAtMs + ttlMs) {
+				return cached;
+			}
+			const existing = inFlight.get(slug);
+			if (existing) return existing;
+
+			const startedAtMs = now();
+			const url = `${gammaBaseUrl}/events?slug=${encodeURIComponent(slug)}&_cb=${encodeURIComponent(cacheBust())}`;
+			const promise = fetchJsonWithTimeout(fetchFn, url, timeoutMs)
+				.then((raw): GammaEventProbSumReadResult => {
+					if (!Array.isArray(raw)) return { ok: false };
+					let matchedEvent: z.infer<typeof GammaEventSchema> | null = null;
+					for (const item of raw) {
+						const parsed = GammaEventSchema.safeParse(item);
+						if (!parsed.success) continue;
+						if (parsed.data.slug.trim().toLowerCase() === slug) {
+							matchedEvent = parsed.data;
+							break;
+						}
+					}
+					if (!matchedEvent) return { ok: false };
+					const value = computeGammaEventProbSum(matchedEvent);
+					const result = {
+						ok: true as const,
+						value,
+						observedAtMs: startedAtMs,
+					};
+					sweepAndStore(slug, result, now());
+					return result;
+				})
+				.catch((): GammaEventProbSumReadResult => ({ ok: false }))
+				.finally(() => {
+					inFlight.delete(slug);
+				});
+
+			inFlight.set(slug, promise);
+			return promise;
+		},
+	};
 }
 
 function parseJsonStringTuple(
@@ -535,7 +734,9 @@ export function createRewardsUniverseSource(
 			marketSlug,
 			question,
 			category: classifyCategory(eventSlug, question),
-			isSports: isSportsMarket(eventSlug, marketSlug, question),
+			isSports:
+				Boolean(m.sportsMarketType?.trim()) ||
+				isSportsMarket(eventSlug, marketSlug, question),
 			outcomes,
 			tokenIds,
 			dailyRateUsd,
@@ -776,6 +977,7 @@ export function createRewardsUniverseSource(
 						resolutionSource: string | null;
 						groupItemTitle: string | null;
 						negRisk: boolean | null;
+						sportsMarketType: string | null;
 						umaResolutionStatus: string | null;
 						umaResolutionStatuses: readonly string[] | null;
 					}
@@ -814,6 +1016,7 @@ export function createRewardsUniverseSource(
 										null,
 									groupItemTitle: m.groupItemTitle?.trim() || null,
 									negRisk: m.negRisk ?? m.neg_risk ?? null,
+									sportsMarketType: m.sportsMarketType?.trim() || null,
 									umaResolutionStatus: m.umaResolutionStatus?.trim() || null,
 									umaResolutionStatuses: parseUmaStatuses(
 										m.umaResolutionStatuses,
@@ -847,11 +1050,10 @@ export function createRewardsUniverseSource(
 							eventSlug: nextEventSlug,
 							marketSlug: nextMarketSlug,
 							category: classifyCategory(nextEventSlug, seed.question),
-							isSports: isSportsMarket(
-								nextEventSlug,
-								nextMarketSlug,
-								seed.question,
-							),
+							isSports:
+								seed.isSports ||
+								Boolean(meta.sportsMarketType?.trim()) ||
+								isSportsMarket(nextEventSlug, nextMarketSlug, seed.question),
 							closed: meta.closed ?? seed.closed,
 							endDateMs: resolveEffectiveEndDateMs(
 								seed.endDateMs,

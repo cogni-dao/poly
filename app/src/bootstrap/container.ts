@@ -507,6 +507,9 @@ export const GAMMA_LIVE_GAME_CLIENT_KEY =
 /** task.1791071173 — one shared sports-universe source per process. */
 export const SPORTS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.sports-universe-source";
+/** task.1791071401 — one shared active-slot Gamma eventProbSum reader per process. */
+export const GAMMA_EVENT_PROB_SUM_READER_KEY =
+	"poly.market-data.gamma-event-prob-sum-reader";
 let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
@@ -812,6 +815,7 @@ export function resetContainer(): void {
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
 	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
+	clearProcessSingleton(GAMMA_EVENT_PROB_SUM_READER_KEY);
 	clearProcessSingleton(MAKER_RISK_MARKS_KEY);
 	clearProcessSingleton("poly.market-data.short-horizon-crypto-source");
 	clearProcessSingleton("poly.volatility.scanner-service");
@@ -2771,6 +2775,7 @@ function createContainer(): Container {
 					metarParserModule,
 					ledgerTypesModule,
 					rewardsIncomeModule,
+					rewardsUniverseModule,
 				] = await Promise.all([
 					import("@/bootstrap/jobs/market-maker-quote.job"),
 					import("@/features/algorithms/market-maker/runtime"),
@@ -2792,6 +2797,7 @@ function createContainer(): Container {
 					import("@/adapters/server/market-data/metar-weather-parser"),
 					import("@/features/trading/order-ledger.types"),
 					import("@/bootstrap/assignment-rewards-income"),
+					import("@/adapters/server/market-data/rewards-universe-source"),
 				]);
 				if (!current()) return;
 				// task.1791071173 — ONE Gamma client and ONE sports-universe source
@@ -3012,6 +3018,11 @@ function createContainer(): Container {
 									now: Date.now,
 								})
 							: null;
+						const eventProbSumReader = isRewardsUniverse
+							? processSingleton(GAMMA_EVENT_PROB_SUM_READER_KEY, () =>
+									rewardsUniverseModule.createGammaEventProbSumReader(),
+								)
+							: null;
 						const mapRewardsCandidate = (
 							c: import("@cogni/poly-node-contracts").PolyRewardsCandidatesResponse["candidates"][number],
 						): import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket => ({
@@ -3024,6 +3035,9 @@ function createContainer(): Container {
 								{ tokenId: c.tokenIds[1], outcome: c.outcomes[1] },
 							],
 							sportsMarketType: null,
+							...(c.marketProfile?.vertical === "sports"
+								? { isSports: true }
+								: {}),
 							// Scanner omits closed/acceptingOrders (filtered earlier by ranker);
 							// `rewards-facts-feed.ts` verifies live `acceptingOrders` via `readMetadata`.
 							acceptingOrders: true,
@@ -3034,6 +3048,8 @@ function createContainer(): Container {
 							liquidityUsd: c.liquidityUsd,
 							bestBid: c.bestBid,
 							bestAsk: c.bestAsk,
+							// Intentionally omit CDN-cached `c.metrics.eventProbSum` / `asOfMs` here
+							// (`task.1791071401`); live `_cb` `readEventSumProb` populates fresh reads.
 							rewardsMeta: {
 								maxSpreadCents: c.metrics.maxSpreadCents,
 								minSizeShares: c.metrics.minSizeShares,
@@ -3108,7 +3124,11 @@ function createContainer(): Container {
 							);
 							if (!gammaRow) return null;
 							// Fail closed (`rewardsMeta: null`) when scanner lacks rewards bounds.
-							return { ...gammaRow, rewardsMeta: null };
+							return {
+								...gammaRow,
+								question: gammaRow.marketTitle ?? gammaRow.eventTitle ?? null,
+								rewardsMeta: null,
+							};
 						};
 						const readExcludedConditions = isRewardsUniverse
 							? () =>
@@ -3244,14 +3264,22 @@ function createContainer(): Container {
 											resolutionSource: market?.resolutionSource ?? null,
 											groupItemTitle: market?.groupItemTitle ?? null,
 											question: market?.question ?? null,
-											...(market?.rewardsMeta?.eventSumProb !== undefined
-												? { eventSumProb: market.rewardsMeta.eventSumProb }
-												: {}),
-											...(market?.rewardsMeta?.eventSumProbObservedAtMs !==
-											undefined
+											eventSlug: market?.eventSlug ?? null,
+											...(market?.sportTag || market?.sportsMarketType
 												? {
-														eventSumProbObservedAtMs:
-															market.rewardsMeta.eventSumProbObservedAtMs,
+														sport:
+															market.sportTag ??
+															market.sportsMarketType ??
+															null,
+													}
+												: {}),
+											...(market && laneModule.isSportsRewardsMarket(market)
+												? { isSports: true }
+												: {}),
+											...(eventProbSumReader
+												? {
+														readEventSumProb: (slug: string) =>
+															eventProbSumReader.read(slug),
 													}
 												: {}),
 											books: marketSources.books,

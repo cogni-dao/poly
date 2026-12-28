@@ -91,15 +91,31 @@ export type RewardsWeatherExpectationChecker = (input: {
 	readonly question?: string | null | undefined;
 }) => boolean;
 
+export type RewardsEventProbSumResult =
+	| {
+			readonly ok: true;
+			readonly value: number | null;
+			readonly observedAtMs: number;
+	  }
+	| { readonly ok: false };
+
+export type RewardsEventProbSumReader = (
+	eventSlug: string,
+) => Promise<RewardsEventProbSumResult>;
+
 export interface RewardsFactsFeedInit {
 	readonly assignment: MarketMakerAssignment;
 	readonly rewardsMeta: MarketMakerRewardsFacts | null;
 	readonly endDateMs: number | null;
+	readonly eventSlug?: string | null | undefined;
+	readonly sport?: string | null | undefined;
+	readonly isSports?: boolean | undefined;
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
 	readonly eventSumProb?: number | null | undefined;
 	readonly eventSumProbObservedAtMs?: number | null | undefined;
+	readonly readEventSumProb?: RewardsEventProbSumReader | null | undefined;
 	readonly books: MarketMakerBookSource;
 	readonly readRestBookTop: RewardsRestBookTopReader;
 	readonly readMetadata: MarketMakerMetadataReader;
@@ -147,6 +163,12 @@ export function createRewardsFactsFeed(
 	const slotByToken = new Map(slots.map((s) => [s.tokenId, s]));
 	const listeners = new Set<(observedAtMs: number) => void>();
 	let stopped = false;
+	const eventSlug = init.eventSlug?.trim() ?? "";
+	let eventSumProb: number | null | undefined = init.eventSumProb;
+	let eventSumProbObservedAtMs: number | null | undefined =
+		init.eventSumProbObservedAtMs;
+	let hasLiveEventSumProb = false;
+	let eventSumProbSeq = 0;
 
 	const emit = (observedAtMs: number) => {
 		if (stopped) return;
@@ -187,6 +209,40 @@ export function createRewardsFactsFeed(
 			changed = true;
 		}
 		if (changed) emit(atMs);
+	};
+
+	const refreshEventSumProb = async () => {
+		if (stopped || !init.readEventSumProb || eventSlug.length === 0) return;
+		const reqSeq = ++eventSumProbSeq;
+		let res: RewardsEventProbSumResult;
+		try {
+			res = await init.readEventSumProb(eventSlug);
+		} catch {
+			return;
+		}
+		if (stopped || !res.ok) return;
+		if (!Number.isFinite(res.observedAtMs)) return;
+		if (
+			res.value !== null &&
+			(typeof res.value !== "number" ||
+				!Number.isFinite(res.value) ||
+				res.value <= 0)
+		) {
+			return;
+		}
+		if (hasLiveEventSumProb) {
+			if (reqSeq !== eventSumProbSeq) return;
+			if (
+				typeof eventSumProbObservedAtMs === "number" &&
+				res.observedAtMs < eventSumProbObservedAtMs
+			) {
+				return;
+			}
+		}
+		hasLiveEventSumProb = true;
+		eventSumProb = res.value;
+		eventSumProbObservedAtMs = res.observedAtMs;
+		emit(res.observedAtMs);
 	};
 
 	const refreshMetadata = async () => {
@@ -257,13 +313,18 @@ export function createRewardsFactsFeed(
 	(restTimer as { unref?: () => void }).unref?.();
 	const metaTimer = setIntervalFn(() => {
 		void refreshMetadata();
+		void refreshEventSumProb();
 	}, metadataRefreshMs);
 	(metaTimer as { unref?: () => void }).unref?.();
 
 	let inFlightRefresh: Promise<void> | null = null;
 	const refresh = (): Promise<void> => {
 		if (inFlightRefresh) return inFlightRefresh;
-		inFlightRefresh = Promise.all([refreshRestBooks(), refreshMetadata()]).then(
+		inFlightRefresh = Promise.all([
+			refreshRestBooks(),
+			refreshMetadata(),
+			refreshEventSumProb(),
+		]).then(
 			() => {
 				inFlightRefresh = null;
 			},
@@ -291,6 +352,8 @@ export function createRewardsFactsFeed(
 				...(init.endDateMs !== null && Number.isFinite(init.endDateMs)
 					? { endDateMs: init.endDateMs }
 					: {}),
+				...(init.sport !== undefined ? { sport: init.sport } : {}),
+				...(init.isSports !== undefined ? { isSports: init.isSports } : {}),
 				externalSignals: {
 					weatherFloor: weatherState
 						? {
@@ -301,11 +364,9 @@ export function createRewardsFactsFeed(
 						: null,
 					weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 					...(weatherStationExpected ? { weatherStationExpected: true } : {}),
-					...(init.eventSumProb !== undefined
-						? { eventSumProb: init.eventSumProb }
-						: {}),
-					...(init.eventSumProbObservedAtMs !== undefined
-						? { eventSumProbObservedAtMs: init.eventSumProbObservedAtMs }
+					...(eventSumProb !== undefined ? { eventSumProb } : {}),
+					...(eventSumProbObservedAtMs !== undefined
+						? { eventSumProbObservedAtMs }
 						: {}),
 				},
 			};
