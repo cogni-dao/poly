@@ -104,6 +104,10 @@ const GammaMarketSchema = z
 		liquidityNum: z.union([z.number(), z.string()]).nullish(),
 		liquidity: z.union([z.number(), z.string()]).nullish(),
 		feesEnabled: z.boolean().nullish(),
+		negRisk: z.boolean().nullish(),
+		neg_risk: z.boolean().nullish(),
+		umaResolutionStatus: z.string().nullish(),
+		umaResolutionStatuses: z.union([z.string(), z.array(z.string())]).nullish(),
 		rewardsMaxSpread: z.union([z.number(), z.string()]).nullish(),
 		rewardsMinSize: z.union([z.number(), z.string()]).nullish(),
 		clobRewards: z.array(GammaRewardSchema).nullish(),
@@ -127,6 +131,8 @@ const GammaEventSchema = z
 		title: z.string().nullish(),
 		endDate: z.string().nullish(),
 		resolutionSource: z.string().nullish(),
+		negRisk: z.boolean().nullish(),
+		neg_risk: z.boolean().nullish(),
 		markets: z.array(GammaMarketSchema).nullish(),
 	})
 	.passthrough();
@@ -206,6 +212,10 @@ export interface RawRewardSeed {
 	readonly endDateMs: number | null;
 	readonly resolutionSource?: string | null;
 	readonly groupItemTitle?: string | null;
+	readonly negRisk?: boolean | null | undefined;
+	readonly umaResolutionStatus?: string | null | undefined;
+	readonly umaResolutionStatuses?: readonly string[] | null | undefined;
+	readonly eventProbSum?: number | null | undefined;
 	readonly gammaBestBid?: number | null;
 	readonly gammaBestAsk?: number | null;
 	readonly volume24hUsd: number | null;
@@ -252,6 +262,75 @@ function toNonNegativeNumber(
 ): number | null {
 	const n = toFiniteNumber(val);
 	return n !== null && n >= 0 ? n : null;
+}
+
+function parseUmaStatuses(
+	raw: string | readonly string[] | null | undefined,
+): readonly string[] | null {
+	if (raw === null || raw === undefined) return null;
+	let items: string[] = [];
+	if (Array.isArray(raw)) {
+		items = raw.filter((v): v is string => typeof v === "string");
+	} else if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (trimmed.length === 0) return null;
+		if (trimmed.startsWith("[")) {
+			try {
+				const parsed: unknown = JSON.parse(trimmed);
+				items = Array.isArray(parsed)
+					? parsed.filter((v): v is string => typeof v === "string")
+					: [trimmed];
+			} catch {
+				items = [trimmed];
+			}
+		} else {
+			items = [trimmed];
+		}
+	}
+	const normalized = [
+		...new Set(items.map((s) => s.trim()).filter((s) => s.length > 0)),
+	].sort();
+	return normalized.length > 0 ? normalized : null;
+}
+
+/**
+ * Pure metadata passthrough computing Gamma weather event probability sum over
+ * raw `ev.markets` before `parseGammaMarketSeed` filters. Gated on `negRisk`;
+ * returns `null` when `< 2` unique active markets, any active market has
+ * `acceptingOrders === false`, or any active market lacks `[0, 1]` inclusive
+ * `bestBid`/`bestAsk` with `bestAsk >= bestBid`. Zero thresholds or decisions.
+ */
+function computeGammaEventProbSum(
+	ev: z.infer<typeof GammaEventSchema>,
+): number | null {
+	const uniqueActive = new Map<string, z.infer<typeof GammaMarketSchema>>();
+	for (const m of ev.markets ?? []) {
+		if (m.closed === true) continue;
+		const cid = m.conditionId.trim();
+		if (cid.length === 0) continue;
+		if (!uniqueActive.has(cid)) {
+			uniqueActive.set(cid, m);
+		}
+	}
+	if (uniqueActive.size < 2) return null;
+	const activeList = [...uniqueActive.values()];
+	const eventNegRisk = ev.negRisk === true || ev.neg_risk === true;
+	const allActiveNegRisk = activeList.every(
+		(m) => (m.negRisk ?? m.neg_risk) === true,
+	);
+	if (!eventNegRisk && !allActiveNegRisk) return null;
+
+	let sum = 0;
+	for (const m of activeList) {
+		if (m.acceptingOrders === false) return null;
+		const bid = toFiniteNumber(m.bestBid);
+		const ask = toFiniteNumber(m.bestAsk);
+		if (bid === null || ask === null || bid < 0 || ask > 1 || ask < bid) {
+			return null;
+		}
+		sum += (bid + ask) / 2;
+	}
+	return Number.isFinite(sum) ? sum : null;
 }
 
 function parseJsonStringTuple(
@@ -467,6 +546,9 @@ export function createRewardsUniverseSource(
 			endDateMs,
 			resolutionSource,
 			groupItemTitle: m.groupItemTitle?.trim() || null,
+			negRisk: m.negRisk ?? m.neg_risk ?? null,
+			umaResolutionStatus: m.umaResolutionStatus?.trim() || null,
+			umaResolutionStatuses: parseUmaStatuses(m.umaResolutionStatuses),
 			gammaBestBid: toFiniteNumber(m.bestBid),
 			gammaBestAsk: toFiniteNumber(m.bestAsk),
 			volume24hUsd: toNonNegativeNumber(m.volume24hr),
@@ -493,6 +575,7 @@ export function createRewardsUniverseSource(
 					const evParsed = GammaEventSchema.safeParse(item);
 					if (!evParsed.success) continue;
 					const ev = evParsed.data;
+					const eventProbSum = computeGammaEventProbSum(ev);
 					for (const m of ev.markets ?? []) {
 						const seed = parseGammaMarketSeed(
 							m,
@@ -500,7 +583,9 @@ export function createRewardsUniverseSource(
 							ev.endDate ?? null,
 							ev.resolutionSource ?? null,
 						);
-						if (seed) local.set(seed.conditionId, seed);
+						if (seed) {
+							local.set(seed.conditionId, { ...seed, eventProbSum });
+						}
 					}
 				}
 				return local;
@@ -690,6 +775,9 @@ export function createRewardsUniverseSource(
 						acceptingOrders: boolean | null;
 						resolutionSource: string | null;
 						groupItemTitle: string | null;
+						negRisk: boolean | null;
+						umaResolutionStatus: string | null;
+						umaResolutionStatuses: readonly string[] | null;
 					}
 				>();
 				let hydrateFailures = 0;
@@ -725,6 +813,11 @@ export function createRewardsUniverseSource(
 										m.events?.[0]?.resolutionSource?.trim() ||
 										null,
 									groupItemTitle: m.groupItemTitle?.trim() || null,
+									negRisk: m.negRisk ?? m.neg_risk ?? null,
+									umaResolutionStatus: m.umaResolutionStatus?.trim() || null,
+									umaResolutionStatuses: parseUmaStatuses(
+										m.umaResolutionStatuses,
+									),
 								});
 							}
 							return true;
@@ -768,6 +861,11 @@ export function createRewardsUniverseSource(
 							liquidityUsd: meta.liquidityUsd ?? seed.liquidityUsd,
 							resolutionSource: nextResolutionSource,
 							groupItemTitle: seed.groupItemTitle ?? meta.groupItemTitle,
+							negRisk: seed.negRisk ?? meta.negRisk,
+							umaResolutionStatus:
+								seed.umaResolutionStatus ?? meta.umaResolutionStatus,
+							umaResolutionStatuses:
+								seed.umaResolutionStatuses ?? meta.umaResolutionStatuses,
 						};
 					})
 					.filter((seed) => {
@@ -872,6 +970,10 @@ export function createRewardsUniverseSource(
 						endDateMs: seed.endDateMs,
 						resolutionSource: seed.resolutionSource ?? null,
 						groupItemTitle: seed.groupItemTitle ?? null,
+						negRisk: seed.negRisk ?? null,
+						umaResolutionStatus: seed.umaResolutionStatus ?? null,
+						umaResolutionStatuses: seed.umaResolutionStatuses ?? null,
+						eventProbSum: seed.eventProbSum ?? null,
 						volume24hUsd: seed.volume24hUsd,
 						liquidityUsd: seed.liquidityUsd,
 						bids,

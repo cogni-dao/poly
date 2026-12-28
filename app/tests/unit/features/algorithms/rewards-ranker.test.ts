@@ -8,11 +8,22 @@
  * 1-per-event dedupe, `UNKNOWN_REFUSES`, and `Object.hasOwn` version refusal.
  */
 
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+	MARKET_MAKER_PLANNER_DIGEST,
+	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
+} from "@/features/algorithms/market-maker/runtime/planner-digest";
+import { REWARDS_MAKER_PLANNER_DIGEST } from "@/features/algorithms/rewards-maker/runtime/planner-digest";
+import {
 	computeAnonymousPoolScoreProxy,
+	computeEventProbSums,
 	computeJumpRiskSummary,
 	computeQuadraticDistanceFactor,
+	hasUmaDispute,
+	isEthicsBlockedMarket,
+	REWARDS_PRESELECT_V3_CONFIG,
+	REWARDS_PRESELECT_V6_CONFIG,
 	REWARDS_RANKER_ABSENT_VERSION,
 	REWARDS_RANKER_CONFIG,
 	REWARDS_RANKER_LATEST_VERSION,
@@ -24,11 +35,16 @@ import {
 	REWARDS_RANKER_V4_VERSION,
 	REWARDS_RANKER_V5_CONFIG,
 	REWARDS_RANKER_V5_VERSION,
+	REWARDS_RANKER_V6_CONFIG,
+	REWARDS_RANKER_V6_VERSION,
 	REWARDS_RANKER_VERSION,
 	type RewardsCandidateInput,
+	type RewardsV6CandidateInput,
+	type RewardsV6PreselectSeed,
 	rankRewardsAtVersion,
 	rankRewardsMarkets,
 	resolveRewardsRankerVersion,
+	selectRewardsSeedsAtVersion,
 } from "@/features/algorithms/selectors";
 
 const BASE_NOW = 1_800_000_000_000;
@@ -929,5 +945,638 @@ describe("rewards-ranker/v5 (append-only calm-pool turnover EV_slot filter & ran
 			expect(Object.hasOwn(m, "evSlotNetDailyUsd"), label).toBe(false);
 			expect(Object.hasOwn(m, "breakEvenCapturePct"), label).toBe(false);
 		}
+	});
+});
+
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) {
+		return `[${value.map(canonicalJson).join(",")}]`;
+	}
+	if (value !== null && typeof value === "object") {
+		const record = value as Record<string, unknown>;
+		const keys = Object.keys(record)
+			.filter((k) => record[k] !== undefined)
+			.sort();
+		return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+function sha256Canonical(value: unknown): string {
+	return `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
+}
+
+describe("rewards-ranker/v6 (append-only coherence, minHours=8, ethics/UMA, MarketProfile)", () => {
+	const v6BalancedSize = 3 * (20 / (1 - 2 * 0.015));
+
+	function makeV6Pool(
+		overrides: Partial<RewardsV6CandidateInput> = {},
+	): RewardsV6CandidateInput {
+		return {
+			...makeCandidate({
+				dailyRateUsd: 16,
+				volume24hUsd: 800,
+				bids: [{ price: 0.485, size: v6BalancedSize }],
+				asks: [{ price: 0.515, size: v6BalancedSize }],
+				endDateMs: BASE_NOW + 24 * 3_600_000,
+			}),
+			...overrides,
+		};
+	}
+
+	function makeV6Seed(
+		overrides: Partial<RewardsV6PreselectSeed> = {},
+	): RewardsV6PreselectSeed {
+		return {
+			conditionId: "0xseed1",
+			eventSlug: "fed-rate-cut-jan-2027",
+			marketSlug: "fed-rate-cut-25bps",
+			question: "Will the Fed cut interest rates by 25 bps?",
+			category: "macro_politics",
+			isSports: false,
+			dailyRateUsd: 25,
+			maxSpreadCents: 4.5,
+			minSizeShares: 20,
+			endDateMs: BASE_NOW + 24 * 3_600_000,
+			gammaBestBid: 0.48,
+			gammaBestAsk: 0.52,
+			...overrides,
+		};
+	}
+
+	it("keeps v1-v5 frozen with v6 keys omitted, preserves planner digests, and rejects unknown/proto keys", () => {
+		expect(REWARDS_RANKER_ABSENT_VERSION).toBe("rewards-ranker/v1");
+		expect(REWARDS_RANKER_LATEST_VERSION).toBe("rewards-ranker/v2");
+		expect(resolveRewardsRankerVersion("rewards-ranker/v6")?.id).toBe(
+			REWARDS_RANKER_V6_VERSION,
+		);
+		expect(resolveRewardsRankerVersion("rewards-ranker/v99")).toBeNull();
+		expect(resolveRewardsRankerVersion("__proto__")).toBeNull();
+		expect(resolveRewardsRankerVersion("toString")).toBeNull();
+
+		const v6CfgKeys = [
+			"maxEventSumProb",
+			"blockEthicsAndDisputes",
+			"classifierVersion",
+		] as const;
+		for (const cfg of [
+			REWARDS_RANKER_CONFIG,
+			REWARDS_RANKER_V2_CONFIG,
+			REWARDS_RANKER_V3_CONFIG,
+			REWARDS_RANKER_V4_CONFIG,
+			REWARDS_RANKER_V5_CONFIG,
+		]) {
+			for (const key of v6CfgKeys) {
+				expect(Object.hasOwn(cfg, key), key).toBe(false);
+			}
+		}
+
+		expect(REWARDS_RANKER_V6_CONFIG).toMatchObject({
+			minHoursToExpiry: 8,
+			maxBookImbalanceRatio: 5,
+			minDailyRewardUsd: 2.0,
+			rewardUptimeFactor: 0.75,
+			turnoverCaptureRate: 0.05,
+			turnoverAdverseBaseRate: 0.01,
+			turnoverFeeRateWhenEnabled: 0.01,
+			minTurnoverEvDailyUsd: 0,
+			adverseWeight: 0.25,
+			jumpLookbackHours: 6,
+			maxEventSumProb: 1.03,
+			blockEthicsAndDisputes: true,
+			classifierVersion: "market-classifier/v1",
+		});
+		expect(REWARDS_PRESELECT_V6_CONFIG.minHoursToExpiry).toBe(8);
+		expect(REWARDS_PRESELECT_V3_CONFIG.minHoursToExpiry).toBe(1.5);
+
+		// Confirm zero planner digest drift.
+		expect(MARKET_MAKER_PLANNER_DIGEST).toBe(
+			"fffc2272a650cf86236268a423902737dba1333d",
+		);
+		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
+			"d87d1439916e8a98fd6183b9065365e5042cf1d8",
+		);
+		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
+			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",
+		);
+
+		const pool = makeV6Pool({
+			conditionId: "0xlegacy-check",
+			eventProbSum: 1.15,
+			umaResolutionStatus: "disputed",
+			negRisk: true,
+		});
+		for (const verId of [
+			REWARDS_RANKER_VERSION,
+			REWARDS_RANKER_V2_VERSION,
+			REWARDS_RANKER_V3_VERSION,
+			REWARDS_RANKER_V4_VERSION,
+			REWARDS_RANKER_V5_VERSION,
+		]) {
+			const ver = resolveRewardsRankerVersion(verId);
+			if (!ver) throw new Error(`expected ${verId}`);
+			const res = rankRewardsAtVersion(ver, {
+				markets: [pool],
+				nowMs: BASE_NOW,
+				scoringSlotCapUsd: 20,
+			});
+			expect(res.version).toBe(verId);
+			expect(
+				Object.hasOwn(res.excludedByReason, "event_incoherent"),
+				verId,
+			).toBe(false);
+			expect(
+				Object.hasOwn(res.excludedByReason, "ethics_or_dispute_blocked"),
+				verId,
+			).toBe(false);
+			expect(res.ranked, verId).toHaveLength(1);
+			const row = res.ranked[0];
+			if (!row) throw new Error(`expected row for ${verId}`);
+			expect(Object.hasOwn(row, "marketProfile"), verId).toBe(false);
+			expect(Object.hasOwn(row.metrics, "eventProbSum"), verId).toBe(false);
+		}
+	});
+
+	it("enforces minHoursToExpiry=8 on both v6 ranker and preselect (preserving sampling-only weather exemption)", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		const at79 = makeV6Pool({
+			conditionId: "0x79h",
+			eventSlug: "ev-79h",
+			endDateMs: BASE_NOW + 7.9 * 3_600_000,
+		});
+		const at81 = makeV6Pool({
+			conditionId: "0x81h",
+			eventSlug: "ev-81h",
+			endDateMs: BASE_NOW + 8.1 * 3_600_000,
+		});
+		const res = rankRewardsAtVersion(v6, {
+			markets: [at79, at81],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.excludedByReason.near_expiry).toBe(1);
+		expect(res.ranked.map((r) => r.conditionId)).toEqual(["0x81h"]);
+
+		const seed79 = makeV6Seed({
+			conditionId: "0xs79",
+			eventSlug: "ev-s79",
+			endDateMs: BASE_NOW + 7.9 * 3_600_000,
+		});
+		const seed81 = makeV6Seed({
+			conditionId: "0xs81",
+			eventSlug: "ev-s81",
+			endDateMs: BASE_NOW + 8.1 * 3_600_000,
+		});
+		const seedSamplingWx = makeV6Seed({
+			conditionId: "0xwx-sampling",
+			eventSlug: "highest-temperature-in-miami-dec-28",
+			question: "Highest temperature in Miami 74-75F?",
+			category: "weather_daily",
+			endDateMs: BASE_NOW + 2 * 3_600_000,
+		});
+		const picked = selectRewardsSeedsAtVersion(
+			v6,
+			[seed79, seed81, seedSamplingWx],
+			{
+				maxEnrich: 10,
+				nowMs: BASE_NOW,
+				samplingOnlyIds: new Set(["0xwx-sampling"]),
+			},
+		);
+		expect(picked.map((s) => s.conditionId).sort()).toEqual([
+			"0xs81",
+			"0xwx-sampling",
+		]);
+	});
+
+	it("enforces cross-bracket sum(p)<=1.03 coherence across siblings, tails, underround, corrupt inputs, closed rows, and duplicates", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		// Exact 1.03 passes (with IEEE 754 epsilon tolerance).
+		const okA = makeV6Pool({
+			conditionId: "0xok-a",
+			eventSlug: "ev-ok-103",
+			bids: [{ price: 0.585, size: v6BalancedSize }],
+			asks: [{ price: 0.615, size: v6BalancedSize }], // mid 0.60
+		});
+		const okB = makeV6Pool({
+			conditionId: "0xok-b",
+			eventSlug: "ev-ok-103",
+			dailyRateUsd: 0, // non-reward sibling still enters pre-filter siblingSum
+			bids: [{ price: 0.415, size: v6BalancedSize }],
+			asks: [{ price: 0.445, size: v6BalancedSize }], // mid 0.43 -> sum 1.0300
+		});
+
+		// 1.031 fails via tail bracket outside boost band.
+		const badA = makeV6Pool({
+			conditionId: "0xbad-a",
+			eventSlug: "ev-bad-1031",
+			bids: [{ price: 0.585, size: v6BalancedSize }],
+			asks: [{ price: 0.615, size: v6BalancedSize }], // mid 0.60
+		});
+		const badTail = makeV6Pool({
+			conditionId: "0xbad-tail",
+			eventSlug: "ev-bad-1031",
+			dailyRateUsd: 0,
+			bids: [{ price: 0.416, size: 10 }],
+			asks: [{ price: 0.446, size: 10 }], // mid 0.431 -> sum 1.031
+		});
+
+		// 0.95 underround passes.
+		const underA = makeV6Pool({
+			conditionId: "0xunder-a",
+			eventSlug: "ev-under-095",
+			bids: [{ price: 0.485, size: v6BalancedSize }],
+			asks: [{ price: 0.515, size: v6BalancedSize }], // mid 0.50
+		});
+		const underB = makeV6Pool({
+			conditionId: "0xunder-b",
+			eventSlug: "ev-under-095",
+			dailyRateUsd: 0,
+			bids: [{ price: 0.435, size: 10 }],
+			asks: [{ price: 0.465, size: 10 }], // mid 0.45 -> sum 0.95
+		});
+
+		// Explicit 1.05 fails even as standalone.
+		const explicitBad = makeV6Pool({
+			conditionId: "0xexp-bad",
+			eventSlug: "ev-exp-bad",
+			eventProbSum: 1.05,
+		});
+
+		// Corrupt explicit eventProbSum -> missing_field.
+		const explicitNaN = makeV6Pool({
+			conditionId: "0xexp-nan",
+			eventSlug: "ev-exp-nan",
+			eventProbSum: Number.NaN,
+		});
+		const explicitNeg = makeV6Pool({
+			conditionId: "0xexp-neg",
+			eventSlug: "ev-exp-neg",
+			eventProbSum: -0.1,
+		});
+
+		// Standalone null passes with metrics.eventProbSum === null.
+		const standalone = makeV6Pool({
+			conditionId: "0xstandalone",
+			eventSlug: "ev-standalone",
+			eventProbSum: null,
+		});
+
+		// Closed sibling ignored so active market stays standalone and passes.
+		const closedSibling = makeV6Pool({
+			conditionId: "0xclosed-sib",
+			eventSlug: "ev-with-closed",
+			closed: true,
+			bids: [{ price: 0.8, size: 10 }],
+			asks: [{ price: 0.82, size: 10 }],
+		});
+		const activeWithClosedSib = makeV6Pool({
+			conditionId: "0xactive-sib",
+			eventSlug: "ev-with-closed",
+		});
+
+		// Duplicate conditionId deduplicated (must not double-count mid 0.50 -> 1.00 or 1.50).
+		const dup1 = makeV6Pool({
+			conditionId: "0xdup",
+			eventSlug: "ev-dup",
+			bids: [{ price: 0.585, size: v6BalancedSize }],
+			asks: [{ price: 0.615, size: v6BalancedSize }],
+		});
+		const dup2 = makeV6Pool({
+			conditionId: "0xdup",
+			eventSlug: "ev-dup",
+			bids: [{ price: 0.585, size: v6BalancedSize }],
+			asks: [{ price: 0.615, size: v6BalancedSize }],
+		});
+		expect(computeEventProbSums([dup1, dup2]).size).toBe(0);
+
+		const res = rankRewardsAtVersion(v6, {
+			markets: [
+				okA,
+				okB,
+				badA,
+				badTail,
+				underA,
+				underB,
+				explicitBad,
+				explicitNaN,
+				explicitNeg,
+				standalone,
+				closedSibling,
+				activeWithClosedSib,
+				dup1,
+				dup2,
+			],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+
+		// badA, badTail (same incoherent event 1.031), explicitBad -> 3 event_incoherent
+		expect(res.excludedByReason.event_incoherent).toBe(3);
+		// okB (0), underB (0), explicitNaN, explicitNeg, closedSibling -> 5 missing_field
+		expect(res.excludedByReason.missing_field).toBe(5);
+
+		const byId = new Map(res.ranked.map((r) => [r.conditionId, r]));
+		expect(byId.get("0xok-a")?.metrics.eventProbSum).toBe(1.03);
+		expect(byId.get("0xunder-a")?.metrics.eventProbSum).toBe(0.95);
+		expect(byId.get("0xstandalone")?.metrics.eventProbSum).toBeNull();
+		expect(byId.get("0xactive-sib")?.metrics.eventProbSum).toBeNull();
+		expect(byId.has("0xbad-a")).toBe(false);
+		expect(byId.has("0xexp-bad")).toBe(false);
+	});
+
+	it("preserves scale=100 (0.01) and scale=1000 (0.001) sub-cent parity for coherence and MarketProfile", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		const tick100A = makeV6Pool({
+			conditionId: "0xs100-a",
+			eventSlug: "ev-s100",
+			bids: [{ price: 0.49, size: v6BalancedSize }],
+			asks: [{ price: 0.51, size: v6BalancedSize }], // mid 0.50
+		});
+		const tick100B = makeV6Pool({
+			conditionId: "0xs100-b",
+			eventSlug: "ev-s100",
+			dailyRateUsd: 0,
+			bids: [{ price: 0.52, size: 10 }],
+			asks: [{ price: 0.54, size: 10 }], // mid 0.53 -> sum 1.03
+		});
+		const tick1000A = makeV6Pool({
+			conditionId: "0xs1000-a",
+			eventSlug: "ev-s1000",
+			bids: [{ price: 0.499, size: v6BalancedSize }],
+			asks: [{ price: 0.501, size: v6BalancedSize }], // mid 0.500
+		});
+		const tick1000B = makeV6Pool({
+			conditionId: "0xs1000-b",
+			eventSlug: "ev-s1000",
+			dailyRateUsd: 0,
+			bids: [{ price: 0.529, size: 10 }],
+			asks: [{ price: 0.531, size: 10 }], // mid 0.530 -> sum 1.030
+		});
+		const tick1000TailFail = makeV6Pool({
+			conditionId: "0xs1000-tail",
+			eventSlug: "ev-s1000-fail",
+			dailyRateUsd: 0,
+			bids: [{ price: 0, size: 10 }],
+			asks: [{ price: 0.002, size: 10 }], // mid 0.001 inclusive tail
+		});
+		const tick1000MainFail = makeV6Pool({
+			conditionId: "0xs1000-main",
+			eventSlug: "ev-s1000-fail",
+			bids: [{ price: 0.499, size: v6BalancedSize }],
+			asks: [{ price: 0.501, size: v6BalancedSize }],
+		});
+		const tick1000PushOver = makeV6Pool({
+			conditionId: "0xs1000-over",
+			eventSlug: "ev-s1000-fail",
+			dailyRateUsd: 0,
+			bids: [{ price: 0.529, size: 10 }],
+			asks: [{ price: 0.531, size: 10 }], // sum = 1.031
+		});
+
+		const res = rankRewardsAtVersion(v6, {
+			markets: [
+				tick100A,
+				tick100B,
+				tick1000A,
+				tick1000B,
+				tick1000TailFail,
+				tick1000MainFail,
+				tick1000PushOver,
+			],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		// All 3 active brackets in ev-s1000-fail (sum 1.031) are excluded as event_incoherent.
+		expect(res.excludedByReason.event_incoherent).toBe(3);
+		const byId = new Map(res.ranked.map((r) => [r.conditionId, r]));
+		expect(byId.get("0xs100-a")?.metrics.eventProbSum).toBe(1.03);
+		expect(byId.get("0xs1000-a")?.metrics.eventProbSum).toBe(1.03);
+		expect(byId.get("0xs100-a")?.marketProfile?.state.priceBand).toBe("core");
+		expect(byId.get("0xs1000-a")?.marketProfile?.state.priceBand).toBe("core");
+	});
+
+	it("blocks all 5 scorecard ethics categories on non-weather, passes benign macro and weather text, and blocks UMA disputes on all categories", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		const blockedSamples: Array<[string, Partial<RewardsV6CandidateInput>]> = [
+			[
+				"geo",
+				{
+					category: "macro_politics",
+					eventSlug: "middle-east-ceasefire-2027",
+					question: "Will Israel and Iran reach a ceasefire?",
+				},
+			],
+			[
+				"reality_tv",
+				{
+					category: "culture_tech",
+					eventSlug: "the-bachelor-winner",
+					question: "Who wins The Bachelor season finale?",
+				},
+			],
+			[
+				"fda",
+				{
+					category: "other",
+					eventSlug: "drug-review",
+					question: "Will FDA approval be granted before March?",
+				},
+			],
+			[
+				"ma_ceo",
+				{
+					category: "culture_tech",
+					eventSlug: "exec-move",
+					question: "Will the CEO resign before June?",
+				},
+			],
+			[
+				"scotus",
+				{
+					category: "macro_politics",
+					eventSlug: "court-ruling",
+					question: "Will the Supreme Court grant certiorari?",
+				},
+			],
+			[
+				"wx_uma_str",
+				{
+					category: "weather_daily",
+					umaResolutionStatus: "disputed",
+				},
+			],
+			[
+				"wx_uma_json",
+				{
+					category: "weather_daily",
+					umaResolutionStatuses: '["proposed","Disputed"]',
+				},
+			],
+			[
+				"wx_uma_arr",
+				{
+					category: "weather_daily",
+					umaResolutionStatuses: ["proposed", "disputed"],
+				},
+			],
+		];
+		const markets = blockedSamples.map(([id, patch]) =>
+			makeV6Pool({ conditionId: `0x${id}`, eventSlug: `ev-${id}`, ...patch }),
+		);
+
+		const benignMacro = makeV6Pool({
+			conditionId: "0xmacro-ok",
+			eventSlug: "fed-fomc-cpi-2027",
+			category: "macro_politics",
+			question: "Will the Fed cut rates if CPI drops below strike price?",
+		});
+		const weatherSafe = makeV6Pool({
+			conditionId: "0xwx-ok",
+			eventSlug: "highest-temperature-in-miami-dec-28",
+			category: "weather_daily",
+			question: "Highest temperature in Miami after Supreme Court ceasefire?",
+		});
+
+		expect(hasUmaDispute({ umaResolutionStatus: "resolved" })).toBe(false);
+		expect(
+			isEthicsBlockedMarket({
+				category: "weather_daily",
+				question: "Supreme Court ceasefire",
+			}),
+		).toBe(false);
+
+		const res = rankRewardsAtVersion(v6, {
+			markets: [...markets, benignMacro, weatherSafe],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.excludedByReason.ethics_or_dispute_blocked).toBe(
+			blockedSamples.length,
+		);
+		expect(res.ranked.map((r) => r.conditionId).sort()).toEqual([
+			"0xmacro-ok",
+			"0xwx-ok",
+		]);
+
+		// Verify selectRewardsSeedsAtVersion pre-filters ethics & UMA-disputed reserve slots.
+		const picked = selectRewardsSeedsAtVersion(
+			v6,
+			[
+				makeV6Seed({
+					conditionId: "0xs-geo",
+					eventSlug: "iran-airstrike",
+					question: "Will an airstrike hit Iran?",
+				}),
+				makeV6Seed({
+					conditionId: "0xs-uma",
+					eventSlug: "highest-temperature-in-nyc-dec-28",
+					category: "weather_daily",
+					question: "Highest temperature in NYC 40-41F?",
+					umaResolutionStatuses: ["disputed"],
+				}),
+				makeV6Seed({
+					conditionId: "0xs-ok",
+					eventSlug: "cpi-dec-2026",
+					question: "Will December CPI print below 3.0%?",
+				}),
+			],
+			{ maxEnrich: 10, nowMs: BASE_NOW },
+		);
+		expect(picked.map((s) => s.conditionId)).toEqual(["0xs-ok"]);
+	});
+
+	it("tags descriptive MarketProfile honestly without fabricating unobserved fields", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		const weatherNegRisk = makeV6Pool({
+			conditionId: "0xwx-profile",
+			eventSlug: "highest-temperature-in-miami-dec-28",
+			category: "weather_daily",
+			negRisk: true,
+			feesEnabled: true,
+		});
+		const res = rankRewardsAtVersion(v6, {
+			markets: [weatherNegRisk],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(res.ranked).toHaveLength(1);
+		expect(res.ranked[0]?.marketProfile).toEqual({
+			version: "market-classifier/v1",
+			vertical: "weather",
+			structure: {
+				payoffKind: "neg_risk_bracket",
+				rewardsEligible: true,
+				feeTier: "unknown",
+			},
+			state: {
+				priceBand: "core",
+				anchor: "unknown",
+				regime: "quiet",
+			},
+		});
+	});
+
+	it("is order-independent, JSON round-trip canonical, and pinned by FROZEN_VERSIONS hashes", () => {
+		const v6 = resolveRewardsRankerVersion(REWARDS_RANKER_V6_VERSION);
+		if (!v6) throw new Error("expected v6");
+
+		const a = makeV6Pool({
+			conditionId: "0xa",
+			eventSlug: "highest-temperature-in-miami-dec-28",
+			negRisk: true,
+			dailyRateUsd: 20,
+			volume24hUsd: 600,
+		});
+		const b = makeV6Pool({
+			conditionId: "0xb",
+			eventSlug: "fed-fomc-jan-2027",
+			category: "macro_politics",
+			question: "Will the Fed hold rates steady?",
+			dailyRateUsd: 16,
+			volume24hUsd: 400,
+		});
+		const c = makeV6Pool({
+			conditionId: "0xc",
+			eventSlug: "highest-temperature-in-nyc-dec-28",
+			negRisk: true,
+			eventProbSum: 1.08,
+		});
+		const d = makeV6Pool({
+			conditionId: "0xd",
+			eventSlug: "fda-drug-x",
+			category: "other",
+			question: "Will FDA approval occur in Q1?",
+		});
+
+		const forward = rankRewardsAtVersion(v6, {
+			markets: [a, b, c, d],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		const reversed = rankRewardsAtVersion(v6, {
+			markets: [d, c, b, a],
+			nowMs: BASE_NOW,
+			scoringSlotCapUsd: 20,
+		});
+		expect(canonicalJson(forward)).toBe(canonicalJson(reversed));
+		expect(JSON.parse(JSON.stringify(forward))).toEqual(forward);
+
+		expect(sha256Canonical(REWARDS_RANKER_V6_CONFIG)).toBe(
+			"sha256:3e9a5e5bc3bc3dc17bf86c8d3cf57135f3e9de007f462301bea6e5fcc318972f",
+		);
+		expect(sha256Canonical(forward)).toBe(
+			"sha256:dbb1e157919733f5153adc9f2a6b94e5ef460ad2542a2a8ea4331e34101b8f5e",
+		);
 	});
 });

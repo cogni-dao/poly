@@ -28,6 +28,7 @@ import type {
 	PolyRewardsCandidateCategory,
 	PolyRewardsCandidatesResponse,
 	PolyRewardsExclusionReason,
+	PolyRewardsMarketProfile,
 } from "@cogni/poly-node-contracts";
 
 export interface RewardsScannerLogger {
@@ -62,6 +63,10 @@ export interface RewardsCandidatePort {
 	readonly endDateMs: number | null;
 	readonly resolutionSource?: string | null;
 	readonly groupItemTitle?: string | null;
+	readonly negRisk?: boolean | null | undefined;
+	readonly umaResolutionStatus?: string | null | undefined;
+	readonly umaResolutionStatuses?: string | readonly string[] | null | undefined;
+	readonly eventProbSum?: number | null | undefined;
 	readonly volume24hUsd: number | null;
 	readonly liquidityUsd: number | null;
 	readonly bids: readonly RewardsBookLevelPort[];
@@ -92,6 +97,10 @@ export interface RewardsRankedMarketPort {
 	readonly endDateMs: number | null;
 	readonly resolutionSource?: string | null;
 	readonly groupItemTitle?: string | null;
+	readonly negRisk?: boolean | null | undefined;
+	readonly umaResolutionStatus?: string | null | undefined;
+	readonly umaResolutionStatuses?: string | readonly string[] | null | undefined;
+	readonly eventProbSum?: number | null | undefined;
 	readonly volume24hUsd: number | null;
 	readonly liquidityUsd: number | null;
 	readonly metrics: {
@@ -111,7 +120,9 @@ export interface RewardsRankedMarketPort {
 		readonly turnoverAdverseCostUsd?: number | undefined;
 		readonly evSlotNetDailyUsd?: number | undefined;
 		readonly breakEvenCapturePct?: number | null | undefined;
+		readonly eventProbSum?: number | null | undefined;
 	};
+	readonly marketProfile?: PolyRewardsMarketProfile | undefined;
 }
 
 export interface RewardsResolvedVersionPort {
@@ -127,12 +138,17 @@ export interface RewardsRankResultPort {
 		Record<
 			Exclude<
 				PolyRewardsExclusionReason,
-				"book_imbalanced" | "turnover_ev_negative"
+				| "book_imbalanced"
+				| "turnover_ev_negative"
+				| "event_incoherent"
+				| "ethics_or_dispute_blocked"
 			>,
 			number
 		> & {
 			readonly book_imbalanced?: number | undefined;
 			readonly turnover_ev_negative?: number | undefined;
+			readonly event_incoherent?: number | undefined;
+			readonly ethics_or_dispute_blocked?: number | undefined;
 		}
 	>;
 }
@@ -337,6 +353,9 @@ export function createRewardsScannerService(
 					volume24hUsd: m.volume24hUsd,
 					liquidityUsd: m.liquidityUsd,
 					metrics: m.metrics,
+					...(m.marketProfile !== undefined
+						? { marketProfile: m.marketProfile }
+						: {}),
 				};
 			});
 
