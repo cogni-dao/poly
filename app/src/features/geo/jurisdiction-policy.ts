@@ -426,6 +426,15 @@ export function classifyGeoRoute(input: {
 	return "page_read";
 }
 
+/**
+ * Public read-only page paths eligible for automatic 307 host redirects.
+ * Auth-bearing routes ("/" sign-in and APP_ROUTES) stay on header fallback
+ * until multi-host auth supports alias hosts (task.1791071418).
+ */
+export function isGeoRedirectEligiblePage(pathname: string): boolean {
+	return pathname === "/volatility" || pathname.startsWith("/volatility/");
+}
+
 export interface GeoDomainDecision {
 	readonly routeClass: GeoRouteClass;
 	readonly siteJurisdiction: SiteJurisdiction;
