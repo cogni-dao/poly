@@ -957,8 +957,9 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(rm_sum["catalogArms"][0]["scoringMinutes"], 14)
             self.assertEqual(rm_sum["catalogArms"][0]["quotedMinutes"], 18)
 
-            # 3e. task.1791071368: converged market-maker rewardsBand / RN1_V2_REWARDS triggers trusted rewardsParamSourceCounts.
+            # 3e. task.1791071368 / task.1791071398: converged market-maker rewardsBand / poly-maker-rewards / RN1_V2_REWARDS triggers trusted rewardsParamSourceCounts.
             for idx, (cfg_spec, vs_spec) in enumerate([
+                ("poly-maker-rewards", ""),
                 ("RN1_V2_REWARDS", ""),
                 ("RN1_V2", "RN1_V2,rewardsBand=default"),
                 ("RN1_V2", "RN1_V2,rewardsBand.quoteOffsetFraction=0.25"),

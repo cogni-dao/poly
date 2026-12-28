@@ -38,7 +38,19 @@ import {
 	type RewardsMakerConfig,
 	type RewardsMakerOpenOrder,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
-import type { RewardsBookLevel } from "../../app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards";
+import {
+	classifyMarket,
+	type RewardsBookLevel,
+	type RewardsCandidateCategory,
+	type RewardsCandidateInput,
+	type RewardsPreselectSeed,
+	type RewardsPricePoint,
+	type RewardsRankerVersion,
+	type RewardsRankResult,
+	rankRewardsAtVersion,
+	resolveRewardsRankerVersion,
+	selectRewardsSeedsAtVersion,
+} from "../../app/src/features/algorithms/selectors";
 import {
 	HEDGE_LOT_SUM_TOLERANCE,
 	retireMergedLotsFifo,
@@ -58,6 +70,7 @@ import {
 	type ReplayResult,
 	replayWarnings,
 } from "./planner-replay-lib";
+import type { RewardsSelectorReplayConfig } from "./replay-config";
 import {
 	finalizeDailyRewards,
 	mergeDailyGrossRewards,
@@ -128,6 +141,9 @@ export interface CatalogReplayMarketMeta {
 	readonly rewardsMaxSpreadCents?: number | null;
 	readonly rewardsMinSizeShares?: number | null;
 	readonly takerFeeRate?: number | null;
+	readonly category?: string | null;
+	readonly volume24hUsd?: number | null;
+	readonly initialPriceHistory?: readonly RewardsPricePoint[];
 }
 
 export interface CatalogMarketResult extends MarketResult {
@@ -623,6 +639,18 @@ export interface CatalogArmSpec {
 	readonly hash: string;
 	readonly overrides?: Readonly<Record<string, unknown>>;
 	readonly accountId?: string;
+	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+}
+
+export interface CatalogArmRewardsSelectorSummary {
+	readonly version: string;
+	readonly scoringSlotCapUsd: number;
+	readonly maxMarkets: number | null;
+	readonly evaluations: number;
+	readonly uniqueAdmittedMarkets: number;
+	readonly totalAdmittedMarketMinutes: number;
+	readonly preselectFiltered: number;
+	readonly excludedByReason: Readonly<Record<string, number>>;
 }
 
 export interface MergeSimOptions {
@@ -646,6 +674,10 @@ export interface CatalogReplayOptions {
 	readonly algorithmId?: CatalogAlgorithmId;
 	/** Opt-in Arm 3 TS-only slot-cap recycling simulation (default disabled, task.1791071372). */
 	readonly mergeSim?: MergeSimOptions;
+	/** Optional rewards selector version resolver (defaults to `resolveRewardsRankerVersion`). */
+	readonly resolveRewardsSelector?: (
+		version: string | undefined,
+	) => RewardsRankerVersion | null;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -696,6 +728,8 @@ export interface CatalogArmResult {
 	readonly simulatedRecycledUsdc?: number;
 	/** Internal per-UTC-day gross rewards map for cross-shard cliff merging (never serialized). */
 	readonly dailyGrossRewardsByUtcDay?: Readonly<Record<string, number>>;
+	/** Optional per-arm rewards-ranker selector replay telemetry (CLI `--json-out`; omitted when unused). */
+	readonly rewardsSelector?: CatalogArmRewardsSelectorSummary;
 }
 
 export interface CatalogHealthDetails {
@@ -890,15 +924,16 @@ export function planEventShards(
 function sumNumberMaps(
 	maps: readonly Readonly<Record<string, number>>[],
 ): Record<string, number> {
-	const acc: Record<string, number> = {};
+	const acc = new Map<string, number>();
 	for (const m of maps) {
 		for (const [k, v] of Object.entries(m)) {
-			acc[k] = (acc[k] ?? 0) + v;
+			if (FORBIDDEN_REASON_KEYS.has(k)) continue;
+			acc.set(k, (acc.get(k) ?? 0) + v);
 		}
 	}
 	const out: Record<string, number> = {};
-	for (const k of Object.keys(acc).sort(cmpStr)) {
-		out[k] = acc[k] as number;
+	for (const k of [...acc.keys()].sort(cmpStr)) {
+		out[k] = acc.get(k) as number;
 	}
 	return out;
 }
@@ -1235,6 +1270,44 @@ export function mergeCatalogReplayReports(
 				}
 			: {};
 
+		const selectorShards = armShards
+			.map((a) => a.rewardsSelector)
+			.filter((s): s is CatalogArmRewardsSelectorSummary => s !== undefined);
+		let rewardsSelectorFields: Partial<
+			Pick<CatalogArmResult, "rewardsSelector">
+		> = {};
+		if (selectorShards.length > 0) {
+			const firstSel = selectorShards[0] as CatalogArmRewardsSelectorSummary;
+			if (firstSel.maxMarkets !== null && shards.length > 1) {
+				pushWarn(
+					`arm ${ref.spec} (${ref.accountId}) applied rewardsSelectorMaxMarkets=${firstSel.maxMarkets} per shard across ${shards.length} shards (global top-K is not pooled across shards)`,
+				);
+			}
+			rewardsSelectorFields = {
+				rewardsSelector: {
+					version: firstSel.version,
+					scoringSlotCapUsd: firstSel.scoringSlotCapUsd,
+					maxMarkets: firstSel.maxMarkets,
+					evaluations: Math.max(...selectorShards.map((s) => s.evaluations)),
+					uniqueAdmittedMarkets: selectorShards.reduce(
+						(acc, s) => acc + s.uniqueAdmittedMarkets,
+						0,
+					),
+					totalAdmittedMarketMinutes: selectorShards.reduce(
+						(acc, s) => acc + s.totalAdmittedMarketMinutes,
+						0,
+					),
+					preselectFiltered: selectorShards.reduce(
+						(acc, s) => acc + s.preselectFiltered,
+						0,
+					),
+					excludedByReason: sumNumberMaps(
+						selectorShards.map((s) => s.excludedByReason),
+					),
+				},
+			};
+		}
+
 		mergedArms.push({
 			accountId: ref.accountId,
 			spec: ref.spec,
@@ -1257,6 +1330,7 @@ export function mergeCatalogReplayReports(
 			eventNets,
 			...rewardsFields,
 			...simMergeFields,
+			...rewardsSelectorFields,
 		});
 	}
 
@@ -1406,6 +1480,18 @@ interface MarketMergeTotals {
 	gasUsdc: number;
 }
 
+interface ArmRewardsSelectorState {
+	readonly resolved: RewardsRankerVersion;
+	readonly scoringSlotCapUsd: number;
+	readonly maxMarkets: number | null;
+	admittedIds: Set<string>;
+	evaluations: number;
+	uniqueAdmitted: Set<string>;
+	totalAdmittedMarketMinutes: number;
+	preselectFiltered: number;
+	excludedByReason: Map<string, number>;
+}
+
 interface ArmState {
 	readonly accountId: string;
 	readonly spec: string;
@@ -1434,6 +1520,265 @@ interface ArmState {
 	dailyGrossRewardsByUtcDay: Record<string, number>;
 	scoringMinutes: number;
 	quotedMinutes: number;
+	selectorState: ArmRewardsSelectorState | null;
+}
+
+const FORBIDDEN_REASON_KEYS = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+const CRYPTO_CATEGORY_RE =
+	/\b(?:bitcoin|ethereum|btc|eth|solana|sol|xrp|dogecoin|satoshi|crypto)\b/;
+const CULTURE_TECH_CATEGORY_RE =
+	/\b(?:ai|openai|anthropic|gemini|h200|h100|box office|avengers|oscar|oscars|grammy|tweet|tweets)\b/;
+const EXPLICIT_REWARDS_CATEGORIES = new Set<RewardsCandidateCategory>([
+	"weather_daily",
+	"macro_politics",
+	"culture_tech",
+	"crypto",
+	"other",
+]);
+const DEFAULT_MAX_ENRICH = 72;
+const DAY_MS = 86_400_000;
+
+/**
+ * Pure classification adapter mapping catalog metadata into `rewards-ranker`
+ * inputs. Intentionally omits `market.sport` (because `catalog_replay_meta.py`'s
+ * `_infer_sport` puts slug prefixes such as `"highest"`/`"weather"` there) and
+ * omits `market.marketType` as `sportsMarketType` (`_infer_market_type` sets
+ * `"moneyline"` whenever `market_slug == event_slug`).
+ */
+export function classifyCatalogMarketForRewards(
+	market: CatalogReplayMarketMeta,
+): {
+	readonly category: RewardsCandidateCategory;
+	readonly isSports: boolean;
+} {
+	const profile = classifyMarket({
+		eventSlug: market.eventSlug,
+		marketSlug: market.marketSlug,
+		question: market.question,
+		category: market.category,
+	});
+	if (profile.vertical === "sports") {
+		return { isSports: true, category: "other" };
+	}
+	if (profile.vertical === "weather") {
+		return { isSports: false, category: "weather_daily" };
+	}
+	if (profile.vertical === "macro_politics") {
+		return { isSports: false, category: "macro_politics" };
+	}
+	if (profile.vertical === "crypto_short") {
+		return { isSports: false, category: "crypto" };
+	}
+	if (
+		parseWeatherMarketSpec({
+			resolutionSource: market.resolutionSource,
+			groupItemTitle: market.groupItemTitle,
+			question: market.question,
+		}) !== null
+	) {
+		return { isSports: false, category: "weather_daily" };
+	}
+	const rawCat =
+		typeof market.category === "string"
+			? market.category.trim().toLowerCase()
+			: "";
+	if (EXPLICIT_REWARDS_CATEGORIES.has(rawCat as RewardsCandidateCategory)) {
+		return {
+			isSports: false,
+			category: rawCat as RewardsCandidateCategory,
+		};
+	}
+	const text = `${market.eventSlug} ${market.question ?? ""}`
+		.toLowerCase()
+		.replace(/['’]+/g, "")
+		.replace(/[-_]+/g, " ");
+	if (CRYPTO_CATEGORY_RE.test(text)) {
+		return { isSports: false, category: "crypto" };
+	}
+	if (CULTURE_TECH_CATEGORY_RE.test(text)) {
+		return { isSports: false, category: "culture_tech" };
+	}
+	return { isSports: false, category: "other" };
+}
+
+export interface RewardsSelectorSnapshotEvalResult {
+	readonly admittedIds: Set<string>;
+	readonly rankResult: RewardsRankResult;
+	readonly preselectFiltered: number;
+	readonly nonPositiveNetExcluded: number;
+}
+
+/**
+ * Pure point-in-time evaluation of a resolved `rewards-ranker` version over
+ * catalog replay markets (`UNKNOWN_REFUSES`, zero `volumeUsd` fallback,
+ * conservative `feesEnabled` mapping).
+ */
+export function evaluateRewardsSelectorSnapshot(args: {
+	readonly selectorVersion: RewardsRankerVersion;
+	readonly markets: readonly CatalogReplayMarketMeta[];
+	readonly nowMs: number;
+	readonly books: Readonly<Record<string, CatalogBookSnapshot>>;
+	readonly booksLower: Map<string, CatalogBookSnapshot>;
+	readonly priceHistoryByCond: ReadonlyMap<
+		string,
+		readonly RewardsPricePoint[]
+	>;
+	readonly scoringSlotCapUsd: number;
+	readonly maxMarkets: number | null;
+	readonly maxEnrich?: number;
+}): RewardsSelectorSnapshotEvalResult {
+	const {
+		selectorVersion,
+		markets,
+		nowMs,
+		books,
+		booksLower,
+		priceHistoryByCond,
+		scoringSlotCapUsd,
+		maxMarkets,
+		maxEnrich = DEFAULT_MAX_ENRICH,
+	} = args;
+
+	const candidates: RewardsCandidateInput[] = [];
+	const validSeeds: RewardsPreselectSeed[] = [];
+	const validSeedIds = new Set<string>();
+
+	for (const m of markets) {
+		const pit = rewardsParamsAt(m, nowMs);
+		const cls = classifyCatalogMarketForRewards(m);
+		const yesBookSnap = lookupBook(
+			books,
+			booksLower,
+			m.conditionId,
+			m.tokens[0].tokenId,
+		);
+		const rawHistory = priceHistoryByCond.get(m.conditionId) ?? [];
+		const causalHistory = rawHistory.filter(
+			(pt) =>
+				Number.isFinite(pt.tsMs) &&
+				pt.tsMs <= nowMs &&
+				Number.isFinite(pt.price) &&
+				pt.price >= 0 &&
+				pt.price <= 1,
+		);
+		let feesEnabled: boolean | null = null;
+		if (pit.takerFeeRate !== null) {
+			feesEnabled = pit.takerFeeRate > 0;
+		} else if (
+			typeof m.feeRateBps === "number" &&
+			Number.isFinite(m.feeRateBps) &&
+			m.feeRateBps > 0
+		) {
+			// `feeRateBps` derives from `maker_fee * 10_000`; never map `0` to `false`.
+			// Top-level `m.takerFeeRate` is omitted here because `gamma_fallback_non_pit`
+			// already populates `pit.takerFeeRate` and `marker` rows copy `rm_rows[0]`.
+			feesEnabled = true;
+		}
+		const volume24hUsd =
+			typeof m.volume24hUsd === "number" &&
+			Number.isFinite(m.volume24hUsd) &&
+			m.volume24hUsd >= 0
+				? m.volume24hUsd
+				: null;
+		const liquidityUsd =
+			typeof m.liquidityUsd === "number" &&
+			Number.isFinite(m.liquidityUsd) &&
+			m.liquidityUsd >= 0
+				? m.liquidityUsd
+				: null;
+		const endDateMs = parseStartMs(m.endDateIso);
+
+		candidates.push({
+			conditionId: m.conditionId,
+			eventSlug: m.eventSlug,
+			marketSlug: m.marketSlug || null,
+			question: m.question ?? "",
+			category: cls.category,
+			isSports: cls.isSports,
+			outcomes: [m.tokens[0].outcome, m.tokens[1].outcome],
+			tokenIds: [m.tokens[0].tokenId, m.tokens[1].tokenId],
+			dailyRateUsd: pit.dailyRateUsd,
+			maxSpreadCents: pit.maxSpreadCents,
+			minSizeShares: pit.minSizeShares,
+			feesEnabled,
+			closed: pit.closed,
+			endDateMs,
+			volume24hUsd,
+			liquidityUsd,
+			bids: yesBookSnap?.l2_bids ?? [],
+			asks: yesBookSnap?.l2_asks ?? [],
+			priceHistory: causalHistory,
+		});
+
+		if (
+			selectorVersion.config.preselect !== undefined &&
+			pit.closed !== true &&
+			pit.dailyRateUsd !== null &&
+			Number.isFinite(pit.dailyRateUsd) &&
+			pit.dailyRateUsd > 0 &&
+			pit.maxSpreadCents !== null &&
+			Number.isFinite(pit.maxSpreadCents) &&
+			pit.maxSpreadCents > 0 &&
+			pit.minSizeShares !== null &&
+			Number.isFinite(pit.minSizeShares) &&
+			pit.minSizeShares > 0
+		) {
+			validSeedIds.add(m.conditionId);
+			validSeeds.push({
+				conditionId: m.conditionId,
+				eventSlug: m.eventSlug,
+				category: cls.category,
+				isSports: cls.isSports,
+				dailyRateUsd: pit.dailyRateUsd,
+				maxSpreadCents: pit.maxSpreadCents,
+				minSizeShares: pit.minSizeShares,
+				endDateMs,
+				gammaBestBid: yesBookSnap?.bid ?? null,
+				gammaBestAsk: yesBookSnap?.ask ?? null,
+			});
+		}
+	}
+
+	let candidatesForRank = candidates;
+	let preselectFiltered = 0;
+	if (selectorVersion.config.preselect !== undefined && validSeeds.length > 0) {
+		const keptSeeds = selectRewardsSeedsAtVersion(selectorVersion, validSeeds, {
+			maxEnrich,
+			nowMs,
+			samplingOnlyIds: undefined,
+		});
+		const keptIds = new Set(keptSeeds.map((s) => s.conditionId));
+		preselectFiltered = validSeeds.length - keptIds.size;
+		candidatesForRank = candidates.filter(
+			(c) => !validSeedIds.has(c.conditionId) || keptIds.has(c.conditionId),
+		);
+	}
+
+	const rankResult = rankRewardsAtVersion(selectorVersion, {
+		markets: candidatesForRank,
+		nowMs,
+		scoringSlotCapUsd,
+	});
+	const positiveRanked = rankResult.ranked.filter(
+		(r) =>
+			Number.isFinite(r.metrics.netExpectedDailyUsd) &&
+			r.metrics.netExpectedDailyUsd > 0,
+	);
+	const nonPositiveNetExcluded =
+		rankResult.ranked.length - positiveRanked.length;
+	const sliced =
+		maxMarkets !== null ? positiveRanked.slice(0, maxMarkets) : positiveRanked;
+	const admittedIds = new Set(sliced.map((r) => r.conditionId));
+	return {
+		admittedIds,
+		rankResult,
+		preselectFiltered,
+		nonPositiveNetExcluded,
+	};
 }
 
 function lastAtOrBefore<T extends { t: number }>(
@@ -1684,35 +2029,70 @@ export async function runCatalogReplay(
 		);
 	}
 
-	const arms: ArmState[] = armsInput.map((a, i) => ({
-		accountId: a.accountId ?? `arm-${i}`,
-		spec: a.spec,
-		hash: a.hash,
-		config: a.config,
-		hasInteracted: false,
-		faulted: false,
-		gapUnknown: false,
-		seq: 0,
-		fillCursor: 0,
-		ownOrders: [],
-		holdings: new Map(),
-		mergesByMarket: new Map(),
-		lastFillAt: new Map(),
-		seenOrderTotals: new Map(),
-		fills: [],
-		refusedByReason: {},
-		postOnlyRejects: 0,
-		plans: 0,
-		hedgeCapBound: 0,
-		hedgeLotsUnknown: 0,
-		feesUsdc: 0,
-		makerRebateUsdc: 0,
-		finalBalance: null,
-		historyTruncated: false,
-		dailyGrossRewardsByUtcDay: {},
-		scoringMinutes: 0,
-		quotedMinutes: 0,
-	}));
+	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
+	const resolveSelectorFn =
+		options.resolveRewardsSelector ?? resolveRewardsRankerVersion;
+
+	const arms: ArmState[] = armsInput.map((a, i) => {
+		const armIsRewards = isRewardsMaker || armHasRewardsBand(a.config);
+		let selectorState: ArmRewardsSelectorState | null = null;
+		if (a.rewardsSelector !== undefined) {
+			if (!armIsRewards) {
+				throw new Error(
+					`arm "${a.spec}" sets rewardsSelector without poly.rewards-maker or rewardsBand`,
+				);
+			}
+			const resolved = resolveSelectorFn(a.rewardsSelector.versionId);
+			if (!resolved) {
+				throw new Error(
+					`unknown rewards-ranker selector version "${a.rewardsSelector.versionId}"`,
+				);
+			}
+			selectorState = {
+				resolved,
+				scoringSlotCapUsd:
+					a.rewardsSelector.scoringSlotCapUsd ??
+					resolved.config.defaultScoringSlotCapUsd,
+				maxMarkets: a.rewardsSelector.maxMarkets ?? null,
+				admittedIds: new Set<string>(),
+				evaluations: 0,
+				uniqueAdmitted: new Set<string>(),
+				totalAdmittedMarketMinutes: 0,
+				preselectFiltered: 0,
+				excludedByReason: new Map<string, number>(),
+			};
+		}
+		return {
+			accountId: a.accountId ?? `arm-${i}`,
+			spec: a.spec,
+			hash: a.hash,
+			config: a.config,
+			hasInteracted: false,
+			faulted: false,
+			gapUnknown: false,
+			seq: 0,
+			fillCursor: 0,
+			ownOrders: [],
+			holdings: new Map(),
+			mergesByMarket: new Map(),
+			lastFillAt: new Map(),
+			seenOrderTotals: new Map(),
+			fills: [],
+			refusedByReason: {},
+			postOnlyRejects: 0,
+			plans: 0,
+			hedgeCapBound: 0,
+			hedgeLotsUnknown: 0,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+			finalBalance: null,
+			historyTruncated: false,
+			dailyGrossRewardsByUtcDay: {},
+			scoringMinutes: 0,
+			quotedMinutes: 0,
+			selectorState,
+		};
+	});
 
 	const seenAccounts = new Set<string>();
 	for (const arm of arms) {
@@ -1727,9 +2107,20 @@ export async function runCatalogReplay(
 	const lastEpochByToken = new Map<string, number>();
 	const historyByToken = new Map<string, MarketMakerBookFrame[]>();
 	const placementQueueByOrder = new Map<string, number>();
+	const initialPriceHistoryByCond = new Map<
+		string,
+		readonly RewardsPricePoint[]
+	>();
+	const liveMinuteHistoryByCond = new Map<string, RewardsPricePoint[]>();
 	for (const tokId of tokenMeta.keys()) {
 		midsByToken.set(tokId, []);
 		historyByToken.set(tokId, []);
+	}
+	for (const m of markets) {
+		if (m.initialPriceHistory && m.initialPriceHistory.length > 0) {
+			initialPriceHistoryByCond.set(m.conditionId, m.initialPriceHistory);
+		}
+		liveMinuteHistoryByCond.set(m.conditionId, []);
 	}
 
 	let bootKey: string | null =
@@ -1775,6 +2166,9 @@ export async function runCatalogReplay(
 				) {
 					series.push({ t: tMs, m: null });
 				}
+			}
+			for (const liveHist of liveMinuteHistoryByCond.values()) {
+				liveHist.length = 0;
 			}
 		}
 		bootKey = nextBootKey;
@@ -2262,11 +2656,11 @@ export async function runCatalogReplay(
 		}
 	};
 
-	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
 	const armRewardsFlags = armsInput.map(
 		(a) => !isRewardsMaker && armHasRewardsBand(a.config),
 	);
 	const anyRewardsBand = armRewardsFlags.some(Boolean);
+	const anyRewardsSelector = arms.some((a) => a.selectorState !== null);
 	const enableRewardsSubstrate = isRewardsMaker || anyRewardsBand;
 	const metarTimeline = enableRewardsSubstrate
 		? createMetarWeatherTimeline(meta.externalSignals)
@@ -2324,8 +2718,15 @@ export async function runCatalogReplay(
 		bookResets = adv.book_resets;
 		exhausted = adv.exhausted;
 
+		const nowMinuteBucket = Math.floor(nowMs / 60_000);
+		const scoreThisCycle =
+			enableRewardsSubstrate && nowMinuteBucket > lastSampledMinuteBucket;
 		let snap: CatalogStateResponse;
-		if (useBatched && adv.books !== undefined) {
+		if (
+			useBatched &&
+			adv.books !== undefined &&
+			!(scoreThisCycle && !wantL2Band)
+		) {
 			snap = {
 				now_ns: adv.now_ns,
 				...(adv.now_ns_str ? { now_ns_str: adv.now_ns_str } : {}),
@@ -2336,12 +2737,9 @@ export async function runCatalogReplay(
 				paperBootId: adv.paperBootId,
 			};
 		} else {
-			snap = await client.state(wantL2Band ? 25 : undefined);
+			snap = await client.state(wantL2Band || scoreThisCycle ? 25 : undefined);
 			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
 		}
-		const nowMinuteBucket = Math.floor(nowMs / 60_000);
-		const scoreThisCycle =
-			enableRewardsSubstrate && nowMinuteBucket > lastSampledMinuteBucket;
 		cycles += 1;
 
 		const booksLower = new Map<string, CatalogBookSnapshot>();
@@ -2424,6 +2822,107 @@ export async function runCatalogReplay(
 					}
 				} else {
 					stripBidDepth(hist);
+				}
+			}
+		}
+
+		if (scoreThisCycle && anyRewardsSelector) {
+			const cutoffMs = nowMs - DAY_MS;
+			const combinedHistoryByCond = new Map<string, RewardsPricePoint[]>();
+			for (const m of markets) {
+				const live = liveMinuteHistoryByCond.get(m.conditionId) ?? [];
+				const yesBookSnap = lookupBook(
+					snap.books,
+					booksLower,
+					m.conditionId,
+					m.tokens[0].tokenId,
+				);
+				let pushedLiveNow = false;
+				if (
+					yesBookSnap &&
+					yesBookSnap.bid !== null &&
+					yesBookSnap.ask !== null &&
+					Number.isFinite(yesBookSnap.bid) &&
+					Number.isFinite(yesBookSnap.ask) &&
+					yesBookSnap.bid > 0 &&
+					yesBookSnap.ask < 1 &&
+					yesBookSnap.ask >= yesBookSnap.bid
+				) {
+					live.push({
+						tsMs: nowMs,
+						price: (yesBookSnap.bid + yesBookSnap.ask) / 2,
+					});
+					pushedLiveNow = true;
+				}
+				while (
+					live.length > 0 &&
+					(live[0] as RewardsPricePoint).tsMs < cutoffMs
+				) {
+					live.shift();
+				}
+				liveMinuteHistoryByCond.set(m.conditionId, live);
+				const init = initialPriceHistoryByCond.get(m.conditionId);
+				if (init && init.length > 0) {
+					combinedHistoryByCond.set(m.conditionId, [
+						...init.filter(
+							(pt) =>
+								pt.tsMs >= cutoffMs &&
+								(pushedLiveNow ? pt.tsMs < nowMs : pt.tsMs <= nowMs),
+						),
+						...live,
+					]);
+				} else {
+					combinedHistoryByCond.set(m.conditionId, live);
+				}
+			}
+			const evalCache = new Map<string, RewardsSelectorSnapshotEvalResult>();
+			for (const arm of arms) {
+				const st = arm.selectorState;
+				if (!st) continue;
+				const cacheKey = `${st.resolved.id}|${st.scoringSlotCapUsd}|${st.maxMarkets ?? ""}`;
+				let evalRes = evalCache.get(cacheKey);
+				if (!evalRes) {
+					evalRes = evaluateRewardsSelectorSnapshot({
+						selectorVersion: st.resolved,
+						markets,
+						nowMs,
+						books: snap.books,
+						booksLower,
+						priceHistoryByCond: combinedHistoryByCond,
+						scoringSlotCapUsd: st.scoringSlotCapUsd,
+						maxMarkets: st.maxMarkets,
+					});
+					evalCache.set(cacheKey, evalRes);
+				}
+				st.admittedIds = evalRes.admittedIds;
+				st.evaluations += 1;
+				st.totalAdmittedMarketMinutes += evalRes.admittedIds.size;
+				for (const cid of evalRes.admittedIds) {
+					st.uniqueAdmitted.add(cid);
+				}
+				st.preselectFiltered += evalRes.preselectFiltered;
+				for (const [reason, count] of Object.entries(
+					evalRes.rankResult.excludedByReason,
+				)) {
+					if (
+						FORBIDDEN_REASON_KEYS.has(reason) ||
+						typeof count !== "number" ||
+						!Number.isFinite(count) ||
+						count <= 0
+					) {
+						continue;
+					}
+					st.excludedByReason.set(
+						reason,
+						(st.excludedByReason.get(reason) ?? 0) + count,
+					);
+				}
+				if (evalRes.nonPositiveNetExcluded > 0) {
+					st.excludedByReason.set(
+						"non_positive_net_ev",
+						(st.excludedByReason.get("non_positive_net_ev") ?? 0) +
+							evalRes.nonPositiveNetExcluded,
+					);
 				}
 			}
 		}
@@ -2550,120 +3049,137 @@ export async function runCatalogReplay(
 				let gameKey: string;
 
 				if (isRewardsMaker) {
-					const pit = rewardsParamsAt(m, nowMs);
-					const yesBookSnap = lookupBook(
-						snap.books,
-						booksLower,
-						m.conditionId,
-						m.tokens[0].tokenId,
-					);
-					const noBookSnap = lookupBook(
-						snap.books,
-						booksLower,
-						m.conditionId,
-						m.tokens[1].tokenId,
-					);
 					const mktOpen = arm.ownOrders.filter(
 						(o) =>
 							o.conditionId === m.conditionId ||
 							o.tokenId === m.tokens[0].tokenId ||
 							o.tokenId === m.tokens[1].tokenId,
 					);
-					fairA = null;
-					gameKey = "rewards";
+					const holdsInventory =
+						(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+						(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
 					if (
-						pit.closed === true ||
-						!pit.hasParams ||
-						pit.maxSpreadCents === null ||
-						!(pit.maxSpreadCents > 0) ||
-						pit.minSizeShares === null ||
-						!(pit.minSizeShares > 0)
+						arm.selectorState !== null &&
+						!arm.selectorState.admittedIds.has(m.conditionId) &&
+						!holdsInventory
 					) {
-						const reason =
-							pit.closed === true
-								? "market_closed"
-								: "rewards_params_unavailable";
-						arm.refusedByReason[reason] =
-							(arm.refusedByReason[reason] ?? 0) + 1;
+						fairA = null;
+						gameKey = "rewards";
+						arm.refusedByReason.selector_excluded =
+							(arm.refusedByReason.selector_excluded ?? 0) + 1;
 						arm.plans += 1;
 						planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
 						planIntents = [];
 					} else {
-						const rmOpen: RewardsMakerOpenOrder[] = mktOpen.map((o) => ({
-							orderId: o.orderId,
-							tokenId: o.tokenId,
-							side: "BUY",
-							price: o.limitPrice,
-							shares: o.shares,
-							placedAtMs: o.placedAtMs,
-						}));
-						const weatherSpec = weatherSpecs.get(m.conditionId);
-						const weatherState =
-							weatherSpec && metarTimeline
-								? metarTimeline.at(weatherSpec, nowMs)
-								: null;
-						const rmPlan = planRewardsMakerQuotes({
-							input: {
-								conditionId: m.conditionId,
-								yesTokenId: m.tokens[0].tokenId,
-								noTokenId: m.tokens[1].tokenId,
-								tickSize,
-								acceptingOrders: pit.acceptingOrders === true,
-								minOrderUsdc: m.minOrderUsdc,
-								rewardsMaxSpreadCents: pit.maxSpreadCents,
-								rewardsMinSizeShares: pit.minSizeShares,
-								weatherFloor: weatherState
-									? {
-											unit: weatherState.unit,
-											bracketMaxInclusive: weatherState.bracketMaxInclusive,
-											observedHigh: weatherState.observedHigh,
-										}
-									: null,
-								yesBook:
-									yesBookSnap &&
-									yesBookSnap.bid !== null &&
-									yesBookSnap.ask !== null
-										? { bestBid: yesBookSnap.bid, bestAsk: yesBookSnap.ask }
+						const pit = rewardsParamsAt(m, nowMs);
+						const yesBookSnap = lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							m.tokens[0].tokenId,
+						);
+						const noBookSnap = lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							m.tokens[1].tokenId,
+						);
+						fairA = null;
+						gameKey = "rewards";
+						if (
+							pit.closed === true ||
+							!pit.hasParams ||
+							pit.maxSpreadCents === null ||
+							!(pit.maxSpreadCents > 0) ||
+							pit.minSizeShares === null ||
+							!(pit.minSizeShares > 0)
+						) {
+							const reason =
+								pit.closed === true
+									? "market_closed"
+									: "rewards_params_unavailable";
+							arm.refusedByReason[reason] =
+								(arm.refusedByReason[reason] ?? 0) + 1;
+							arm.plans += 1;
+							planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+							planIntents = [];
+						} else {
+							const rmOpen: RewardsMakerOpenOrder[] = mktOpen.map((o) => ({
+								orderId: o.orderId,
+								tokenId: o.tokenId,
+								side: "BUY",
+								price: o.limitPrice,
+								shares: o.shares,
+								placedAtMs: o.placedAtMs,
+							}));
+							const weatherSpec = weatherSpecs.get(m.conditionId);
+							const weatherState =
+								weatherSpec && metarTimeline
+									? metarTimeline.at(weatherSpec, nowMs)
+									: null;
+							const rmPlan = planRewardsMakerQuotes({
+								input: {
+									conditionId: m.conditionId,
+									yesTokenId: m.tokens[0].tokenId,
+									noTokenId: m.tokens[1].tokenId,
+									tickSize,
+									acceptingOrders: pit.acceptingOrders === true,
+									minOrderUsdc: m.minOrderUsdc,
+									rewardsMaxSpreadCents: pit.maxSpreadCents,
+									rewardsMinSizeShares: pit.minSizeShares,
+									weatherFloor: weatherState
+										? {
+												unit: weatherState.unit,
+												bracketMaxInclusive: weatherState.bracketMaxInclusive,
+												observedHigh: weatherState.observedHigh,
+											}
 										: null,
-								noBook:
-									noBookSnap &&
-									noBookSnap.bid !== null &&
-									noBookSnap.ask !== null
-										? { bestBid: noBookSnap.bid, bestAsk: noBookSnap.ask }
-										: null,
-								holdings: m.tokens
-									.filter((tok) => arm.holdings.has(tok.tokenId))
-									.map((tok) => {
-										const h = arm.holdings.get(tok.tokenId) as HoldingState;
-										return {
-											tokenId: tok.tokenId,
-											shares: h.shares,
-											costUsdc: h.costUsdc,
-										};
-									}),
-								openOrders: rmOpen,
-								nowMs,
-								endDateMs: parseStartMs(m.endDateIso),
-								bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
-								metadataObservedAtMs: pit.hasParams ? nowMs : null,
-								accountObservedAtMs: nowMs,
-								weatherObservedAtMs: weatherState?.observedAtMs ?? null,
-							},
-							config: arm.config as RewardsMakerConfig,
-						});
-						arm.refusedByReason[rmPlan.reason] =
-							(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
-						arm.plans += 1;
-						planCancels = rmPlan.cancellations;
-						// Use exact float shares * limitPrice so 0.001-tick markets avoid rounding churn/undersize.
-						planIntents = rmPlan.orders.map((o) => ({
-							tokenId: o.tokenId,
-							outcome: o.outcome,
-							level: 0,
-							limitPrice: o.limitPrice,
-							shares: o.shares,
-							sizeUsdc: o.shares * o.limitPrice,
-						}));
+									yesBook:
+										yesBookSnap &&
+										yesBookSnap.bid !== null &&
+										yesBookSnap.ask !== null
+											? { bestBid: yesBookSnap.bid, bestAsk: yesBookSnap.ask }
+											: null,
+									noBook:
+										noBookSnap &&
+										noBookSnap.bid !== null &&
+										noBookSnap.ask !== null
+											? { bestBid: noBookSnap.bid, bestAsk: noBookSnap.ask }
+											: null,
+									holdings: m.tokens
+										.filter((tok) => arm.holdings.has(tok.tokenId))
+										.map((tok) => {
+											const h = arm.holdings.get(tok.tokenId) as HoldingState;
+											return {
+												tokenId: tok.tokenId,
+												shares: h.shares,
+												costUsdc: h.costUsdc,
+											};
+										}),
+									openOrders: rmOpen,
+									nowMs,
+									endDateMs: parseStartMs(m.endDateIso),
+									bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
+									metadataObservedAtMs: pit.hasParams ? nowMs : null,
+									accountObservedAtMs: nowMs,
+									weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+								},
+								config: arm.config as RewardsMakerConfig,
+							});
+							arm.refusedByReason[rmPlan.reason] =
+								(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
+							arm.plans += 1;
+							planCancels = rmPlan.cancellations;
+							// Use exact float shares * limitPrice so 0.001-tick markets avoid rounding churn/undersize.
+							planIntents = rmPlan.orders.map((o) => ({
+								tokenId: o.tokenId,
+								outcome: o.outcome,
+								level: 0,
+								limitPrice: o.limitPrice,
+								shares: o.shares,
+								sizeUsdc: o.shares * o.limitPrice,
+							}));
+						}
 					}
 				} else {
 					const mmCfg = arm.config as MarketMakerRewardsConfig;
@@ -2754,57 +3270,74 @@ export async function runCatalogReplay(
 					};
 
 					if (hasRewardsBand) {
-						const weatherSpec = weatherSpecs.get(m.conditionId);
-						const weatherEnabled = mmCfg.weatherFloor?.enabled !== false;
-						const weatherState =
-							weatherEnabled && weatherSpec && metarTimeline
-								? metarTimeline.at(weatherSpec, nowMs)
-								: null;
-						const rewardsFacts: MarketMakerRewardsFacts | undefined =
-							pit?.hasParams &&
-							pit.maxSpreadCents !== null &&
-							pit.maxSpreadCents > 0 &&
-							pit.minSizeShares !== null &&
-							pit.minSizeShares > 0
-								? {
-										maxSpreadCents: pit.maxSpreadCents,
-										minSizeShares: pit.minSizeShares,
-									}
-								: undefined;
-						const plan = planRewardsOverlay(
-							{
-								nowMs,
-								conditionId: m.conditionId,
-								tokens,
-								game: null,
-								account,
-								ownOrders,
-								...(rewardsFacts ? { rewards: rewardsFacts } : {}),
-								endDateMs: parseStartMs(m.endDateIso),
-								externalSignals: {
-									weatherFloor: weatherState
-										? {
-												unit: weatherState.unit,
-												bracketMaxInclusive: weatherState.bracketMaxInclusive,
-												observedHigh: weatherState.observedHigh,
-											}
-										: null,
-									weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+						const holdsInventory =
+							(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+							(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
+						if (
+							arm.selectorState !== null &&
+							!arm.selectorState.admittedIds.has(m.conditionId) &&
+							!holdsInventory
+						) {
+							arm.refusedByReason.selector_excluded =
+								(arm.refusedByReason.selector_excluded ?? 0) + 1;
+							arm.plans += 1;
+							planCancels = ownOrders.map((o) => ({ orderId: o.orderId }));
+							planIntents = [];
+							fairA = null;
+							gameKey = "rewards";
+						} else {
+							const weatherSpec = weatherSpecs.get(m.conditionId);
+							const weatherEnabled = mmCfg.weatherFloor?.enabled !== false;
+							const weatherState =
+								weatherEnabled && weatherSpec && metarTimeline
+									? metarTimeline.at(weatherSpec, nowMs)
+									: null;
+							const rewardsFacts: MarketMakerRewardsFacts | undefined =
+								pit?.hasParams &&
+								pit.maxSpreadCents !== null &&
+								pit.maxSpreadCents > 0 &&
+								pit.minSizeShares !== null &&
+								pit.minSizeShares > 0
+									? {
+											maxSpreadCents: pit.maxSpreadCents,
+											minSizeShares: pit.minSizeShares,
+										}
+									: undefined;
+							const plan = planRewardsOverlay(
+								{
+									nowMs,
+									conditionId: m.conditionId,
+									tokens,
+									game: null,
+									account,
+									ownOrders,
+									...(rewardsFacts ? { rewards: rewardsFacts } : {}),
+									endDateMs: parseStartMs(m.endDateIso),
+									externalSignals: {
+										weatherFloor: weatherState
+											? {
+													unit: weatherState.unit,
+													bracketMaxInclusive: weatherState.bracketMaxInclusive,
+													observedHigh: weatherState.observedHigh,
+												}
+											: null,
+										weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+									},
 								},
-							},
-							mmCfg,
-						);
-						const rk = plan.detail
-							? `${plan.reason}:${plan.detail}`
-							: plan.reason;
-						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-						arm.plans += 1;
-						if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-						if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
-						planCancels = plan.cancels;
-						planIntents = plan.intents;
-						fairA = plan.diagnostics.fairA;
-						gameKey = "rewards";
+								mmCfg,
+							);
+							const rk = plan.detail
+								? `${plan.reason}:${plan.detail}`
+								: plan.reason;
+							arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+							arm.plans += 1;
+							if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+							if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+							planCancels = plan.cancels;
+							planIntents = plan.intents;
+							fairA = plan.diagnostics.fairA;
+							gameKey = "rewards";
+						}
 					} else {
 						const game = gameStateAt(
 							m,
@@ -3459,6 +3992,35 @@ export async function runCatalogReplay(
 			};
 		}
 
+		const rewardsSelectorFields: Partial<
+			Pick<CatalogArmResult, "rewardsSelector">
+		> = arm.selectorState
+			? (() => {
+					const excludedByReason: Record<string, number> = {};
+					for (const k of [...arm.selectorState.excludedByReason.keys()].sort(
+						cmpStr,
+					)) {
+						if (FORBIDDEN_REASON_KEYS.has(k)) continue;
+						excludedByReason[k] = arm.selectorState.excludedByReason.get(
+							k,
+						) as number;
+					}
+					return {
+						rewardsSelector: {
+							version: arm.selectorState.resolved.id,
+							scoringSlotCapUsd: arm.selectorState.scoringSlotCapUsd,
+							maxMarkets: arm.selectorState.maxMarkets,
+							evaluations: arm.selectorState.evaluations,
+							uniqueAdmittedMarkets: arm.selectorState.uniqueAdmitted.size,
+							totalAdmittedMarketMinutes:
+								arm.selectorState.totalAdmittedMarketMinutes,
+							preselectFiltered: arm.selectorState.preselectFiltered,
+							excludedByReason,
+						},
+					};
+				})()
+			: {};
+
 		return {
 			accountId: arm.accountId,
 			spec: arm.spec,
@@ -3471,6 +4033,7 @@ export async function runCatalogReplay(
 			eventNets,
 			...rewardsFields,
 			...simMergeFields,
+			...rewardsSelectorFields,
 		};
 	});
 

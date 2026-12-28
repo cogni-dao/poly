@@ -2100,7 +2100,7 @@ if [ -f "$REPLAY_JSON" ]; then
 fi
 
 REWARDS_PARAM_SOURCE_COUNTS_JSON="null"
-if ( [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;=])(rewardsBand|RN1_V2_REWARDS)([.,;=]|$)' ) && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+if ( [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;=])(rewardsBand|poly-maker-rewards|RN1_V2_REWARDS)([.,;=]|$)' ) && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
   REWARDS_PARAM_SOURCE_COUNTS_JSON="$(python3 -I -c '
 import json, os, sys
 counts = {"marker": 0, "gamma_fallback_non_pit": 0, "unavailable": 0}
