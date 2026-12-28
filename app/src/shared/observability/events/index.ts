@@ -401,6 +401,8 @@ export const EVENT_NAMES = {
 		"poly.ledger.merge_retired_cost_anomalous",
 	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
 	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
+	// Weather ensemble and METAR external fair-value producer state (task.1791071409): zero API keys or full URLs.
+	POLY_WEATHER_FAIR_VALUE_STATE: "poly.weather_fair_value.state",
 	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",
 	// User-boundary IP/country-domain awareness (task.1791071341): zero raw visitor IPs.
 	POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",

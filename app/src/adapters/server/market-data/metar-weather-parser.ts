@@ -203,6 +203,14 @@ function computeStationDayStartUtcMs(
 	return start;
 }
 
+/**
+ * Returns `true` when `icao` has a verified IANA timezone entry.
+ * Unverified ICAOs fail closed in `parseWeatherBucketMarketSpec`.
+ */
+export function isVerifiedWeatherIcao(icao: string): boolean {
+	return Object.hasOwn(VERIFIED_ICAO_TIMEZONES, icao);
+}
+
 export type WeatherTempUnit = "C" | "F";
 
 export interface WeatherLocalDayWindow {
@@ -210,6 +218,18 @@ export interface WeatherLocalDayWindow {
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
 }
+
+export interface WeatherBucketRange {
+	readonly unit: WeatherTempUnit;
+	/** null = unbounded lower tail ("12°C or below") */
+	readonly minInclusive: number | null;
+	/** null = unbounded upper tail ("12°C or higher") */
+	readonly maxInclusive: number | null;
+}
+
+export interface WeatherBucketMarketSpec
+	extends WeatherLocalDayWindow,
+		WeatherBucketRange {}
 
 export interface WeatherMarketSpec extends WeatherLocalDayWindow {
 	readonly unit: WeatherTempUnit;
@@ -239,6 +259,10 @@ const BODY_TEMP_GROUP_RE = /(?:^|\s)(M?\d{2})\/(?:M?\d{2}|\/\/)(?=\s|$)/;
 
 const TOP_TAIL_RE =
 	/\b(?:or\s+higher|or\s+above|or\s+more|above|higher|over)\b|\+/i;
+const INCLUSIVE_ABOVE_RE =
+	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:higher|above|more)\b|\+)/i;
+const STRICT_ABOVE_RE =
+	/\b(?:above|over|higher\s+than)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const BETWEEN_RANGE_RE =
 	/\bbetween\s+(-?\d+)(?:\s*°?\s*([CF]))?\s+and\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const TO_RANGE_RE =
@@ -253,11 +277,34 @@ function normalizeMinus(text: string): string {
 	return text.replace(/[−–—]/g, "-");
 }
 
-function parseBracketUpperBound(
+/**
+ * Parses a Polymarket daily-temperature bracket into inclusive integer bounds,
+ * supporting lower tails, interior ranges, standalone temperatures, and both
+ * inclusive and strict upper tails.
+ */
+export function parseWeatherBucketRange(
 	rawText: string,
-): { unit: WeatherTempUnit; maxInclusive: number } | null {
+): WeatherBucketRange | null {
 	const text = normalizeMinus(rawText).trim();
 	if (!text) return null;
+
+	const inclusiveAbove = INCLUSIVE_ABOVE_RE.exec(text);
+	if (inclusiveAbove) {
+		const val = Number(inclusiveAbove[1]);
+		const unit = inclusiveAbove[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return { unit, minInclusive: val, maxInclusive: null };
+	}
+
+	const strictAbove = STRICT_ABOVE_RE.exec(text);
+	if (strictAbove) {
+		const val = Number(strictAbove[1]);
+		const unit = strictAbove[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return { unit, minInclusive: val + 1, maxInclusive: null };
+	}
+
+	// Refuse unrecognized top-tail phrasing before falling through to standalone.
 	if (TOP_TAIL_RE.test(text)) return null;
 
 	const betweenMatch = BETWEEN_RANGE_RE.exec(text);
@@ -270,7 +317,7 @@ function parseBracketUpperBound(
 		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
 			return null;
 		}
-		return { unit: unit2, maxInclusive: high };
+		return { unit: unit2, minInclusive: low, maxInclusive: high };
 	}
 
 	const toMatch = TO_RANGE_RE.exec(text);
@@ -283,7 +330,7 @@ function parseBracketUpperBound(
 		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
 			return null;
 		}
-		return { unit: unit2, maxInclusive: high };
+		return { unit: unit2, minInclusive: low, maxInclusive: high };
 	}
 
 	const strictBelow = STRICT_BELOW_RE.exec(text);
@@ -291,7 +338,7 @@ function parseBracketUpperBound(
 		const val = Number(strictBelow[1]);
 		const unit = strictBelow[2]?.toUpperCase() as WeatherTempUnit;
 		if (!Number.isFinite(val)) return null;
-		return { unit, maxInclusive: val - 1 };
+		return { unit, minInclusive: null, maxInclusive: val - 1 };
 	}
 
 	const inclusiveBelow = INCLUSIVE_BELOW_RE.exec(text);
@@ -299,7 +346,7 @@ function parseBracketUpperBound(
 		const val = Number(inclusiveBelow[1]);
 		const unit = inclusiveBelow[2]?.toUpperCase() as WeatherTempUnit;
 		if (!Number.isFinite(val)) return null;
-		return { unit, maxInclusive: val };
+		return { unit, minInclusive: null, maxInclusive: val };
 	}
 
 	const standalone = STANDALONE_TEMP_RE.exec(text);
@@ -310,10 +357,21 @@ function parseBracketUpperBound(
 			| undefined;
 		const val = Number(rawVal);
 		if (!Number.isFinite(val) || !rawUnit) return null;
-		return { unit: rawUnit, maxInclusive: val };
+		return { unit: rawUnit, minInclusive: val, maxInclusive: val };
 	}
 
 	return null;
+}
+
+function parseBracketUpperBound(
+	rawText: string,
+): { unit: WeatherTempUnit; maxInclusive: number } | null {
+	const text = normalizeMinus(rawText).trim();
+	if (!text) return null;
+	if (TOP_TAIL_RE.test(text)) return null;
+	const range = parseWeatherBucketRange(text);
+	if (!range || range.maxInclusive === null) return null;
+	return { unit: range.unit, maxInclusive: range.maxInclusive };
 }
 
 function isAviationWeatherMetarUrl(
@@ -373,6 +431,32 @@ export function expectsWeatherFloor(args: {
 	const text = args.groupItemTitle?.trim() || args.question?.trim() || "";
 	if (text && TOP_TAIL_RE.test(text)) return false;
 	return true;
+}
+
+/**
+ * Parses a full weather-bucket market spec, failing closed for unverified ICAOs
+ * so local-day DST boundaries are never approximated with a fixed 24h window.
+ */
+export function parseWeatherBucketMarketSpec(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}): WeatherBucketMarketSpec | null {
+	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
+	if (!dayWindow || !isVerifiedWeatherIcao(dayWindow.icao)) return null;
+
+	const title = args.groupItemTitle?.trim();
+	const range = title
+		? parseWeatherBucketRange(title)
+		: args.question
+			? parseWeatherBucketRange(args.question)
+			: null;
+	if (!range) return null;
+
+	return {
+		...dayWindow,
+		...range,
+	};
 }
 
 export function parseWeatherMarketSpec(args: {
@@ -457,31 +541,40 @@ export function roundTenthsToWhole(
 }
 
 /**
- * Computes the monotonic daily routine METAR high rounded to `unit` with the
- * unambiguous adjacent >5.0°C single-report glitch filter (`spike.5030`).
+ * Scans all valid routine METAR records to determine `latestRoutineObsMs` while
+ * computing the monotonic daily high in tenths °C strictly inside
+ * `[dayStartUtcMs, dayEndUtcMs)` with the adjacent >5.0°C glitch filter.
  */
-export function computeRoutineMetarHigh(args: {
+export function computeRoutineMetarHighTenthsC(args: {
 	readonly records: readonly RawMetarRecord[];
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
-	readonly unit: WeatherTempUnit;
-}): number | null {
+}): {
+	readonly acceptedHighTenthsC: number | null;
+	readonly latestRoutineObsMs: number | null;
+} {
 	const byObsTime = new Map<number, number>();
+	let latestRoutineObsMs: number | null = null;
 	for (const rec of args.records) {
 		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
 			continue;
 		}
 		if (rec.obsTime <= 0) continue;
-		const obsMs = rec.obsTime * 1_000;
-		if (obsMs < args.dayStartUtcMs || obsMs >= args.dayEndUtcMs) continue;
 		const tenthsC = parseRoutineMetarTenthsC(rec);
 		if (tenthsC === null) continue;
+		const obsMs = rec.obsTime * 1_000;
+		if (latestRoutineObsMs === null || obsMs > latestRoutineObsMs) {
+			latestRoutineObsMs = obsMs;
+		}
+		if (obsMs < args.dayStartUtcMs || obsMs >= args.dayEndUtcMs) continue;
 		const prev = byObsTime.get(rec.obsTime);
 		if (prev === undefined || tenthsC < prev) {
 			byObsTime.set(rec.obsTime, tenthsC);
 		}
 	}
-	if (byObsTime.size === 0) return null;
+	if (byObsTime.size === 0) {
+		return { acceptedHighTenthsC: null, latestRoutineObsMs };
+	}
 
 	const valid = [...byObsTime.entries()]
 		.map(([obsTime, tenthsC]) => ({ obsTime, tenthsC }))
@@ -507,6 +600,23 @@ export function computeRoutineMetarHigh(args: {
 		}
 	}
 
-	if (!hasAccepted) return null;
+	return {
+		acceptedHighTenthsC: hasAccepted ? acceptedHighTenthsC : null,
+		latestRoutineObsMs,
+	};
+}
+
+/**
+ * Computes the monotonic daily routine METAR high rounded to `unit` with the
+ * unambiguous adjacent >5.0°C single-report glitch filter (`spike.5030`).
+ */
+export function computeRoutineMetarHigh(args: {
+	readonly records: readonly RawMetarRecord[];
+	readonly dayStartUtcMs: number;
+	readonly dayEndUtcMs: number;
+	readonly unit: WeatherTempUnit;
+}): number | null {
+	const { acceptedHighTenthsC } = computeRoutineMetarHighTenthsC(args);
+	if (acceptedHighTenthsC === null) return null;
 	return roundTenthsToWhole(acceptedHighTenthsC, args.unit);
 }

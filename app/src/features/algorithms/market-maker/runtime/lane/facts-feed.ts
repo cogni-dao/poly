@@ -171,6 +171,9 @@ export interface MarketMakerExternalFairMarketInfo {
 	readonly outcomes: readonly [string, string];
 	readonly gameStartMs: number | null;
 	readonly endDate?: string | null;
+	readonly resolutionSource?: string | null;
+	readonly groupItemTitle?: string | null;
+	readonly question?: string | null;
 }
 
 export interface MarketMakerExternalFairSubscription {

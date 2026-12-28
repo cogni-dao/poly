@@ -36,6 +36,8 @@ import type { MarketMakerAssignment, MarketMakerMarketFacts } from "../runtime";
 import type {
 	MarketMakerBookSource,
 	MarketMakerBookUpdate,
+	MarketMakerExternalFairMarketInfo,
+	MarketMakerExternalFairPort,
 	MarketMakerFactsFeedHandle,
 	MarketMakerMetadataReader,
 } from "./facts-feed";
@@ -117,6 +119,10 @@ export interface RewardsFactsFeedInit {
 	readonly readRestBookTop: RewardsRestBookTopReader;
 	readonly readMetadata: MarketMakerMetadataReader;
 	readonly weatherFloorPort?: RewardsWeatherFloorPort | null | undefined;
+	readonly externalFair?: {
+		readonly port: MarketMakerExternalFairPort;
+		readonly market: MarketMakerExternalFairMarketInfo | null;
+	};
 	readonly expectsWeatherFloor?:
 		| RewardsWeatherExpectationChecker
 		| null
@@ -345,6 +351,15 @@ export function createRewardsFactsFeed(
 					emit(observedAtMs);
 				})
 			: null;
+	const externalFairSub = init.externalFair
+		? init.externalFair.port.register(
+				init.assignment.conditionId,
+				init.externalFair.market,
+				(observedAtMs) => {
+					if (!stopped) emit(observedAtMs);
+				},
+			)
+		: null;
 
 	const restTimer = setIntervalFn(() => {
 		void refreshRestBooks();
@@ -396,6 +411,9 @@ export function createRewardsFactsFeed(
 				...(init.endDateMs !== null && Number.isFinite(init.endDateMs)
 					? { endDateMs: init.endDateMs }
 					: {}),
+				...(externalFairSub
+					? { externalFair: externalFairSub.current() ?? null }
+					: {}),
 				externalSignals: {
 					weatherFloor: weatherState
 						? {
@@ -434,6 +452,7 @@ export function createRewardsFactsFeed(
 			if (eventSumProbTimer !== null) clearIntervalFn(eventSumProbTimer);
 			unsubBooks();
 			weatherSub?.stop();
+			externalFairSub?.stop();
 			listeners.clear();
 		},
 		refresh,
