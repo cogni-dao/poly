@@ -468,6 +468,10 @@ SKIP_PARITY="$(jq -r '.skipParity // false' "$REQUEST_FILE")"
 FORCE_PARITY="$(jq -r '.forceParity // false' "$REQUEST_FILE")"
 PATCH_SHA256="$(jq -r '.patchSha256 // ""' "$REQUEST_FILE")"
 PATCHED_FILES_JSON="$(jq -c '.patchedFiles // []' "$REQUEST_FILE")"
+LIVE_ORDERS_FILE="$(jq -r '.liveOrdersReplay.liveOrdersFile // ""' "$REQUEST_FILE")"
+LIVE_REPLAY_BALANCE_USDC="$(jq -r 'if (.liveOrdersReplay | type) == "object" and (.liveOrdersReplay.replayBalanceUsdc != null) then (.liveOrdersReplay.replayBalanceUsdc | tostring) else "" end' "$REQUEST_FILE")"
+LIVE_DUAL_BOUNDS="$(jq -r 'if (.liveOrdersReplay | type) == "object" and (.liveOrdersReplay.dualBounds != null) then (.liveOrdersReplay.dualBounds | tostring) else "true" end' "$REQUEST_FILE")"
+LIVE_LATENCY_PROFILES_JSON="$(jq -c 'if (.liveOrdersReplay | type) == "object" and (.liveOrdersReplay.latencyProfiles != null) then .liveOrdersReplay.latencyProfiles else [] end' "$REQUEST_FILE")"
 
 # Strict parameter validation before touching disk or lock.
 [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_with "invalid_request" "runId must be a lowercase UUID" 1
@@ -498,6 +502,35 @@ if [ -n "$DATASET_ID" ]; then
   [ "$CONFIRM_LOCKBOX" = "true" ] || [ "$CONFIRM_LOCKBOX" = "false" ] || fail_with "invalid_request" "confirmLockbox must be boolean" 1
   if { [ "$DATASET_SPLIT" = "lockbox" ] || [ "$DATASET_SPLIT" = "all" ]; } && [ "$CONFIRM_LOCKBOX" != "true" ]; then
     fail_with "invalid_request" "confirmLockbox=true is required for split=${DATASET_SPLIT}" 1
+  fi
+fi
+if [ -n "$LIVE_ORDERS_FILE" ]; then
+  [ "$LIVE_ORDERS_FILE" = "live-orders.jsonl.gz" ] || fail_with "invalid_request" "liveOrdersFile must be live-orders.jsonl.gz" 1
+  [ -z "$DATASET_ID" ] && [ -z "$PATCH_SHA256" ] || fail_with "invalid_request" "liveOrdersReplay cannot be combined with datasetId or candidatePatch" 1
+  [ -f "$RUN_DIR/$LIVE_ORDERS_FILE" ] && [ ! -L "$RUN_DIR/$LIVE_ORDERS_FILE" ] || fail_with "invalid_request" "staged live-orders file missing or symlink" 1
+  [ "$LIVE_DUAL_BOUNDS" = "true" ] || [ "$LIVE_DUAL_BOUNDS" = "false" ] || fail_with "invalid_request" "liveOrdersReplay.dualBounds must be boolean" 1
+  if ! python3 -I - "$LIVE_REPLAY_BALANCE_USDC" "$LIVE_LATENCY_PROFILES_JSON" <<'PY' >/dev/null 2>&1; then
+import json, math, re, sys
+bal = float(sys.argv[1])
+if not math.isfinite(bal) or bal <= 0 or bal > 10_000_000:
+    sys.exit(1)
+profs = json.loads(sys.argv[2])
+if not isinstance(profs, list) or not (1 <= len(profs) <= 6):
+    sys.exit(1)
+seen = set()
+for p in profs:
+    if not isinstance(p, dict):
+        sys.exit(1)
+    name = p.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", name) or name in seen:
+        sys.exit(1)
+    seen.add(name)
+    for k in ("place_offset_ms", "cancel_offset_ms"):
+        v = p.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < -5000 or v > 5000:
+            sys.exit(1)
+PY
+    fail_with "invalid_request" "liveOrdersReplay balance or latencyProfiles invalid" 1
   fi
 fi
 
@@ -634,24 +667,26 @@ if [ ! -f "$PY_SENTINEL" ]; then
 fi
 PY_BIN="${VENV_DIR}/bin/python"
 
-# Cached minimal JS runtime for planner-replay.ts (12 local TS files + zod + tsx).
-ZOD_VER="$(jq -r '.dependencies.zod // "4.1.12"' "$REPO_DIR/app/package.json" | sed 's/^[^0-9]*//')"
-TSX_VER="$(jq -r '.devDependencies.tsx // "4.20.6"' "$REPO_DIR/package.json" | sed 's/^[^0-9]*//')"
-NODE_CACHE="${CACHE_DIR}/node"
-NODE_SENTINEL="${NODE_CACHE}/.deps-zod-${ZOD_VER}-tsx-${TSX_VER}-v1"
-if [ ! -f "$NODE_SENTINEL" ]; then
-  check_disk "$CACHE_DIR" 512 "node deps install"
-  echo "[backtest] installing zod@${ZOD_VER} tsx@${TSX_VER} into $NODE_CACHE"
-  rm -rf "$NODE_CACHE"
-  mkdir -p "$NODE_CACHE"
-  printf '{"name":"poly-backtest-deps","private":true}\n' > "$NODE_CACHE/package.json"
-  pnpm --dir "$NODE_CACHE" add --ignore-scripts --save-exact "zod@${ZOD_VER}" "tsx@${TSX_VER}"
-  touch "$NODE_SENTINEL"
-fi
-TSX_BIN="${NODE_CACHE}/node_modules/.bin/tsx"
-# Link minimal node_modules at repo root so ESM bare specifier `zod` resolves from app/src/...
-if [ ! -d "$REPO_DIR/node_modules" ] || [ -L "$REPO_DIR/node_modules" ]; then
-  ln -sfn "${NODE_CACHE}/node_modules" "$REPO_DIR/node_modules"
+if [ -z "$LIVE_ORDERS_FILE" ]; then
+  # Cached minimal JS runtime for planner-replay.ts (12 local TS files + zod + tsx).
+  ZOD_VER="$(jq -r '.dependencies.zod // "4.1.12"' "$REPO_DIR/app/package.json" | sed 's/^[^0-9]*//')"
+  TSX_VER="$(jq -r '.devDependencies.tsx // "4.20.6"' "$REPO_DIR/package.json" | sed 's/^[^0-9]*//')"
+  NODE_CACHE="${CACHE_DIR}/node"
+  NODE_SENTINEL="${NODE_CACHE}/.deps-zod-${ZOD_VER}-tsx-${TSX_VER}-v1"
+  if [ ! -f "$NODE_SENTINEL" ]; then
+    check_disk "$CACHE_DIR" 512 "node deps install"
+    echo "[backtest] installing zod@${ZOD_VER} tsx@${TSX_VER} into $NODE_CACHE"
+    rm -rf "$NODE_CACHE"
+    mkdir -p "$NODE_CACHE"
+    printf '{"name":"poly-backtest-deps","private":true}\n' > "$NODE_CACHE/package.json"
+    pnpm --dir "$NODE_CACHE" add --ignore-scripts --save-exact "zod@${ZOD_VER}" "tsx@${TSX_VER}"
+    touch "$NODE_SENTINEL"
+  fi
+  TSX_BIN="${NODE_CACHE}/node_modules/.bin/tsx"
+  # Link minimal node_modules at repo root so ESM bare specifier `zod` resolves from app/src/...
+  if [ ! -d "$REPO_DIR/node_modules" ] || [ -L "$REPO_DIR/node_modules" ]; then
+    ln -sfn "${NODE_CACHE}/node_modules" "$REPO_DIR/node_modules"
+  fi
 fi
 
 run_timed() {
@@ -881,6 +916,134 @@ elif ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
   fail_with "$code" "$msg" 1
 fi
 unset S3_ENDPOINT S3_BUCKET S3_READ_KEY_ID S3_READ_SECRET
+
+# Dedicated liveOrdersReplay branch (bug.5351): skips parity-plan/parity-record,
+# sandbox_backtest_cache.py, catalog_meta, Node permission/bundle checks, and catalog_replay.
+if [ -n "$LIVE_ORDERS_FILE" ]; then
+  mapfile -t LIVE_SYNC_ROOTS < <(jq -r '.roots[].path // ""' "$SYNC_JSON")
+  if [ "${#LIVE_SYNC_ROOTS[@]}" -eq 0 ]; then
+    fail_with "no_tape_roots" "no tape roots matched for liveOrdersReplay" 1
+  fi
+  LIVE_ORDERS_JSONL="${WORK_DIR}/live-orders.jsonl"
+  if ! "$PY_BIN" -I - "$RUN_DIR/$LIVE_ORDERS_FILE" "$LIVE_ORDERS_JSONL" <<'PY'; then
+import gzip, os, stat, sys
+src, dst = sys.argv[1:3]
+max_bytes = 16 * 1024 * 1024
+fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(2)
+    with os.fdopen(fd, "rb") as raw_fh:
+        fd = -1
+        with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
+            data = gz.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        sys.exit(3)
+    with open(dst, "wb") as out_fh:
+        out_fh.write(data)
+finally:
+    if fd >= 0:
+        os.close(fd)
+PY
+    fail_with "invalid_request" "failed to decompress live-orders.jsonl.gz" 1
+  fi
+  write_status "running" "live_orders_replay"
+  LIVE_REPLAY_REPORT="${WORK_DIR}/live-replay-report.json"
+  LIVE_REPLAY_MD="${WORK_DIR}/live-replay-summary.md"
+  LIVE_REPLAY_RECORDS="${WORK_DIR}/live-replay-records.jsonl"
+  LIVE_REPLAY_ARGS=(
+    "${LIVE_SYNC_ROOTS[@]}"
+    --live-orders-jsonl "$LIVE_ORDERS_JSONL"
+    --replay-balance-usdc "$LIVE_REPLAY_BALANCE_USDC"
+    --latency-profiles-json "$LIVE_LATENCY_PROFILES_JSON"
+    --json "$LIVE_REPLAY_REPORT"
+    --md "$LIVE_REPLAY_MD"
+    --records-jsonl "$LIVE_REPLAY_RECORDS"
+  )
+  if [ "$LIVE_DUAL_BOUNDS" = "true" ]; then
+    LIVE_REPLAY_ARGS+=(--dual-bounds)
+  fi
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN POLY_TAPE_S3_WRITE_KEY_ID POLY_TAPE_S3_WRITE_SECRET EXECD_ACCESS_TOKEN NODE_AI_OPERATOR_KEY GITHUB_TOKEN COGNI_NODE_API_KEY DATABASE_URL || true
+  if ! run_timed "${WORK_DIR}/live-replay-rss.txt" "$PY_BIN" "$REPO_DIR/sidecars/paper-trader/replay_tape.py" "${LIVE_REPLAY_ARGS[@]}" > /dev/null; then
+    fail_with "replay_failed" "replay_tape.py --live-orders-jsonl exited non-zero" 1
+  fi
+  gzip -c "$LIVE_REPLAY_RECORDS" > "${RUN_DIR}/live-replay-records.jsonl.gz"
+  chmod 600 "${RUN_DIR}/live-replay-records.jsonl.gz"
+  LIVE_REPLAY_PEAK_KB="$(peak_kb "${WORK_DIR}/live-replay-rss.txt")"
+  DURATION_SECONDS="$(( $(date +%s) - STARTED_EPOCH ))"
+  if [ "$DURATION_SECONDS" -lt 0 ]; then DURATION_SECONDS=0; fi
+  FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  LIVE_ORDER_REPLAY_JSON="$(jq '{mode, live_orders_total, dual_bounds, queue_position, matrix, orders, agree, filled_live, filled_live_agree, replay_only_fills, queue_off_summary}' "$LIVE_REPLAY_REPORT")"
+  tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
+  jq -nc \
+    --arg runId "$RUN_ID" \
+    --arg status "done" \
+    --arg commitSha "$RESOLVED_SHA" \
+    --arg envPrefix "$ENV_PREFIX" \
+    --arg bootId "$BOOT_ID" \
+    --argjson sinceHours "$SINCE_HOURS" \
+    --arg config "$CONFIG" \
+    --arg versus "$VERSUS" \
+    --argjson heapMb "$HEAP_MB" \
+    --argjson waveMb "$WAVE_MB" \
+    --arg replayEngine "$REPLAY_ENGINE" \
+    --argjson parityPeakKb "$LIVE_REPLAY_PEAK_KB" \
+    --argjson liveOrderReplay "$LIVE_ORDER_REPLAY_JSON" \
+    --slurpfile sync "$SYNC_JSON" \
+    --argjson durationSeconds "$DURATION_SECONDS" \
+    --arg startedAt "$STARTED_AT" \
+    --arg finishedAt "$FINISHED_AT" \
+    '{
+      runId: $runId,
+      status: $status,
+      commitSha: (if $commitSha == "" then null else $commitSha end),
+      envPrefix: $envPrefix,
+      bootId: $bootId,
+      sinceHours: $sinceHours,
+      config: $config,
+      versus: $versus,
+      heapMb: $heapMb,
+      waveMb: $waveMb,
+      replayEngine: $replayEngine,
+      catalogHealth: null,
+      sidecarPeakKb: null,
+      catalogArms: null,
+      waves: 0,
+      maxWaveBytes: 0,
+      convertPeakKb: null,
+      replayPeakKb: null,
+      parityPeakKb: $parityPeakKb,
+      parityExit: 0,
+      parityStatus: "skipped",
+      parityCacheHits: 0,
+      parityBootsChecked: 0,
+      tapeReusedObjects: ($sync[0].reusedObjects // 0),
+      tapeDownloadedObjects: ($sync[0].downloadedObjects // 0),
+      tapeEvictedRoots: ($sync[0].evictedRoots // 0),
+      tapeCacheBytes: ($sync[0].cacheBytes // 0),
+      captureCacheHits: 0,
+      captureCacheMisses: 0,
+      captureCacheBytes: 0,
+      patchSha256: null,
+      patchedFiles: [],
+      parity: null,
+      liveOrderReplay: $liveOrderReplay,
+      tapeBytes: ($sync[0].selectedBytes // 0),
+      tapeObjects: ($sync[0].selectedObjects // 0),
+      roots: (($sync[0].roots // []) | map({root, objects, bytes, newest})),
+      plannerSummary: [],
+      durationSeconds: $durationSeconds,
+      setupSeconds: 0,
+      replaySeconds: $durationSeconds,
+      startedAt: $startedAt,
+      finishedAt: $finishedAt
+    }' > "$tmp_summary"
+  mv "$tmp_summary" "$SUMMARY_FILE"
+  write_status "done" "done"
+  echo "[backtest] DONE liveOrdersReplay runId=${RUN_ID} duration=${DURATION_SECONDS}s"
+  exit 0
+fi
 
 # Per-boot parity marker check (keyed by bootId + nautilus_trader version + replay_tape.py sha256 + manifestDigest).
 NAUTILUS_VER="$("$PY_BIN" -c 'import importlib.metadata; print(importlib.metadata.version("nautilus_trader"))' 2>/dev/null || echo "unknown")"

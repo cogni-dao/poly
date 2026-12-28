@@ -8,12 +8,14 @@ import { describe, expect, it } from "vitest";
 import {
 	exportLiveOrdersForReplay,
 	type LifecycleOrderInput,
+	validateExportCliArgs,
 } from "../../../../scripts/quant/export-live-orders-for-replay";
 
 const BASE_ORDER: LifecycleOrderInput = {
 	order_id: "ord-1",
 	client_order_id: "cli-1",
-	condition_id: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	condition_id:
+		"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	token_id: "111",
 	side: "BUY",
 	limit_price: 0.45,
@@ -186,7 +188,11 @@ describe("exportLiveOrdersForReplay", () => {
 	it("never substitutes decision_config_hash or observation-only/ambiguous planner_digest", () => {
 		const res = exportLiveOrdersForReplay({
 			lifecycleOrders: [
-				{ ...BASE_ORDER, order_id: "ord-decision-only", entry_config_hash: null },
+				{
+					...BASE_ORDER,
+					order_id: "ord-decision-only",
+					entry_config_hash: null,
+				},
 				{ ...BASE_ORDER, order_id: "ord-obs-only" },
 				{ ...BASE_ORDER, order_id: "ord-ambig" },
 			],
@@ -277,9 +283,7 @@ describe("exportLiveOrdersForReplay", () => {
 					valid_to_ms: T1,
 				},
 			],
-			cancelAnchors: [
-				{ order_id: "ord-canc-ok", cancel_ms: T0 + 605_000 },
-			],
+			cancelAnchors: [{ order_id: "ord-canc-ok", cancel_ms: T0 + 605_000 }],
 			tapeWindows: {
 				"111": {
 					start_ms: T0,
@@ -297,5 +301,97 @@ describe("exportLiveOrdersForReplay", () => {
 		expect(byId.get("ord-gap")?.exclusion_reason).toBe("tape_gap");
 		expect(byId.get("ord-canc-ok")?.exclusion_reason).toBeNull();
 		expect(byId.get("ord-canc-ok")?.cancel_ms).toBe(T0 + 605_000);
+		expect(byId.get("ord-canc-ok")?.cancel_source).toBe("book_delta");
+	});
+
+	it("accepts direct (entry_config_hash, planner_digest), fails closed on conflict, and enforces cancel priority", () => {
+		const directRes = exportLiveOrdersForReplay({
+			lifecycleOrders: [
+				{
+					...BASE_ORDER,
+					order_id: "ord-direct-ack",
+					status: "canceled",
+					ledger_filled_shares: 0,
+					planner_digest: "a".repeat(40),
+					cancel_ack_at: "2026-12-25T10:00:05.000Z",
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-both-cancels",
+					status: "canceled",
+					ledger_filled_shares: 0,
+					planner_digest: "a".repeat(40),
+					cancel_ack_at: "2026-12-25T10:00:05.000Z",
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-ack-before-place",
+					status: "canceled",
+					ledger_filled_shares: 0,
+					planner_digest: "a".repeat(40),
+					cancel_ack_at: "2026-12-25T09:59:59.000Z",
+				},
+				{
+					...BASE_ORDER,
+					order_id: "ord-digest-conflict",
+					status: "filled",
+					ledger_filled_shares: 0,
+					planner_digest: "b".repeat(40),
+				},
+			],
+			ownTrades: [],
+			entryJournal: [
+				{
+					order_id: "ord-digest-conflict",
+					algorithm_id: "poly.market-maker.two-sided",
+					planner_digest: "c".repeat(40),
+					entry_config_hash: "sha256:entry-real",
+					scope: "order",
+				},
+			],
+			cancelAnchors: [
+				{
+					order_id: "ord-both-cancels",
+					cancel_ms: Date.parse("2026-12-25T10:00:03.000Z"),
+				},
+			],
+		});
+		const byId = new Map(directRes.records.map((r) => [r.order_id, r]));
+		expect(byId.get("ord-direct-ack")?.exclusion_reason).toBeNull();
+		expect(byId.get("ord-direct-ack")?.cancel_source).toBe("venue_cancel_ack");
+		expect(byId.get("ord-direct-ack")?.planner_digest).toBe("a".repeat(40));
+		expect(byId.get("ord-both-cancels")?.cancel_source).toBe("book_delta");
+		expect(byId.get("ord-both-cancels")?.cancel_ms).toBe(
+			Date.parse("2026-12-25T10:00:03.000Z"),
+		);
+		expect(byId.get("ord-ack-before-place")?.exclusion_reason).toBe(
+			"cancel_unanchored",
+		);
+		expect(byId.get("ord-ack-before-place")?.cancel_source).toBeNull();
+		expect(byId.get("ord-digest-conflict")?.exclusion_reason).toBe(
+			"version_unjournaled",
+		);
+	});
+
+	it("enforces mutual exclusivity between --fetch-origin and file flags", () => {
+		expect(() =>
+			validateExportCliArgs({
+				"--fetch-origin": "https://poly.cognidao.org",
+				"--lifecycle-jsonl": "a.jsonl",
+				"--billing-account-id": "u",
+				"--algorithm-id": "poly.market-maker.two-sided",
+				"--since": "2026-12-25T00:00:00Z",
+				"--out": "out.jsonl",
+			}),
+		).toThrow(/cannot be combined/);
+		expect(
+			validateExportCliArgs({
+				"--fetch-origin": "https://poly.cognidao.org",
+				"--billing-account-id": "u",
+				"--algorithm-id": "poly.market-maker.two-sided",
+				"--since": "2026-12-25T00:00:00Z",
+				"--out": "out.jsonl",
+			}),
+		).toEqual({ mode: "fetch" });
 	});
 });

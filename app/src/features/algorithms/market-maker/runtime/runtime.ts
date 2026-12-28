@@ -927,6 +927,7 @@ export function createMarketMakerRuntime(
 				...(deps.assignment.entryConfigHash
 					? { entryConfigHash: deps.assignment.entryConfigHash }
 					: {}),
+				plannerDigest: deps.plannerDigest,
 				record: {
 					planner_digest: deps.plannerDigest,
 					code_version: DEFINITION.codeVersion,
@@ -1078,6 +1079,7 @@ export function createMarketMakerRuntime(
 			...(deps.assignment.entryConfigHash
 				? { entryConfigHash: deps.assignment.entryConfigHash }
 				: {}),
+			plannerDigest: deps.plannerDigest,
 			record: {
 				planner_digest: deps.plannerDigest,
 				code_version: DEFINITION.codeVersion,

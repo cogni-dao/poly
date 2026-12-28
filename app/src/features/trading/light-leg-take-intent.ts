@@ -43,6 +43,8 @@ export function lightLegTakeIntent(args: {
 	readonly lineage: object;
 	/** Resolved entry config hash, stamped beside the lineage (task.1791071163). */
 	readonly entryConfigHash?: string;
+	/** Planner digest, stamped beside the lineage (bug.5351). */
+	readonly plannerDigest?: string;
 }): OrderIntent {
 	return {
 		provider: "polymarket",
@@ -63,6 +65,7 @@ export function lightLegTakeIntent(args: {
 			...(args.entryConfigHash
 				? { entry_config_hash: args.entryConfigHash }
 				: {}),
+			...(args.plannerDigest ? { planner_digest: args.plannerDigest } : {}),
 		},
 	};
 }

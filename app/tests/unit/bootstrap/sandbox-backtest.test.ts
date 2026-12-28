@@ -25,7 +25,9 @@ import {
 	BACKTEST_STATUS_SENTINEL,
 	BACKTEST_STOP_SENTINEL,
 	BacktestStartInputSchema,
+	LIVE_ORDERS_REPLAY_NOTE,
 	scrubBacktestOutput,
+	validateLiveOrdersGzipB64,
 } from "@/features/backtest/contract";
 
 const RUN_ID = "11111111-2222-4333-8444-555555555555";
@@ -1219,6 +1221,229 @@ describe("createSandboxBacktestCapability", () => {
 		expect(resOversize.ok).toBe(true);
 		if (resOversize.ok) {
 			expect(resOversize.data.summary?.catalogDetailStatus).toBe("unavailable");
+		}
+	});
+
+	it("validates, stages, isolates recorder, and hydrates liveOrdersReplay runs", async () => {
+		const validLine = JSON.stringify({
+			order_id: "ord-1",
+			observed_at: "2026-12-25T10:00:00.000Z",
+		});
+		const gz = gzipSync(Buffer.from(`${validLine}\n`, "utf8"));
+		const b64 = gz.toString("base64");
+		expect(validateLiveOrdersGzipB64(b64).ok).toBe(true);
+		expect(validateLiveOrdersGzipB64("not-gzip!!!").ok).toBe(false);
+		expect(
+			validateLiveOrdersGzipB64(Buffer.from("plain").toString("base64")).ok,
+		).toBe(false);
+		expect(
+			validateLiveOrdersGzipB64(
+				gzipSync(
+					Buffer.from('{"observed_at":"2026-12-25T10:00:00Z"}\n'),
+				).toString("base64"),
+			).ok,
+		).toBe(false);
+
+		// Mutual exclusivity with candidatePatch and datasetId.
+		expect(
+			BacktestStartInputSchema.safeParse({
+				datasetId: "ds-1",
+				liveOrdersReplay: { liveOrdersGzipB64: b64 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestStartInputSchema.safeParse({
+				liveOrdersReplay: {
+					liveOrdersGzipB64: b64,
+					latencyProfiles: [
+						{ name: "dup", place_offset_ms: 0, cancel_offset_ms: 0 },
+						{ name: "dup", place_offset_ms: 10, cancel_offset_ms: 0 },
+					],
+				},
+			}).success,
+		).toBe(false);
+
+		// Bad gzip refuses synchronously with zero execd calls.
+		const badFetch = vi.fn();
+		const badCap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: badFetch as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!badCap) throw new Error("expected capability");
+		const badStart = await badCap.startRun(
+			BacktestStartInputSchema.parse({
+				liveOrdersReplay: {
+					liveOrdersGzipB64: Buffer.from("nope").toString("base64"),
+				},
+			}),
+		);
+		expect(badStart.ok).toBe(false);
+		if (!badStart.ok) expect(badStart.status).toBe(400);
+		expect(badFetch).not.toHaveBeenCalled();
+
+		// Valid run stages chunk, strips raw payload from request.json, skips recorder.onStart.
+		const onStart = vi.fn(async () => undefined);
+		const onStatus = vi.fn(async () => undefined);
+		const seenBodies: Array<Record<string, unknown>> = [];
+		const okFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as {
+				envs?: Record<string, string>;
+				command?: string;
+			};
+			seenBodies.push(body);
+			if (body.envs?.BT_CHUNK_INDEX !== undefined) {
+				return sseResponse("");
+			}
+			if (body.envs?.BT_LIVE_ORDERS_SHA256) {
+				return sseResponse(
+					`${BACKTEST_LAUNCH_SENTINEL}${JSON.stringify({
+						outcome: "started",
+						runId: RUN_ID,
+						pid: 4242,
+						startedAt: "2026-12-28T00:00:00Z",
+					})}`,
+				);
+			}
+			throw new Error("unexpected command");
+		});
+		const cap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: okFetch as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+			recorder: { onStart, onStatus },
+		});
+		if (!cap) throw new Error("expected capability");
+		const started = await cap.startRun(
+			BacktestStartInputSchema.parse({
+				liveOrdersReplay: { liveOrdersGzipB64: b64 },
+			}),
+		);
+		expect(started.ok).toBe(true);
+		expect(onStart).not.toHaveBeenCalled();
+		expect(seenBodies).toHaveLength(2);
+		const launchEnvs = (seenBodies[1]?.envs ?? {}) as Record<string, string>;
+		const reqDecoded = JSON.parse(
+			Buffer.from(launchEnvs.BT_REQUEST_B64 ?? "", "base64").toString("utf8"),
+		) as Record<string, unknown>;
+		expect(reqDecoded.liveOrdersReplay).toMatchObject({
+			liveOrdersFile: "live-orders.jsonl.gz",
+			liveOrdersLineCount: 1,
+		});
+		expect(JSON.stringify(reqDecoded)).not.toContain("liveOrdersGzipB64");
+
+		// Chunk failure triggers cleanup and releases launchInFlight.
+		let callN = 0;
+		const failChunkFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+			callN += 1;
+			const body = JSON.parse(String(init?.body ?? "{}")) as {
+				envs?: Record<string, string>;
+			};
+			seenBodies.push(body);
+			if (callN === 1) {
+				return new Response(
+					`data: ${JSON.stringify({ type: "error", error: { ename: "CommandExecError", evalue: "1" } })}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			}
+			return sseResponse("");
+		});
+		const failCap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: failChunkFetch as unknown as typeof fetch,
+			newRunId: () => RUN_ID,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+		});
+		if (!failCap) throw new Error("expected capability");
+		const failStart = await failCap.startRun(
+			BacktestStartInputSchema.parse({
+				liveOrdersReplay: { liveOrdersGzipB64: b64 },
+			}),
+		);
+		expect(failStart.ok).toBe(false);
+		expect(failChunkFetch).toHaveBeenCalledTimes(2); // stage + cleanup
+
+		// Status on liveOrdersReplay uses LIVE_ORDERS_REPLAY_NOTE, skips recorder.onStatus, hydrates includeLiveReplay.
+		const recGz = gzipSync(Buffer.from(`${validLine}\n`, "utf8"));
+		const liveSummary = {
+			runId: RUN_ID,
+			status: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "",
+			sinceHours: 24,
+			config: "R",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			replayEngine: "catalog",
+			waves: 0,
+			maxWaveBytes: 0,
+			convertPeakKb: null,
+			replayPeakKb: null,
+			parityPeakKb: null,
+			parityExit: 0,
+			parityStatus: "skipped",
+			parity: null,
+			liveOrderReplay: {
+				mode: "live_orders",
+				live_orders_total: 1,
+				dual_bounds: true,
+				queue_position: true,
+				matrix: [],
+			},
+			tapeBytes: 100,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 1,
+			startedAt: "2026-12-28T00:00:00Z",
+			finishedAt: "2026-12-28T00:00:01Z",
+		};
+		const statusFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as {
+				envs?: Record<string, string>;
+			};
+			if (body.envs?.BT_DETAIL_KIND === "liveReplay") {
+				return sseResponse(
+					`${BACKTEST_DETAIL_SENTINEL}${JSON.stringify({
+						outcome: "ok",
+						totalBytes: recGz.length,
+						offset: 0,
+						b64: recGz.toString("base64"),
+					})}`,
+				);
+			}
+			return sseResponse(
+				`${BACKTEST_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: { runId: RUN_ID, status: "done", phase: "done" },
+					summary: liveSummary,
+					manifest: null,
+					detailBytes: 0,
+					fillsBytes: 0,
+					liveReplayBytes: recGz.length,
+					logTail: "",
+				})}`,
+			);
+		});
+		const statusCap = createSandboxBacktestCapability(ENV, {
+			fetchImpl: statusFetch as unknown as typeof fetch,
+			logger: { info: vi.fn(), warn: vi.fn() } as never,
+			recorder: { onStatus },
+		});
+		if (!statusCap) throw new Error("expected capability");
+		const polled = await statusCap.getRunStatus(RUN_ID, {
+			includeMarkets: false,
+			includeFills: false,
+			includeLiveReplay: true,
+		});
+		expect(polled.ok).toBe(true);
+		expect(onStatus).not.toHaveBeenCalled();
+		if (polled.ok) {
+			expect(polled.data.note).toBe(LIVE_ORDERS_REPLAY_NOTE);
+			expect(polled.data.liveReplayRecordsStatus).toBe("included");
+			expect(polled.data.liveReplayRecords).toHaveLength(1);
 		}
 	});
 });

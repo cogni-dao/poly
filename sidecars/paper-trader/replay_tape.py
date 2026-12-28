@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -675,12 +676,63 @@ def _boot_for_ts(roots: list[Any], ts_ns: int) -> Optional[str]:
     return None
 
 
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_MIN_OFFSET_MS = -5000
+_MAX_OFFSET_MS = 5000
+_MAX_PROFILES = 6
+
+
+def _validate_offset_ms(val: Any, key: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < _MIN_OFFSET_MS or val > _MAX_OFFSET_MS:
+        raise ValueError(f"{key} must be an integer in [{_MIN_OFFSET_MS}, {_MAX_OFFSET_MS}]")
+    return val
+
+
+def parse_latency_profiles(
+    profiles_json: str = "",
+    place_offset_ms: Optional[int] = None,
+    cancel_offset_ms: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Parse causal latency profiles for --live-orders-jsonl."""
+    has_json = bool(profiles_json and profiles_json.strip())
+    has_single = place_offset_ms is not None or cancel_offset_ms is not None
+    if has_json and has_single:
+        raise ValueError("--latency-profiles-json cannot be combined with --place-offset-ms or --cancel-offset-ms")
+    if has_json:
+        raw = json.loads(profiles_json)
+        if not isinstance(raw, list) or not (1 <= len(raw) <= _MAX_PROFILES):
+            raise ValueError(f"--latency-profiles-json must be a JSON array of 1..{_MAX_PROFILES} profiles")
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValueError(f"latency profile {idx} must be an object")
+            name = item.get("name")
+            if not isinstance(name, str) or not _PROFILE_NAME_RE.fullmatch(name):
+                raise ValueError(f"latency profile {idx} name must match {_PROFILE_NAME_RE.pattern}")
+            if name in seen:
+                raise ValueError(f"duplicate latency profile name {name!r}")
+            seen.add(name)
+            p_off = _validate_offset_ms(item.get("place_offset_ms"), f"latency profile {name!r}.place_offset_ms")
+            c_off = _validate_offset_ms(item.get("cancel_offset_ms"), f"latency profile {name!r}.cancel_offset_ms")
+            out.append({"name": name, "place_offset_ms": p_off, "cancel_offset_ms": c_off})
+        return out
+    if has_single:
+        p_off = _validate_offset_ms(0 if place_offset_ms is None else place_offset_ms, "--place-offset-ms")
+        c_off = _validate_offset_ms(0 if cancel_offset_ms is None else cancel_offset_ms, "--cancel-offset-ms")
+        return [{"name": "custom", "place_offset_ms": p_off, "cancel_offset_ms": c_off}]
+    return [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
+
+
 def _build_live_commands(
     live_rows: list[dict[str, Any]],
     roots: list[Any],
     replay_balance_usdc: float,
-) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], list[dict[str, Any]]]]:
-    """Build synthetic Replay commands for non-excluded live orders."""
+    *,
+    place_offset_ms: int = 0,
+    cancel_offset_ms: int = 0,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]], dict[str, str], dict[tuple[str, str], list[dict[str, Any]]], int]:
+    """Build synthetic Replay commands for non-excluded live orders with causal latency offsets."""
     if (
         isinstance(replay_balance_usdc, bool)
         or not isinstance(replay_balance_usdc, (int, float))
@@ -688,10 +740,14 @@ def _build_live_commands(
         or replay_balance_usdc <= 0
     ):
         raise ValueError("replay_balance_usdc must be a positive finite number")
+    _validate_offset_ms(place_offset_ms, "place_offset_ms")
+    _validate_offset_ms(cancel_offset_ms, "cancel_offset_ms")
+    root_by_boot = {r.boot_id: r for r in roots}
     commands: list[dict[str, Any]] = []
     boot_key_by_oid: dict[str, tuple[str, str]] = {}
     fallback_exclusion: dict[str, str] = {}
     fills_by_order: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    clamped_cancels = 0
     seq = 0
     acct = pe.account_key("live-replay")
     for row in live_rows:
@@ -710,11 +766,27 @@ def _build_live_commands(
         if isinstance(placed_ms, bool) or not isinstance(placed_ms, int):
             fallback_exclusion[oid] = "no_receipt_times"
             continue
-        t_ns = placed_ms * 1_000_000
+        t_ns = (placed_ms + place_offset_ms) * 1_000_000
         boot = _boot_for_ts(roots, t_ns)
         if boot is None:
             fallback_exclusion[oid] = "no_tape"
             continue
+        cancel_ms = row.get("cancel_ms")
+        c_ns: Optional[int] = None
+        was_clamped = False
+        if isinstance(cancel_ms, int) and not isinstance(cancel_ms, bool):
+            raw_c_ns = (cancel_ms + cancel_offset_ms) * 1_000_000
+            if raw_c_ns < t_ns:
+                c_ns = t_ns
+                was_clamped = True
+            else:
+                c_ns = raw_c_ns
+            root_obj = root_by_boot.get(boot)
+            if root_obj is not None and c_ns > root_obj.end_ns:
+                fallback_exclusion[oid] = "no_tape"
+                continue
+        if was_clamped:
+            clamped_cancels += 1
         order_class = _opt_str(row.get("order_class"), "order_class") or "rest"
         is_take = order_class == "take"
         price = float(row["limit_price"])
@@ -788,39 +860,213 @@ def _build_live_commands(
                         "commission": commission,
                     }
                 )
-        cancel_ms = row.get("cancel_ms")
-        if isinstance(cancel_ms, int) and not isinstance(cancel_ms, bool):
-            c_ns = cancel_ms * 1_000_000
-            if c_ns >= t_ns:
-                seq += 1
-                commands.append(
-                    {
-                        "seq": seq,
-                        "_boot": boot,
-                        "_t": c_ns,
-                        "received_ns": c_ns,
-                        "applied_ns": c_ns,
-                        "command": "cancel",
-                        "account_hash": acct,
-                        "client_order_id": str(row.get("client_order_id") or oid),
-                        "order_id": oid,
-                        "market_id": f"prediction-market:polymarket:{cond}",
-                        "token_id": token,
-                        "outcome": "",
-                        "side": row["side"],
-                        "size_usdc": 0.0,
-                        "limit_price": price,
-                        "post_only": False,
-                        "fill_or_kill": False,
-                        "result": "canceled",
-                        "http_status": 204,
-                        "code": None,
-                        "request": "{}",
-                        "receipt": None,
-                    }
-                )
+        if c_ns is not None:
+            seq += 1
+            commands.append(
+                {
+                    "seq": seq,
+                    "_boot": boot,
+                    "_t": c_ns,
+                    "received_ns": c_ns,
+                    "applied_ns": c_ns,
+                    "command": "cancel",
+                    "account_hash": acct,
+                    "client_order_id": str(row.get("client_order_id") or oid),
+                    "order_id": oid,
+                    "market_id": f"prediction-market:polymarket:{cond}",
+                    "token_id": token,
+                    "outcome": "",
+                    "side": row["side"],
+                    "size_usdc": 0.0,
+                    "limit_price": price,
+                    "post_only": False,
+                    "fill_or_kill": False,
+                    "result": "canceled",
+                    "http_status": 204,
+                    "code": None,
+                    "request": "{}",
+                    "receipt": None,
+                }
+            )
     commands.sort(key=lambda r: (r["_t"], r["seq"]))
-    return commands, boot_key_by_oid, fallback_exclusion, fills_by_order
+    return commands, boot_key_by_oid, fallback_exclusion, fills_by_order, clamped_cancels
+
+
+def compute_live_calibration_metrics(
+    live_rows: list[dict[str, Any]],
+    replay: Replay,
+    boot_key_by_oid: dict[str, tuple[str, str]],
+    fallback_exclusion: dict[str, str],
+    fills_by_order: dict[tuple[str, str], list[dict[str, Any]]],
+    *,
+    clamped_cancels: int = 0,
+) -> dict[str, Any]:
+    """Pure calibration scorecard comparing live fills against one NautilusTrader replay cell."""
+    total_orders = len(live_rows)
+    exclusions: collections.Counter[str] = collections.Counter()
+    scored_orders = 0
+    live_filled_orders = 0
+    live_filled_shares = 0.0
+    replay_filled_orders = 0
+    replay_filled_shares = 0.0
+    abs_err_sum = 0.0
+    tp_orders = 0
+    fn_orders = 0
+    fp_orders = 0
+
+    cond_live: dict[str, dict[str, list[Any]]] = collections.defaultdict(dict)
+    cond_replay: dict[str, dict[str, list[Any]]] = collections.defaultdict(dict)
+
+    def _accum(bucket: dict[str, dict[str, list[Any]]], cond: str, tok: str, shares: float, notional: float, ts_ns: int) -> None:
+        entry = bucket[cond].get(tok)
+        if entry is None:
+            bucket[cond][tok] = [shares, notional, ts_ns]
+        else:
+            entry[0] += shares
+            entry[1] += notional
+            if ts_ns < entry[2]:
+                entry[2] = ts_ns
+
+    for row in live_rows:
+        oid = row["order_id"]
+        alg = _opt_str(row.get("algorithm_id"), "algorithm_id")
+        pdg = _opt_str(row.get("planner_digest"), "planner_digest")
+        cfg = _opt_str(row.get("config_hash"), "config_hash")
+        key = boot_key_by_oid.get(oid)
+        rec = replay.orders.get(key) if key is not None else None
+        excl = fallback_exclusion.get(oid)
+        po = rec["po"] if rec is not None else None
+        error = rec["error"] if rec is not None else None
+        if excl is None and key is not None and rec is None:
+            excl = "no_tape"
+        elif (
+            excl is None
+            and rec is not None
+            and po is None
+            and (
+                error == "token_not_on_tape"
+                or (error is not None and error.startswith("paper_book_unavailable"))
+            )
+        ):
+            excl = "no_tape"
+        if excl is None and (alg is None or pdg is None or cfg is None):
+            excl = "version_unjournaled"
+        if excl is not None:
+            exclusions[excl] += 1
+            continue
+        if key is None or rec is None or po is None:
+            exclusions["no_tape"] += 1
+            continue
+
+        scored_orders += 1
+        fills = fills_by_order.get(key, [])
+        live_tot = _live_totals(fills)
+        live_qty = float(live_tot["qty"] or 0.0)
+        rep_tot = _replay_totals(po)
+        rep_qty = float(rep_tot["qty"])
+        live_filled_shares += live_qty
+        replay_filled_shares += rep_qty
+        abs_err_sum += abs(rep_qty - live_qty)
+
+        is_live = live_qty > 0
+        is_rep = rep_qty > 0
+        if is_live:
+            live_filled_orders += 1
+        if is_rep:
+            replay_filled_orders += 1
+        if is_live and is_rep:
+            tp_orders += 1
+        elif is_live:
+            fn_orders += 1
+        elif is_rep:
+            fp_orders += 1
+
+        cond = row.get("condition_id")
+        tok = row.get("token_id")
+        if isinstance(cond, str) and cond and isinstance(tok, str) and tok:
+            if is_live and live_tot["avg_px"] is not None:
+                valid_ts = [f["ts_ns"] for f in fills if isinstance(f.get("ts_ns"), int)]
+                earliest_live = min(valid_ts) if valid_ts else int(rec["t"])
+                _accum(cond_live, cond, tok, live_qty, live_qty * float(live_tot["avg_px"]), earliest_live)
+            if is_rep:
+                earliest_rep = min(po.fill_ts) if getattr(po, "fill_ts", None) else int(rec["t"])
+                _accum(cond_replay, cond, tok, rep_qty, float(po.filled_notional), int(earliest_rep))
+
+    open_live_sh = open_live_not = open_rep_sh = open_rep_not = 0.0
+    hedge_live_sh = hedge_live_not = hedge_rep_sh = hedge_rep_not = 0.0
+    all_live_sh = all_live_not = all_rep_sh = all_rep_not = 0.0
+    live_pair_costs: list[float] = []
+    replay_pair_costs: list[float] = []
+
+    for cond, live_toks in cond_live.items():
+        rep_toks = cond_replay.get(cond)
+        if not rep_toks:
+            continue
+        opening_tok = min(live_toks.items(), key=lambda kv: (kv[1][2], kv[0]))[0]
+        for tok, (l_sh, l_not, _l_ts) in live_toks.items():
+            rep_entry = rep_toks.get(tok)
+            if rep_entry is None or l_sh <= 0 or rep_entry[0] <= 0:
+                continue
+            r_sh, r_not, _r_ts = rep_entry
+            all_live_sh += l_sh
+            all_live_not += l_not
+            all_rep_sh += r_sh
+            all_rep_not += r_not
+            if tok == opening_tok:
+                open_live_sh += l_sh
+                open_live_not += l_not
+                open_rep_sh += r_sh
+                open_rep_not += r_not
+            else:
+                hedge_live_sh += l_sh
+                hedge_live_not += l_not
+                hedge_rep_sh += r_sh
+                hedge_rep_not += r_not
+        if len(live_toks) >= 2 and len(rep_toks) >= 2:
+            l_top = sorted(live_toks.items(), key=lambda kv: -kv[1][0])[:2]
+            r_top = sorted(rep_toks.items(), key=lambda kv: -kv[1][0])[:2]
+            if all(v[1][0] > 0 for v in l_top) and all(v[1][0] > 0 for v in r_top):
+                l_pc = sum(v[1][1] / v[1][0] for v in l_top) * 100.0
+                r_pc = sum(v[1][1] / v[1][0] for v in r_top) * 100.0
+                live_pair_costs.append(l_pc)
+                replay_pair_costs.append(r_pc)
+
+    def _bias_cents(l_sh: float, l_not: float, r_sh: float, r_not: float) -> Optional[float]:
+        if l_sh <= 0 or r_sh <= 0:
+            return None
+        return round(((r_not / r_sh) - (l_not / l_sh)) * 100.0, 4)
+
+    paired_both = len(live_pair_costs)
+    live_pc_mean = round(sum(live_pair_costs) / paired_both, 4) if paired_both > 0 else None
+    rep_pc_mean = round(sum(replay_pair_costs) / paired_both, 4) if paired_both > 0 else None
+    pc_bias = round(rep_pc_mean - live_pc_mean, 4) if (live_pc_mean is not None and rep_pc_mean is not None) else None
+
+    return {
+        "total_orders": total_orders,
+        "scored_orders": scored_orders,
+        "coverage": round(scored_orders / total_orders, 6) if total_orders > 0 else 0.0,
+        "exclusion_breakdown": dict(sorted(exclusions.items())),
+        "clamped_cancels": clamped_cancels,
+        "live_filled_orders": live_filled_orders,
+        "live_filled_shares": round(live_filled_shares, 8),
+        "replay_filled_orders": replay_filled_orders,
+        "replay_filled_shares": round(replay_filled_shares, 8),
+        "fill_capture_ratio_shares": round(replay_filled_shares / live_filled_shares, 6) if live_filled_shares > 0 else None,
+        "fill_capture_ratio_orders": round(replay_filled_orders / live_filled_orders, 6) if live_filled_orders > 0 else None,
+        "fill_error": round(abs_err_sum / live_filled_shares, 6) if live_filled_shares > 0 else None,
+        "tp_orders": tp_orders,
+        "fn_orders": fn_orders,
+        "fp_orders": fp_orders,
+        "precision": round(tp_orders / (tp_orders + fp_orders), 6) if (tp_orders + fp_orders) > 0 else None,
+        "recall": round(tp_orders / (tp_orders + fn_orders), 6) if (tp_orders + fn_orders) > 0 else None,
+        "opening_leg_price_bias_cents": _bias_cents(open_live_sh, open_live_not, open_rep_sh, open_rep_not),
+        "hedge_leg_price_bias_cents": _bias_cents(hedge_live_sh, hedge_live_not, hedge_rep_sh, hedge_rep_not),
+        "overall_price_bias_cents": _bias_cents(all_live_sh, all_live_not, all_rep_sh, all_rep_not),
+        "paired_conditions_both": paired_both,
+        "live_pair_cost_cents": live_pc_mean,
+        "replay_pair_cost_cents": rep_pc_mean,
+        "pair_cost_bias_cents": pc_bias,
+    }
 
 
 def per_order_records_for_live(
@@ -928,50 +1174,102 @@ def run_live_orders(
     *,
     queue_position: Optional[bool] = None,
     dual_bounds: bool = False,
+    latency_profiles: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Replay exported live orders against R2 catalog roots without touching paper_commands."""
+    """Replay exported live orders against R2 catalog roots across queue_position x latency profiles."""
     qp = _validate_run_flags(
         records_out=records_out, queue_position=queue_position, dual_bounds=dual_bounds
     )
     effective_qp = True if dual_bounds else qp
-    live_rows = load_live_orders_jsonl(live_orders_path)
-    replay = Replay(roots, storage_options, queue_position=effective_qp)
-    commands, boot_key_by_oid, fallback_exclusion, fills_by_order = _build_live_commands(
-        live_rows, replay.feed.roots, replay_balance_usdc
+    profiles = (
+        list(latency_profiles)
+        if latency_profiles
+        else [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
     )
-    replay.run(commands)
-    queue_off_qty: Optional[dict[tuple[str, str], float]] = None
+    # Pick record-emission profile: prefer (0, 0), else first profile.
+    primary_idx = next(
+        (i for i, p in enumerate(profiles) if p["place_offset_ms"] == 0 and p["cancel_offset_ms"] == 0),
+        0,
+    )
+    qp_list = [True, False] if dual_bounds else [effective_qp]
+    live_rows = load_live_orders_jsonl(live_orders_path)
+
+    matrix: list[dict[str, Any]] = []
+    primary_replay: Optional[Replay] = None
+    primary_commands: list[dict[str, Any]] = []
+    primary_boot_key: dict[str, tuple[str, str]] = {}
+    primary_excl: dict[str, str] = {}
+    primary_fills: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    primary_off_qty: Optional[dict[tuple[str, str], float]] = None
     queue_off_summary: Optional[dict[str, Any]] = None
-    if dual_bounds:
-        replay_off = Replay(roots, storage_options, queue_position=False)
-        replay_off.run(commands)
-        queue_off_qty = _replay_qty_by_order(replay_off)
-        off_report = score(replay_off, fills_by_order)
-        queue_off_summary = {
-            "orders": off_report["orders"],
-            "agree": off_report["agree"],
-            "replay_only_fills": off_report["replay_only_fills"],
-            "filled_replay": sum(1 for v in queue_off_qty.values() if v > 0),
-        }
+
+    for idx, prof in enumerate(profiles):
+        p_name = prof["name"]
+        p_off = prof["place_offset_ms"]
+        c_off = prof["cancel_offset_ms"]
+        for cur_qp in qp_list:
+            cur_replay = Replay(roots, storage_options, queue_position=cur_qp)
+            cmds, bkey, fexcl, fills, clamped = _build_live_commands(
+                live_rows,
+                cur_replay.feed.roots,
+                replay_balance_usdc,
+                place_offset_ms=p_off,
+                cancel_offset_ms=c_off,
+            )
+            cur_replay.run(cmds)
+            cell = compute_live_calibration_metrics(
+                live_rows, cur_replay, bkey, fexcl, fills, clamped_cancels=clamped
+            )
+            matrix.append(
+                {
+                    "profile": p_name,
+                    "place_offset_ms": p_off,
+                    "cancel_offset_ms": c_off,
+                    "queue_position": cur_qp,
+                    **cell,
+                }
+            )
+            if idx == primary_idx and cur_qp == effective_qp:
+                primary_replay = cur_replay
+                primary_commands = cmds
+                primary_boot_key = bkey
+                primary_excl = fexcl
+                primary_fills = fills
+            if dual_bounds and idx == primary_idx and cur_qp is False:
+                primary_off_qty = _replay_qty_by_order(cur_replay)
+                off_report = score(cur_replay, fills)
+                queue_off_summary = {
+                    "orders": off_report["orders"],
+                    "agree": off_report["agree"],
+                    "replay_only_fills": off_report["replay_only_fills"],
+                    "filled_replay": sum(1 for v in primary_off_qty.values() if v > 0),
+                }
+
+    assert primary_replay is not None
     if records_out is not None:
         _write_records_jsonl(
             records_out,
             per_order_records_for_live(
                 live_rows,
-                replay,
-                boot_key_by_oid,
-                fallback_exclusion,
-                fills_by_order,
+                primary_replay,
+                primary_boot_key,
+                primary_excl,
+                primary_fills,
                 queue_position=effective_qp,
-                queue_off_qty_by_order=queue_off_qty,
+                queue_off_qty_by_order=primary_off_qty,
             ),
         )
-    report = score(replay, fills_by_order)
-    report["tape"] = _tape_metadata(replay, len(commands), sum(len(v) for v in fills_by_order.values()))
+    report = score(primary_replay, primary_fills)
+    report["tape"] = _tape_metadata(
+        primary_replay,
+        len(primary_commands),
+        sum(len(v) for v in primary_fills.values()),
+    )
     report["queue_position"] = effective_qp
     report["dual_bounds"] = dual_bounds
     report["mode"] = "live_orders"
     report["live_orders_total"] = len(live_rows)
+    report["matrix"] = matrix
     if queue_off_summary is not None:
         report["queue_off_summary"] = queue_off_summary
     return report
@@ -1029,6 +1327,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--dual-bounds", action="store_true", help="run both queue_position=True and False (requires --records-jsonl)")
     ap.add_argument("--live-orders-jsonl", default="", help="optional live-order JSONL from scripts/quant/export-live-orders-for-replay.ts")
     ap.add_argument("--replay-balance-usdc", type=float, default=None, help="starting USDC balance for --live-orders-jsonl replay")
+    ap.add_argument("--latency-profiles-json", default="", help="JSON array of 1..6 causal latency profiles ({name, place_offset_ms, cancel_offset_ms})")
+    ap.add_argument("--place-offset-ms", type=int, default=None, help="single causal place offset in ms ([-5000, 5000])")
+    ap.add_argument("--cancel-offset-ms", type=int, default=None, help="single causal cancel offset in ms ([-5000, 5000])")
     ap.add_argument("--storage-options-env", default="", help="env var holding fsspec storage options as JSON")
     args = ap.parse_args(argv)
     if args.dual_bounds and not args.records_out:
@@ -1043,6 +1344,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.replay_balance_usdc is not None and not args.live_orders_jsonl:
         print("--replay-balance-usdc is only valid with --live-orders-jsonl", file=sys.stderr)
         return 2
+    has_latency_flags = bool(args.latency_profiles_json) or args.place_offset_ms is not None or args.cancel_offset_ms is not None
+    if has_latency_flags and not args.live_orders_jsonl:
+        print("latency flags are only valid with --live-orders-jsonl", file=sys.stderr)
+        return 2
+    latency_profiles: Optional[list[dict[str, Any]]] = None
+    if args.live_orders_jsonl:
+        try:
+            latency_profiles = parse_latency_profiles(
+                args.latency_profiles_json, args.place_offset_ms, args.cancel_offset_ms
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     try:
         env_qp = pe.parse_queue_position(os.environ) if args.queue_position is None else (args.queue_position == "true")
     except ValueError as exc:
@@ -1068,6 +1382,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 records_out=records_out,
                 queue_position=qp,
                 dual_bounds=args.dual_bounds,
+                latency_profiles=latency_profiles,
             )
         else:
             report = run(

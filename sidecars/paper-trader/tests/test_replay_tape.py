@@ -919,3 +919,128 @@ def test_live_orders_jsonl_preserves_lineage_and_exclusions_with_dual_bounds(tmp
     assert by_id["live-off-tape"]["exclusion_reason"] == "no_tape"
     assert by_id["live-off-tape"]["twin_filled_shares_queue_on"] is None
 
+
+def test_parse_latency_profiles_and_causal_offsets():
+    assert rt.parse_latency_profiles() == [{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}]
+    assert rt.parse_latency_profiles(place_offset_ms=410, cancel_offset_ms=-35) == [
+        {"name": "custom", "place_offset_ms": 410, "cancel_offset_ms": -35}
+    ]
+    parsed = rt.parse_latency_profiles(
+        json.dumps([{"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0}, {"name": "live_clob_rtt", "place_offset_ms": 410, "cancel_offset_ms": -35}])
+    )
+    assert len(parsed) == 2
+    with pytest.raises(ValueError):
+        rt.parse_latency_profiles(json.dumps([{"name": "a", "place_offset_ms": 0, "cancel_offset_ms": 0}]), place_offset_ms=10)
+    with pytest.raises(ValueError):
+        rt.parse_latency_profiles(json.dumps([{"name": "dup", "place_offset_ms": 0, "cancel_offset_ms": 0}, {"name": "dup", "place_offset_ms": 1, "cancel_offset_ms": 0}]))
+    with pytest.raises(ValueError):
+        rt.parse_latency_profiles(place_offset_ms=5001)
+    with pytest.raises(ValueError):
+        rt.parse_latency_profiles(json.dumps([{"name": "b", "place_offset_ms": True, "cancel_offset_ms": 0}]))
+
+
+def test_build_live_commands_clamps_cancel_and_checks_shifted_bounds():
+    class FakeRoot:
+        boot_id = "boot1"
+        start_ns = 1_000 * 1_000_000
+        end_ns = 2_000 * 1_000_000
+
+    base = {
+        "client_order_id": "c1",
+        "observed_at": "2026-12-20T00:00:01Z",
+        "condition_id": "0x" + "ab" * 32,
+        "token_id": "111",
+        "side": "BUY",
+        "limit_price": 0.45,
+        "size_shares": 10.0,
+        "algorithm_id": "poly.market-maker.two-sided",
+        "planner_digest": "a" * 40,
+        "config_hash": "sha256:" + "b" * 64,
+        "exclusion_reason": None,
+        "order_class": "rest",
+    }
+    rows = [
+        {**base, "order_id": "clamp", "placed_ms": 1200, "cancel_ms": 1220},
+        {**base, "order_id": "shift-past-end", "placed_ms": 1950, "cancel_ms": None},
+        {**base, "order_id": "cancel-past-end", "placed_ms": 1500, "cancel_ms": 1980},
+    ]
+    cmds, bkey, excl, _fills, clamped = rt._build_live_commands(
+        rows, [FakeRoot()], 1000.0, place_offset_ms=100, cancel_offset_ms=50
+    )
+    assert excl["shift-past-end"] == "no_tape"
+    assert excl["cancel-past-end"] == "no_tape"
+    assert "clamp" in bkey
+    assert clamped == 0
+    cmds2, bkey2, _excl2, _fills2, clamped2 = rt._build_live_commands(
+        [rows[0]], [FakeRoot()], 1000.0, place_offset_ms=100, cancel_offset_ms=-200
+    )
+    assert clamped2 == 1
+    assert "clamp" in bkey2
+    place_t = next(c["_t"] for c in cmds2 if c["command"] == "place_maker")
+    cancel_t = next(c["_t"] for c in cmds2 if c["command"] == "cancel")
+    assert cancel_t == place_t == 1300 * 1_000_000
+
+
+def test_run_live_orders_matrix_and_calibration_metrics(tmp_path):
+    with Session(tmp_path, "bbbbbbbbbbbb") as s:
+        s.play(s.feed.frames[-1][0])
+        placed_ms = s.at(90) // 1_000_000
+    live_rows = [
+        {
+            "order_id": "live-m1",
+            "client_order_id": "c-m1",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "a" * 40,
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_avg_price": 0.43,
+            "live_fills": [{"ts_ms": placed_ms + 1000, "qty": 10.0, "price": 0.43, "fee_usdc": 0.0}],
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+    ]
+    in_path = tmp_path / "live-matrix.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in live_rows) + "\n")
+    out_path = tmp_path / "live-matrix-out.jsonl"
+    profiles = [
+        {"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0},
+        {"name": "live_clob_rtt", "place_offset_ms": 410, "cancel_offset_ms": -35},
+    ]
+    report = rt.run_live_orders(
+        [str(s.root)],
+        in_path,
+        1000.0,
+        records_out=out_path,
+        dual_bounds=True,
+        latency_profiles=profiles,
+    )
+    assert len(report["matrix"]) == 4
+    keys = {(m["profile"], m["queue_position"]) for m in report["matrix"]}
+    assert keys == {
+        ("raw_ledger", True),
+        ("raw_ledger", False),
+        ("live_clob_rtt", True),
+        ("live_clob_rtt", False),
+    }
+    raw_on = next(m for m in report["matrix"] if m["profile"] == "raw_ledger" and m["queue_position"] is True)
+    assert raw_on["total_orders"] == 1
+    assert raw_on["scored_orders"] == 1
+    assert raw_on["coverage"] == 1.0
+    assert raw_on["live_filled_orders"] == 1
+    assert raw_on["replay_filled_orders"] == 1
+    assert raw_on["fill_capture_ratio_shares"] == pytest.approx(1.0)
+    assert raw_on["opening_leg_price_bias_cents"] == pytest.approx(0.0)
+    assert raw_on["paired_conditions_both"] == 0
+
