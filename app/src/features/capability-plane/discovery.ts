@@ -133,6 +133,11 @@ const DISCOVERY_NAMES: Record<
 		action: "readActiveMarketTrace",
 		endpoint: "activeMarketTrace",
 	},
+	// task.1791071379 — per-account on-chain settlement merge policy.
+	"poly.account.settlement.v1": {
+		action: "readSettlement",
+		endpoint: "settlement",
+	},
 };
 
 export type AccountReadDiscoveryAction = {
@@ -215,6 +220,10 @@ const WRITE_DISCOVERY_NAMES: Record<
 	"poly.account.algorithms-apply.v1": {
 		action: "applyAlgorithm",
 		endpoint: "algorithmApply",
+	},
+	"poly.account.settlement-apply.v1": {
+		action: "applySettlement",
+		endpoint: "settlementApply",
 	},
 };
 

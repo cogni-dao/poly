@@ -64,6 +64,7 @@ import {
 	intendedReservation,
 	missingLiveFillFeeProvenance,
 	nonExecutionProven,
+	normalizedMarketConditionSql,
 	notPositionTerminal,
 	pendingCutoffSql,
 	RECONCILE_CANCELED_PAGES_PER_TICK,
@@ -599,10 +600,6 @@ function normalizeConditionIdFromMarketId(marketId: string): string {
 		.trim()
 		.toLowerCase()
 		.replace(/^prediction-market:polymarket:/, "");
-}
-
-function normalizedMarketConditionSql() {
-	return sql<string>`regexp_replace(lower(${polyCopyTradeFills.marketId}), '^prediction-market:polymarket:', '')`;
 }
 
 function mergeLotAtSql() {

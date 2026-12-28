@@ -140,6 +140,16 @@ export interface MergeDispatchInput {
 	readonly expectedFunderAddress: `0x${string}`;
 }
 
+export type MergePipelineMode = "off" | "dry_run" | "live";
+
+export interface AccountMergePolicy {
+	readonly mergeMode: MergePipelineMode;
+	readonly allowPmV2: boolean;
+	readonly minMergeShares: number;
+	/** Optional policy row `updated_at` epoch ms; resets skip cooldown immediately on policy edit. */
+	readonly updatedAtMs?: number;
+}
+
 export interface MergeWorkerDeps {
 	readonly mergeJobs: MergeJobsPort;
 	readonly billingAccountId: string;
@@ -147,8 +157,12 @@ export interface MergeWorkerDeps {
 	readonly walletClient: WalletClient;
 	readonly funderAddress: `0x${string}`;
 	readonly account: Account;
-	readonly mode: "dry_run" | "live";
-	readonly allowPmV2: boolean;
+	/** Static fallback mode used when `getAccountPolicy` is omitted. */
+	readonly mode?: "dry_run" | "live";
+	/** Static fallback pm_v2 gate used when `getAccountPolicy` is omitted. */
+	readonly allowPmV2?: boolean;
+	/** Dynamic per-account settlement policy read before claiming any job. */
+	readonly getAccountPolicy?: () => Promise<AccountMergePolicy>;
 	/** Official gasless Deposit Wallet merge executor; omitted for legacy EOA. */
 	readonly mergePosition?: (
 		input: MergeDispatchInput,
@@ -633,7 +647,53 @@ export class MergeWorker {
 		}
 	}
 
-	private async evaluateJob(job: MergeJob): Promise<MergeDecision> {
+	private async resolvePolicy(): Promise<{
+		mergeMode: MergePipelineMode;
+		allowPmV2: boolean;
+		minMergeSharesAtomic: bigint | undefined;
+	}> {
+		if (this.deps.getAccountPolicy) {
+			try {
+				const policy = await this.deps.getAccountPolicy();
+				const shares =
+					Number.isFinite(policy.minMergeShares) && policy.minMergeShares >= 1
+						? Math.floor(policy.minMergeShares)
+						: 5;
+				return {
+					mergeMode: policy.mergeMode,
+					allowPmV2: Boolean(policy.allowPmV2),
+					minMergeSharesAtomic: BigInt(shares) * 1_000_000n,
+				};
+			} catch (err) {
+				this.deps.logger.warn(
+					{
+						event: "poly.ctf.merge.policy_read_failed",
+						worker_funder: this.deps.funderAddress.toLowerCase(),
+						err: err instanceof Error ? err.message : String(err),
+					},
+					"merge-worker: failed to read account settlement policy; failing closed to off",
+				);
+				return {
+					mergeMode: "off",
+					allowPmV2: false,
+					minMergeSharesAtomic: undefined,
+				};
+			}
+		}
+		return {
+			mergeMode: this.deps.mode ?? "off",
+			allowPmV2: this.deps.allowPmV2 ?? false,
+			minMergeSharesAtomic: undefined,
+		};
+	}
+
+	private async evaluateJob(
+		job: MergeJob,
+		policy: {
+			allowPmV2: boolean;
+			minMergeSharesAtomic: bigint | undefined;
+		},
+	): Promise<MergeDecision> {
 		const [
 			balances,
 			isResolved,
@@ -670,14 +730,23 @@ export class MergeWorker {
 			noBalance: balances.no,
 			isResolved,
 			routerApproved,
-			allowPmV2: this.deps.allowPmV2,
+			allowPmV2: policy.allowPmV2,
 			estimatedGasUsd: gas,
 			hasFreshAccountSync: hasFreshSync,
 			openPendingFillsOnCondition: hasPending,
+			...(policy.minMergeSharesAtomic !== undefined
+				? { minMergeShares: policy.minMergeSharesAtomic }
+				: {}),
 		});
 	}
 
 	private async drainOnePending(): Promise<boolean> {
+		// Check dynamic settlement policy BEFORE claiming any job or touching RPC.
+		const policy = await this.resolvePolicy();
+		if (policy.mergeMode === "off") {
+			return false;
+		}
+
 		const wakesBefore = this.wakes;
 		const workerFunder = this.deps.funderAddress.toLowerCase() as `0x${string}`;
 		const job = await this.deps.mergeJobs.claimNextPending(workerFunder);
@@ -716,8 +785,8 @@ export class MergeWorker {
 			return false;
 		}
 
-		const decision = await this.evaluateJob(job);
-		const isDryRun = this.deps.mode === "dry_run" || job.dryRun;
+		const decision = await this.evaluateJob(job, policy);
+		const isDryRun = policy.mergeMode === "dry_run" || job.dryRun;
 
 		if (isDryRun) {
 			const summary =
@@ -930,6 +999,8 @@ export class MergeWorker {
 
 	private async reapStale(): Promise<void> {
 		const workerFunder = this.deps.funderAddress.toLowerCase() as `0x${string}`;
+		// Zero RPC calls when this funder has no submitted rows in DB.
+		if (!(await this.deps.mergeJobs.hasSubmitted(workerFunder))) return;
 		const headBlock = await this.deps.publicClient.getBlockNumber();
 		const candidates = await this.deps.mergeJobs.claimReaperCandidates(
 			workerFunder,

@@ -11,7 +11,17 @@
  */
 
 export {
+	type EnqueueMatchedPairsDeps,
+	type EnqueueMatchedPairsResult,
+	enqueueMatchedPairsForAccount,
+	MERGE_SKIP_COOLDOWN_MS,
+	type OpenLiveFillLotRow,
+	type ReadRecentlySkippedParams,
+} from "./matched-pair-scanner";
+export {
+	type AccountMergePolicy,
 	type MergeDispatchInput,
+	type MergePipelineMode,
 	MergeWorker,
 	type MergeWorkerDeps,
 	observeReceiptBurn,

@@ -165,6 +165,21 @@ export class DrizzleMergeJobsAdapter implements MergeJobsPort {
 		return row ? mapRow(row) : null;
 	}
 
+	async hasSubmitted(funderAddress: `0x${string}`): Promise<boolean> {
+		const funder = lowerHex(funderAddress);
+		const rows = await this.db
+			.select({ id: polyMergeJobs.id })
+			.from(polyMergeJobs)
+			.where(
+				and(
+					eq(polyMergeJobs.funderAddress, funder),
+					eq(polyMergeJobs.status, "submitted"),
+				),
+			)
+			.limit(1);
+		return rows.length > 0;
+	}
+
 	async claimReaperCandidates(
 		funderAddress: `0x${string}`,
 		headBlock: bigint,

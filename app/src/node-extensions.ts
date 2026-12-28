@@ -50,6 +50,7 @@ export const POLY_ACCOUNT_READ_ROUTE_IDS = [
 	"poly.account.algorithm_failures",
 	"poly.account.maker_status",
 	"poly.account.active_market_trace",
+	"poly.account.settlement",
 ] as const;
 
 const ACCOUNT_READ_REQUIRES = accountCreditsReadContract.requires;
@@ -69,6 +70,7 @@ export const POLY_ACCOUNT_READ_CAPABILITY = "poly.account_read" as const;
  */
 export const POLY_ACCOUNT_WRITE_ROUTE_IDS = [
 	"poly.account.algorithms_apply",
+	"poly.account.settlement_apply",
 ] as const;
 
 /** The capability id of Poly's account writes (story.5037). */

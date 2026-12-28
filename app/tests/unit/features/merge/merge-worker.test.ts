@@ -44,6 +44,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { MergeJob } from "@/core";
 import {
+	type AccountMergePolicy,
+	enqueueMatchedPairsForAccount,
 	type MergeDispatchInput,
 	MergeWorker,
 	observeReceiptBurn,
@@ -110,8 +112,10 @@ function makeJob(overrides: Partial<MergeJob> = {}): MergeJob {
 function makeHarness(options: {
 	job?: MergeJob | null;
 	reaperCandidates?: MergeJob[];
+	hasSubmitted?: boolean;
 	mode?: "dry_run" | "live";
 	allowPmV2?: boolean;
+	getAccountPolicy?: () => Promise<AccountMergePolicy>;
 	routerApproved?: boolean;
 	isResolved?: boolean;
 	yesBalance?: bigint;
@@ -128,6 +132,10 @@ function makeHarness(options: {
 	const mergeJobs: MergeJobsPort = {
 		enqueue: vi.fn(),
 		claimNextPending: vi.fn(async () => options.job ?? null),
+		hasSubmitted: vi.fn(
+			async () =>
+				options.hasSubmitted ?? (options.reaperCandidates ?? []).length > 0,
+		),
 		claimReaperCandidates: vi.fn(async () => options.reaperCandidates ?? []),
 		markSubmitted: vi.fn(async () => {}),
 		backfillSubmittedAtBlock: vi.fn(async () => {}),
@@ -184,8 +192,12 @@ function makeHarness(options: {
 		walletClient,
 		funderAddress: FUNDER,
 		account: { address: FUNDER } as Account,
-		mode: options.mode ?? "live",
-		allowPmV2: options.allowPmV2 ?? true,
+		...(options.getAccountPolicy
+			? { getAccountPolicy: options.getAccountPolicy }
+			: {
+					mode: options.mode ?? "live",
+					allowPmV2: options.allowPmV2 ?? true,
+				}),
 		...(options.useDepositWallet !== false ? { mergePosition } : {}),
 		isMarketResolved,
 		hasFreshAccountSync: async () => true,
@@ -199,6 +211,7 @@ function makeHarness(options: {
 	return {
 		worker,
 		mergeJobs,
+		publicClient,
 		readContract,
 		writeContract,
 		mergePosition,
@@ -1451,5 +1464,357 @@ describe("observeReceiptBurn", () => {
 				ctfNegJob,
 			),
 		).toBe(true);
+	});
+});
+
+describe("MergeWorker dynamic per-account policy (task.1791071379)", () => {
+	it("transitions off -> dry_run -> live -> off with zero claims/RPC when off", async () => {
+		let policy: AccountMergePolicy = {
+			mergeMode: "off",
+			allowPmV2: true,
+			minMergeShares: 5,
+		};
+		const h = makeHarness({
+			job: makeJob({ mergeAmountAtomic: "6000000", expectedUsdcAtomic: "6000000" }),
+			yesBalance: 6_200_000n,
+			noBalance: 6_500_000n,
+			hasSubmitted: false,
+			getAccountPolicy: async () => policy,
+		});
+
+		// 1. off: zero claims, zero RPC calls (even reaper skips getBlockNumber).
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).not.toHaveBeenCalled();
+		expect(h.readContract).not.toHaveBeenCalled();
+		expect(h.publicClient.getBlockNumber).not.toHaveBeenCalled();
+		expect(h.mergePosition).not.toHaveBeenCalled();
+
+		// 2. dry_run with minMergeShares=5 overrides decideMerge's 20-share default.
+		policy = { mergeMode: "dry_run", allowPmV2: true, minMergeShares: 5 };
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).toHaveBeenCalledTimes(1);
+		expect(h.mergePosition).not.toHaveBeenCalled();
+		expect(h.mergeJobs.markSkipped).toHaveBeenLastCalledWith({
+			jobId: "job-1",
+			reason: "dry_run:merge:pm-v2-router:6100000",
+		});
+
+		// 3. live broadcasts when allowPmV2=true and minMergeShares=5.
+		policy = { mergeMode: "live", allowPmV2: true, minMergeShares: 5 };
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).toHaveBeenCalledTimes(2);
+		expect(h.mergePosition).toHaveBeenCalledTimes(1);
+		expect(h.mergePosition).toHaveBeenCalledWith(
+			expect.objectContaining({
+				protocol: "pm_v2",
+				flavor: "pm-v2-router",
+				amountAtomic: 6_100_000n,
+			}),
+		);
+
+		// 4. off again stops claiming immediately.
+		policy = { mergeMode: "off", allowPmV2: true, minMergeShares: 5 };
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).toHaveBeenCalledTimes(2);
+	});
+
+	it("enforces dynamic allowPmV2=false and minMergeShares floor", async () => {
+		const hBlocked = makeHarness({
+			job: makeJob(),
+			yesBalance: 25_200_000n,
+			noBalance: 25_200_000n,
+			getAccountPolicy: async () => ({
+				mergeMode: "live",
+				allowPmV2: false,
+				minMergeShares: 5,
+			}),
+		});
+		await hBlocked.worker.tick();
+		expect(hBlocked.mergePosition).not.toHaveBeenCalled();
+		expect(hBlocked.mergeJobs.markSkipped).toHaveBeenCalledWith({
+			jobId: "job-1",
+			reason: "unsupported_protocol",
+		});
+
+		const hSmall = makeHarness({
+			job: makeJob(),
+			yesBalance: 4_500_000n,
+			noBalance: 4_500_000n,
+			getAccountPolicy: async () => ({
+				mergeMode: "live",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+		});
+		await hSmall.worker.tick();
+		expect(hSmall.mergePosition).not.toHaveBeenCalled();
+		expect(hSmall.mergeJobs.markSkipped).toHaveBeenCalledWith({
+			jobId: "job-1",
+			reason: "below_min_merge_shares",
+		});
+	});
+
+	it("still reaps submitted jobs when mergeMode is off so unique index never wedges", async () => {
+		const h = makeHarness({
+			job: makeJob(),
+			reaperCandidates: [
+				makeJob({
+					status: "submitted",
+					submittedAtBlock: 100n,
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+			yesBalance: 0n,
+			noBalance: 0n,
+			getAccountPolicy: async () => ({
+				mergeMode: "off",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+		});
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).not.toHaveBeenCalled();
+		expect(h.mergeJobs.hasSubmitted).toHaveBeenCalledWith(FUNDER);
+		expect(h.mergeJobs.claimReaperCandidates).toHaveBeenCalledWith(
+			FUNDER,
+			110n,
+			5n,
+		);
+		expect(h.mergeJobs.markConfirmed).toHaveBeenCalledWith({
+			jobId: "job-1",
+			lastError: "matched_zero_post_tx",
+		});
+	});
+
+	it("fails closed to off when getAccountPolicy throws", async () => {
+		const h = makeHarness({
+			job: makeJob(),
+			hasSubmitted: false,
+			getAccountPolicy: async () => {
+				throw new Error("db_down");
+			},
+		});
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).not.toHaveBeenCalled();
+		expect(h.readContract).not.toHaveBeenCalled();
+		expect(h.events).toContainEqual(
+			expect.objectContaining({
+				event: "poly.ctf.merge.policy_read_failed",
+			}),
+		);
+	});
+});
+
+describe("enqueueMatchedPairsForAccount", () => {
+	const logger = { info: vi.fn(), warn: vi.fn() };
+
+	it("performs zero fill queries and zero metadata calls when mergeMode is off", async () => {
+		const readOpenLiveFills = vi.fn(async () => []);
+		const getConditionMetadata = vi.fn();
+		const enqueue = vi.fn();
+		const result = await enqueueMatchedPairsForAccount({
+			billingAccountId: "acct-1",
+			funderAddress: FUNDER,
+			getAccountPolicy: async () => ({
+				mergeMode: "off",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+			readOpenLiveFills,
+			readConfirmedMerges: vi.fn(async () => new Map()),
+			getConditionMetadata,
+			mergeJobs: { enqueue },
+			logger,
+		});
+		expect(result.mode).toBe("off");
+		expect(readOpenLiveFills).not.toHaveBeenCalled();
+		expect(getConditionMetadata).not.toHaveBeenCalled();
+		expect(enqueue).not.toHaveBeenCalled();
+	});
+
+	it("subtracts confirmed non-dry-run merges and enqueues pm_v2 with dryRun matching mode", async () => {
+		const enqueue = vi.fn(async () => ({
+			jobId: "new-job-1",
+			alreadyActive: false,
+		}));
+		const onEnqueued = vi.fn();
+		const getConditionMetadata = vi.fn();
+		const result = await enqueueMatchedPairsForAccount({
+			billingAccountId: "acct-1",
+			funderAddress: FUNDER,
+			getAccountPolicy: async () => ({
+				mergeMode: "dry_run",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+			readOpenLiveFills: async () => [
+				{
+					conditionId: PM_V2_CID,
+					tokenId: PM_NO_ID,
+					clientOrderId: "c1",
+					shares: "12",
+					lotUsdc: "6",
+					lotAt: 1000,
+					createdAt: new Date(1000),
+				},
+				{
+					conditionId: PM_V2_CID,
+					tokenId: PM_YES_ID,
+					clientOrderId: "c2",
+					shares: "11",
+					lotUsdc: "5.5",
+					lotAt: 2000,
+					createdAt: new Date(2000),
+				},
+			],
+			readConfirmedMerges: async () =>
+				new Map([
+					[
+						PM_V2_CID,
+						[
+							{
+								id: "m1",
+								yesPositionId: PM_YES_ID,
+								noPositionId: PM_NO_ID,
+								mergeAmountAtomic: "5000000",
+								expectedUsdcAtomic: "5000000",
+								confirmedAtMs: 3000,
+							},
+						],
+					],
+				]),
+			getConditionMetadata,
+			mergeJobs: { enqueue },
+			onEnqueued,
+			logger,
+		});
+		expect(result).toEqual({
+			mode: "dry_run",
+			scannedConditions: 1,
+			enqueued: 1,
+			alreadyActive: 0,
+			skipped: 0,
+		});
+		expect(getConditionMetadata).not.toHaveBeenCalled();
+		expect(enqueue).toHaveBeenCalledWith({
+			billingAccountId: "acct-1",
+			funderAddress: FUNDER,
+			conditionId: PM_V2_CID,
+			yesPositionId: PM_YES_ID,
+			noPositionId: PM_NO_ID,
+			protocol: "pm_v2",
+			flavor: "pm-v2-router",
+			collateralToken: POLYGON_PUSD.toLowerCase(),
+			mergeAmountAtomic: "6000000",
+			expectedUsdcAtomic: "6000000",
+			dryRun: true,
+		});
+		expect(onEnqueued).toHaveBeenCalledTimes(1);
+	});
+
+	it("derives ctf-neg-risk from getConditionMetadata and skips when metadata fails", async () => {
+		const enqueue = vi.fn(async () => ({
+			jobId: "ctf-job-1",
+			alreadyActive: false,
+		}));
+		const result = await enqueueMatchedPairsForAccount({
+			billingAccountId: "acct-1",
+			funderAddress: FUNDER,
+			getAccountPolicy: async () => ({
+				mergeMode: "live",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+			readOpenLiveFills: async () => [
+				{
+					conditionId: CTF_CID,
+					tokenId: CTF_YES_ID,
+					clientOrderId: "c1",
+					shares: "8",
+					lotUsdc: "4",
+					lotAt: 1000,
+					createdAt: new Date(1000),
+				},
+				{
+					conditionId: CTF_CID,
+					tokenId: CTF_NO_ID,
+					clientOrderId: "c2",
+					shares: "7.5",
+					lotUsdc: "3.75",
+					lotAt: 2000,
+					createdAt: new Date(2000),
+				},
+			],
+			readConfirmedMerges: async () => new Map(),
+			getConditionMetadata: async () => ({
+				ok: true,
+				value: {
+					conditionId: CTF_CID,
+					tickSize: 0.01,
+					minOrderSize: 5,
+					negRisk: true,
+					acceptingOrders: true,
+					closed: false,
+					feeSchedule: null,
+					tokens: [
+						{ tokenId: CTF_YES_ID, outcome: "Yes" },
+						{ tokenId: CTF_NO_ID, outcome: "No" },
+					],
+				},
+			}),
+			mergeJobs: { enqueue },
+			logger,
+		});
+		expect(result.enqueued).toBe(1);
+		expect(enqueue).toHaveBeenCalledWith(
+			expect.objectContaining({
+				protocol: "ctf",
+				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_USDC_E.toLowerCase(),
+				mergeAmountAtomic: "7500000",
+				dryRun: false,
+			}),
+		);
+
+		const enqueueFail = vi.fn();
+		const resFail = await enqueueMatchedPairsForAccount({
+			billingAccountId: "acct-1",
+			funderAddress: FUNDER,
+			getAccountPolicy: async () => ({
+				mergeMode: "live",
+				allowPmV2: true,
+				minMergeShares: 5,
+			}),
+			readOpenLiveFills: async () => [
+				{
+					conditionId: CTF_CID,
+					tokenId: CTF_YES_ID,
+					clientOrderId: "c1",
+					shares: "8",
+					lotUsdc: "4",
+					lotAt: 1000,
+					createdAt: new Date(1000),
+				},
+				{
+					conditionId: CTF_CID,
+					tokenId: CTF_NO_ID,
+					clientOrderId: "c2",
+					shares: "8",
+					lotUsdc: "4",
+					lotAt: 2000,
+					createdAt: new Date(2000),
+				},
+			],
+			readConfirmedMerges: async () => new Map(),
+			getConditionMetadata: async () => ({
+				ok: false,
+				reason: "http_error",
+			}),
+			mergeJobs: { enqueue: enqueueFail },
+			logger,
+		});
+		expect(resFail.enqueued).toBe(0);
+		expect(resFail.skipped).toBe(1);
+		expect(enqueueFail).not.toHaveBeenCalled();
 	});
 });

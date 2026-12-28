@@ -737,6 +737,19 @@ describe("migration 0093 (expand): Poly's account grant moves onto the shared pl
 					tablename: "billing_accounts",
 					policyname: "poly_account_write_delegated_select",
 				},
+				// task.1791071379 (0142): per-account settlement policy controls/commands share the delegated account plane.
+				{
+					tablename: "poly_account_settlement_commands",
+					policyname: "poly_account_settlement_commands_read",
+				},
+				{
+					tablename: "poly_account_settlement_controls",
+					policyname: "poly_account_settlement_controls_read",
+				},
+				{
+					tablename: "poly_account_settlement_controls",
+					policyname: "poly_account_settlement_controls_update",
+				},
 				{
 					tablename: "poly_algorithm_commands",
 					policyname: "poly_algorithm_commands_read",

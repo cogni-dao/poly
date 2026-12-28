@@ -39,6 +39,7 @@ import {
 	polyAccountReadMarketDeltasOperation,
 	polyAccountReadOwnTradesOperation,
 	polyAccountReadRecentAttemptsOperation,
+	polyAccountReadSettlementOperation,
 	polyAccountReadTargetPositionsOperation,
 	polyAccountReadVenueOpenOrdersOperation,
 } from "@cogni/poly-node-contracts";
@@ -83,6 +84,7 @@ import {
 	portfolioSnapshotExtra,
 	recentAttemptsAccountReadHandler,
 	recentAttemptsExtra,
+	settlementReadHandler,
 	targetPositionsAccountReadHandler,
 	targetPositionsExtra,
 	type WalletDashboardReadDiagnostics,
@@ -172,6 +174,11 @@ export const ACCOUNT_READ_TOOL_BINDINGS: AccountReadToolBindings = {
 		eventName:
 			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadAlgorithmsOperation.id],
 		handler: algorithmInventoryHandler(requireEnvironment()),
+	}),
+	"poly.account.settlement.v1": () => ({
+		eventName:
+			ACCOUNT_READ_TERMINAL_EVENTS[polyAccountReadSettlementOperation.id],
+		handler: settlementReadHandler(requireEnvironment()),
 	}),
 	"poly.account.maker-ledger-snapshot.v1": () => ({
 		eventName:

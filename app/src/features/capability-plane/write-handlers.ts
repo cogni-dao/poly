@@ -21,4 +21,6 @@ export const ACCOUNT_WRITE_TERMINAL_EVENTS: Record<
 > = {
 	"poly.account.algorithms-apply.v1":
 		EVENT_NAMES.POLY_ACCOUNT_ALGORITHMS_APPLY_COMPLETE,
+	"poly.account.settlement-apply.v1":
+		EVENT_NAMES.POLY_ACCOUNT_SETTLEMENT_APPLY_COMPLETE,
 };
