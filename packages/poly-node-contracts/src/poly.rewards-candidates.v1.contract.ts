@@ -35,6 +35,8 @@ export const PolyRewardsExclusionReasonSchema = z.enum([
 	"secondary_event_market",
 	"book_imbalanced",
 	"turnover_ev_negative",
+	"event_incoherent",
+	"ethics_or_dispute_blocked",
 ]);
 export type PolyRewardsExclusionReason = z.infer<
 	typeof PolyRewardsExclusionReasonSchema
@@ -84,9 +86,43 @@ export const PolyRewardsCandidateMetricsSchema = z.object({
 	evSlotNetDailyUsd: z.number().finite().optional(),
 	/** Break-even volume capture percentage (`estRew / unitAdv * 100`, null when `unitAdv === 0`, `rewards-ranker/v5+`). */
 	breakEvenCapturePct: z.number().finite().nonnegative().nullable().optional(),
+	/** Effective cross-bracket event probability sum (`rewards-ranker/v6+`; null when standalone/unknown). */
+	eventProbSum: z.number().finite().nonnegative().nullable().optional(),
 });
 export type PolyRewardsCandidateMetrics = z.infer<
 	typeof PolyRewardsCandidateMetricsSchema
+>;
+
+/** Standalone wire schema mirroring the pure 3-axis `MarketProfile` (`market-classifier/v1`). */
+export const PolyRewardsMarketProfileSchema = z.object({
+	version: z.string().min(1),
+	vertical: z.enum([
+		"weather",
+		"sports",
+		"macro_politics",
+		"crypto_short",
+		"other",
+	]),
+	structure: z.object({
+		payoffKind: z.enum(["binary", "neg_risk_bracket", "unknown"]),
+		rewardsEligible: z.boolean().nullable(),
+		feeTier: z.enum(["zero", "low", "high", "unknown"]),
+	}),
+	state: z.object({
+		priceBand: z.enum(["core", "shoulder", "extreme", "unknown"]),
+		anchor: z.enum([
+			"none",
+			"kalshi_book",
+			"arena_feed",
+			"metar_nwp",
+			"spot_exchange",
+			"unknown",
+		]),
+		regime: z.enum(["quiet", "chop", "balanced", "jump", "unknown"]),
+	}),
+});
+export type PolyRewardsMarketProfile = z.infer<
+	typeof PolyRewardsMarketProfileSchema
 >;
 
 export const PolyRewardsCandidateSchema = z.object({
@@ -109,14 +145,17 @@ export const PolyRewardsCandidateSchema = z.object({
 	volume24hUsd: z.number().finite().nonnegative().nullable(),
 	liquidityUsd: z.number().finite().nonnegative().nullable(),
 	metrics: PolyRewardsCandidateMetricsSchema,
+	/** Descriptive 3-axis `MarketProfile` (`rewards-ranker/v6+`; omitted on `v1`–`v5`). */
+	marketProfile: PolyRewardsMarketProfileSchema.optional(),
 });
 export type PolyRewardsCandidate = z.infer<typeof PolyRewardsCandidateSchema>;
 
 /**
  * Non-breaking exclusion counts schema (`zod ^4.1.12`): the 10 legacy keys
  * remain required so rolling-deploy SWR payloads stay valid, while
- * `book_imbalanced` (v4+) and `turnover_ev_negative` (v5+) are optional and
- * emitted only when their respective config gates are active.
+ * `book_imbalanced` (v4+), `turnover_ev_negative` (v5+), `event_incoherent`
+ * (v6+), and `ethics_or_dispute_blocked` (v6+) are optional and emitted only
+ * when their respective config gates are active.
  */
 export const PolyRewardsExclusionCountsSchema = z.object({
 	sports_excluded: z.number().int().nonnegative(),
@@ -131,6 +170,8 @@ export const PolyRewardsExclusionCountsSchema = z.object({
 	secondary_event_market: z.number().int().nonnegative(),
 	book_imbalanced: z.number().int().nonnegative().optional(),
 	turnover_ev_negative: z.number().int().nonnegative().optional(),
+	event_incoherent: z.number().int().nonnegative().optional(),
+	ethics_or_dispute_blocked: z.number().int().nonnegative().optional(),
 });
 
 export const PolyRewardsCandidatesStatusSchema = z.enum([

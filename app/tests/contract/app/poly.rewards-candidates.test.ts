@@ -130,7 +130,7 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		mockGetCandidates.mockReset();
 	});
 
-	it("returns 200 with contract-valid ranked candidates for 10-key legacy, 11-key v4, and 12-key v5 payloads", async () => {
+	it("returns 200 with contract-valid ranked candidates for 10-key legacy, 11-key v4, 12-key v5, and 14-key v6 payloads", async () => {
 		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: SAMPLE_OK });
 		const res = await GET(
 			new NextRequest(
@@ -244,6 +244,112 @@ describe("GET /api/v1/public/poly/rewards-candidates", () => {
 		expect(bodyV5.candidates[0]?.metrics.evSlotNetDailyUsd).toBe(1.5);
 		expect(bodyV5.candidates[0]?.metrics.breakEvenCapturePct).toBe(10);
 		expect(bodyV5.candidates[1]?.metrics.breakEvenCapturePct).toBeNull();
+		expect(
+			Object.hasOwn(bodyV5.universeCounts.excludedByReason, "event_incoherent"),
+		).toBe(false);
+		expect(
+			Object.hasOwn(
+				bodyV5.universeCounts.excludedByReason,
+				"ethics_or_dispute_blocked",
+			),
+		).toBe(false);
+		expect(
+			Object.hasOwn(bodyV5.candidates[0]?.metrics ?? {}, "eventProbSum"),
+		).toBe(false);
+		expect(Object.hasOwn(bodyV5.candidates[0] ?? {}, "marketProfile")).toBe(
+			false,
+		);
+
+		const sampleV6 = {
+			...sampleV5,
+			selectorVersion: "rewards-ranker/v6",
+			universeCounts: {
+				...sampleV5.universeCounts,
+				excludedByReason: {
+					...sampleV5.universeCounts.excludedByReason,
+					event_incoherent: 3,
+					ethics_or_dispute_blocked: 2,
+				},
+			},
+			candidates: [
+				{
+					...sampleV5.candidates[0],
+					metrics: {
+						...sampleV5.candidates[0].metrics,
+						eventProbSum: 1.01,
+					},
+					marketProfile: {
+						version: "market-classifier/v1",
+						vertical: "weather" as const,
+						structure: {
+							payoffKind: "neg_risk_bracket" as const,
+							rewardsEligible: true,
+							feeTier: "unknown" as const,
+						},
+						state: {
+							priceBand: "core" as const,
+							anchor: "unknown" as const,
+							regime: "jump" as const,
+						},
+					},
+				},
+				{
+					...sampleV5.candidates[1],
+					metrics: {
+						...sampleV5.candidates[1].metrics,
+						eventProbSum: null,
+					},
+					marketProfile: {
+						version: "market-classifier/v1",
+						vertical: "weather" as const,
+						structure: {
+							payoffKind: "unknown" as const,
+							rewardsEligible: true,
+							feeTier: "unknown" as const,
+						},
+						state: {
+							priceBand: "core" as const,
+							anchor: "unknown" as const,
+							regime: "quiet" as const,
+						},
+					},
+				},
+			],
+		};
+		mockGetCandidates.mockResolvedValueOnce({ ok: true, snapshot: sampleV6 });
+		const resV6 = await GET(
+			new NextRequest(
+				"http://localhost/api/v1/public/poly/rewards-candidates?version=rewards-ranker/v6&slotCapUsd=20&limit=10",
+			),
+		);
+		expect(resV6.status).toBe(200);
+		const bodyV6 = PolyRewardsCandidatesResponseSchema.parse(
+			await resV6.json(),
+		);
+		expect(bodyV6.selectorVersion).toBe("rewards-ranker/v6");
+		expect(
+			Object.keys(bodyV6.universeCounts.excludedByReason).length,
+		).toBe(14);
+		expect(bodyV6.universeCounts.excludedByReason.event_incoherent).toBe(3);
+		expect(
+			bodyV6.universeCounts.excludedByReason.ethics_or_dispute_blocked,
+		).toBe(2);
+		expect(bodyV6.candidates[0]?.metrics.eventProbSum).toBe(1.01);
+		expect(bodyV6.candidates[0]?.marketProfile).toEqual({
+			version: "market-classifier/v1",
+			vertical: "weather",
+			structure: {
+				payoffKind: "neg_risk_bracket",
+				rewardsEligible: true,
+				feeTier: "unknown",
+			},
+			state: {
+				priceBand: "core",
+				anchor: "unknown",
+				regime: "jump",
+			},
+		});
+		expect(bodyV6.candidates[1]?.metrics.eventProbSum).toBeNull();
 	});
 
 	it("returns 400 with no-store on unknown version or invalid query", async () => {

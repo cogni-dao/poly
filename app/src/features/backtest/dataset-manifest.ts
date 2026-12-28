@@ -291,6 +291,12 @@ const SOCCER_PREFIXES = new Set([
 	"arg1",
 	"jpn1",
 	"kor1",
+	"uae1",
+	"grc",
+	"isp",
+	"aze1",
+	"bel1",
+	"itsb",
 ]);
 
 /**

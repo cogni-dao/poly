@@ -721,9 +721,14 @@ function buildCatalogDevelopmentReadings(
 			summary.catalogHealth.readErrors +
 			summary.catalogHealth.tapeGaps +
 			summary.catalogHealth.stateLostEvents +
-			summary.catalogHealth.feedGapUnknownEvents +
 			gammaFaults;
-		if (!Number.isSafeInteger(faults) || faults < 0) {
+		const feedGapUnknownEvents = summary.catalogHealth.feedGapUnknownEvents;
+		if (
+			!Number.isSafeInteger(faults) ||
+			faults < 0 ||
+			!Number.isSafeInteger(feedGapUnknownEvents) ||
+			feedGapUnknownEvents < 0
+		) {
 			entries.push({
 				spec: chal.spec,
 				hash: chal.hash,
@@ -758,12 +763,17 @@ function buildCatalogDevelopmentReadings(
 				settledNet: chal.settledNetUsdc,
 			},
 		});
+		const feedGapWarning =
+			feedGapUnknownEvents > 0
+				? ` Warning: observed ${feedGapUnknownEvents} non-fatal live-WS feed_gap_unknown reconnect event(s); best-effort cancels attempted and placements skipped while gap-unknown.`
+				: "";
 		entries.push({
 			spec: chal.spec,
 			hash: chal.hash,
 			reading: {
 				...evaluated,
 				refusalReasons: [...evaluated.refusalReasons],
+				note: `${evaluated.note}${feedGapWarning}`,
 			},
 		});
 	}
