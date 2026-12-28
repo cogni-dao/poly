@@ -26,8 +26,8 @@
 
 import {
 	type OrientationEntry,
-	type RenderBundleInput as SharedRenderBundleInput,
 	renderBundleMarkdown as renderSharedBundleMarkdown,
+	type RenderBundleInput as SharedRenderBundleInput,
 } from "@cogni/knowledge-base/cognition-bundle";
 
 export type { OrientationEntry };
@@ -146,6 +146,37 @@ export type RenderBundleInput = Omit<
 	/** Defaults to `SESSION_BOOTSTRAP_INVARIANTS`. */
 	toolingInvariants?: readonly string[];
 };
+
+const AGENT_CONTRACT_OPEN = "<agent-contract";
+const AGENT_CONTRACT_CLOSE = "</agent-contract>";
+
+/** True when `markdown` contains a non-empty paired `<agent-contract>...</agent-contract>` block. */
+export function hasAgentContract(markdown: string): boolean {
+	let cursor = 0;
+	while (cursor < markdown.length) {
+		const openStart = markdown.indexOf(AGENT_CONTRACT_OPEN, cursor);
+		if (openStart === -1) return false;
+		const afterName = openStart + AGENT_CONTRACT_OPEN.length;
+		const nextChar = markdown[afterName];
+		if (
+			nextChar !== ">" &&
+			nextChar !== " " &&
+			nextChar !== "\t" &&
+			nextChar !== "\n" &&
+			nextChar !== "\r"
+		) {
+			cursor = afterName;
+			continue;
+		}
+		const openEnd = markdown.indexOf(">", afterName);
+		if (openEnd === -1) return false;
+		const closeStart = markdown.indexOf(AGENT_CONTRACT_CLOSE, openEnd + 1);
+		if (closeStart === -1) return false;
+		if (/\S/.test(markdown.slice(openEnd + 1, closeStart))) return true;
+		cursor = closeStart + AGENT_CONTRACT_CLOSE.length;
+	}
+	return false;
+}
 
 /**
  * Render the kickstart bundle as GFM markdown. A SessionStart hook echoes this
