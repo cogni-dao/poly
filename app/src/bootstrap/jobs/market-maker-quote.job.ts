@@ -59,6 +59,8 @@ export function resolveMarketMakerEntryConfig(
 	maxMarkets: number | undefined,
 	venue: "live" | "paper",
 ): MarketMakerEntryConfig | null {
+	const { engineVersion, ...restPolicyConfig } = policyConfig;
+	if (engineVersion === "v3") return null;
 	const observationDefault = marketMakerSlateSize(
 		maxMarkets ??
 			(market.kind === "ranked_universe" ? market.liveSlots : undefined),
@@ -66,7 +68,8 @@ export function resolveMarketMakerEntryConfig(
 	);
 	const resolved: MarketMakerEntryConfig = {
 		...DEFAULT_MARKET_MAKER_CONFIG,
-		...policyConfig,
+		...restPolicyConfig,
+		...(engineVersion !== undefined ? { engineVersion } : {}),
 		observationSlots: policyConfig.observationSlots ?? observationDefault,
 		lookaheadMs:
 			policyConfig.lookaheadMs ?? DEFAULT_MARKET_MAKER_CONFIG.lookaheadMs,

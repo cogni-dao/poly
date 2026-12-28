@@ -198,6 +198,11 @@ describe("maker preset library (task.1791071126)", () => {
 			{ id: "poly-maker-core", name: "poly-maker-core", semver: "0.2.0" },
 			{ id: "poly-maker-at-bb", name: "poly-maker-at-bb", semver: "0.2.1" },
 			{ id: "poly-maker-rewards", name: "poly-maker-rewards", semver: "0.3.0" },
+			{
+				id: "poly-maker-intelligent",
+				name: "poly-maker-intelligent",
+				semver: "0.4.0",
+			},
 		]);
 
 		for (const profile of POLY_MAKER_PROFILES) {

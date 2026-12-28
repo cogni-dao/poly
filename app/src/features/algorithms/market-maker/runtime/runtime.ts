@@ -82,6 +82,34 @@ import {
 	planRewardsOverlay,
 	staleOwnedRewardsBids,
 } from "../rewards-overlay";
+import {
+	type MarketMakerExternalFairFact,
+	type MarketMakerV3Config,
+	type MarketMakerV3OwnOrder,
+	planV3Intelligent,
+	staleOwnedV3Bids,
+	type V3IntelligentPlan,
+} from "../v3-intelligent";
+
+type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
+	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
+	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+};
+
+type MarketMakerCombinedConfig = Omit<
+	MarketMakerRewardsConfig,
+	"engineVersion"
+> &
+	Pick<
+		MarketMakerV3Config,
+		| "engineVersion"
+		| "gamma"
+		| "skewMaxLogit"
+		| "maxFeedAgeMs"
+		| "queueCostCents"
+		| "adverseFreezeCents"
+		| "sellUnwindEnabled"
+	>;
 
 /** The market facts the feed supplies, in the planner's own types. */
 export interface MarketMakerMarketFacts {
@@ -95,6 +123,8 @@ export interface MarketMakerMarketFacts {
 	readonly externalSignals?: MarketMakerExternalSignals | undefined;
 	/** Optional market expiry ms for non-sports expiry entry mode. */
 	readonly endDateMs?: number | null | undefined;
+	/** Optional external fair-value anchor for `engineVersion: "v3"` (task.1791071405). */
+	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 }
 
 /**
@@ -118,7 +148,7 @@ export interface MarketMakerAssignment {
 	readonly createdByUserId: string;
 	readonly conditionId: string;
 	readonly tokens: readonly { tokenId: string; outcome: string }[];
-	readonly config: MarketMakerRewardsConfig;
+	readonly config: MarketMakerCombinedConfig;
 	/** Preserved from discovery/universe read so condition-only game reads retain period-gating semantics. */
 	readonly requiresLivePeriod?: boolean;
 	/**
@@ -353,6 +383,7 @@ export function createMarketMakerRuntime(
 	/** True when the latest finished read failed (the last good read is kept). */
 	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
+	const isV3 = deps.assignment.config.engineVersion === "v3";
 	const isRewardsBand = deps.assignment.config.rewardsBand !== undefined;
 	// The assignment is fixed for this runtime: parse the config and hash the
 	// assignment ids once, never per evaluation (bug.5283).
@@ -783,13 +814,19 @@ export function createMarketMakerRuntime(
 				facts.endDateMs !== undefined
 					? { endDateMs: facts.endDateMs }
 					: {}),
-			} as MarketMakerRewardsInput,
+				...(isV3 &&
+				facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.externalFair !== undefined
+					? { externalFair: facts.externalFair }
+					: {}),
+			} as MarketMakerCombinedInput,
 		};
 	}
 
 	function buildDecision(
 		input: QuoteDecisionInput,
-		plannerInput: MarketMakerRewardsInput,
+		plannerInput: MarketMakerCombinedInput,
 		facts: MarketMakerMarketFacts | null,
 		staleOrderIds: ReadonlySet<string>,
 		pathKind: "evaluation" | "frame",
@@ -807,14 +844,108 @@ export function createMarketMakerRuntime(
 						split: null,
 						config: ids.parsedConfig.data,
 					});
-		const plan = (decision.diagnostics.source_plan ??
-			null) as MarketMakerPlan | null;
+		const v3Plan = isV3
+			? ((decision.diagnostics.source_plan ?? null) as V3IntelligentPlan | null)
+			: null;
+		const sellUnwindUnsupported =
+			isV3 && v3Plan !== null && v3Plan.sellIntents.length > 0;
+		const plan = isV3
+			? null
+			: ((decision.diagnostics.source_plan ?? null) as MarketMakerPlan | null);
+		const firstBook = facts?.tokens.find(
+			(token) => token.tokenId === deps.assignment.tokens[0]?.tokenId,
+		)?.book;
+		const spreadCents =
+			firstBook && firstBook.bestBid !== null && firstBook.bestAsk !== null
+				? Number(((firstBook.bestAsk - firstBook.bestBid) * 100).toFixed(4))
+				: null;
+		if (sellUnwindUnsupported && v3Plan !== null) {
+			const detail = "sell_unwind_unsupported_on_buy_only_executor";
+			const blockedCancels = plannerInput.ownOrders
+				.slice()
+				.sort((a, b) =>
+					a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+				)
+				.map((order) => ({
+					orderId: order.orderId,
+					tokenId: order.tokenId,
+					level: order.level,
+					reason: "invalid_input" as const,
+				}));
+			const signature = hashCanonical({
+				algorithm_version_id: ids.algorithmVersionId,
+				status: "blocked",
+				reason: "invalid_input",
+				detail,
+				quotes: [],
+			});
+			return {
+				status: "blocked",
+				reason: "invalid_input",
+				detail,
+				spreadCents,
+				quoting: false,
+				signature,
+				correlation_id: input.correlationId,
+				carry() {
+					const snapshot = deriveInputSnapshot(DEFINITION, parsedInput);
+					return {
+						lineage: buildLineage({
+							definition: DEFINITION,
+							ids,
+							inputSnapshot: snapshot.inputSnapshot,
+							assignmentId: deps.assignment.assignmentId,
+							correlationId: input.correlationId,
+						}),
+						inputSnapshot: snapshot.inputSnapshot,
+						runFacts: snapshot.runFacts,
+					};
+				},
+				orders: [],
+				cancellations: blockedCancels.map((cancel) => ({
+					orderId: cancel.orderId,
+					tokenId: cancel.tokenId,
+					reason: cancel.reason,
+					...(staleOrderIds.has(cancel.orderId) ? { stale: true } : {}),
+				})),
+				...(deps.assignment.entryConfigHash
+					? { entryConfigHash: deps.assignment.entryConfigHash }
+					: {}),
+				record: {
+					planner_digest: deps.plannerDigest,
+					code_version: DEFINITION.codeVersion,
+					trigger_kind: DEFINITION.nativeTrigger,
+					trigger_reason: input.trigger.reason,
+					trigger_observed_at_ms: input.trigger.observedAtMs,
+					...(pathKind === "frame"
+						? {
+								frame_cancel: true,
+								stale_check: MARKET_MAKER_STALE_CHECK_VERSION,
+								stale_order_ids: [...staleOrderIds].sort(),
+							}
+						: {}),
+					plan: {
+						status: "blocked",
+						reason: "invalid_input",
+						detail,
+						quotes: [],
+						cancels: blockedCancels,
+						diagnostics: {
+							...v3Plan.diagnostics,
+							blockedSellUnwindCount: v3Plan.sellIntents.length,
+						},
+					},
+					book_quality: deps.facts.bookQuality?.() ?? null,
+				},
+			};
+		}
+		const activePlan = isV3 ? v3Plan : plan;
 		const signature = hashCanonical({
 			algorithm_version_id: ids.algorithmVersionId,
 			status: decision.status === "blocked" ? "blocked" : "planned",
 			reason: decision.reason,
-			detail: plan?.detail ?? null,
-			quotes: (plan?.quotes ?? []).map((quote) => ({
+			detail: activePlan?.detail ?? null,
+			quotes: (activePlan?.quotes ?? []).map((quote) => ({
 				token_id: quote.tokenId,
 				level: quote.level,
 				limit_price: quote.limitPrice,
@@ -830,19 +961,15 @@ export function createMarketMakerRuntime(
 					}
 				: {}),
 		});
-		const firstBook = facts?.tokens.find(
-			(token) => token.tokenId === deps.assignment.tokens[0]?.tokenId,
-		)?.book;
-		const spreadCents =
-			firstBook && firstBook.bestBid !== null && firstBook.bestAsk !== null
-				? Number(((firstBook.bestAsk - firstBook.bestBid) * 100).toFixed(4))
-				: null;
 		return {
 			status: decision.status,
 			reason: decision.reason,
-			detail: marketMakerDecisionDetail(plannerInput, plan),
+			detail: marketMakerDecisionDetail(
+				plannerInput,
+				activePlan as unknown as MarketMakerPlan | null,
+			),
 			spreadCents,
-			quoting: plan !== null && plan.quotes.length > 0,
+			quoting: activePlan !== null && activePlan.quotes.length > 0,
 			signature,
 			correlation_id: input.correlationId,
 			// IDS_ON_DEMAND: hash the input only for a row or log line that
@@ -861,21 +988,25 @@ export function createMarketMakerRuntime(
 					runFacts: snapshot.runFacts,
 				};
 			},
-			orders: (plan?.intents ?? []).map((quote) => ({
+			orders: (activePlan?.intents ?? []).map((quote) => ({
 				tokenId: quote.tokenId,
 				level: quote.level,
 				outcome: quote.outcome,
 				limitPrice: quote.limitPrice,
 				shares: quote.shares,
 				sizeUsdc: quote.sizeUsdc,
-				...(isRewardsBand ? { positionBranch: "rewards_maker" as const } : {}),
+				...(isV3
+					? { positionBranch: "market_maker" as const }
+					: isRewardsBand
+						? { positionBranch: "rewards_maker" as const }
+						: {}),
 				...(isRewardsBand &&
 				typeof plannerInput.endDateMs === "number" &&
 				Number.isFinite(plannerInput.endDateMs)
 					? { endDate: new Date(plannerInput.endDateMs).toISOString() }
 					: {}),
 			})),
-			cancellations: (plan?.cancels ?? []).map((cancel) => ({
+			cancellations: (activePlan?.cancels ?? []).map((cancel) => ({
 				orderId: cancel.orderId,
 				tokenId: cancel.tokenId,
 				reason: cancel.reason,
@@ -910,16 +1041,18 @@ export function createMarketMakerRuntime(
 						}
 					: {}),
 				plan:
-					plan === null
+					activePlan === null
 						? null
 						: {
-								status: plan.status,
-								reason: plan.reason,
-								detail: plan.detail,
-								quotes: plan.quotes,
-								cancels: plan.cancels,
-								...(plan.takes.length > 0 ? { takes: plan.takes } : {}),
-								diagnostics: plan.diagnostics,
+								status: activePlan.status,
+								reason: activePlan.reason,
+								detail: activePlan.detail,
+								quotes: activePlan.quotes,
+								cancels: activePlan.cancels,
+								...(plan !== null && plan.takes.length > 0
+									? { takes: plan.takes }
+									: {}),
+								diagnostics: activePlan.diagnostics,
 							},
 				book_quality: deps.facts.bookQuality?.() ?? null,
 			},
@@ -1035,11 +1168,31 @@ export function createMarketMakerRuntime(
 		frameCancels(input) {
 			if (input.ownOrders.length === 0) return null;
 			const { plannerInput, facts } = plannerInputFor(input, false);
-			if (isRewardsBand) {
-				const rewardsPlan = planRewardsOverlay(
-					plannerInput,
-					deps.assignment.config,
+			if (isV3) {
+				const v3Plan = planV3Intelligent(plannerInput, deps.assignment.config);
+				if (
+					v3Plan.status !== "blocked" &&
+					v3Plan.cancels.length === 0 &&
+					!(
+						deps.assignment.config.sellUnwindEnabled === true &&
+						v3Plan.sellIntents.length > 0
+					)
+				) {
+					return null;
+				}
+				const stale = new Set(
+					staleOwnedV3Bids(plannerInput, deps.assignment.config).map(
+						(cancel) => cancel.orderId,
+					),
 				);
+				return buildDecision(input, plannerInput, facts, stale, "frame");
+			}
+			const nonV3Config: MarketMakerRewardsConfig = {
+				...deps.assignment.config,
+				engineVersion: deps.assignment.config.engineVersion,
+			};
+			if (isRewardsBand) {
+				const rewardsPlan = planRewardsOverlay(plannerInput, nonV3Config);
 				if (
 					rewardsPlan.status !== "blocked" &&
 					rewardsPlan.cancels.length === 0
@@ -1047,7 +1200,7 @@ export function createMarketMakerRuntime(
 					return null;
 				}
 				const stale = new Set(
-					staleOwnedRewardsBids(plannerInput, deps.assignment.config).map(
+					staleOwnedRewardsBids(plannerInput, nonV3Config).map(
 						(cancel) => cancel.orderId,
 					),
 				);
@@ -1055,10 +1208,10 @@ export function createMarketMakerRuntime(
 			}
 			// Cheap pure pre-check: hash and build lineage only when something
 			// would be cancelled.
-			const plan = planTwoSidedQuotes(plannerInput, deps.assignment.config);
+			const plan = planTwoSidedQuotes(plannerInput, nonV3Config);
 			if (plan.status !== "blocked" && plan.cancels.length === 0) return null;
 			const stale = new Set(
-				staleOwnedBids(plannerInput, deps.assignment.config).map(
+				staleOwnedBids(plannerInput, nonV3Config).map(
 					(cancel) => cancel.orderId,
 				),
 			);
