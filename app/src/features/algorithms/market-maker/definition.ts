@@ -68,6 +68,7 @@ type MarketMakerCombinedConfig = Omit<
 		| "queueCostCents"
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
+		| "netExposureCap"
 	>;
 
 const MarketMakerRewardsBandSchema = z
@@ -138,6 +139,8 @@ export const MarketMakerConfigSchema = z
 		queueCostCents: z.number().finite().min(0).max(10).optional(),
 		adverseFreezeCents: z.number().finite().min(0).max(50).optional(),
 		sellUnwindEnabled: z.boolean().optional(),
+		// Opt-in FIFO matched-pair decoupling for marketCapUsd (task.1791071408); no Zod default (ABSENT_IS_OLD).
+		netExposureCap: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -148,6 +151,7 @@ export const MarketMakerConfigSchema = z
 			"queueCostCents",
 			"adverseFreezeCents",
 			"sellUnwindEnabled",
+			"netExposureCap",
 		] as const;
 		if (cfg.engineVersion !== "v3") {
 			for (const key of v3OnlyKeys) {

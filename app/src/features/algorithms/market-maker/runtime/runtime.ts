@@ -50,10 +50,7 @@ import type {
 	QuoteFrameInput,
 } from "@/features/trading";
 // Direct module import: the pure overlay without the barrel's DB-backed ledger.
-import {
-	flooredSellSizeUsdc,
-	withSessionFills,
-} from "@/features/trading/quote-session";
+import { withSessionFills } from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
 	buildLineage,
@@ -112,6 +109,7 @@ type MarketMakerCombinedConfig = Omit<
 		| "queueCostCents"
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
+		| "netExposureCap"
 	>;
 
 export type { MarketMakerExternalFairFact };
@@ -183,7 +181,10 @@ export function marketMakerAccountFacts(
 	rows: readonly MarketExposureRow[],
 	ownTargetId: string,
 	observedAtMs: number,
-	options: { readonly hedgeCapBasis?: "unmatched" | undefined } = {},
+	options: {
+		readonly hedgeCapBasis?: "unmatched" | undefined;
+		readonly netExposureCap?: boolean | undefined;
+	} = {},
 ): MarketMakerAccountFacts {
 	const ownRows = rows.filter(
 		(row) =>
@@ -198,7 +199,7 @@ export function marketMakerAccountFacts(
 	// id (empty last). The two sort keys are dropped here, so no stamp reaches the
 	// hashed facts. Key absent: holdings and facts are exactly as before.
 	const holdings =
-		options.hedgeCapBasis === "unmatched"
+		options.hedgeCapBasis === "unmatched" || options.netExposureCap === true
 			? [...new Set(ownRows.map((row) => row.token_id as string))]
 					.map((tokenId) => {
 						const group = ownRows.filter((row) => row.token_id === tokenId);
@@ -751,7 +752,12 @@ export function createMarketMakerRuntime(
 						mergedRows,
 						deps.targetId,
 						exposure.observedAtMs,
-						{ hedgeCapBasis: deps.assignment.config.hedgeCapBasis },
+						{
+							hedgeCapBasis: deps.assignment.config.hedgeCapBasis,
+							...(deps.assignment.config.netExposureCap !== undefined
+								? { netExposureCap: deps.assignment.config.netExposureCap }
+								: {}),
+						},
 					);
 		const fillTimestamps =
 			lastFillAtByToken.size > 0
@@ -955,20 +961,15 @@ export function createMarketMakerRuntime(
 			v3Plan !== null &&
 			deps.assignment.config.sellUnwindEnabled === true
 				? v3Plan.sellIntents.flatMap((sell) => {
-						const sizeUsdc = flooredSellSizeUsdc(
-							sell.shares,
-							sell.limitPrice,
-							sell.shares,
-						);
-						if (!(sizeUsdc > 0)) return [];
+						if (!(sell.sizeUsdc > 0)) return [];
 						return [
 							{
 								tokenId: sell.tokenId,
 								level: sell.level,
 								outcome: sell.outcome,
 								limitPrice: sell.limitPrice,
-								shares: Number((sizeUsdc / sell.limitPrice).toFixed(8)),
-								sizeUsdc,
+								shares: sell.shares,
+								sizeUsdc: sell.sizeUsdc,
 								side: "SELL" as const,
 								positionBranch: "market_maker_unwind" as const,
 							},

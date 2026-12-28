@@ -33,6 +33,7 @@ import {
 import {
 	createMarketMakerRuntime,
 	type MarketMakerMarketFacts,
+	marketMakerAccountFacts,
 } from "@/features/algorithms/market-maker/runtime";
 import {
 	MARKET_MAKER_PLANNER_DIGEST,
@@ -40,6 +41,12 @@ import {
 	MARKET_MAKER_V3_PLANNER_DIGEST,
 	plannerDigestForPolicy,
 } from "@/features/algorithms/market-maker/runtime/planner-digest";
+import {
+	computeNetExposureCapBasis,
+	DEFAULT_NET_EXPOSURE_CAP,
+	flooredSellSizeUsdc,
+} from "@/features/algorithms/market-maker/v3-intelligent";
+import { flooredSellSizeUsdc as quoteSessionFlooredSellSizeUsdc } from "@/features/trading/quote-session";
 
 const NOW_MS = 1_760_000_000_000;
 const CONDITION_ID = "0xcond-v3-test";
@@ -262,6 +269,16 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		expect(parsedMin).not.toHaveProperty("queueCostCents");
 		expect(parsedMin).not.toHaveProperty("adverseFreezeCents");
 		expect(parsedMin).not.toHaveProperty("sellUnwindEnabled");
+		expect(parsedMin).not.toHaveProperty("netExposureCap");
+		expect(DEFAULT_NET_EXPOSURE_CAP).toBe(false);
+
+		const netCapV3 = {
+			...minimalV3,
+			netExposureCap: true,
+		};
+		expect(hashCanonical(MarketMakerConfigSchema.parse(netCapV3))).toBe(
+			hashCanonical(MarketMakerPlannerConfigSchema.parse(netCapV3)),
+		);
 
 		// Reject v3-only keys when engineVersion !== "v3".
 		for (const bad of [
@@ -271,6 +288,7 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 			{ queueCostCents: 1 },
 			{ adverseFreezeCents: 5 },
 			{ sellUnwindEnabled: true },
+			{ netExposureCap: true },
 		]) {
 			expect(
 				MarketMakerConfigSchema.safeParse({
@@ -1210,5 +1228,697 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		for (const order of buyDecision.orders) {
 			expect(order.positionBranch).toBe("market_maker");
 		}
+	});
+
+	it("computes netExposureCap FIFO matched-pair decoupling and fails closed on missing or corrupt lots", async () => {
+		// Profitable balanced: matched 5 @ (0.48 + 0.50) = 4.90 <= 5 -> capBasis 0.
+		expect(
+			computeNetExposureCapBasis(
+				{ shares: 5, costUsdc: 2.4, lots: [{ shares: 5, costUsdc: 2.4 }] },
+				{ shares: 5, costUsdc: 2.5, lots: [{ shares: 5, costUsdc: 2.5 }] },
+			),
+		).toEqual({
+			capBasisCostUsdc: 0,
+			matchedPairsShares: 5,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: false,
+		});
+
+		// Underwater balanced: matched 5 @ (0.52 + 0.51) = 5.15 -> lockedLoss 0.15.
+		expect(
+			computeNetExposureCapBasis(
+				{ shares: 5, costUsdc: 2.6, lots: [{ shares: 5, costUsdc: 2.6 }] },
+				{ shares: 5, costUsdc: 2.55, lots: [{ shares: 5, costUsdc: 2.55 }] },
+			),
+		).toEqual({
+			capBasisCostUsdc: 0.15,
+			matchedPairsShares: 5,
+			matchedPairLockedLossUsd: 0.15,
+			lotsUnknown: false,
+		});
+
+		// Mixed FIFO: oldest 5 A @ 0.48 pair with 5 B @ 0.50; newest 5 A @ 0.55 remain unmatched.
+		expect(
+			computeNetExposureCapBasis(
+				{
+					shares: 10,
+					costUsdc: 5.15,
+					lots: [
+						{ shares: 5, costUsdc: 2.4 },
+						{ shares: 5, costUsdc: 2.75 },
+					],
+				},
+				{ shares: 5, costUsdc: 2.5, lots: [{ shares: 5, costUsdc: 2.5 }] },
+			),
+		).toEqual({
+			capBasisCostUsdc: 2.75,
+			matchedPairsShares: 5,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: false,
+		});
+
+		// Partial lot slice: oldest 4 of 10 A @ 0.48 pair with 4 B @ 0.50 -> 6 * 0.48 = 2.88 unmatched.
+		expect(
+			computeNetExposureCapBasis(
+				{ shares: 10, costUsdc: 4.8, lots: [{ shares: 10, costUsdc: 4.8 }] },
+				{ shares: 4, costUsdc: 2.0, lots: [{ shares: 4, costUsdc: 2.0 }] },
+			),
+		).toEqual({
+			capBasisCostUsdc: 2.88,
+			matchedPairsShares: 4,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: false,
+		});
+
+		// Dust matched <= 0.05 skips lot requirement and preserves gross cost.
+		expect(
+			computeNetExposureCapBasis(
+				{ shares: 0.05, costUsdc: 0.025 },
+				{ shares: 0.05, costUsdc: 0.025 },
+			),
+		).toEqual({
+			capBasisCostUsdc: 0.05,
+			matchedPairsShares: 0,
+			matchedPairLockedLossUsd: 0,
+			lotsUnknown: false,
+		});
+
+		// Missing or corrupt lots fail closed to gross cost (UNKNOWN_REFUSES).
+		for (const badA of [
+			{ shares: 5, costUsdc: 2.4 },
+			{ shares: 5, costUsdc: 2.4, lots: [] },
+			{ shares: 5, costUsdc: 2.4, lots: [{ shares: 4.9, costUsdc: 2.4 }] },
+			{ shares: 5, costUsdc: 2.4, lots: [{ shares: 5, costUsdc: -1 }] },
+		]) {
+			expect(
+				computeNetExposureCapBasis(badA, {
+					shares: 5,
+					costUsdc: 2.5,
+					lots: [{ shares: 5, costUsdc: 2.5 }],
+				}),
+			).toEqual({
+				capBasisCostUsdc: 4.9,
+				matchedPairsShares: 0,
+				matchedPairLockedLossUsd: 0,
+				lotsUnknown: true,
+			});
+		}
+
+		// Planner: gross heldCostUsdc 4.90 > marketCapUsd 4.80 blocks opening when off,
+		// opens cleanly when netExposureCap: true, and omits netExposure diagnostics when off.
+		const balancedInp = makeInput({
+			externalFair: makeFair({ pStar: 0.5 }),
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 2.4,
+						lots: [{ shares: 5, costUsdc: 2.4 }],
+					},
+					{
+						tokenId: TOKEN_B,
+						shares: 5,
+						costUsdc: 2.5,
+						lots: [{ shares: 5, costUsdc: 2.5 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+		});
+		const offPlan = planV3Intelligent(
+			balancedInp,
+			makeConfig({ marketCapUsd: 4.8 }),
+		);
+		expect(offPlan.status).toBe("refused");
+		expect(offPlan.reason).toBe("market_cap");
+		expect(offPlan.diagnostics).not.toHaveProperty("capBasisCostUsdc");
+		expect(offPlan.diagnostics).not.toHaveProperty("matchedPairsShares");
+		expect(offPlan.diagnostics).not.toHaveProperty("matchedPairLockedLossUsd");
+		expect(offPlan.diagnostics).not.toHaveProperty("netExposureLotsUnknown");
+
+		const onPlan = planV3Intelligent(
+			balancedInp,
+			makeConfig({ marketCapUsd: 4.8, netExposureCap: true }),
+		);
+		expect(onPlan.status).toBe("quoted");
+		expect(onPlan.intents).toHaveLength(2);
+		expect(onPlan.diagnostics.heldCostUsdc).toBe(4.9);
+		expect(onPlan.diagnostics.matchedPairsShares).toBe(5);
+		expect(onPlan.diagnostics.capBasisCostUsdc).toBe(0);
+		expect(onPlan.diagnostics.matchedPairLockedLossUsd).toBe(0);
+		expect(onPlan.diagnostics).not.toHaveProperty("netExposureLotsUnknown");
+
+		// Missing lots with netExposureCap: true fail closed and surface netExposureLotsUnknown.
+		const missingLotsInp = makeInput({
+			externalFair: makeFair({ pStar: 0.5 }),
+			account: {
+				holdings: [
+					{ tokenId: TOKEN_A, shares: 5, costUsdc: 2.4 },
+					{ tokenId: TOKEN_B, shares: 5, costUsdc: 2.5 },
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+		});
+		const failClosedPlan = planV3Intelligent(
+			missingLotsInp,
+			makeConfig({ marketCapUsd: 4.8, netExposureCap: true }),
+		);
+		expect(failClosedPlan.status).toBe("refused");
+		expect(failClosedPlan.reason).toBe("market_cap");
+		expect(failClosedPlan.diagnostics.capBasisCostUsdc).toBe(4.9);
+		expect(failClosedPlan.diagnostics.netExposureLotsUnknown).toBe(true);
+
+		// Underwater pairs charge locked loss at 1x/2x marketCapUsd.
+		const underwaterInp = makeInput({
+			externalFair: makeFair({ pStar: 0.5 }),
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 2.6,
+						lots: [{ shares: 5, costUsdc: 2.6 }],
+					},
+					{
+						tokenId: TOKEN_B,
+						shares: 5,
+						costUsdc: 2.55,
+						lots: [{ shares: 5, costUsdc: 2.55 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+		});
+		const lockedPlan = planV3Intelligent(
+			underwaterInp,
+			makeConfig({ marketCapUsd: 4.7, netExposureCap: true }),
+		);
+		// Two opening bids ~= 2 * 5 * 0.46 = 4.60; + 0.15 lockedLoss = 4.75 > 4.70.
+		expect(lockedPlan.diagnostics.matchedPairLockedLossUsd).toBe(0.15);
+		expect(lockedPlan.diagnostics.capBasisCostUsdc).toBe(0.15);
+		expect(lockedPlan.status).toBe("refused");
+		expect(lockedPlan.reason).toBe("market_cap");
+
+		// marketMakerAccountFacts & runtime forward netExposureCap to preserve FIFO lots.
+		const exposureRows = [
+			{
+				target_id: "tgt-net",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: TOKEN_A,
+				executed_shares: 5,
+				executed_usdc: 2.4,
+				open_orders: 0,
+				lots: [
+					{ shares: 5, costUsdc: 2.4, atMs: NOW_MS - 500, clientOrderId: "a1" },
+				],
+			},
+			{
+				target_id: "tgt-net",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: TOKEN_B,
+				executed_shares: 5,
+				executed_usdc: 2.5,
+				open_orders: 0,
+				lots: [
+					{ shares: 5, costUsdc: 2.5, atMs: NOW_MS - 400, clientOrderId: "b1" },
+				],
+			},
+		];
+		expect(
+			marketMakerAccountFacts(exposureRows, "tgt-net", NOW_MS).holdings[0],
+		).not.toHaveProperty("lots");
+		expect(
+			marketMakerAccountFacts(exposureRows, "tgt-net", NOW_MS, {
+				netExposureCap: true,
+			}).holdings[0]?.lots,
+		).toEqual([{ shares: 5, costUsdc: 2.4 }]);
+
+		const runtimeNoHedgeBasis = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "asgn-net",
+				billingAccountId: "acct-net",
+				createdByUserId: "user-net",
+				conditionId: CONDITION_ID,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "Yes" },
+					{ tokenId: TOKEN_B, outcome: "No" },
+				],
+				config: makeConfig({
+					hedgeCapBasis: undefined,
+					maxHedgePairSum: undefined,
+					marketCapUsd: 4.8,
+					netExposureCap: true,
+				}),
+			},
+			targetId: "tgt-net",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => ({
+					conditionId: CONDITION_ID,
+					tokens: balancedInp.tokens,
+					game: balancedInp.game,
+					externalFair: balancedInp.externalFair,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => exposureRows,
+			now: () => NOW_MS,
+		});
+		await runtimeNoHedgeBasis.refreshAccount();
+		const runtimeDecision = await runtimeNoHedgeBasis.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-net",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+		});
+		const runtimeDiag = (
+			runtimeDecision.record.plan as {
+				diagnostics: {
+					capBasisCostUsdc?: number;
+					netExposureLotsUnknown?: true;
+				};
+			}
+		).diagnostics;
+		expect(runtimeDecision.status).toBe("ready");
+		expect(runtimeDiag.capBasisCostUsdc).toBe(0);
+		expect(runtimeDiag.netExposureLotsUnknown).toBeUndefined();
+	});
+
+	it("floors SELL notional IEEE-754-safely, enforces Option 1 suppression before 2x cap, checks minOrderShares/reservedOtherSellShares, and keeps restarted SELL orders", () => {
+		// Exact IEEE-754 vectors + clamping + non-positive/non-finite guards.
+		expect(flooredSellSizeUsdc(5, 0.57, 5)).toBe(2.85);
+		expect(flooredSellSizeUsdc(10, 0.57, 10)).toBe(5.7);
+		expect(flooredSellSizeUsdc(5, 0.14, 5)).toBe(0.7);
+		expect(flooredSellSizeUsdc(5.123456, 0.37, 5.123456)).toBe(1.895678);
+		expect(flooredSellSizeUsdc(10, 0.57, 3)).toBe(1.71);
+		expect(flooredSellSizeUsdc(0, 0.57, 5)).toBe(0);
+		expect(flooredSellSizeUsdc(5, 0, 5)).toBe(0);
+		expect(flooredSellSizeUsdc(5, 0.57, -1)).toBe(0);
+		expect(flooredSellSizeUsdc(Number.NaN, 0.57, 5)).toBe(0);
+
+		// Option 1 ordering: heavyIdx survives 1x marketCapUsd, then SELL(heavyIdx) suppresses
+		// BUY(heavyIdx) BEFORE the 2x marketCapUsd check so finalBuyShares recomputes to
+		// reqShares[lightIdx] (5, not commonLiftedShares = 20) and lightIdx survives 2x cap.
+		// heldCostUsdc = 3.00; marketCapUsd = 5.00 -> 1x cap = 5.00, 2x cap = 10.00.
+		// bidA = 0.05 -> reqShares[A] = 20, openingCost = 20 * 0.05 = 1.00 (3.00 + 1.00 <= 5.00).
+		// bidB ~= 0.85 -> reqShares[B] = 5, lightCost = 5 * 0.85 = 4.25 (3.00 + 4.25 <= 10.00),
+		// whereas without pre-2x suppression: 3.00 + 20 * 0.05 + 20 * 0.85 = 21.00 > 10.00.
+		const capOrderInp = makeInput({
+			externalFair: makeFair({ pStar: 0.1 }),
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.05,
+						bestBidShares: 50,
+						bestAsk: 0.09,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.85,
+						bestBidShares: 50,
+						bestAsk: 0.89,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+			],
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 6,
+						costUsdc: 3.0,
+						lots: [{ shares: 6, costUsdc: 3.0 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+			ownOrders: [
+				{
+					orderId: "heavy-buy-resting",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.05,
+					shares: 5,
+					side: "BUY",
+				},
+			],
+		});
+		const capOrderCfg = makeConfig({
+			sellUnwindEnabled: true,
+			marketCapUsd: 5.0,
+			inventoryCapShares: 30,
+			sizeShares: 5,
+			minFairPrice: 0.05,
+			maxFairPrice: 0.95,
+		});
+		const capOrderPlan = planV3Intelligent(capOrderInp, capOrderCfg);
+		expect(capOrderPlan.sellIntents).toHaveLength(1);
+		expect(capOrderPlan.sellIntents[0]?.tokenId).toBe(TOKEN_A);
+		expect(capOrderPlan.intents.map((q) => q.tokenId)).toEqual([TOKEN_B]);
+		expect(capOrderPlan.intents[0]?.shares).toBe(5);
+		expect(capOrderPlan.diagnostics.sizeShares).toBe(5);
+		expect(capOrderPlan.diagnostics.withheldTokenIds).toEqual([]);
+		expect(capOrderPlan.cancels).toEqual([
+			{
+				orderId: "heavy-buy-resting",
+				tokenId: TOKEN_A,
+				level: 0,
+				reason: "replaced",
+			},
+		]);
+
+		// Sanity check: disabling sellUnwindEnabled on the exact same input leaves BUY(A)
+		// in buyEligible at commonLiftedShares = 20, tripping 2x marketCapUsd on light leg B.
+		const noUnwindCapPlan = planV3Intelligent(capOrderInp, {
+			...capOrderCfg,
+			sellUnwindEnabled: false,
+		});
+		expect(noUnwindCapPlan.sellIntents).toEqual([]);
+		expect(noUnwindCapPlan.intents.map((q) => q.tokenId)).toEqual([TOKEN_A]);
+		expect(noUnwindCapPlan.intents[0]?.shares).toBe(20);
+		expect(noUnwindCapPlan.diagnostics.withheldTokenIds).toEqual([TOKEN_B]);
+
+		// minOrderShares + reservedOtherSellShares: reserved level-1 SELL leaves too little inventory.
+		const reservedInp = makeInput({
+			externalFair: makeFair({ pStar: 0.5 }),
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 6,
+						costUsdc: 3.0,
+						lots: [{ shares: 6, costUsdc: 3.0 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+			ownOrders: [
+				{
+					orderId: "other-sell",
+					tokenId: TOKEN_A,
+					level: 1,
+					limitPrice: 0.57,
+					shares: 4,
+					side: "SELL",
+				},
+			],
+		});
+		(
+			reservedInp.tokens[0] as { metadata: { minOrderShares: number } }
+		).metadata.minOrderShares = 3;
+		const reservedPlan = planV3Intelligent(
+			reservedInp,
+			makeConfig({ sellUnwindEnabled: true, sizeShares: 5 }),
+		);
+		// maxSellShares = 6 - 4 = 2 < minOrderShares 3 -> no SELL emitted, so BUY(A) stays allowed.
+		expect(reservedPlan.sellIntents).toEqual([]);
+		expect(reservedPlan.intents.some((q) => q.tokenId === TOKEN_A)).toBe(true);
+
+		// Post-restart slot-keep tolerance at scale=100 and scale=1000:
+		// SELL within 1.5e-6 / limitPrice is kept; SELL beyond is replaced; BUY > EPS is replaced.
+		for (const tickSize of [0.01, 0.001]) {
+			const askPrice = tickSize === 0.01 ? 0.57 : 0.571;
+			const bidPrice = tickSize === 0.01 ? 0.43 : 0.429;
+			const restartInp = makeInput(
+				{
+					externalFair: makeFair({ pStar: 0.5 }),
+					account: {
+						holdings: [
+							{
+								tokenId: TOKEN_A,
+								shares: 5.123456,
+								costUsdc: 2.5,
+								lots: [{ shares: 5.123456, costUsdc: 2.5 }],
+							},
+						],
+						foreignExposure: [],
+						observedAtMs: NOW_MS - 100,
+					},
+					tokens: [
+						{
+							...makeInput(undefined, tickSize).tokens[0]!,
+							book: {
+								bestBid: bidPrice,
+								bestBidShares: 50,
+								bestAsk: askPrice,
+								bestAskShares: 50,
+								observedAtMs: NOW_MS - 100,
+							},
+						},
+						{
+							...makeInput(undefined, tickSize).tokens[1]!,
+							book: {
+								bestBid: bidPrice,
+								bestBidShares: 50,
+								bestAsk: askPrice,
+								bestAskShares: 50,
+								observedAtMs: NOW_MS - 100,
+							},
+						},
+					],
+				},
+				tickSize,
+			);
+			const restartCfg = makeConfig({
+				sellUnwindEnabled: true,
+				sizeShares: 10,
+				maxSpreadCents: 20,
+			});
+			const freshPlan = planV3Intelligent(restartInp, restartCfg);
+			expect(freshPlan.sellIntents).toHaveLength(1);
+			const sell = freshPlan.sellIntents[0]!;
+			expect(sell.shares).toBe(
+				Number((sell.sizeUsdc / sell.limitPrice).toFixed(8)),
+			);
+
+			const keptPlan = planV3Intelligent(
+				{
+					...restartInp,
+					ownOrders: [
+						{
+							orderId: "s-restarted",
+							tokenId: sell.tokenId,
+							level: 0,
+							limitPrice: sell.limitPrice,
+							shares: sell.shares - 1e-6 / sell.limitPrice,
+							side: "SELL",
+						},
+					],
+				},
+				restartCfg,
+			);
+			expect(keptPlan.sellIntents).toEqual([]);
+			expect(
+				keptPlan.cancels.some((cancel) => cancel.orderId === "s-restarted"),
+			).toBe(false);
+
+			const driftPlan = planV3Intelligent(
+				{
+					...restartInp,
+					ownOrders: [
+						{
+							orderId: "s-drifted",
+							tokenId: sell.tokenId,
+							level: 0,
+							limitPrice: sell.limitPrice,
+							shares: sell.shares - 2e-6 / sell.limitPrice,
+							side: "SELL",
+						},
+					],
+				},
+				restartCfg,
+			);
+			expect(driftPlan.sellIntents).toHaveLength(1);
+			expect(
+				driftPlan.cancels.some(
+					(cancel) =>
+						cancel.orderId === "s-drifted" && cancel.reason === "replaced",
+				),
+			).toBe(true);
+
+			const buyLight = freshPlan.intents.find((q) => q.tokenId === TOKEN_B)!;
+			const buyDriftPlan = planV3Intelligent(
+				{
+					...restartInp,
+					ownOrders: [
+						{
+							orderId: "b-drifted",
+							tokenId: buyLight.tokenId,
+							level: 0,
+							limitPrice: buyLight.limitPrice,
+							shares: buyLight.shares - 1e-6 / buyLight.limitPrice,
+							side: "BUY",
+						},
+					],
+				},
+				restartCfg,
+			);
+			expect(
+				buyDriftPlan.cancels.some(
+					(cancel) =>
+						cancel.orderId === "b-drifted" && cancel.reason === "replaced",
+				),
+			).toBe(true);
+		}
+	});
+
+	it("passes v3 SELL sizeUsdc/shares through runtime without double-flooring churn (5.123456 @ 0.37)", async () => {
+		const cfg = makeConfig({
+			sellUnwindEnabled: true,
+			sizeShares: 10,
+			maxSpreadCents: 10,
+			minFairPrice: 0.05,
+			maxFairPrice: 0.95,
+		});
+		const inp = makeInput({
+			externalFair: makeFair({ pStar: 0.35 }),
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.33,
+						bestBidShares: 50,
+						bestAsk: 0.37,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.63,
+						bestBidShares: 50,
+						bestAsk: 0.67,
+						bestAskShares: 50,
+						observedAtMs: NOW_MS - 100,
+					},
+				},
+			],
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5.123456,
+						costUsdc: 2.0,
+						lots: [{ shares: 5.123456, costUsdc: 2.0 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 100,
+			},
+		});
+
+		const planned = planV3Intelligent(inp, cfg);
+		expect(planned.sellIntents).toHaveLength(1);
+		const sell = planned.sellIntents[0]!;
+		expect(sell.limitPrice).toBe(0.37);
+		expect(sell.sizeUsdc).toBe(1.895678);
+		expect(sell.shares).toBe(5.12345405);
+
+		const runtime = createMarketMakerRuntime({
+			assignment: {
+				assignmentId: "asgn-sell-passthrough",
+				billingAccountId: "acct-sell-passthrough",
+				createdByUserId: "user-sell-passthrough",
+				conditionId: CONDITION_ID,
+				tokens: [
+					{ tokenId: TOKEN_A, outcome: "Yes" },
+					{ tokenId: TOKEN_B, outcome: "No" },
+				],
+				config: cfg,
+			},
+			targetId: "tgt-sell-passthrough",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => ({
+					conditionId: CONDITION_ID,
+					tokens: inp.tokens,
+					game: inp.game,
+					externalFair: inp.externalFair,
+				}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [
+				{
+					target_id: "tgt-sell-passthrough",
+					algorithm_id: "poly.market-maker.two-sided",
+					token_id: TOKEN_A,
+					executed_shares: 5.123456,
+					executed_usdc: 2.0,
+					open_orders: 0,
+					lots: [
+						{
+							shares: 5.123456,
+							costUsdc: 2.0,
+							atMs: NOW_MS - 500,
+							clientOrderId: "c-buy-a",
+						},
+					],
+				},
+			],
+			now: () => NOW_MS,
+		});
+		await runtime.refreshAccount();
+		const decision = await runtime.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-sell-passthrough",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+		});
+		const sellOrder = decision.orders.find((o) => o.side === "SELL")!;
+		expect(sellOrder.sizeUsdc).toBe(sell.sizeUsdc);
+		expect(sellOrder.shares).toBe(sell.shares);
+
+		// Simulate quote-session's single final safety floor: total hops drops from 3 -> 2.
+		const qSizeUsdc = quoteSessionFlooredSellSizeUsdc(
+			sellOrder.shares,
+			sellOrder.limitPrice,
+			sellOrder.shares,
+		);
+		const restingShares = Number((qSizeUsdc / sellOrder.limitPrice).toFixed(8));
+		const shareTol = Math.max(1e-9, 1.5e-6 / sell.limitPrice);
+		expect(qSizeUsdc).toBe(1.895677);
+		expect(restingShares).toBe(5.12345135);
+		expect(Math.abs(restingShares - sell.shares)).toBeLessThanOrEqual(shareTol);
+
+		// Re-plan with resting order at post-quote-session shares: zero cancel-replace churn.
+		const keptPlan = planV3Intelligent(
+			{
+				...inp,
+				ownOrders: [
+					{
+						orderId: "s-resting-after-qs",
+						tokenId: TOKEN_A,
+						level: 0,
+						limitPrice: sellOrder.limitPrice,
+						shares: restingShares,
+						side: "SELL",
+					},
+				],
+			},
+			cfg,
+		);
+		expect(keptPlan.sellIntents).toEqual([]);
+		expect(
+			keptPlan.cancels.some(
+				(cancel) => cancel.orderId === "s-resting-after-qs",
+			),
+		).toBe(false);
 	});
 });
