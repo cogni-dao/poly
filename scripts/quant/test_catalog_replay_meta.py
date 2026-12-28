@@ -701,3 +701,42 @@ def test_external_signals_global_multi_root_dedupe_and_clock_skew(tmp_path: Path
     ext = meta["externalSignals"]["awc_metar:metar_obs"]["KLGA"]
     assert [e["atMs"] for e in ext] == [BASE_MS + 20_000, BASE_MS + 50_000]
     assert [e["payload"]["temp_c"] for e in ext] == [5.0, 4.4]
+
+
+def test_external_signals_kalshi_orderbook_delta_no_lookahead_and_dedupe(tmp_path: Path) -> None:
+    """task.1791071399: kalshi_orderbook:orderbook_delta markers round-trip with strict
+    atMs = max(ceil(ts_ns/1e6), receipt_time_ms), cross-root dedupe, and micro_price payload."""
+    root_a = tmp_path / "preview" / "boot-a"
+    root_b = tmp_path / "preview" / "boot-b"
+    info_1 = {
+        "market_slug": "nfl-nyg-det-2026-12-29",
+        "question": "Giants vs. Lions",
+        "game_start_time": "2026-12-29T01:15:00Z",
+        "minimum_order_size": 5,
+        "minimum_tick_size": 0.01,
+        "neg_risk": False,
+        "accepting_orders": True,
+        "tokens": [{"token_id": TOK_1A, "outcome": "Giants"}, {"token_id": TOK_1B, "outcome": "Lions"}],
+    }
+    _write_binary_option(root_a, COND_1, TOK_1A, "Giants", [(BASE_MS * NS, "0.01", "0", info_1)])
+    _write_binary_option(root_a, COND_1, TOK_1B, "Lions", [(BASE_MS * NS, "0.01", "0", info_1)])
+    _write_markers(
+        root_a,
+        [
+            {"seq": 1, "ts_ns": BASE_MS * NS, "kind": "subscribe", "instrument_id": None, "condition_id": COND_1, "token_id": TOK_1A, "detail": None},
+            {"seq": 2, "ts_ns": BASE_MS * NS, "kind": "subscribe", "instrument_id": None, "condition_id": COND_1, "token_id": TOK_1B, "detail": None},
+            {"seq": 3, "ts_ns": (BASE_MS + 1_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "kalshi_orderbook", "signal_type": "orderbook_delta", "entity_key": COND_1, "obs_time_ms": BASE_MS + 900, "receipt_time_ms": BASE_MS + 1_200, "dedupe_key": "KXNFLGAME-26DEC28NYGDET-NYG:c10:snapshot:4500:4700:4650", "payload": {"kalshi_ticker": "KXNFLGAME-26DEC28NYGDET-NYG", "event": "snapshot", "best_bid": 0.45, "best_ask": 0.47, "micro_price": 0.465, "inverted": False}})},
+            {"seq": 4, "ts_ns": (BASE_MS + 1_500) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "kalshi_orderbook", "signal_type": "orderbook_delta", "entity_key": COND_1, "obs_time_ms": BASE_MS + 1_450, "receipt_time_ms": BASE_MS + 1_490, "dedupe_key": "KXNFLGAME-26DEC28NYGDET-NYG:c11:delta:4600:4800:4720", "payload": {"kalshi_ticker": "KXNFLGAME-26DEC28NYGDET-NYG", "event": "delta", "best_bid": 0.46, "best_ask": 0.48, "micro_price": 0.472, "inverted": False}})},
+        ],
+    )
+    _write_markers(
+        root_b,
+        [
+            # Duplicate snapshot arriving later in root_b -> ignored; root_a kept.
+            {"seq": 1, "ts_ns": (BASE_MS + 5_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": COND_1, "token_id": None, "detail": json.dumps({"v": 1, "provider": "kalshi_orderbook", "signal_type": "orderbook_delta", "entity_key": COND_1, "obs_time_ms": BASE_MS + 900, "receipt_time_ms": BASE_MS + 5_000, "dedupe_key": "KXNFLGAME-26DEC28NYGDET-NYG:c10:snapshot:4500:4700:4650", "payload": {"kalshi_ticker": "KXNFLGAME-26DEC28NYGDET-NYG", "event": "snapshot", "best_bid": 0.99, "best_ask": 0.99, "micro_price": 0.99, "inverted": False}})},
+        ],
+    )
+    meta = meta_mod.extract_meta(f"{root_a},{root_b}")
+    stream = meta["externalSignals"]["kalshi_orderbook:orderbook_delta"][COND_1]
+    assert [e["atMs"] for e in stream] == [BASE_MS + 1_200, BASE_MS + 1_500]
+    assert [e["payload"]["micro_price"] for e in stream] == [0.465, 0.472]
