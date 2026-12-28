@@ -307,6 +307,11 @@ export class KalshiWsClient implements VenueStreamPort {
 				clearTimeout(this.idleTimer);
 				this.idleTimer = null;
 			}
+			if (this.pingTimer) {
+				clearInterval(this.pingTimer);
+				this.pingTimer = null;
+			}
+			this.clearPongTimer();
 		} else if (!this.idleTimer) {
 			this.resetIdleWatchdog();
 		}
@@ -701,6 +706,7 @@ export class KalshiWsClient implements VenueStreamPort {
 		}
 
 		if (this.channel === "orderbook_delta") {
+			if (this.pendingCloseCode !== null) return;
 			if (
 				(frame.type !== "orderbook_snapshot" &&
 					frame.type !== "orderbook_delta") ||

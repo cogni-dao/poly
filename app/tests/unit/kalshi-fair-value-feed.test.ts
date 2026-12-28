@@ -404,4 +404,53 @@ describe("KalshiFairValueFeed", () => {
 		sub2.stop();
 		feed.close();
 	});
+
+	it("suppresses register() and pre-armed coalesce timers during active HTTP 429 backoff", async () => {
+		vi.useFakeTimers();
+		const logger = makeFakeLogger();
+		const ws = makeFakeWs();
+		let rejectFirst!: (reason?: unknown) => void;
+		const listSeriesEvents = vi
+			.fn()
+			.mockImplementationOnce(
+				() =>
+					new Promise<KalshiEventMarket[]>((_resolve, reject) => {
+						rejectFirst = reject;
+					}),
+			)
+			.mockResolvedValue([KALSHI_BUF]);
+
+		const feed = createKalshiFairValueFeed({
+			logger,
+			adapter: { listSeriesEvents },
+			wsClientFactory: ws.factory,
+			registerCoalesceMs: 50,
+			reconcileMs: 30_000,
+			random: () => 0,
+		});
+
+		const sub1 = feed.register("0xabc1", NFL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(50);
+		expect(listSeriesEvents).toHaveBeenCalledTimes(1);
+
+		// Registering while reconcile #1 is in-flight sets pendingReconcile; 429 must clear it
+		// and suppress both new register() calls and pre-armed coalesce timers until Retry-After expires.
+		const sub2 = feed.register("0xabc1", NFL_MARKET, () => {});
+		rejectFirst(new KalshiRateLimitError(5_000));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		const sub3 = feed.register("0xabc1", NFL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(4_999);
+		expect(listSeriesEvents).toHaveBeenCalledTimes(1);
+
+		await vi.advanceTimersByTimeAsync(1);
+		expect(listSeriesEvents).toHaveBeenCalledTimes(2);
+		expect(ws.getStarted()).toBe(1);
+
+		sub1.stop();
+		sub2.stop();
+		sub3.stop();
+		feed.close();
+	});
 });

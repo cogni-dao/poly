@@ -349,7 +349,7 @@ export function createKalshiFairValueFeed(
 		if (coalesceTimer !== null) return;
 		coalesceTimer = setTimeout(() => {
 			coalesceTimer = null;
-			if (closed || subs.size === 0) return;
+			if (closed || subs.size === 0 || now() < rateLimitedUntilMs) return;
 			if (reconciling) {
 				pendingReconcile = true;
 			} else {
@@ -580,6 +580,10 @@ export function createKalshiFairValueFeed(
 			if (!closed && subs.size > 0) {
 				if (rateLimited) {
 					pendingReconcile = false;
+					if (coalesceTimer !== null) {
+						clearTimeout(coalesceTimer);
+						coalesceTimer = null;
+					}
 					const base =
 						restBackoffMs <= 0
 							? INITIAL_REST_BACKOFF_MS

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { generateKeyPairSync } from "node:crypto";
+import { constants, generateKeyPairSync, verify } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	classifySd1sSport,
@@ -22,11 +22,12 @@ import {
 	requiredKalshiSd1sSeriesForCandidates,
 } from "../src/adapters/kalshi/index.js";
 
-const { privateKey: TEST_RSA_PEM } = generateKeyPairSync("rsa", {
-	modulusLength: 2048,
-	privateKeyEncoding: { type: "pkcs8", format: "pem" },
-	publicKeyEncoding: { type: "spki", format: "pem" },
-});
+const { privateKey: TEST_RSA_PEM, publicKey: TEST_RSA_PUBLIC_PEM } =
+	generateKeyPairSync("rsa", {
+		modulusLength: 2048,
+		privateKeyEncoding: { type: "pkcs8", format: "pem" },
+		publicKeyEncoding: { type: "spki", format: "pem" },
+	});
 
 class FakePingWs implements KalshiWsLike {
 	readyState = 0;
@@ -575,7 +576,8 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 		client.stop();
 	});
 
-	it("supports orderbook_delta top-level channel ack and triggers seq_gap resync closing 4001", () => {
+	it("supports orderbook_delta top-level channel ack, ignores buffered frames after seq_gap, and resets seq on reconnect", () => {
+		vi.useFakeTimers();
 		const sockets: FakePingWs[] = [];
 		const frames: KalshiOrderbookFrame[] = [];
 		const resyncs: KalshiWsResyncReason[] = [];
@@ -585,6 +587,7 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 			apiKey: "key-test",
 			apiSecret: TEST_RSA_PEM,
 			channel: "orderbook_delta",
+			random: () => 0,
 			now: () => 1_700_000_000_000,
 			webSocketFactory: () => {
 				const ws = new FakePingWs(false);
@@ -648,6 +651,22 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 		expect(frames).toHaveLength(1);
 		expect(resyncs).toEqual(["seq_gap"]);
 		expect(ws.closed[0]).toEqual({ code: 4001, reason: "seq_gap" });
+
+		// Buffered snapshot arriving between seq_gap and async close MUST be ignored.
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 9,
+				seq: 1,
+				msg: {
+					market_ticker: "KXNFLGAME-26DEC28BUFNE-BUF",
+					yes_dollars_fp: [["0.55", "10"]],
+					no_dollars_fp: [["0.40", "10"]],
+				},
+			}),
+		});
+		expect(frames).toHaveLength(1);
+
 		ws.emit("close", { code: 4001 });
 		// Does not emit a redundant socket_close after seq_gap.
 		expect(resyncs).toEqual(["seq_gap"]);
@@ -656,17 +675,48 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 			errorCode: "seq_gap",
 		});
 
+		// Reconnect after 1s backoff resets seq cleanly so seq=1 snapshot is accepted.
+		vi.advanceTimersByTime(1_000);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected reconnect socket");
+		ws2.emit("open");
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 10,
+			}),
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 10,
+				seq: 1,
+				msg: {
+					market_ticker: "KXNFLGAME-26DEC28BUFNE-BUF",
+					yes_dollars_fp: [["0.52", "10"]],
+					no_dollars_fp: [["0.46", "10"]],
+				},
+			}),
+		});
+		expect(frames).toHaveLength(2);
+		expect(frames[1]).toMatchObject({ sid: 10, seq: 1 });
+		expect(resyncs).toEqual(["seq_gap"]);
+
 		client.stop();
 	});
 });
 
 describe("KalshiAdapter.listSeriesEvents", () => {
-	it("enforces 2 MiB cap and throws KalshiRateLimitError honoring Retry-After without querying remaining series", async () => {
+	it("signs url.pathname without query string, enforces 2 MiB cap, and throws KalshiRateLimitError honoring Retry-After", async () => {
 		const calls: string[] = [];
+		const seenHeaders: Array<{ url: string; headers: Headers }> = [];
 		const rateLimitAdapter = new KalshiAdapter({
 			credentials: { apiKey: "k", apiSecret: TEST_RSA_PEM },
-			fetchFn: async (input) => {
-				calls.push(String(input));
+			fetchFn: async (input, init) => {
+				const url = String(input);
+				calls.push(url);
+				seenHeaders.push({ url, headers: new Headers(init?.headers) });
 				return new Response("", {
 					status: 429,
 					headers: { "retry-after": "7" },
@@ -681,6 +731,27 @@ describe("KalshiAdapter.listSeriesEvents", () => {
 				err instanceof KalshiRateLimitError && err.retryAfterMs === 7_000,
 		);
 		expect(calls).toHaveLength(1);
+		const captured = seenHeaders[0];
+		if (!captured) throw new Error("expected captured request");
+		const parsedUrl = new URL(captured.url);
+		expect(parsedUrl.search).toContain("series_ticker=KXNFLGAME");
+		const ts = captured.headers.get("KALSHI-ACCESS-TIMESTAMP") ?? "";
+		const sig = captured.headers.get("KALSHI-ACCESS-SIGNATURE") ?? "";
+		const verifyWithPath = (path: string) =>
+			verify(
+				"RSA-SHA256",
+				Buffer.from(`${ts}GET${path}`),
+				{
+					key: TEST_RSA_PUBLIC_PEM,
+					padding: constants.RSA_PKCS1_PSS_PADDING,
+					saltLength: 32,
+				},
+				Buffer.from(sig, "base64"),
+			);
+		expect(verifyWithPath(parsedUrl.pathname)).toBe(true);
+		expect(verifyWithPath(`${parsedUrl.pathname}${parsedUrl.search}`)).toBe(
+			false,
+		);
 
 		// Streamed body exceeding 2 MiB cap throws.
 		const oversizedStream = new ReadableStream<Uint8Array>({
