@@ -20,7 +20,8 @@
  *     `now()` only; never fabricates from exchange `ts` or re-stamps quiet books.
  *   - ZERO_MS_PUSH: no `500 ms` emit throttle; pushes synchronously on initial
  *     snapshot, BBO tick change, `|ΔmicroPrice| >= 5e-4`, or valid -> `null`.
- *   - ZERO_SECRET_LOGS: emits state, ticker_count, reconnect_attempt, error_code only.
+ *   - ZERO_SECRET_LOGS: emits state, ticker_count, reconnect_attempt, error_code,
+ *     expected_seq, got_seq, sid, frame_type, update_in_flight only.
  * Side-effects: outbound Kalshi REST `/events` and WS v2 `orderbook_delta` reads.
  * Links: https://poly.cognidao.org/knowledge/poly-sports-data-feeds,
  *   work/items/task.1791071406
@@ -160,27 +161,38 @@ export function createKalshiFairValueFeed(
 	let currentState: VenueStreamState = "disabled";
 	let closed = false;
 
-	function logState(
-		state: VenueStreamState,
-		tickerCount: number,
-		reconnectAttempt: number,
-		errorCode: string | null,
-	): void {
-		currentState = state;
+	function logState(event: KalshiWsStateEvent): void {
+		currentState = event.state;
 		config.logger.info(
 			{
 				event: stateEventName,
-				state,
-				ticker_count: tickerCount,
-				reconnect_attempt: reconnectAttempt,
-				...(errorCode ? { error_code: errorCode } : {}),
+				state: event.state,
+				ticker_count: event.tickerCount,
+				reconnect_attempt: event.reconnectAttempt,
+				...(event.errorCode ? { error_code: event.errorCode } : {}),
+				...(event.expectedSeq !== undefined
+					? { expected_seq: event.expectedSeq }
+					: {}),
+				...(event.gotSeq !== undefined ? { got_seq: event.gotSeq } : {}),
+				...(event.sid !== undefined ? { sid: event.sid } : {}),
+				...(event.frameType !== undefined
+					? { frame_type: event.frameType }
+					: {}),
+				...(event.updateInFlight !== undefined
+					? { update_in_flight: event.updateInFlight }
+					: {}),
 			},
 			stateEventName,
 		);
 	}
 
 	if (!hasCreds) {
-		logState("disabled", 0, 0, "credentials_missing");
+		logState({
+			state: "disabled",
+			tickerCount: 0,
+			reconnectAttempt: 0,
+			errorCode: "credentials_missing",
+		});
 		return {
 			getState: () => "disabled",
 			register: () => noopSubscription(),
@@ -294,8 +306,7 @@ export function createKalshiFairValueFeed(
 		? config.wsClientFactory({
 				onOrderbookFrame: handleOrderbookFrame,
 				onResync: handleResync,
-				onStateChange: (ev) =>
-					logState(ev.state, ev.tickerCount, ev.reconnectAttempt, ev.errorCode),
+				onStateChange: (ev) => logState(ev),
 			})
 		: new KalshiWsClient({
 				apiKey,
@@ -307,8 +318,7 @@ export function createKalshiFairValueFeed(
 				random,
 				onOrderbookFrame: handleOrderbookFrame,
 				onResync: handleResync,
-				onStateChange: (ev) =>
-					logState(ev.state, ev.tickerCount, ev.reconnectAttempt, ev.errorCode),
+				onStateChange: (ev) => logState(ev),
 			});
 
 	function clearTimers(): void {

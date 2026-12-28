@@ -215,6 +215,11 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 			cmd: "update_subscription",
 			params: { sid: 42, action: "add_markets", market_tickers: ["T3"] },
 		});
+		// Serialized update_subscription: delete_markets waits for ok ack on id=2.
+		expect(ws.sent).toHaveLength(2);
+		ws.emit("message", {
+			data: JSON.stringify({ type: "ok", id: 2, sid: 42 }),
+		});
 		expect(ws.sent[2]).toMatchObject({
 			id: 3,
 			cmd: "update_subscription",

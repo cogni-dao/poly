@@ -36,6 +36,7 @@ import {
 	evaluateCandidateObservation,
 	evaluateInitialBatchDispatch,
 	gameFromState,
+	gamePollPhaseMs,
 	isMarketMakerSessionIdle,
 	listLiveCanaryMarkets,
 	listLiveNbaMoneylines,
@@ -9241,8 +9242,10 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		};
 		await lane.setExecution(true);
 		await settle();
-		// Risk polling cadence clamped to 60s even when selectEveryMs is 180s.
-		expect(delays[0]).toBe(60_000);
+		// Risk polling cadence clamped to 60s even when selectEveryMs is 180s; first tick snaps to lane phase.
+		const expectedPhase = gamePollPhaseMs("acct:prod-test", 60_000);
+		expect(expectedPhase).toBe(37_220);
+		expect(delays[0]).toBe(expectedPhase);
 		const firstRank = lines.find(
 			(l) =>
 				l.event === "poly.market_maker.rank" &&
@@ -9261,8 +9264,14 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 			rank_ms: expect.any(Number),
 		});
 
+		// Fire first scheduled timer at its exact wall-clock phase to assert the clamped 60s full-period follow-up.
+		clock.ms += delays[0] ?? 0;
+		timers.shift()?.();
+		await settle();
+		expect(delays[1]).toBe(60_000);
+
 		// Both concurrent sessions start at t = +60s and receive effective marketCapUsd = (100 - 20) / 4 = 20.
-		clock.ms += 60_000;
+		clock.ms = BASE_NOW + 60_000;
 		const q1a = {
 			...m1,
 			state: {
@@ -9292,11 +9301,13 @@ describe("P000-C delayed NS post-deploy admission, dynamic headroom, and rank ri
 		]);
 
 		// Next tick trips open_cost_cap: rank and entry_scan stamp risk_stopped=true and risk_stop_reason="open_cost_cap".
+		clock.ms = BASE_NOW + expectedPhase + 60_000;
 		openCostUsd = 100;
 		liveMarkets = [q1a, q1b];
 		lines.length = 0;
 		timers.shift()?.();
 		await settle();
+		expect(delays[2]).toBe(60_000);
 		expect(
 			lines.find(
 				(l) =>
@@ -10566,5 +10577,196 @@ describe("bug.5345 fail-closed no_live_feed and RN1-A1 US pre-kickoff safety", (
 		expect(h.started).toEqual([]);
 		expect(h.observed()).toEqual(["0xnew-league"]);
 		await h.lane.stop();
+	});
+});
+
+describe("lane tick wall-clock phase staggering and rank_dropped_count (task.1791071407)", () => {
+	it("staggers recurring lane ticks to distinct wall-clock phases, re-snaps after stalls, guards non-positive periods, and logs rank_dropped_count", async () => {
+		const settle = async () => {
+			for (let i = 0; i < 4; i++) {
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+		};
+		const makeLane = (opts: {
+			billingAccountId: string;
+			laneName: string;
+			selectEveryMs: number;
+			markets?: MarketMakerGameMarket[];
+		}) => {
+			const clock = { ms: BASE_NOW };
+			const delays: number[] = [];
+			const timers: (() => void)[] = [];
+			const lines: Record<string, unknown>[] = [];
+			const capture = {
+				debug() {},
+				info(obj: unknown) {
+					lines.push(obj as Record<string, unknown>);
+				},
+				warn(obj: unknown) {
+					lines.push(obj as Record<string, unknown>);
+				},
+				error(obj: unknown) {
+					lines.push(obj as Record<string, unknown>);
+				},
+				child() {
+					return capture;
+				},
+			};
+			const lane = startMarketMakerLane({
+				lane: {
+					lane: opts.laneName,
+					billingAccountId: opts.billingAccountId,
+					createdByUserId: "user",
+					venue: "paper",
+					market: { kind: "ranked_universe", liveSlots: 2, paperSlots: 0 },
+					config: { ...DEFAULT_MARKET_MAKER_CONFIG, observationSlots: 2 },
+					maxMarkets: 2,
+				},
+				listUniverse: async () => ({
+					markets: opts.markets ?? [],
+					truncatedByType: {},
+					pageCapRows: 2_500,
+				}),
+				listGameMarkets: async () => opts.markets ?? [],
+				readConditionTokens: async () => [
+					{ tokenId: "tok-a", outcome: "Yes" },
+					{ tokenId: "tok-b", outcome: "No" },
+				],
+				createFeed: (assignment) => ({
+					current: () => ({
+						conditionId: assignment.conditionId,
+						tokens: [],
+						game: null,
+					}),
+					gameObservation: () => ({ market: null, observedAtMs: clock.ms }),
+					subscribeGame: () => () => {},
+					subscribe: () => () => {},
+					refresh: async () => {},
+					stop: () => {},
+					gameGapLimitMs: 120_000,
+				}),
+				startJob: () => ({ state: () => "resting", stop: async () => {} }),
+				logger: capture,
+				now: () => clock.ms,
+				selectEveryMs: opts.selectEveryMs,
+				setTimeout: ((fn: () => void, ms: number) => {
+					delays.push(ms);
+					timers.push(fn);
+					return 0;
+				}) as unknown as typeof globalThis.setTimeout,
+				clearTimeout: (() => {}) as unknown as typeof globalThis.clearTimeout,
+			});
+			return { lane, clock, delays, timers, lines };
+		};
+
+		const phaseA = gamePollPhaseMs("acct-1:lane-a", 60_000);
+		const phaseB = gamePollPhaseMs("acct-2:lane-b", 60_000);
+		expect(phaseA).not.toBe(phaseB);
+
+		const a = makeLane({
+			billingAccountId: "acct-1",
+			laneName: "lane-a",
+			selectEveryMs: 60_000,
+		});
+		const b = makeLane({
+			billingAccountId: "acct-2",
+			laneName: "lane-b",
+			selectEveryMs: 60_000,
+		});
+		await settle();
+		expect(a.delays[0]).toBe(phaseA);
+		expect(b.delays[0]).toBe(phaseB);
+
+		// Normal tick fires on phase and reschedules full 60_000 ms period.
+		a.clock.ms += a.delays[0] ?? 0;
+		a.timers.shift()?.();
+		b.clock.ms += b.delays[0] ?? 0;
+		b.timers.shift()?.();
+		await settle();
+		expect(a.delays[1]).toBe(60_000);
+		expect(b.delays[1]).toBe(60_000);
+
+		// Stall exceeding 60_000 ms (+95_000 ms) re-snaps each lane back onto its own wall-clock phase.
+		a.clock.ms += 95_000;
+		a.timers.shift()?.();
+		b.clock.ms += 95_000;
+		b.timers.shift()?.();
+		await settle();
+		expect((a.clock.ms + (a.delays[2] ?? 0)) % 60_000).toBe(
+			(BASE_NOW + phaseA) % 60_000,
+		);
+		expect((b.clock.ms + (b.delays[2] ?? 0)) % 60_000).toBe(
+			(BASE_NOW + phaseB) % 60_000,
+		);
+		expect(a.delays[2]).toBeGreaterThan(0);
+		expect(b.delays[2]).toBeGreaterThan(0);
+
+		await a.lane.stop();
+		await b.lane.stop();
+
+		// Non-positive period guard produces 0 delay (never NaN).
+		const zero = makeLane({
+			billingAccountId: "acct-z",
+			laneName: "lane-zero",
+			selectEveryMs: 0,
+		});
+		await settle();
+		expect(zero.delays[0]).toBe(0);
+		expect(Number.isNaN(zero.delays[0])).toBe(false);
+		await zero.lane.stop();
+
+		// logRank emits rank_dropped_count when universe.eligible passes but rankMarkets drops the row.
+		const droppedMarket: MarketMakerGameMarket = {
+			conditionId: "0xlow-liq",
+			eventId: "e-low",
+			eventSlug: "nba-low-2026-12-15",
+			marketSlug: "nba-low",
+			sportsMarketType: "moneyline",
+			acceptingOrders: true,
+			closed: false,
+			endDate: new Date(BASE_NOW + 7_200_000).toISOString(),
+			volumeUsd: 100, // below minVolumeUsd ($5,000)
+			tickSize: 0.01,
+			sportTag: "nba",
+			bestBid: 0.48,
+			bestAsk: 0.5,
+			liquidityUsd: 100, // below minLiquidityUsd ($3,000)
+			negRisk: false,
+			outcomeCount: 2,
+			tokens: [
+				{ tokenId: "tok-a", outcome: "Yes" },
+				{ tokenId: "tok-b", outcome: "No" },
+			],
+			state: {
+				id: "g-low",
+				teams: [],
+				period: "Q1",
+				live: true,
+				ended: false,
+				score: null,
+				startedAt: new Date(BASE_NOW - 60_000).toISOString(),
+				finishedAt: null,
+				sport: "nba",
+			},
+		};
+		const rankLane = makeLane({
+			billingAccountId: "acct-r",
+			laneName: "lane-rank",
+			selectEveryMs: 60_000,
+			markets: [droppedMarket],
+		});
+		await rankLane.lane.setExecution(true);
+		await settle();
+		const rankLine = rankLane.lines.find(
+			(l) =>
+				l.event === "poly.market_maker.rank" &&
+				l.ranker_version === "market-ranker/v1.2",
+		);
+		expect(rankLine).toMatchObject({
+			eligible: 1,
+			rank_dropped_count: 1,
+			chosen: [],
+		});
+		await rankLane.lane.stop();
 	});
 });

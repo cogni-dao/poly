@@ -634,7 +634,7 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 		});
 		expect(frames).toHaveLength(1);
 
-		// Sequence jump 1 -> 3 must resync synchronously and close 4001.
+		// Sequence jump 1 -> 3 must resync synchronously and attempt in-place unsubscribe -> subscribe (no 4001 close yet).
 		ws.emit("message", {
 			data: JSON.stringify({
 				type: "orderbook_delta",
@@ -650,9 +650,23 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 		});
 		expect(frames).toHaveLength(1);
 		expect(resyncs).toEqual(["seq_gap"]);
-		expect(ws.closed[0]).toEqual({ code: 4001, reason: "seq_gap" });
+		expect(ws.closed).toHaveLength(0);
+		expect(ws.sent[1]).toMatchObject({
+			id: 2,
+			cmd: "unsubscribe",
+			params: { sids: [9] },
+		});
+		expect(events[events.length - 1]).toMatchObject({
+			state: "live",
+			errorCode: "seq_gap",
+			expectedSeq: 2,
+			gotSeq: 3,
+			sid: 9,
+			frameType: "orderbook_delta",
+			updateInFlight: null,
+		});
 
-		// Buffered snapshot arriving between seq_gap and async close MUST be ignored.
+		// Buffered snapshot arriving during in-place resync MUST be ignored, and reconcileSubscriptions is blocked.
 		ws.emit("message", {
 			data: JSON.stringify({
 				type: "orderbook_snapshot",
@@ -665,29 +679,35 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 				},
 			}),
 		});
+		client.subscribeTickers(["KXNFLGAME-26DEC28BUFNE-BUF"]);
+		expect(ws.sent).toHaveLength(2);
 		expect(frames).toHaveLength(1);
 
-		ws.emit("close", { code: 4001 });
-		// Does not emit a redundant socket_close after seq_gap.
-		expect(resyncs).toEqual(["seq_gap"]);
-		expect(events[events.length - 1]).toMatchObject({
-			state: "reconnecting",
-			errorCode: "seq_gap",
+		// unsubscribed ack re-subscribes on the same socket without teardown, assigning fresh sid=10 starting at seq=1.
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "unsubscribed",
+				id: 2,
+				sid: 9,
+			}),
 		});
-
-		// Reconnect after 1s backoff resets seq cleanly so seq=1 snapshot is accepted.
-		vi.advanceTimersByTime(1_000);
-		const ws2 = sockets[1];
-		if (!ws2) throw new Error("expected reconnect socket");
-		ws2.emit("open");
-		ws2.emit("message", {
+		expect(sockets).toHaveLength(1);
+		expect(ws.sent[2]).toMatchObject({
+			id: 3,
+			cmd: "subscribe",
+			params: {
+				channels: ["orderbook_delta"],
+				market_tickers: ["KXNFLGAME-26DEC28BUFNE-BUF"],
+			},
+		});
+		ws.emit("message", {
 			data: JSON.stringify({
 				type: "subscribed",
 				channel: "orderbook_delta",
 				sid: 10,
 			}),
 		});
-		ws2.emit("message", {
+		ws.emit("message", {
 			data: JSON.stringify({
 				type: "orderbook_snapshot",
 				sid: 10,
@@ -703,6 +723,462 @@ describe("KalshiWsClient reconnect diagnostics, keepalive, and orderbook_delta",
 		expect(frames[1]).toMatchObject({ sid: 10, seq: 1 });
 		expect(resyncs).toEqual(["seq_gap"]);
 
+		client.stop();
+	});
+
+	it("serializes update_subscription commands, handles error cooldowns, and empties immediately while pending", () => {
+		vi.useFakeTimers();
+		let nowMs = 1_700_000_000_000;
+		const sockets: FakePingWs[] = [];
+		const events: KalshiWsStateEvent[] = [];
+		const resyncs: KalshiWsResyncReason[] = [];
+
+		const client = new KalshiWsClient({
+			apiKey: "key-test",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			now: () => nowMs,
+			webSocketFactory: () => {
+				const ws = new FakePingWs(false);
+				sockets.push(ws);
+				return ws;
+			},
+			onStateChange: (ev) => events.push(ev),
+			onResync: (r) => resyncs.push(r),
+		});
+
+		client.start();
+		client.subscribeTickers(["T1", "T2"]);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.emit("open");
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 5,
+			}),
+		});
+
+		// Both add (T3) and delete (T1) pending: only add_markets is sent until ok/error ack.
+		client.subscribeTickers(["T2", "T3"]);
+		expect(ws.sent).toHaveLength(2);
+		expect(ws.sent[1]).toMatchObject({
+			id: 2,
+			cmd: "update_subscription",
+			params: { sid: 5, action: "add_markets", market_tickers: ["T3"] },
+		});
+
+		// Repeated subscribeTickers while pending sends nothing extra.
+		client.subscribeTickers(["T2", "T3"]);
+		expect(ws.sent).toHaveLength(2);
+
+		// Error ack on add_markets cools down T3 for 5s so delete_markets (T1) proceeds immediately.
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "error",
+				id: 2,
+				msg: { code: 12 },
+			}),
+		});
+		expect(events[events.length - 1]).toMatchObject({
+			state: "live",
+			errorCode: "kalshi_ws_error_12",
+			sid: 5,
+			updateInFlight: "add_markets",
+		});
+		expect(ws.sent[2]).toMatchObject({
+			id: 3,
+			cmd: "update_subscription",
+			params: { sid: 5, action: "delete_markets", market_tickers: ["T1"] },
+		});
+
+		// Adding T4 while delete_markets is pending waits for ok on id=3; T3 stays cooled down.
+		client.subscribeTickers(["T2", "T3", "T4"]);
+		expect(ws.sent).toHaveLength(3);
+		ws.emit("message", {
+			data: JSON.stringify({ type: "ok", id: 3, sid: 5 }),
+		});
+		expect(ws.sent[3]).toMatchObject({
+			id: 4,
+			cmd: "update_subscription",
+			params: { sid: 5, action: "add_markets", market_tickers: ["T4"] },
+		});
+
+		// Clearing desiredTickers unsubscribes immediately even while id=4 is still pending.
+		client.subscribeTickers([]);
+		expect(ws.sent[4]).toMatchObject({
+			id: 5,
+			cmd: "unsubscribe",
+			params: { sids: [5] },
+		});
+		expect(resyncs).toEqual(["empty_subscriptions"]);
+
+		// Cooldown expires after 5s; stale timer from id=4 must NOT fire after reset.
+		nowMs += 5_001;
+		vi.advanceTimersByTime(6_000);
+		expect(ws.sent).toHaveLength(5);
+		expect(ws.closed).toHaveLength(0);
+
+		client.stop();
+	});
+
+	it("tracks contiguous seq on ok frames and reports ok_seq_noncontiguous without jumping forward", () => {
+		vi.useFakeTimers();
+		const sockets: FakePingWs[] = [];
+		const events: KalshiWsStateEvent[] = [];
+		const resyncs: KalshiWsResyncReason[] = [];
+
+		const client = new KalshiWsClient({
+			apiKey: "key-test",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			now: () => 1_700_000_000_000,
+			webSocketFactory: () => {
+				const ws = new FakePingWs(false);
+				sockets.push(ws);
+				return ws;
+			},
+			onStateChange: (ev) => events.push(ev),
+			onResync: (r) => resyncs.push(r),
+		});
+
+		client.start();
+		client.subscribeTickers(["T1"]);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.emit("open");
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 7,
+			}),
+		});
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 7,
+				seq: 1,
+				msg: {
+					market_ticker: "T1",
+					yes_dollars_fp: [["0.50", "10"]],
+					no_dollars_fp: [["0.48", "10"]],
+				},
+			}),
+		});
+		client.subscribeTickers(["T1", "T2"]);
+		// Contiguous seq=2 on ok advances lastSeq so delta seq=3 succeeds cleanly.
+		ws.emit("message", {
+			data: JSON.stringify({ type: "ok", id: 2, sid: 7, seq: 2 }),
+		});
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 7,
+				seq: 3,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(resyncs).toEqual([]);
+
+		// Non-contiguous seq=6 on ok emits diagnostic and does NOT advance lastSeq past 3.
+		client.subscribeTickers(["T1", "T2", "T3"]);
+		ws.emit("message", {
+			data: JSON.stringify({ type: "ok", id: 3, sid: 7, seq: 6 }),
+		});
+		expect(events[events.length - 1]).toMatchObject({
+			state: "live",
+			errorCode: "ok_seq_noncontiguous",
+			expectedSeq: 4,
+			gotSeq: 6,
+			sid: 7,
+			frameType: "ok",
+			updateInFlight: "add_markets",
+		});
+		// Next delta with seq=4 is still accepted contiguously.
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 7,
+				seq: 4,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(resyncs).toEqual([]);
+
+		client.stop();
+	});
+
+	it("times out unacked update_subscription at 5s and falls back from in-place resync to close(4001) at 2s", () => {
+		vi.useFakeTimers();
+		const sockets: FakePingWs[] = [];
+		const events: KalshiWsStateEvent[] = [];
+		const resyncs: KalshiWsResyncReason[] = [];
+
+		const client = new KalshiWsClient({
+			apiKey: "key-test",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			random: () => 0,
+			now: () => 1_700_000_000_000,
+			webSocketFactory: () => {
+				const ws = new FakePingWs(false);
+				sockets.push(ws);
+				return ws;
+			},
+			onStateChange: (ev) => events.push(ev),
+			onResync: (r) => resyncs.push(r),
+		});
+
+		client.start();
+		client.subscribeTickers(["T1"]);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.emit("open");
+		ws.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 11,
+			}),
+		});
+		client.subscribeTickers(["T1", "T2"]);
+		expect(ws.sent[1]).toMatchObject({ id: 2, cmd: "update_subscription" });
+
+		// No ok ack for 5s -> onResync("seq_gap"), update_subscription_timeout diagnostic, and unsubscribe.
+		vi.advanceTimersByTime(5_000);
+		expect(resyncs).toEqual(["seq_gap"]);
+		expect(events[events.length - 1]).toMatchObject({
+			errorCode: "update_subscription_timeout",
+			sid: 11,
+			updateInFlight: "add_markets",
+		});
+		expect(ws.sent[2]).toMatchObject({
+			id: 3,
+			cmd: "unsubscribe",
+			params: { sids: [11] },
+		});
+		expect(ws.closed).toHaveLength(0);
+
+		// No unsubscribed ack for 2s -> fallback close(4001, "seq_gap").
+		vi.advanceTimersByTime(2_000);
+		expect(ws.closed[0]).toEqual({ code: 4001, reason: "seq_gap" });
+
+		// Buffered ok/unsubscribed after pendingCloseCode="seq_gap" are strictly ignored.
+		ws.emit("message", {
+			data: JSON.stringify({ type: "ok", id: 2, sid: 11, seq: 9 }),
+		});
+		ws.emit("message", {
+			data: JSON.stringify({ type: "unsubscribed", id: 3, sid: 11 }),
+		});
+		expect(ws.sent).toHaveLength(3);
+
+		ws.emit("close", { code: 4001 });
+		expect(resyncs).toEqual(["seq_gap"]);
+		expect(events[events.length - 1]).toMatchObject({
+			state: "reconnecting",
+			errorCode: "seq_gap",
+		});
+
+		// Reconnect resets seq cleanly.
+		vi.advanceTimersByTime(1_000);
+		expect(sockets).toHaveLength(2);
+		client.stop();
+	});
+
+	it("escalates 3 seq_gaps in 30s to close(4001), retains window across reconnects, resets on stop(), and closes immediately when sid is null", () => {
+		vi.useFakeTimers();
+		let nowMs = 1_700_000_000_000;
+		const sockets: FakePingWs[] = [];
+		const resyncs: KalshiWsResyncReason[] = [];
+		const frames: KalshiOrderbookFrame[] = [];
+
+		const client = new KalshiWsClient({
+			apiKey: "key-test",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			random: () => 0,
+			now: () => nowMs,
+			webSocketFactory: () => {
+				const ws = new FakePingWs(false);
+				sockets.push(ws);
+				return ws;
+			},
+			onOrderbookFrame: (f) => frames.push(f),
+			onResync: (r) => resyncs.push(r),
+		});
+
+		client.start();
+		client.subscribeTickers(["T1"]);
+		const ws1 = sockets[0];
+		if (!ws1) throw new Error("expected socket");
+		ws1.emit("open");
+		// Gap with sid === null closes 4001 immediately.
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				seq: 1,
+				msg: {
+					market_ticker: "T1",
+					yes_dollars_fp: [["0.50", "10"]],
+					no_dollars_fp: [["0.48", "10"]],
+				},
+			}),
+		});
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				seq: 3,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(ws1.closed[0]).toEqual({ code: 4001, reason: "seq_gap" });
+		ws1.emit("close", { code: 4001 });
+		expect(resyncs).toEqual(["seq_gap"]);
+
+		// Reconnect: 2nd gap within 30s still attempts in-place resync.
+		nowMs += 1_000;
+		vi.advanceTimersByTime(1_000);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected reconnect socket");
+		ws2.emit("open");
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 20,
+			}),
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 20,
+				seq: 1,
+				msg: {
+					market_ticker: "T1",
+					yes_dollars_fp: [["0.50", "10"]],
+					no_dollars_fp: [["0.48", "10"]],
+				},
+			}),
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 20,
+				seq: 4,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(ws2.closed).toHaveLength(0);
+		expect(ws2.sent[1]).toMatchObject({
+			cmd: "unsubscribe",
+			params: { sids: [20] },
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({ type: "unsubscribed", id: 4, sid: 20 }),
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 21,
+			}),
+		});
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 21,
+				seq: 1,
+				msg: {
+					market_ticker: "T1",
+					yes_dollars_fp: [["0.50", "10"]],
+					no_dollars_fp: [["0.48", "10"]],
+				},
+			}),
+		});
+		// 3rd gap within 30s (retained across ws1 -> ws2 reconnect) escalates straight to 4001.
+		nowMs += 5_000;
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 21,
+				seq: 5,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(ws2.closed[0]).toEqual({ code: 4001, reason: "seq_gap" });
+
+		// stop() clears seqGapTimesMs so a restarted session attempts in-place resync again.
+		client.stop();
+		client.start();
+		client.subscribeTickers(["T1"]);
+		const ws3 = sockets[2];
+		if (!ws3) throw new Error("expected restarted socket");
+		ws3.emit("open");
+		ws3.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				channel: "orderbook_delta",
+				sid: 30,
+			}),
+		});
+		ws3.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 30,
+				seq: 1,
+				msg: {
+					market_ticker: "T1",
+					yes_dollars_fp: [["0.50", "10"]],
+					no_dollars_fp: [["0.48", "10"]],
+				},
+			}),
+		});
+		ws3.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 30,
+				seq: 3,
+				msg: {
+					market_ticker: "T1",
+					side: "yes",
+					price_dollars: "0.51",
+					delta_fp: "1",
+				},
+			}),
+		});
+		expect(ws3.closed).toHaveLength(0);
+		expect(ws3.sent[1]).toMatchObject({
+			cmd: "unsubscribe",
+			params: { sids: [30] },
+		});
+		expect(frames.length).toBe(4);
 		client.stop();
 	});
 });
