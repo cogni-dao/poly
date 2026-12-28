@@ -22,6 +22,10 @@ import {
 	MARKET_MAKER_REWARDS_REASON_CLASSES,
 	type MarketMakerRewardsReason,
 } from "./rewards-overlay";
+import {
+	MARKET_MAKER_V3_REASON_CLASSES,
+	type MarketMakerV3Reason,
+} from "./v3-intelligent";
 
 export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	// Quote reasons: the plan quotes or manages inventory by its rules.
@@ -53,7 +57,9 @@ export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	crossed_book: "failure",
 	// Opt-in rewards/weather overlay reasons (task.1791071363; outside planner/).
 	...MARKET_MAKER_REWARDS_REASON_CLASSES,
+	// Opt-in v3 intelligent MM reasons (task.1791071405; outside planner/).
+	...MARKET_MAKER_V3_REASON_CLASSES,
 } as const satisfies Record<
-	MarketMakerReason | MarketMakerRewardsReason,
+	MarketMakerReason | MarketMakerRewardsReason | MarketMakerV3Reason,
 	AlgorithmReasonClass
 >);

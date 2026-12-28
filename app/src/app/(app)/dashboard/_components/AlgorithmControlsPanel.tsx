@@ -88,7 +88,7 @@ const REWARDS_RANKER_VERSION_IDS: readonly string[] = Object.keys(
 	REWARDS_RANKER_VERSIONS,
 ).reverse();
 
-type MakerEngineVersion = "v0" | "v1" | "v2";
+type MakerEngineVersion = "v0" | "v1" | "v2" | "v3";
 
 const MAKER_ENGINE_VERSION_OPTIONS: ReadonlyArray<{
 	readonly value: MakerEngineVersion;

@@ -76,7 +76,7 @@ export const MarketMakerPlannerConfigSchema = z
 		inventoryCapShares: z.number().positive(),
 		marketCapUsd: z.number().positive(),
 		realizedLegCap: z.boolean(),
-		engineVersion: z.enum(["v0", "v1", "v2"]).optional(),
+		engineVersion: z.enum(["v0", "v1", "v2", "v3"]).optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
@@ -99,10 +99,36 @@ export const MarketMakerPlannerConfigSchema = z
 		rewardsBand: MarketMakerRewardsBandSchema.optional(),
 		// Opt-in METAR T_max cancel shield (task.1791071363); observations stay input facts.
 		weatherFloor: MarketMakerWeatherFloorSchema.optional(),
+		// Opt-in engineVersion "v3" intelligent MM knobs (task.1791071405); no Zod defaults (ABSENT_IS_OLD).
+		gamma: z.number().finite().min(0.05).max(2).optional(),
+		skewMaxLogit: z.number().finite().min(0.1).max(0.8).optional(),
+		maxFeedAgeMs: z.number().int().min(100).max(5_000).optional(),
+		queueCostCents: z.number().finite().min(0).max(10).optional(),
+		adverseFreezeCents: z.number().finite().min(0).max(50).optional(),
+		sellUnwindEnabled: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
-		if (cfg.engineVersion === "v2") {
+		const v3OnlyKeys = [
+			"gamma",
+			"skewMaxLogit",
+			"maxFeedAgeMs",
+			"queueCostCents",
+			"adverseFreezeCents",
+			"sellUnwindEnabled",
+		] as const;
+		if (cfg.engineVersion !== "v3") {
+			for (const key of v3OnlyKeys) {
+				if (cfg[key] !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [key],
+						message: `${key} requires engineVersion "v3"`,
+					});
+				}
+			}
+		}
+		if (cfg.engineVersion === "v2" || cfg.engineVersion === "v3") {
 			const purged = [
 				"cancelP95Ms",
 				"filledLegPauseMs",
@@ -116,33 +142,34 @@ export const MarketMakerPlannerConfigSchema = z
 					ctx.addIssue({
 						code: z.ZodIssueCode.custom,
 						path: [key],
-						message: `${key} is purged in engineVersion "v2" (RN1 core)`,
+						message: `${key} is purged in engineVersion "${cfg.engineVersion}"`,
 					});
 				}
 			}
 		}
 		if (
-			cfg.engineVersion === "v2" &&
+			(cfg.engineVersion === "v2" || cfg.engineVersion === "v3") &&
 			cfg.maxHedgePairSum !== undefined &&
 			cfg.hedgeCapBasis !== "unmatched"
 		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["hedgeCapBasis"],
-				message:
-					'maxHedgePairSum in engineVersion "v2" requires hedgeCapBasis "unmatched"',
+				message: `maxHedgePairSum in engineVersion "${cfg.engineVersion}" requires hedgeCapBasis "unmatched"`,
 			});
 		}
 		if (
 			cfg.hedgeCapBasis !== undefined &&
-			((cfg.engineVersion !== "v1" && cfg.engineVersion !== "v2") ||
+			((cfg.engineVersion !== "v1" &&
+				cfg.engineVersion !== "v2" &&
+				cfg.engineVersion !== "v3") ||
 				cfg.maxHedgePairSum === undefined)
 		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["hedgeCapBasis"],
 				message:
-					'hedgeCapBasis requires engineVersion "v1" or "v2" and maxHedgePairSum',
+					'hedgeCapBasis requires engineVersion "v1", "v2", or "v3" and maxHedgePairSum',
 			});
 		}
 		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {

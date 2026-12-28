@@ -35,12 +35,40 @@ import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 import {
 	joinMarketMakerRewardsInput,
 	type MarketMakerRewardsConfig,
-	type MarketMakerRewardsFactsV2,
 	type MarketMakerRewardsInput,
-	type MarketMakerRewardsRunFactsV2,
 	planRewardsOverlay,
 	splitMarketMakerRewardsInput,
 } from "./rewards-overlay";
+import {
+	joinMarketMakerV3Input,
+	type MarketMakerExternalFairFact,
+	type MarketMakerV3Config,
+	type MarketMakerV3FactsV2,
+	type MarketMakerV3OwnOrder,
+	type MarketMakerV3RunFactsV2,
+	planV3Intelligent,
+	splitMarketMakerV3Input,
+} from "./v3-intelligent";
+
+type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
+	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
+	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+};
+
+type MarketMakerCombinedConfig = Omit<
+	MarketMakerRewardsConfig,
+	"engineVersion"
+> &
+	Pick<
+		MarketMakerV3Config,
+		| "engineVersion"
+		| "gamma"
+		| "skewMaxLogit"
+		| "maxFeedAgeMs"
+		| "queueCostCents"
+		| "adverseFreezeCents"
+		| "sellUnwindEnabled"
+	>;
 
 const MarketMakerRewardsBandSchema = z
 	.object({
@@ -80,7 +108,7 @@ export const MarketMakerConfigSchema = z
 		marketCapUsd: z.number().positive(),
 		// Required boolean for v0 parity; ignored when `engineVersion` is `"v1"` or `"v2"`.
 		realizedLegCap: z.boolean(),
-		engineVersion: z.enum(["v0", "v1", "v2"]).optional(),
+		engineVersion: z.enum(["v0", "v1", "v2", "v3"]).optional(),
 		cancelP95Ms: z.number().finite().nullable().optional(),
 		filledLegPauseMs: z.number().int().min(0).max(300_000).optional(),
 		requoteTicks: z.number().int().min(0).max(10).optional(),
@@ -103,10 +131,36 @@ export const MarketMakerConfigSchema = z
 		rewardsBand: MarketMakerRewardsBandSchema.optional(),
 		// Opt-in METAR T_max cancel shield (task.1791071363); observations stay input facts.
 		weatherFloor: MarketMakerWeatherFloorSchema.optional(),
+		// Opt-in engineVersion "v3" intelligent MM knobs (task.1791071405); no Zod defaults (ABSENT_IS_OLD).
+		gamma: z.number().finite().min(0.05).max(2).optional(),
+		skewMaxLogit: z.number().finite().min(0.1).max(0.8).optional(),
+		maxFeedAgeMs: z.number().int().min(100).max(5_000).optional(),
+		queueCostCents: z.number().finite().min(0).max(10).optional(),
+		adverseFreezeCents: z.number().finite().min(0).max(50).optional(),
+		sellUnwindEnabled: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
-		if (cfg.engineVersion === "v2") {
+		const v3OnlyKeys = [
+			"gamma",
+			"skewMaxLogit",
+			"maxFeedAgeMs",
+			"queueCostCents",
+			"adverseFreezeCents",
+			"sellUnwindEnabled",
+		] as const;
+		if (cfg.engineVersion !== "v3") {
+			for (const key of v3OnlyKeys) {
+				if (cfg[key] !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [key],
+						message: `${key} requires engineVersion "v3"`,
+					});
+				}
+			}
+		}
+		if (cfg.engineVersion === "v2" || cfg.engineVersion === "v3") {
 			const purged = [
 				"cancelP95Ms",
 				"filledLegPauseMs",
@@ -120,33 +174,34 @@ export const MarketMakerConfigSchema = z
 					ctx.addIssue({
 						code: z.ZodIssueCode.custom,
 						path: [key],
-						message: `${key} is purged in engineVersion "v2" (RN1 core)`,
+						message: `${key} is purged in engineVersion "${cfg.engineVersion}"`,
 					});
 				}
 			}
 		}
 		if (
-			cfg.engineVersion === "v2" &&
+			(cfg.engineVersion === "v2" || cfg.engineVersion === "v3") &&
 			cfg.maxHedgePairSum !== undefined &&
 			cfg.hedgeCapBasis !== "unmatched"
 		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["hedgeCapBasis"],
-				message:
-					'maxHedgePairSum in engineVersion "v2" requires hedgeCapBasis "unmatched"',
+				message: `maxHedgePairSum in engineVersion "${cfg.engineVersion}" requires hedgeCapBasis "unmatched"`,
 			});
 		}
 		if (
 			cfg.hedgeCapBasis !== undefined &&
-			((cfg.engineVersion !== "v1" && cfg.engineVersion !== "v2") ||
+			((cfg.engineVersion !== "v1" &&
+				cfg.engineVersion !== "v2" &&
+				cfg.engineVersion !== "v3") ||
 				cfg.maxHedgePairSum === undefined)
 		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["hedgeCapBasis"],
 				message:
-					'hedgeCapBasis requires engineVersion "v1" or "v2" and maxHedgePairSum',
+					'hedgeCapBasis requires engineVersion "v1", "v2", or "v3" and maxHedgePairSum',
 			});
 		}
 		if (cfg.takerHedgeBandShares !== undefined && cfg.engineVersion !== "v1") {
@@ -224,12 +279,61 @@ function marketMakerInputParser(
 }
 
 function marketMakerDecision(
-	input: MarketMakerRewardsInput,
-	config: MarketMakerRewardsConfig,
+	input: MarketMakerCombinedInput,
+	config: MarketMakerCombinedConfig,
 ): CanonicalAlgorithmDecision {
 	const marketId = `prediction-market:polymarket:${input.conditionId}`;
-	if (config.rewardsBand !== undefined) {
-		const rewardsPlan = planRewardsOverlay(input, config);
+	if (config.engineVersion === "v3") {
+		const v3Plan = planV3Intelligent(input, config);
+		return {
+			status:
+				v3Plan.status === "blocked"
+					? "blocked"
+					: v3Plan.intents.length > 0 ||
+							v3Plan.sellIntents.length > 0 ||
+							v3Plan.cancels.length > 0
+						? "ready"
+						: "skipped",
+			reason: v3Plan.reason,
+			orders: [
+				...v3Plan.intents.map((quote) => ({
+					market_id: marketId,
+					condition_id: input.conditionId,
+					token_id: quote.tokenId,
+					outcome: quote.outcome,
+					side: "BUY" as const,
+					size_usdc: quote.sizeUsdc,
+					shares: quote.shares,
+					limit_price: quote.limitPrice,
+					position_branch: "market_maker_v3",
+				})),
+				...v3Plan.sellIntents.map((sell) => ({
+					market_id: marketId,
+					condition_id: input.conditionId,
+					token_id: sell.tokenId,
+					outcome: sell.outcome,
+					side: "SELL" as const,
+					size_usdc: sell.sizeUsdc,
+					shares: sell.shares,
+					limit_price: sell.limitPrice,
+					position_branch: sell.positionBranch,
+				})),
+			],
+			cancellations: v3Plan.cancels.map((cancel) => ({
+				order_id: cancel.orderId,
+				reason: cancel.reason,
+				condition_id: input.conditionId,
+				token_id: cancel.tokenId,
+			})),
+			diagnostics: { source_plan: v3Plan },
+		};
+	}
+	const legacyConfig: MarketMakerRewardsConfig = {
+		...config,
+		engineVersion: config.engineVersion,
+	};
+	if (legacyConfig.rewardsBand !== undefined) {
+		const rewardsPlan = planRewardsOverlay(input, legacyConfig);
 		return {
 			status:
 				rewardsPlan.status === "blocked"
@@ -258,7 +362,7 @@ function marketMakerDecision(
 			diagnostics: { source_plan: rewardsPlan },
 		};
 	}
-	const plan: MarketMakerPlan = planTwoSidedQuotes(input, config);
+	const plan: MarketMakerPlan = planTwoSidedQuotes(input, legacyConfig);
 	return {
 		status:
 			plan.status === "blocked"
@@ -324,7 +428,13 @@ export const marketMakerDefinition: AlgorithmDefinition<
 			const parsed = MarketMakerConfigSchema.safeParse(raw);
 			return parsed.success ? (parsed.data as MarketMakerConfig) : null;
 		}),
-	splitInput(input: MarketMakerRewardsInput) {
+	splitInput(input: MarketMakerCombinedInput) {
+		if (
+			input.externalFair !== undefined ||
+			input.ownOrders.some((order) => order.side !== undefined)
+		) {
+			return splitMarketMakerV3Input(input);
+		}
 		return input.rewards !== undefined ||
 			input.externalSignals !== undefined ||
 			input.endDateMs !== undefined
@@ -332,8 +442,15 @@ export const marketMakerDefinition: AlgorithmDefinition<
 			: splitMarketMakerInput(input);
 	},
 	joinInput(facts: unknown, runFacts: unknown) {
-		const f = facts as MarketMakerRewardsFactsV2;
-		const r = runFacts as MarketMakerRewardsRunFactsV2;
+		const f = facts as MarketMakerV3FactsV2;
+		const r = runFacts as MarketMakerV3RunFactsV2;
+		if (
+			f.externalFairFact !== undefined ||
+			f.ownOrderSides !== undefined ||
+			r.externalFairObservedAtMs !== undefined
+		) {
+			return joinMarketMakerV3Input(f, r) as MarketMakerInput;
+		}
 		return f.rewards !== undefined ||
 			f.weatherFloor !== undefined ||
 			f.weatherStationExpected !== undefined ||

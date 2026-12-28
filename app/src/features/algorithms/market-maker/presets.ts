@@ -31,6 +31,7 @@
 import type { MarketMakerEntryConfig } from "./entry-config";
 import type { MarketMakerConfig } from "./planner/plan";
 import type { MarketMakerRewardsConfig } from "./rewards-overlay";
+import type { MarketMakerV3Config } from "./v3-intelligent";
 
 /** Explicit semver pattern for the profile-catalog label namespace (no version baked into ids/names/titles). */
 export const POLY_MAKER_SEMVER_PATTERN = /^\d+\.\d+\.\d+$/;
@@ -318,9 +319,22 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 	] satisfies readonly MarketMakerPreset[],
 );
 
-/** Combined entry + optional rewards overlay config type for `poly-maker` profiles. */
-export type PolyMakerProfileConfig = MarketMakerEntryConfig &
-	Pick<MarketMakerRewardsConfig, "rewardsBand" | "weatherFloor">;
+/** Combined entry + optional rewards overlay + v3 intelligent config type for `poly-maker` profiles. */
+export type PolyMakerProfileConfig = Omit<
+	MarketMakerEntryConfig,
+	"engineVersion"
+> &
+	Pick<MarketMakerRewardsConfig, "rewardsBand" | "weatherFloor"> &
+	Pick<
+		MarketMakerV3Config,
+		| "engineVersion"
+		| "gamma"
+		| "skewMaxLogit"
+		| "maxFeedAgeMs"
+		| "queueCostCents"
+		| "adverseFreezeCents"
+		| "sellUnwindEnabled"
+	>;
 
 /**
  * Production `engineVersion: "v2"` baseline (`MARKET_MAKER_PLANNER_DIGEST`).
@@ -409,10 +423,44 @@ export const POLY_MAKER_REWARDS_CONFIG: PolyMakerProfileConfig = Object.freeze({
 	}),
 });
 
+/**
+ * Opt-in `engineVersion: "v3"` intelligent continuous MM profile
+ * (`MARKET_MAKER_V3_PLANNER_DIGEST`). Keeps `sellUnwindEnabled: false` and
+ * `adverseFreezeCents: 0` so it parses and runs safely on BUY-only runtimes.
+ */
+export const POLY_MAKER_INTELLIGENT_CONFIG: PolyMakerProfileConfig =
+	Object.freeze({
+		engineVersion: "v3",
+		entryPhase: "live",
+		firstEntryWindowMs: 30_000,
+		hedgeCapBasis: "unmatched",
+		inventoryCapShares: 15,
+		levels: 1,
+		lookaheadMs: 3_600_000,
+		marketCapUsd: 60,
+		maxFairPrice: 0.9,
+		maxHedgePairSum: 0.98,
+		maxSpreadCents: 10,
+		maxUnhedgedCostUsd: 20,
+		minFairPrice: 0.1,
+		minHalfSpreadCents: 1,
+		observationSlots: 20,
+		pairSum: 0.98,
+		realizedLegCap: false,
+		sizeShares: 5,
+		gamma: 0.5,
+		skewMaxLogit: 0.45,
+		maxFeedAgeMs: 1_000,
+		queueCostCents: 0,
+		adverseFreezeCents: 0,
+		sellUnwindEnabled: false,
+	});
+
 export type PolyMakerProfileId =
 	| "poly-maker-core"
 	| "poly-maker-at-bb"
-	| "poly-maker-rewards";
+	| "poly-maker-rewards"
+	| "poly-maker-intelligent";
 
 export type PolyMakerLegacyAlias = "RN1_V2" | "RN1_V2_AT_BB" | "RN1_V2_REWARDS";
 
@@ -464,6 +512,17 @@ export const POLY_MAKER_PROFILES: readonly PolyMakerProfile[] = Object.freeze([
 		description:
 			"Converged v2 Liquidity Rewards profile with always_open_until_expiry, rewardsBand, and weatherFloor.",
 		config: POLY_MAKER_REWARDS_CONFIG,
+	},
+	{
+		id: "poly-maker-intelligent",
+		name: "poly-maker-intelligent",
+		title: "Poly Maker Intelligent",
+		semver: "0.4.0",
+		aliasSuffix: "intel",
+		deprecatedAliases: Object.freeze([] as const),
+		description:
+			"Opt-in v3 external-fair logit-AS maker profile with queue-value jump defense (sellUnwindEnabled false).",
+		config: POLY_MAKER_INTELLIGENT_CONFIG,
 	},
 ] satisfies readonly PolyMakerProfile[]);
 

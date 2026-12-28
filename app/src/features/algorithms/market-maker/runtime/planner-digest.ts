@@ -34,15 +34,31 @@ export const MARKET_MAKER_PLANNER_DIGEST =
 export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
 	"0196285d1aef424d1488591d50930ba3e7d954a8";
 
+/**
+ * Planner digest when `config.engineVersion === "v3"` (`task.1791071405`):
+ * flat git tree hash over `market-maker/planner/*.ts`,
+ * `market-maker/v3-intelligent.ts`, and `selectors/market-ranker/rules/*.ts`.
+ * Verified by `app/tests/unit/features/algorithms/market-maker-v3-intelligent.test.ts`
+ * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
+ */
+export const MARKET_MAKER_V3_PLANNER_DIGEST =
+	"5537a0fbb6ddbdea0b141a8ab4db30b1e6b3a80a";
+
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {
-	if (
-		config !== null &&
-		typeof config === "object" &&
-		"rewardsBand" in config &&
-		(config as { rewardsBand?: unknown }).rewardsBand !== undefined
-	) {
-		return MARKET_MAKER_REWARDS_PLANNER_DIGEST;
+	if (config !== null && typeof config === "object") {
+		if (
+			"engineVersion" in config &&
+			(config as { engineVersion?: unknown }).engineVersion === "v3"
+		) {
+			return MARKET_MAKER_V3_PLANNER_DIGEST;
+		}
+		if (
+			"rewardsBand" in config &&
+			(config as { rewardsBand?: unknown }).rewardsBand !== undefined
+		) {
+			return MARKET_MAKER_REWARDS_PLANNER_DIGEST;
+		}
 	}
 	return MARKET_MAKER_PLANNER_DIGEST;
 }
