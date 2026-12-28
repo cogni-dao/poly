@@ -50,7 +50,10 @@ import type {
 	QuoteFrameInput,
 } from "@/features/trading";
 // Direct module import: the pure overlay without the barrel's DB-backed ledger.
-import { withSessionFills } from "@/features/trading/quote-session";
+import {
+	flooredSellSizeUsdc,
+	withSessionFills,
+} from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
 	buildLineage,
@@ -556,6 +559,7 @@ export function createMarketMakerRuntime(
 		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
 	): void {
 		for (const fill of ownFills) {
+			if (fill.side === "SELL") continue;
 			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
 			if (!baselineExposureKnown) {
 				const existing = preBaselineFillsByOrder.get(fill.clientOrderId);
@@ -799,6 +803,7 @@ export function createMarketMakerRuntime(
 									gameStateKeyAtPlacement: meta.gameStateKeyAtPlacement,
 								}
 							: {}),
+						...(isV3 && order.side === "SELL" ? { side: "SELL" as const } : {}),
 					};
 				}),
 				...(facts !== null &&
@@ -850,7 +855,10 @@ export function createMarketMakerRuntime(
 			? ((decision.diagnostics.source_plan ?? null) as V3IntelligentPlan | null)
 			: null;
 		const sellUnwindUnsupported =
-			isV3 && v3Plan !== null && v3Plan.sellIntents.length > 0;
+			isV3 &&
+			v3Plan !== null &&
+			v3Plan.sellIntents.length > 0 &&
+			deps.assignment.config.sellUnwindEnabled !== true;
 		const plan = isV3
 			? null
 			: ((decision.diagnostics.source_plan ?? null) as MarketMakerPlan | null);
@@ -942,6 +950,31 @@ export function createMarketMakerRuntime(
 			};
 		}
 		const activePlan = isV3 ? v3Plan : plan;
+		const sellOrders =
+			isV3 &&
+			v3Plan !== null &&
+			deps.assignment.config.sellUnwindEnabled === true
+				? v3Plan.sellIntents.flatMap((sell) => {
+						const sizeUsdc = flooredSellSizeUsdc(
+							sell.shares,
+							sell.limitPrice,
+							sell.shares,
+						);
+						if (!(sizeUsdc > 0)) return [];
+						return [
+							{
+								tokenId: sell.tokenId,
+								level: sell.level,
+								outcome: sell.outcome,
+								limitPrice: sell.limitPrice,
+								shares: Number((sizeUsdc / sell.limitPrice).toFixed(8)),
+								sizeUsdc,
+								side: "SELL" as const,
+								positionBranch: "market_maker_unwind" as const,
+							},
+						];
+					})
+				: [];
 		const signature = hashCanonical({
 			algorithm_version_id: ids.algorithmVersionId,
 			status: decision.status === "blocked" ? "blocked" : "planned",
@@ -962,6 +995,16 @@ export function createMarketMakerRuntime(
 						})),
 					}
 				: {}),
+			...(sellOrders.length > 0
+				? {
+						sell_intents: sellOrders.map((sell) => ({
+							token_id: sell.tokenId,
+							level: sell.level,
+							limit_price: sell.limitPrice,
+							shares: sell.shares,
+						})),
+					}
+				: {}),
 		});
 		return {
 			status: decision.status,
@@ -971,7 +1014,9 @@ export function createMarketMakerRuntime(
 				activePlan as unknown as MarketMakerPlan | null,
 			),
 			spreadCents,
-			quoting: activePlan !== null && activePlan.quotes.length > 0,
+			quoting:
+				(activePlan !== null && activePlan.quotes.length > 0) ||
+				sellOrders.length > 0,
 			signature,
 			correlation_id: input.correlationId,
 			// IDS_ON_DEMAND: hash the input only for a row or log line that
@@ -990,24 +1035,27 @@ export function createMarketMakerRuntime(
 					runFacts: snapshot.runFacts,
 				};
 			},
-			orders: (activePlan?.intents ?? []).map((quote) => ({
-				tokenId: quote.tokenId,
-				level: quote.level,
-				outcome: quote.outcome,
-				limitPrice: quote.limitPrice,
-				shares: quote.shares,
-				sizeUsdc: quote.sizeUsdc,
-				...(isV3
-					? { positionBranch: "market_maker" as const }
-					: isRewardsBand
-						? { positionBranch: "rewards_maker" as const }
+			orders: [
+				...(activePlan?.intents ?? []).map((quote) => ({
+					tokenId: quote.tokenId,
+					level: quote.level,
+					outcome: quote.outcome,
+					limitPrice: quote.limitPrice,
+					shares: quote.shares,
+					sizeUsdc: quote.sizeUsdc,
+					...(isV3
+						? { positionBranch: "market_maker" as const }
+						: isRewardsBand
+							? { positionBranch: "rewards_maker" as const }
+							: {}),
+					...(isRewardsBand &&
+					typeof plannerInput.endDateMs === "number" &&
+					Number.isFinite(plannerInput.endDateMs)
+						? { endDate: new Date(plannerInput.endDateMs).toISOString() }
 						: {}),
-				...(isRewardsBand &&
-				typeof plannerInput.endDateMs === "number" &&
-				Number.isFinite(plannerInput.endDateMs)
-					? { endDate: new Date(plannerInput.endDateMs).toISOString() }
-					: {}),
-			})),
+				})),
+				...sellOrders,
+			],
 			cancellations: (activePlan?.cancels ?? []).map((cancel) => ({
 				orderId: cancel.orderId,
 				tokenId: cancel.tokenId,
@@ -1051,6 +1099,9 @@ export function createMarketMakerRuntime(
 								detail: activePlan.detail,
 								quotes: activePlan.quotes,
 								cancels: activePlan.cancels,
+								...(sellOrders.length > 0 && v3Plan !== null
+									? { sellIntents: v3Plan.sellIntents }
+									: {}),
 								...(plan !== null && plan.takes.length > 0
 									? { takes: plan.takes }
 									: {}),
@@ -1172,14 +1223,7 @@ export function createMarketMakerRuntime(
 			const { plannerInput, facts } = plannerInputFor(input, false);
 			if (isV3) {
 				const v3Plan = planV3Intelligent(plannerInput, deps.assignment.config);
-				if (
-					v3Plan.status !== "blocked" &&
-					v3Plan.cancels.length === 0 &&
-					!(
-						deps.assignment.config.sellUnwindEnabled === true &&
-						v3Plan.sellIntents.length > 0
-					)
-				) {
+				if (v3Plan.status !== "blocked" && v3Plan.cancels.length === 0) {
 					return null;
 				}
 				const stale = new Set(

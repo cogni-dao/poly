@@ -126,6 +126,7 @@ import {
 	type QuoteTakeIntent,
 	takeAmountUsdc,
 } from "./light-leg-take-intent";
+import { retireMergedLotsFifo } from "./merge-lot-reduction";
 import { extractVenueFillRole, ownTradesInput } from "./order-ledger";
 import {
 	AlreadyRestingError,
@@ -189,6 +190,7 @@ export interface QuoteSessionOrder {
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly placedAtMs: number;
+	readonly side?: "BUY" | "SELL";
 }
 
 export interface QuoteTrigger {
@@ -211,6 +213,7 @@ export interface QuoteSessionFill {
 	readonly observedAtMs: number;
 	/** When the session's own ledger write of this fill committed; null until it does. */
 	readonly recordedAtMs: number | null;
+	readonly side?: "BUY" | "SELL";
 }
 
 export interface QuoteDecisionInput {
@@ -237,10 +240,13 @@ export interface QuoteOrderIntent {
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly sizeUsdc: number;
+	/** Order side; defaults to `"BUY"` when absent. */
+	readonly side?: "BUY" | "SELL";
 	/** Optional order lineage tag (e.g. `"rewards_maker"` vs `"market_maker"`, task.1791071363). */
 	readonly positionBranch?:
 		| "market_maker"
 		| "market_maker_take"
+		| "market_maker_unwind"
 		| "rewards_maker"
 		| undefined;
 	/** Optional ISO expiry timestamp for bounded `findStaleOpen` grace (`rewards_maker`, task.1791071363). */
@@ -333,6 +339,7 @@ export type RetainedOrders = Map<
 		readonly clientOrderId: string;
 		readonly tokenId: string;
 		readonly createdAtMs: number;
+		readonly side?: "BUY" | "SELL";
 	}
 >;
 
@@ -462,13 +469,58 @@ function boundedDetail(detail: string | null | undefined): string | null {
 	return detail.slice(0, DETAIL_MAX_CHARS);
 }
 
+const MICRO_FLOOR_EPS = 1e-9;
+const SELL_SHARE_EPS = 1e-9;
+
+/**
+ * IEEE-754-safe micro-USDC floor for post-only SELL `size_usdc` (`task.1791071408`):
+ * `5 * 0.57 === 2.8499999999999996`, so naive `Math.floor(x * 1e6) / 1e6` drops
+ * to `2.849999` (`4.999998` shares, tripping `belowShareMin`). Adding `1e-9` recovers
+ * exact ticks while never exceeding `maxShares + 1e-9`.
+ */
+export function flooredSellSizeUsdc(
+	sellShares: number,
+	limitPrice: number,
+	maxShares: number,
+): number {
+	if (
+		!Number.isFinite(sellShares) ||
+		!Number.isFinite(limitPrice) ||
+		!Number.isFinite(maxShares) ||
+		sellShares <= 0 ||
+		limitPrice <= 0 ||
+		maxShares <= 0
+	) {
+		return 0;
+	}
+	const rawMicro = sellShares * limitPrice * 1e6;
+	const microEps = Math.max(
+		MICRO_FLOOR_EPS,
+		Math.abs(rawMicro) * Number.EPSILON * 16,
+	);
+	const micro = Math.floor(rawMicro + microEps);
+	if (micro <= 0) return 0;
+	let sizeUsdc = micro / 1e6;
+	if (sizeUsdc / limitPrice > maxShares + SELL_SHARE_EPS) {
+		sizeUsdc = Math.max(0, micro - 1) / 1e6;
+	}
+	return sizeUsdc;
+}
+
+function orderSlotKey(
+	tokenId: string,
+	level: number,
+	side?: "BUY" | "SELL",
+): string {
+	return side === "SELL" ? `${tokenId}:SELL:${level}` : `${tokenId}:${level}`;
+}
+
 /**
  * Overlay the session's own fills on a market-exposure read (OWN_FILLS_IMMEDIATE).
  * A fill whose ledger write had not committed when the read started is not in
- * the read, so its shares and cost are added to the own (target, token) row.
- * A fill recorded before the read started is already counted. When the
- * reconciler wrote a fill before the session saw it, it counts twice until the
- * next read (at most 15 s); that errs toward the inventory cap. Pure.
+ * the read, so BUY fills add shares/cost and SELL fills retire lots FIFO
+ * (deduped against `applied_sell_client_order_ids` and clamped `>= 0`).
+ * A fill recorded before the read started is already counted. Pure.
  */
 export function withSessionFills(
 	rows: readonly MarketExposureRow[],
@@ -476,8 +528,22 @@ export function withSessionFills(
 	targetId: string,
 	readStartedAtMs: number,
 ): MarketExposureRow[] {
-	const out = rows.map((row) => ({ ...row }));
-	for (const fill of fills) {
+	const out = rows.map((row) => ({
+		...row,
+		...(row.lots !== undefined ? { lots: [...row.lots] } : {}),
+	}));
+	const orderedFills = fills.some((fill) => fill.side === "SELL")
+		? [...fills].sort(
+				(a, b) =>
+					a.observedAtMs - b.observedAtMs ||
+					(a.clientOrderId < b.clientOrderId
+						? -1
+						: a.clientOrderId > b.clientOrderId
+							? 1
+							: 0),
+			)
+		: fills;
+	for (const fill of orderedFills) {
 		if (fill.recordedAtMs !== null && fill.recordedAtMs <= readStartedAtMs) {
 			continue;
 		}
@@ -486,6 +552,37 @@ export function withSessionFills(
 			(candidate) =>
 				candidate.target_id === targetId && candidate.token_id === fill.tokenId,
 		);
+		if (fill.side === "SELL") {
+			if (!row || !(row.executed_shares > 0)) continue;
+			if (row.applied_sell_client_order_ids?.includes(fill.clientOrderId)) {
+				continue;
+			}
+			const retireQty = Math.min(fill.shares, row.executed_shares);
+			if (row.lots !== undefined) {
+				const ret = retireMergedLotsFifo(row.lots, retireQty);
+				row.lots = ret.remaining;
+				let remShares = 0;
+				let remCost = 0;
+				for (const lot of ret.remaining) {
+					remShares += lot.shares;
+					remCost += lot.costUsdc;
+				}
+				row.executed_shares = remShares <= SELL_SHARE_EPS ? 0 : remShares;
+				row.executed_usdc =
+					row.executed_shares === 0 || remCost <= SELL_SHARE_EPS ? 0 : remCost;
+			} else {
+				const nextShares = row.executed_shares - retireQty;
+				const nextCost =
+					row.executed_usdc -
+					row.executed_usdc * (retireQty / row.executed_shares);
+				row.executed_shares = nextShares <= SELL_SHARE_EPS ? 0 : nextShares;
+				row.executed_usdc =
+					row.executed_shares === 0 || nextCost <= SELL_SHARE_EPS
+						? 0
+						: nextCost;
+			}
+			continue;
+		}
 		// bug.5273: the overlay fill is one more lot, newest last. A row that holds
 		// shares but carries no lots keeps none (the planner then treats the lots as
 		// unknown); a new or empty row starts its list.
@@ -1098,7 +1195,11 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 
 	/** Remember an own fill from a venue receipt; true when it is new or grew. */
 	function noteFill(
-		target: { clientOrderId: string; tokenId: string },
+		target: {
+			clientOrderId: string;
+			tokenId: string;
+			side?: "BUY" | "SELL";
+		},
 		receipt: OrderReceipt,
 		source: "cancel_read" | "place_ack",
 	): boolean {
@@ -1112,7 +1213,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				known.shares === shares &&
 				known.costUsdc !== receipt.filled_size_usdc
 			) {
-				const adverse = receipt.filled_size_usdc > known.costUsdc;
+				// For BUY fills a higher authenticated cost is adverse; for SELL fills
+				// higher proceeds are favorable, so update cost without flagging adverse.
+				const adverse =
+					target.side === "SELL"
+						? false
+						: receipt.filled_size_usdc > known.costUsdc;
 				fills.set(target.clientOrderId, {
 					...known,
 					costUsdc: receipt.filled_size_usdc,
@@ -1130,12 +1236,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			costUsdc: receipt.filled_size_usdc,
 			observedAtMs: deps.now(),
 			recordedAtMs: null,
+			...(target.side === "SELL" ? { side: "SELL" as const } : {}),
 		});
 		log.info(
 			{
 				event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 				phase: "own_fill",
 				source,
+				side: target.side ?? "BUY",
 				order_id: receipt.order_id,
 				token_id: target.tokenId,
 				filled_shares: shares,
@@ -1156,6 +1264,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		readonly orderId: string;
 		readonly clientOrderId: string;
 		readonly tokenId: string;
+		/** Order side when cancelling a live or adopted order. */
+		readonly side?: "BUY" | "SELL";
 		/** Quote ladder level when cancelling a live session order. */
 		readonly level?: number;
 		/** Venue ack time of an owned quote; absent for ledger-only rows. */
@@ -1192,15 +1302,15 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			target.shares !== undefined && target.shares > 0
 				? Math.min(matched, target.shares)
 				: matched;
-		// Without a valid price, cost the shares at 1.0 (the BUY ceiling), the
-		// same bound rehydration uses for a marker without a limit price.
+		// Without a valid price, cost BUY shares at 1.0 (ceiling) and SELL at 0.0
+		// (never 1.0), matching rehydration for a marker without a limit price.
 		noteFill(
 			target,
 			{
 				order_id: target.orderId,
 				client_order_id: target.clientOrderId,
 				status: "partial",
-				filled_size_usdc: shares * (price ?? 1),
+				filled_size_usdc: shares * (price ?? (target.side === "SELL" ? 0 : 1)),
 				...(price !== null ? { fill_price: price } : {}),
 				total_shares: shares,
 				submitted_at: new Date(deps.now()).toISOString(),
@@ -1487,7 +1597,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				);
 				const levelKey = target.level ?? 0;
 				placeCooldown.set(
-					`${target.tokenId}:${levelKey}`,
+					orderSlotKey(target.tokenId, levelKey, target.side),
 					deps.now() + placeRetryMs,
 				);
 				pendingSettlements.set(target.clientOrderId, {
@@ -2423,6 +2533,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		);
 		for (const m of markers) {
 			if (!deps.tokenIds.includes(m.token_id)) continue;
+			const markerSide: "BUY" | "SELL" = m.side === "SELL" ? "SELL" : "BUY";
 			const known = fills.get(m.client_order_id);
 			if (!known || known.shares < m.matched_shares) {
 				fillEpoch += 1;
@@ -2430,9 +2541,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					clientOrderId: m.client_order_id,
 					tokenId: m.token_id,
 					shares: m.matched_shares,
-					costUsdc: m.matched_shares * (m.limit_price ?? 1),
+					costUsdc:
+						m.matched_shares *
+						(m.limit_price ?? (markerSide === "SELL" ? 0 : 1)),
 					observedAtMs: m.latest_at_ms,
 					recordedAtMs: null,
+					...(markerSide === "SELL" ? { side: "SELL" as const } : {}),
 				});
 			}
 			if (!pendingSettlements.has(m.client_order_id)) {
@@ -2442,6 +2556,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						clientOrderId: m.client_order_id,
 						tokenId: m.token_id,
 						createdAtMs: m.created_at_ms,
+						...(markerSide === "SELL" ? { side: "SELL" as const } : {}),
 					},
 					reason: "quote_session_stopped",
 					kind: "fill_accounting_pending",
@@ -2490,12 +2605,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					unacked += 1;
 					continue;
 				}
+				const rowSide: "BUY" | "SELL" = row.side === "SELL" ? "SELL" : "BUY";
 				if (retained?.has(row.order_id)) {
 					const target = {
 						orderId: row.order_id,
 						clientOrderId: row.client_order_id,
 						tokenId: row.token_id ?? "",
 						createdAtMs: row.created_at.getTime(),
+						...(rowSide === "SELL" ? { side: "SELL" as const } : {}),
 					};
 					let result: GetOrderResult;
 					try {
@@ -2573,7 +2690,10 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						Number.isFinite(shares) &&
 						shares > 0 &&
 						!adopted.some(
-							(o) => o.tokenId === row.token_id && o.level === level,
+							(o) =>
+								o.tokenId === row.token_id &&
+								o.level === level &&
+								(o.side ?? "BUY") === rowSide,
 						)
 					) {
 						adopted.push({
@@ -2584,6 +2704,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							shares,
 							placedAtMs: target.createdAtMs,
 							placementMeta: row.placement_meta,
+							...(rowSide === "SELL" ? { side: "SELL" as const } : {}),
 						});
 						continue;
 					}
@@ -2594,6 +2715,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 						clientOrderId: row.client_order_id,
 						tokenId: row.token_id ?? "",
 						createdAtMs: row.created_at.getTime(),
+						...(rowSide === "SELL" ? { side: "SELL" as const } : {}),
 					},
 					"quote_session_stopped",
 					outsideEvaluation("sync"),
@@ -2856,6 +2978,25 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 	): Promise<
 		"unsent" | "fence_refused" | "refused" | "accepted" | "uncertain"
 	> {
+		const orderSide: "BUY" | "SELL" = order.side ?? "BUY";
+		const effectiveSizeUsdc =
+			orderSide === "SELL"
+				? flooredSellSizeUsdc(order.shares, order.limitPrice, order.shares)
+				: order.sizeUsdc;
+		if (orderSide === "SELL" && !(effectiveSizeUsdc > 0)) {
+			log.warn(
+				{
+					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
+					phase: "sell_unwind_below_floor",
+					token_id: order.tokenId,
+					quote_level: order.level,
+					limit_price: order.limitPrice,
+					shares: order.shares,
+				},
+				"sell unwind order floored to zero usdc; skipping placement",
+			);
+			return "unsent";
+		}
 		orderRevision += 1;
 		const fillId = `${deps.sessionId}:${order.tokenId}:${order.level}:${orderRevision}`;
 		const clientOrderId = clientOrderIdFor(
@@ -2867,8 +3008,8 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			provider: "polymarket",
 			market_id: deps.marketId,
 			outcome: order.outcome,
-			side: "BUY",
-			size_usdc: order.sizeUsdc,
+			side: orderSide,
+			size_usdc: effectiveSizeUsdc,
 			limit_price: order.limitPrice,
 			client_order_id: clientOrderId,
 			attributes: {
@@ -2879,6 +3020,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				quote_level: String(order.level),
 				placement_meta: order.placementMeta,
 				...carried.lineage,
+				...(orderSide === "SELL" ? { post_only: true } : {}),
 				...(order.positionBranch
 					? { position_branch: order.positionBranch }
 					: {}),
@@ -2907,13 +3049,14 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			if (error instanceof AlreadyRestingError) {
 				void requestResync();
 				placeCooldown.set(
-					`${order.tokenId}:${order.level}`,
+					orderSlotKey(order.tokenId, order.level, orderSide),
 					deps.now() + placeRetryMs,
 				);
 				log.warn(
 					{
 						event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 						phase: "slot_occupied",
+						...(orderSide === "SELL" ? { side: "SELL" } : {}),
 						token_id: order.tokenId,
 						quote_level: order.level,
 					},
@@ -2937,6 +3080,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			});
 			return "unsent";
 		}
+		// Match synchronize's `size_usdc / limit_price` share representation so
+		// post-restart adoption never triggers cancel-replace churn on SELL orders.
+		const restingShares =
+			orderSide === "SELL"
+				? Number((effectiveSizeUsdc / order.limitPrice).toFixed(8))
+				: order.shares;
 		const sentAtMs = deps.now();
 		let receipt: OrderReceipt;
 		try {
@@ -2945,7 +3094,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			const code = errorCode(error);
 			timing.placementFailed = true;
 			placeCooldown.set(
-				`${order.tokenId}:${order.level}`,
+				orderSlotKey(order.tokenId, order.level, orderSide),
 				deps.now() + placeRetryMs,
 			);
 			const refusalReason = executorRefusalReason(error);
@@ -2964,11 +3113,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				{
 					event: EVENT_NAMES.POLY_QUOTE_SESSION_STATE,
 					phase: "place_failed",
+					...(orderSide === "SELL" ? { side: "SELL" } : {}),
 					token_id: order.tokenId,
 					quote_level: order.level,
 					limit_price: order.limitPrice,
-					shares: order.shares,
-					size_usdc: order.sizeUsdc,
+					shares: restingShares,
+					size_usdc: effectiveSizeUsdc,
 					errorCode: code,
 				},
 				"quote placement failed",
@@ -3003,13 +3153,22 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					tokenId: order.tokenId,
 					level: order.level,
 					limitPrice: order.limitPrice,
-					shares: order.shares,
+					shares: restingShares,
 					placedAtMs: venueAckMs,
 					placementMeta: order.placementMeta,
+					...(orderSide === "SELL" ? { side: "SELL" as const } : {}),
 				}
 			: null;
 		if (ownedOrder) owned.push(ownedOrder);
-		noteFill({ clientOrderId, tokenId: order.tokenId }, receipt, "place_ack");
+		noteFill(
+			{
+				clientOrderId,
+				tokenId: order.tokenId,
+				...(orderSide === "SELL" ? { side: "SELL" as const } : {}),
+			},
+			receipt,
+			"place_ack",
+		);
 		try {
 			await ledger.markOrderId({
 				client_order_id: clientOrderId,
@@ -3039,10 +3198,12 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				coalesced_wakes: timing.coalescedWakes,
 				wake_waiting_at_ack: pending !== null,
 				trigger_reason: trigger.reason,
+				...(orderSide === "SELL" ? { side: "SELL" } : {}),
 				token_id: order.tokenId,
 				quote_level: order.level,
 				limit_price: order.limitPrice,
-				shares: order.shares,
+				shares: restingShares,
+				size_usdc: effectiveSizeUsdc,
 				venue_status: receipt.status,
 				rests,
 				correlation_id: decision.correlation_id,
@@ -3244,19 +3405,23 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 		rows: readonly QuoteSessionOrder[],
 		nowMs: number,
 	): QuoteDecision["orders"] {
-		const sides = new Set<string>();
+		const slots = new Set<string>();
 		return decision.orders.filter((order) => {
-			const side = `${order.tokenId}:${order.level}`;
-			if (sides.has(side)) return false;
-			sides.add(side);
+			const slot = orderSlotKey(order.tokenId, order.level, order.side);
+			if (slots.has(slot)) return false;
+			slots.add(slot);
+			const orderSide = order.side ?? "BUY";
 			if (
 				rows.some(
-					(row) => row.tokenId === order.tokenId && row.level === order.level,
+					(row) =>
+						row.tokenId === order.tokenId &&
+						row.level === order.level &&
+						(row.side ?? "BUY") === orderSide,
 				)
 			) {
 				return false;
 			}
-			const coolingUntil = placeCooldown.get(side);
+			const coolingUntil = placeCooldown.get(slot);
 			return coolingUntil === undefined || nowMs >= coolingUntil;
 		});
 	}
@@ -3606,6 +3771,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 					quote_level: order.level,
 					limit_price: order.limitPrice,
 					shares: order.shares,
+					...(order.side === "SELL" ? { side: "SELL" } : {}),
 				})),
 				...carried.lineage,
 			},
@@ -4222,6 +4388,7 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 							clientOrderId: row.client_order_id,
 							tokenId: row.token_id ?? "",
 							createdAtMs: row.created_at.getTime(),
+							...(row.side === "SELL" ? { side: "SELL" as const } : {}),
 						},
 						"quote_session_stopped",
 						outsideEvaluation("stop"),

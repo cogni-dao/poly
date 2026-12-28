@@ -748,3 +748,1002 @@ describe("order ledger fill-to-hedge hot-path RTT collapse", () => {
 		]);
 	});
 });
+
+function sequentialSelectDb(responses: unknown[][]) {
+	let idx = 0;
+	const makeChain = () => {
+		const chain: unknown = new Proxy(() => {}, {
+			get: (_target, key) =>
+				key === "then"
+					? (
+							ok: (value: unknown) => unknown,
+							bad: (error: unknown) => unknown,
+						) => Promise.resolve(responses[idx++] ?? []).then(ok, bad)
+					: () => chain,
+			apply: () => chain,
+		});
+		return chain;
+	};
+	return {
+		select: () => makeChain(),
+		execute: async () => [],
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+}
+
+describe("order-ledger mode-agnostic SELL FIFO retirement (task.1791071408 Slice A)", () => {
+	const since = new Date("2026-12-28T00:00:00.000Z");
+	const nightSince = new Date("2026-12-28T12:00:00.000Z");
+
+	it("retires paper SELL fills FIFO before merge reduction, keeps own_gross_total BUY-only, and tracks night realized loss by lotAt", async () => {
+		const readDb = sequentialSelectDb([
+			// 1. algorithmExposureWindowsQuery (summary row with sellShares > 0 and totalShares = 0 after pre-window BUY)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond1",
+					tokenId: "101",
+					totalShares: "5",
+					totalUsdc: "2.5",
+					nightShares: "0",
+					nightUsdc: "0",
+					ownShares: "5",
+					ownUsdc: "2.5",
+					sellShares: "10",
+					hasConfirmedMerge: false,
+				},
+			],
+			// 2. mode-agnostic SELL lot rows (paper pre-window BUY + in-window BUY + night SELL at a loss)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond1",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-pre-buy",
+					shares: "5",
+					lotUsdc: "3", // 0.60/sh
+					lotAt: String(since.getTime() - 10_000),
+					createdAt: new Date(since.getTime() - 10_000),
+					inWindow: false,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond1",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-in-buy",
+					shares: "5",
+					lotUsdc: "2.5", // 0.50/sh
+					lotAt: String(since.getTime() + 10_000),
+					createdAt: new Date(since.getTime() + 10_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond1",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "SELL",
+					clientOrderId: "c-night-sell",
+					shares: "10",
+					lotUsdc: "4.0", // sold 10 @ 0.40 -> retired cost 5.50 - proceeds 4.00 = +1.50 loss
+					lotAt: String(nightSince.getTime() + 5_000),
+					createdAt: new Date(nightSince.getTime() - 5_000), // lotAt decides night attribution
+					inWindow: true,
+				},
+			],
+		]);
+		const ledger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		const windows = await ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			algorithm_id: "poly.market-maker.two-sided",
+			since,
+			night_since: nightSince,
+		});
+		expect(windows?.total).toEqual([]);
+		expect(windows?.night).toEqual([]);
+		// own_gross_total stays BUY-only.
+		expect(windows?.own_gross_total).toEqual([
+			{
+				market_id: "prediction-market:polymarket:0xcond1",
+				token_id: "101",
+				executed_shares: 5,
+				executed_usdc: 2.5,
+			},
+		]);
+		// Both total and night realized loss capture +1.50 because sellAtMs (lotAt) >= night_since.
+		expect(windows?.merged_realized_loss_usd).toBeCloseTo(1.5, 9);
+		expect(windows?.night_merged_realized_loss_usd).toBeCloseTo(1.5, 9);
+	});
+
+	it("clamps realized SELL loss >= 0 on anomalous BUY cost or missing SELL proceeds", async () => {
+		const readDb = sequentialSelectDb([
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond2",
+					tokenId: "101",
+					totalShares: "5",
+					totalUsdc: "0",
+					nightShares: "5",
+					nightUsdc: "0",
+					ownShares: "5",
+					ownUsdc: "0",
+					sellShares: "5",
+					hasConfirmedMerge: false,
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond2",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-bad-cost",
+					shares: "5",
+					lotUsdc: "0",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond2",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "SELL",
+					clientOrderId: "c-sell",
+					shares: "5",
+					lotUsdc: "3",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+			],
+		]);
+		const ledger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		const windows = await ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			algorithm_id: "poly.market-maker.two-sided",
+			since,
+			night_since: nightSince,
+		});
+		expect(windows?.merged_realized_loss_usd).toBe(0);
+		expect(windows?.night_merged_realized_loss_usd).toBe(0);
+	});
+
+	it("preserves side across account-read merge adjustment and findPendingFillMarkers, and isolates paper SELL from live BUY", async () => {
+		const readDb = sequentialSelectDb([
+			// 1. accountReadStatement union (exposure row with sellShares=5 + open row with side=SELL)
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xcond3",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "10",
+					a3: "5",
+					a4: "1",
+					a5: "1000",
+					a6: JSON.stringify([
+						{ s: "5", u: "2.5", a: "100", c: "c-live-b" },
+						{ s: "5", u: "2.5", a: "200", c: "c-paper-b" },
+					]),
+					a7: "5",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+				},
+				{
+					k: "o",
+					mk: "prediction-market:polymarket:0xcond3",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "c-open-sell",
+					a2: "fill-open-sell",
+					a3: "ord-open-sell",
+					a4: "open",
+					a5: "1000",
+					a6: "paper",
+					a7: "0",
+					a8: "2.85",
+					a9: null,
+					a10: "0.57",
+					a11: "SELL",
+				},
+			],
+			// 2. computeMarketSellAdjustments fill rows: live BUY 5 + paper BUY 5 + paper SELL 5
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond3",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond3",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-paper-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "200",
+					createdAt: new Date(200),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond3",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "SELL",
+					clientOrderId: "c-paper-s",
+					shares: "5",
+					lotUsdc: "2.85",
+					lotAt: "300",
+					createdAt: new Date(300),
+				},
+			],
+			// 3. readConfirmedMergeJobsByCondition (live merge retires 2 of live BUY 5)
+			[
+				{
+					id: "merge-1",
+					conditionId: "0xcond3",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "2000000",
+					expectedUsdcAtomic: "2000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			// 4. computeMarketMergeAdjustments live fill rows (101 live 5 + 202 live 5)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond3",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond3",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-b2",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "150",
+					createdAt: new Date(150),
+				},
+			],
+			// 5. findPendingFillMarkers
+			[
+				{
+					clientOrderId: "c-pfm-sell",
+					orderId: "ord-pfm-sell",
+					createdAt: new Date(400),
+					tokenId: "101",
+					side: "SELL",
+					marker: { matched_shares: 3, limit_price: null, latest_at_ms: 450 },
+				},
+			],
+		]);
+		const ledger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		// Hold the single read slot briefly so exposure + open join one account-read batch.
+		let releaseBlocker!: () => void;
+		const blocker = new Promise<unknown[]>((resolve) => {
+			releaseBlocker = () => resolve([]);
+		});
+		const origSelect = readDb.select;
+		let firstCall = true;
+		(readDb as unknown as { select: typeof readDb.select }).select = () => {
+			if (firstCall) {
+				firstCall = false;
+				const held: unknown = new Proxy(() => {}, {
+					get: (_target, key) =>
+						key === "then"
+							? (
+									ok: (value: unknown) => unknown,
+									bad: (error: unknown) => unknown,
+								) => blocker.then(ok, bad)
+							: () => held,
+					apply: () => held,
+				});
+				return held as ReturnType<typeof origSelect>;
+			}
+			return origSelect();
+		};
+		const hold = ledger.readMakerMarketExposure?.({
+			billing_account_id: "acct-other",
+			created_by_user_id: "user-other",
+			market_id: "prediction-market:polymarket:0xother",
+		});
+		const batched = Promise.all([
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: PAPER_ACCOUNT,
+				created_by_user_id: "user-paper",
+				market_id: "prediction-market:polymarket:0xcond3",
+				with_lots: true,
+			}),
+			ledger.findOpenForMakerMarket?.({
+				billing_account_id: PAPER_ACCOUNT,
+				created_by_user_id: "user-paper",
+				target_id: "tgt-1",
+				market_id: "prediction-market:polymarket:0xcond3",
+				token_ids: ["101"],
+			}),
+		]);
+		releaseBlocker();
+		await hold;
+		const [exposure, open] = await batched;
+		// paper SELL retired paper BUY 5 -> live BUY 5 remained -> live merge retired 2 -> 3 left ($1.50)!
+		expect(exposure?.[0]?.executed_shares).toBeCloseTo(3, 9);
+		expect(exposure?.[0]?.executed_usdc).toBeCloseTo(1.5, 9);
+		expect(exposure?.[0]?.applied_sell_client_order_ids).toEqual(["c-paper-s"]);
+		expect(exposure?.[0]?.lots).toMatchObject([
+			{ shares: 3, costUsdc: 1.5, clientOrderId: "c-live-b" },
+		]);
+		// side=SELL preserved in a[10] through both SELL and MERGE nextA rebuilds.
+		expect(open?.[0]?.side).toBe("SELL");
+
+		const markers = await ledger.findPendingFillMarkers?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			target_id: "tgt-1",
+			market_id: "prediction-market:polymarket:0xcond3",
+			mode: "paper",
+		});
+		expect(markers?.[0]?.side).toBe("SELL");
+	});
+
+	it("isolates foreign-algorithm, cross-target, and pre-window SELL fills in algorithmExposureWindowsImpl", async () => {
+		// Case A: foreign algos (poly.rewards-maker with include_rewards_maker_open=false,
+		// poly.late-settle, algorithm_id=null) and pre-window SELL are excluded from P/L & subtraction.
+		const readDb = sequentialSelectDb([
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					tokenId: "101",
+					totalShares: "5",
+					totalUsdc: "2.5",
+					nightShares: "5",
+					nightUsdc: "2.5",
+					ownShares: "5",
+					ownUsdc: "2.5",
+					sellShares: "5",
+					hasConfirmedMerge: false,
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-own-pre",
+					shares: "5",
+					lotUsdc: "4.0",
+					lotAt: String(since.getTime() - 20_000),
+					createdAt: new Date(since.getTime() - 20_000),
+					inWindow: false,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "SELL",
+					clientOrderId: "c-own-pre-sell",
+					shares: "5",
+					lotUsdc: "1.0", // huge pre-window loss (-3.00) must NOT leak into window!
+					lotAt: String(since.getTime() - 10_000),
+					createdAt: new Date(since.getTime() - 10_000),
+					inWindow: false,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-own-in",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				// Foreign algorithms with large losses:
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-1",
+					algorithmId: "poly.rewards-maker",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-rew-b",
+					shares: "5",
+					lotUsdc: "4.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-1",
+					algorithmId: "poly.rewards-maker",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-rew-s",
+					shares: "5",
+					lotUsdc: "1.0",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-late",
+					algorithmId: "poly.late-settle",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-late-b",
+					shares: "5",
+					lotUsdc: "4.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-late",
+					algorithmId: "poly.late-settle",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-late-s",
+					shares: "5",
+					lotUsdc: "0.5",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-copy",
+					algorithmId: null,
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-copy-b",
+					shares: "5",
+					lotUsdc: "4.0",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4",
+					targetId: "tgt-copy",
+					algorithmId: null,
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-copy-s",
+					shares: "5",
+					lotUsdc: "0.5",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+			],
+		]);
+		const ledger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		const windows = await ledger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			algorithm_id: "poly.market-maker.two-sided",
+			since,
+			night_since: nightSince,
+		});
+		expect(windows?.total).toEqual([
+			{
+				market_id: "prediction-market:polymarket:0xcond4",
+				token_id: "101",
+				executed_shares: 5,
+				executed_usdc: 2.5,
+			},
+		]);
+		expect(windows?.night).toEqual(windows?.total);
+		expect(windows?.merged_realized_loss_usd).toBeUndefined();
+		expect(windows?.night_merged_realized_loss_usd).toBeUndefined();
+
+		// Case B: two different targets under the SAME algorithm fail closed (merge_attribution_ambiguous).
+		const ambigDb = sequentialSelectDb([
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond4b",
+					tokenId: "101",
+					totalShares: "10",
+					totalUsdc: "5",
+					nightShares: "10",
+					nightUsdc: "5",
+					ownShares: "10",
+					ownUsdc: "5",
+					sellShares: "5",
+					hasConfirmedMerge: false,
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond4b",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-t1-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4b",
+					targetId: "tgt-2",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "BUY",
+					clientOrderId: "c-t2-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond4b",
+					targetId: "tgt-2",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "paper",
+					side: "SELL",
+					clientOrderId: "c-t2-s",
+					shares: "5",
+					lotUsdc: "1.0",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+			],
+		]);
+		const ambigLedger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: ambigDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+		const ambigWindows = await ambigLedger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			algorithm_id: "poly.market-maker.two-sided",
+			since,
+			night_since: nightSince,
+		});
+		expect(ambigWindows?.total[0]?.executed_shares).toBe(10);
+		expect(ambigWindows?.merged_realized_loss_usd).toBeUndefined();
+	});
+
+	it("pre-retires only holder live SELLs before confirmed merge in windows and marketExposureImpl", async () => {
+		// live BUY 5 A ($2.50) + live BUY 5 B ($2.00) + own live SELL 3 A ($1.80 -> profit -0.30)
+		// + foreign target live SELL 2 B ($0.50 -> must NOT retire B!) + confirmed merge 5 pairs:
+		// Post-SELL live lots are 2 A + 5 B -> merge retires min(2, 5) = 2 pairs ($1.00 + $0.80 - $2.00 = -0.20)
+		// Total remaining: 0 A, 3 B ($1.20); combined realized loss = -0.50 (profit).
+		const winDb = sequentialSelectDb([
+			// 1. summary rows
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					tokenId: "101",
+					totalShares: "5",
+					totalUsdc: "2.5",
+					nightShares: "5",
+					nightUsdc: "2.5",
+					ownShares: "5",
+					ownUsdc: "2.5",
+					sellShares: "3",
+					hasConfirmedMerge: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					tokenId: "202",
+					totalShares: "5",
+					totalUsdc: "2.0",
+					nightShares: "5",
+					nightUsdc: "2.0",
+					ownShares: "5",
+					ownUsdc: "2.0",
+					sellShares: "0",
+					hasConfirmedMerge: true,
+				},
+			],
+			// 2. sellLotRows (own SELL 3 A + foreign SELL 2 B)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-a-s",
+					shares: "3",
+					lotUsdc: "1.8",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-b-b",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-other",
+					algorithmId: "poly.late-settle",
+					tokenId: "202",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-foreign-b-s",
+					shares: "2",
+					lotUsdc: "0.5",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+			],
+			// 3. confirmed merge jobs (5 pairs)
+			[
+				{
+					id: "merge-5",
+					conditionId: "0xcond5",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "5000000",
+					expectedUsdcAtomic: "5000000",
+					confirmedAt: new Date(nightSince.getTime() + 3_000),
+				},
+			],
+			// 4. live merge lotRows (same including foreign SELL 2 B)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-a-s",
+					shares: "3",
+					lotUsdc: "1.8",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-b-b",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: String(nightSince.getTime() + 1_000),
+					createdAt: new Date(nightSince.getTime() + 1_000),
+					inWindow: true,
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-other",
+					algorithmId: "poly.late-settle",
+					tokenId: "202",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-foreign-b-s",
+					shares: "2",
+					lotUsdc: "0.5",
+					lotAt: String(nightSince.getTime() + 2_000),
+					createdAt: new Date(nightSince.getTime() + 2_000),
+					inWindow: true,
+				},
+			],
+		]);
+		const winLedger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: winDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+		const win = await winLedger.readMakerAlgorithmExposureWindows?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			algorithm_id: "poly.market-maker.two-sided",
+			since,
+			night_since: nightSince,
+		});
+		expect(win?.total).toEqual([
+			{
+				market_id: "prediction-market:polymarket:0xcond5",
+				token_id: "202",
+				executed_shares: 3,
+				executed_usdc: expect.closeTo(1.2, 9),
+			},
+		]);
+		expect(win?.merged_realized_loss_usd).toBeCloseTo(-0.5, 9);
+		expect(win?.night_merged_realized_loss_usd).toBeCloseTo(-0.5, 9);
+
+		// Direct `forTenant().marketExposure()` (`marketExposureImpl`): paper SELL retires
+		// paper BUY before merge pass, foreign live SELL does NOT retire holder's live BUY.
+		const expInnerDb = sequentialSelectDb([
+			// 1. marketExposureImpl group query
+			[
+				{
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					executedShares: "5",
+					executedUsdc: "2.5",
+					sellShares: "3",
+					openOrders: "0",
+					lastIncrease: "1000",
+					lots: [{ s: "5", u: "2.5", a: "1000", c: "c-a-b" }],
+				},
+				{
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					executedShares: "5",
+					executedUsdc: "2.0",
+					sellShares: "0",
+					openOrders: "0",
+					lastIncrease: "1000",
+					lots: [{ s: "5", u: "2.0", a: "1000", c: "c-b-b" }],
+				},
+			],
+			// 2. computeMarketSellAdjustments
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "1000",
+					createdAt: new Date(1000),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-a-s",
+					shares: "3",
+					lotUsdc: "1.8",
+					lotAt: "2000",
+					createdAt: new Date(2000),
+				},
+			],
+			// 3. readConfirmedMergeJobsByCondition (merge 5 pairs)
+			[
+				{
+					id: "merge-5",
+					conditionId: "0xcond5",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "5000000",
+					expectedUsdcAtomic: "5000000",
+					confirmedAt: new Date(3000),
+				},
+			],
+			// 4. computeMarketMergeAdjustments (includes foreign live SELL 2 B)
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "1000",
+					createdAt: new Date(1000),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-a-s",
+					shares: "3",
+					lotUsdc: "1.8",
+					lotAt: "2000",
+					createdAt: new Date(2000),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-b-b",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "1000",
+					createdAt: new Date(1000),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcond5",
+					targetId: "tgt-other",
+					algorithmId: "poly.late-settle",
+					tokenId: "202",
+					mode: "live",
+					side: "SELL",
+					clientOrderId: "c-foreign-b-s",
+					shares: "2",
+					lotUsdc: "0.5",
+					lotAt: "2000",
+					createdAt: new Date(2000),
+				},
+			],
+		]);
+		const appDb = {
+			transaction: async <T>(fn: (tx: typeof expInnerDb) => Promise<T>) =>
+				fn(expInnerDb),
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		const tenantLedger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: expInnerDb,
+			appDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		}).forTenant({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "00000000-0000-4000-8000-000000000001",
+		});
+		const rows = await tenantLedger.marketExposure(
+			"prediction-market:polymarket:0xcond5",
+			{ with_lots: true },
+		);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			token_id: "202",
+			executed_shares: 3,
+			executed_usdc: expect.closeTo(1.2, 9),
+			lots: [
+				{ shares: 3, costUsdc: expect.closeTo(1.2, 9), clientOrderId: "c-b-b" },
+			],
+		});
+	});
+});
