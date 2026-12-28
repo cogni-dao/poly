@@ -399,6 +399,71 @@ export function boxZoomViewport(args: {
 }
 
 /**
+ * Resolve box-drag pixel geometry into X-only, Y-only, or diagonal zoom.
+ * Returns `null` for tiny accidental clicks (`<10×10px`).
+ */
+export function resolveBoxZoomGesture(args: {
+	readonly startX: number;
+	readonly curX: number;
+	readonly startY: number;
+	readonly curY: number;
+	readonly padLeft: number;
+	readonly padTop: number;
+	readonly xSpanPx: number;
+	readonly plotH: number;
+	readonly visFirstTs: number;
+	readonly visLastTs: number;
+	readonly xStartMs: number | null;
+	readonly xEndMs: number | null;
+	readonly yMin: number;
+	readonly yMax: number;
+	readonly yAuto: boolean;
+	readonly minSpanMs?: number;
+	readonly minYSpan?: number;
+}): CanvasViewportState | null {
+	const boxW = Math.abs(args.curX - args.startX);
+	const boxH = Math.abs(args.curY - args.startY);
+	if (boxW < 10 && boxH < 10) return null;
+	const full = boxZoomViewport({
+		visFirstTs: args.visFirstTs,
+		visLastTs: args.visLastTs,
+		yMin: args.yMin,
+		yMax: args.yMax,
+		x0Frac: (args.startX - args.padLeft) / Math.max(1, args.xSpanPx),
+		x1Frac: (args.curX - args.padLeft) / Math.max(1, args.xSpanPx),
+		y0Frac: (args.startY - args.padTop) / Math.max(1, args.plotH),
+		y1Frac: (args.curY - args.padTop) / Math.max(1, args.plotH),
+		...(args.minSpanMs !== undefined ? { minSpanMs: args.minSpanMs } : {}),
+		...(args.minYSpan !== undefined ? { minYSpan: args.minYSpan } : {}),
+	});
+	if (boxW >= 10 && boxH < 12) {
+		const isFullWidth =
+			full.xStartMs !== null &&
+			full.xEndMs !== null &&
+			(full.xEndMs - full.xStartMs) /
+				Math.max(1, args.visLastTs - args.visFirstTs) >=
+				0.995;
+		return {
+			xStartMs: isFullWidth ? args.xStartMs : full.xStartMs,
+			xEndMs: isFullWidth ? args.xEndMs : full.xEndMs,
+			yMin: args.yMin,
+			yMax: args.yMax,
+			yAuto: args.yAuto,
+		};
+	}
+	if (boxH >= 10 && boxW < 12) {
+		return {
+			xStartMs: args.xStartMs,
+			xEndMs: args.xEndMs,
+			yMin: full.yMin,
+			yMax: full.yMax,
+			yAuto: false,
+		};
+	}
+	return full;
+}
+
+/**
  * True whenever X range, Y range, or auto-fit differs from the default `0–100%` full window.
  */
 export function isViewportZoomed(vp: CanvasViewportState): boolean {

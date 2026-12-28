@@ -22,7 +22,13 @@ import type {
 	PredictionVenueId,
 	PredictionVenueQuoteEnvelope,
 } from "@cogni/poly-node-contracts";
-import { AlertTriangle, Flame } from "lucide-react";
+import {
+	getCoreRowModel,
+	getSortedRowModel,
+	type SortingState,
+	useReactTable,
+} from "@tanstack/react-table";
+import { AlertTriangle, ArrowDownWideNarrow, Flame } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useMemo, useState } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components";
@@ -31,13 +37,30 @@ import { cn } from "@/shared/util/cn";
 import { useKalshiLiveFeed } from "../hooks/useKalshiLiveFeed";
 import { usePolymarketLiveFeed } from "../hooks/usePolymarketLiveFeed";
 import { useVolatilitySnapshot } from "../hooks/useVolatilitySnapshot";
+import { MarketDataGrid } from "./MarketDataGrid";
 import { RunnerUpStrip } from "./RunnerUpStrip";
 import { TickAgeCounter } from "./TickAgeCounter";
 import { VolatilityHeroCard } from "./VolatilityHeroCard";
 import { VolatilityMethodologyFooter } from "./VolatilityMethodologyFooter";
-import { VolatilityScannerTable } from "./VolatilityScannerTable";
+import {
+	makeVolatilityScannerColumns,
+	type VolatilityScannerMeta,
+} from "./volatilityScannerColumns";
 
 type ClassFilter = "all" | PolyVolatilityMarketClass;
+
+const QUICK_SORT_OPTIONS: readonly {
+	readonly id: string;
+	readonly label: string;
+	readonly desc: boolean;
+}[] = [
+	{ id: "score", label: "Volatility", desc: true },
+	{ id: "impendingGamma", label: "Crunch", desc: true },
+	{ id: "oscillationBv", label: "Chop", desc: true },
+	{ id: "jumpShare", label: "Spikes", desc: true },
+	{ id: "tau", label: "Left", desc: false },
+	{ id: "volume", label: "Vol", desc: true },
+];
 
 function resolveKalshiEnvelope(
 	market: PolyVolatilityMarket,
@@ -120,6 +143,43 @@ export function VolatilityRadarView({
 	const liveFeed = usePolymarketLiveFeed(trackedMarkets);
 	const kalshiFeed = useKalshiLiveFeed(trackedMarkets);
 
+	const [sorting, setSorting] = useState<SortingState>([
+		{ id: "score", desc: true },
+	]);
+	const scannerColumns = useMemo(() => makeVolatilityScannerColumns(), []);
+	const scannerMeta = useMemo<VolatilityScannerMeta>(
+		() => ({
+			nowMs,
+			heroConditionId: activeHero?.conditionId ?? null,
+			effectiveJurisdiction,
+			quotesByConditionId: liveFeed.quotesByConditionId,
+			kalshiEnvelopesByConditionId: kalshiFeed.envelopesByConditionId,
+		}),
+		[
+			nowMs,
+			activeHero?.conditionId,
+			effectiveJurisdiction,
+			liveFeed.quotesByConditionId,
+			kalshiFeed.envelopesByConditionId,
+		],
+	);
+	const scannerRowSelection = useMemo(
+		() => (activeHero ? { [activeHero.conditionId]: true } : {}),
+		[activeHero],
+	);
+	const scannerTable = useReactTable({
+		data: filteredMarkets as PolyVolatilityMarket[],
+		columns: scannerColumns,
+		meta: scannerMeta,
+		enableRowSelection: true,
+		getRowId: (row) => row.conditionId,
+		getCoreRowModel: getCoreRowModel(),
+		getSortedRowModel: getSortedRowModel(),
+		state: { sorting, rowSelection: scannerRowSelection },
+		onSortingChange: setSorting,
+	});
+	const activeSortId = sorting[0]?.id ?? "score";
+
 	const handleSelectMarket = useCallback((conditionId: string) => {
 		setPinnedConditionId((prev) => (prev === conditionId ? null : conditionId));
 	}, []);
@@ -167,16 +227,11 @@ export function VolatilityRadarView({
 		>
 			{/* Header bar */}
 			<div className="flex flex-wrap items-center justify-between gap-3">
-				<div>
-					<div className="flex items-center gap-2">
-						<Flame className="size-5 text-amber-400" aria-hidden="true" />
-						<h1 className="font-bold text-xl tracking-tight sm:text-2xl">
-							Maximum Volatility
-						</h1>
-					</div>
-					<p className="mt-1 text-muted-foreground text-xs sm:text-sm">
-						Most active live markets near the finish.
-					</p>
+				<div className="flex items-center gap-2">
+					<Flame className="size-5 text-amber-400" aria-hidden="true" />
+					<h1 className="font-bold text-xl tracking-tight sm:text-2xl">
+						Maximum Volatility
+					</h1>
 				</div>
 
 				<Popover>
@@ -238,9 +293,9 @@ export function VolatilityRadarView({
 				<div className="flex flex-wrap items-center gap-1.5">
 					{(
 						[
-							{ id: "all", label: "All live" },
-							{ id: "sports_esports", label: "Sports & Esports" },
-							{ id: "crypto_short", label: "Crypto Short" },
+							{ id: "all", label: "All" },
+							{ id: "sports_esports", label: "Sports" },
+							{ id: "crypto_short", label: "Crypto" },
 						] as const
 					).map((tab) => (
 						<button
@@ -355,16 +410,44 @@ export function VolatilityRadarView({
 				</div>
 			)}
 
-			{/* Sortable scanner table */}
+			{/* Unified dark-terminal DataGrid scanner (shared with /dashboard) */}
 			{filteredMarkets.length > 0 ? (
-				<VolatilityScannerTable
-					markets={filteredMarkets}
-					heroConditionId={activeHero?.conditionId ?? null}
-					nowMs={nowMs}
-					effectiveJurisdiction={effectiveJurisdiction}
-					quotesByConditionId={liveFeed.quotesByConditionId}
-					kalshiEnvelopesByConditionId={kalshiFeed.envelopesByConditionId}
-					onSelectMarket={handleSelectMarket}
+				<MarketDataGrid<PolyVolatilityMarket>
+					table={scannerTable}
+					recordCount={filteredMarkets.length}
+					onRowClick={(market) => handleSelectMarket(market.conditionId)}
+					emptyMessage="No markets."
+					header={
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex items-center gap-2 font-semibold text-sm text-white">
+								<ArrowDownWideNarrow
+									className="size-4 text-sky-400"
+									aria-hidden="true"
+								/>
+								<span className="tabular-nums">
+									Live ({filteredMarkets.length})
+								</span>
+							</div>
+							<div className="flex flex-wrap items-center gap-1.5">
+								{QUICK_SORT_OPTIONS.map((opt) => (
+									<button
+										key={opt.id}
+										type="button"
+										aria-pressed={activeSortId === opt.id}
+										onClick={() => setSorting([{ id: opt.id, desc: opt.desc }])}
+										className={cn(
+											"rounded-full px-2.5 py-1 font-mono text-[11px] transition-colors",
+											activeSortId === opt.id
+												? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+												: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+										)}
+									>
+										{opt.label}
+									</button>
+								))}
+							</div>
+						</div>
+					}
 				/>
 			) : null}
 

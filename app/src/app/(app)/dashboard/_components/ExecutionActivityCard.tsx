@@ -38,8 +38,6 @@ import {
   MarketMakerControlPolicySchema,
   type PolyAlgorithmSlate,
   type PolyWalletOverviewInterval,
-  REWARDS_MAKER_ALGORITHM_ID,
-  RewardsMakerControlPolicySchema,
   type WalletExecutionMakerConditionStats,
   type WalletExecutionMarketGroup,
 } from "@cogni/poly-node-contracts";
@@ -246,12 +244,6 @@ export function ExecutionActivityCard({
     algorithmList.length > 0 && activeAlgoItem !== undefined && activeSlate === null;
   const maxTargetedMarkets = useMemo(() => {
     if (!activeAlgoItem?.effectiveConfig) return null;
-    if (activeAlgoItem.algorithmId === REWARDS_MAKER_ALGORITHM_ID) {
-      const parsed = RewardsMakerControlPolicySchema.safeParse(
-        activeAlgoItem.effectiveConfig
-      );
-      return parsed.success ? parsed.data.maxMarkets : null;
-    }
     const parsed = MarketMakerControlPolicySchema.safeParse(
       activeAlgoItem.effectiveConfig
     );
@@ -262,7 +254,7 @@ export function ExecutionActivityCard({
       return Math.min(clampedSlots, maxMarkets ?? clampedSlots);
     }
     return maxMarkets;
-  }, [activeAlgoItem?.algorithmId, activeAlgoItem?.effectiveConfig]);
+  }, [activeAlgoItem?.effectiveConfig]);
   const executionData = dashboard.data?.execution;
   const hasExecutionData = executionData !== undefined;
   // bug.5209: undefined = stats unavailable, so every row Open renders "—".

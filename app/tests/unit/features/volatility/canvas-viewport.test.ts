@@ -10,6 +10,7 @@ import {
 	formatPercentTick,
 	isViewportZoomed,
 	panViewport,
+	resolveBoxZoomGesture,
 	resolveVisibleXRange,
 	zoomXAround,
 	zoomYAround,
@@ -129,5 +130,76 @@ describe("canvasViewport", () => {
 				1_000_000,
 			),
 		).toEqual({ visFirstTs: 100_000, visLastTs: 400_000 });
+	});
+
+	it("resolveBoxZoomGesture distinguishes clicks, X-only, Y-only, and diagonal box drags", () => {
+		const base = {
+			padLeft: 10,
+			padTop: 24,
+			xSpanPx: 400,
+			plotH: 200,
+			visFirstTs: 0,
+			visLastTs: 1_000_000,
+			xStartMs: null,
+			xEndMs: null,
+			yMin: 0,
+			yMax: 1,
+			yAuto: false,
+		};
+		// Tiny accidental click ignored.
+		expect(
+			resolveBoxZoomGesture({
+				...base,
+				startX: 100,
+				curX: 105,
+				startY: 100,
+				curY: 104,
+			}),
+		).toBeNull();
+		// Wide horizontal drag zooms X only and preserves Y.
+		const xOnly = resolveBoxZoomGesture({
+			...base,
+			startX: 110,
+			curX: 310,
+			startY: 100,
+			curY: 106,
+		});
+		expect(xOnly?.xStartMs).toBeCloseTo(250_000, 1);
+		expect(xOnly?.xEndMs).toBeCloseTo(750_000, 1);
+		expect(xOnly?.yMin).toBe(0);
+		expect(xOnly?.yMax).toBe(1);
+		// Full-width horizontal drag while unzoomed stays null/null (not falsely zoomed).
+		const fullWidth = resolveBoxZoomGesture({
+			...base,
+			startX: 10,
+			curX: 410,
+			startY: 100,
+			curY: 106,
+		});
+		expect(fullWidth?.xStartMs).toBeNull();
+		expect(fullWidth?.xEndMs).toBeNull();
+		expect(fullWidth ? isViewportZoomed(fullWidth) : true).toBe(false);
+		// Tall vertical drag zooms Y only and leaves X unzoomed (null).
+		const yOnly = resolveBoxZoomGesture({
+			...base,
+			startX: 150,
+			curX: 155,
+			startY: 64,
+			curY: 144,
+		});
+		expect(yOnly?.xStartMs).toBeNull();
+		expect(yOnly?.xEndMs).toBeNull();
+		expect(yOnly?.yMax).toBeCloseTo(0.8, 4);
+		expect(yOnly?.yMin).toBeCloseTo(0.4, 4);
+		// Diagonal drag zooms both axes.
+		const diag = resolveBoxZoomGesture({
+			...base,
+			startX: 110,
+			curX: 310,
+			startY: 64,
+			curY: 144,
+		});
+		expect(diag?.xStartMs).toBeCloseTo(250_000, 1);
+		expect(diag?.yMax).toBeCloseTo(0.8, 4);
 	});
 });

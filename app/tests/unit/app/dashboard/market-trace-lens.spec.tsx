@@ -4,6 +4,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { MarketsTableRowGroup } from "@/app/(app)/_components/markets-table/mergeSlate";
 import { MarketTraceLens } from "@/app/(app)/dashboard/_components/MarketTraceLens";
@@ -42,6 +43,53 @@ vi.mock("@/features/volatility", () => ({
 	LiveProbabilityCanvas: (props: Record<string, unknown>) => {
 		mockCanvasProps(props);
 		return <div data-testid="mock-canvas" />;
+	},
+	MarketStreamShell: (props: {
+		testId?: string;
+		dataAttributes?: Record<string, string | undefined>;
+		ariaLabel?: string;
+		title: string;
+		isMultiLine?: boolean;
+		multiLineSummary?: ReactNode;
+		timeframes?: readonly string[];
+		activeTimeframe?: string;
+		onSelectTimeframe?: (tf: "ALL" | "GAME" | "LIVE") => void;
+		subHeader?: ReactNode;
+		canvasProps: Record<string, unknown>;
+		belowCanvas?: ReactNode;
+		footer?: ReactNode;
+	}) => {
+		mockCanvasProps(props.canvasProps);
+		return (
+			<section
+				data-testid={props.testId}
+				aria-label={props.ariaLabel}
+				{...props.dataAttributes}
+			>
+				<h2>{props.title}</h2>
+				{props.isMultiLine ? props.multiLineSummary : null}
+				{props.timeframes && props.timeframes.length >= 2 ? (
+					<div>
+						{props.timeframes.map((tf) => (
+							<button
+								key={tf}
+								type="button"
+								aria-pressed={props.activeTimeframe === tf}
+								onClick={() =>
+									props.onSelectTimeframe?.(tf as "ALL" | "GAME" | "LIVE")
+								}
+							>
+								{tf}
+							</button>
+						))}
+					</div>
+				) : null}
+				{props.subHeader}
+				<div data-testid="mock-canvas" />
+				{props.belowCanvas}
+				{props.footer}
+			</section>
+		);
 	},
 	mergeSeriesPoints: () => [],
 	shortOutcomeLabel: (s: string) => s,
@@ -373,7 +421,7 @@ describe("MarketTraceLens multi-line event and per-line P&L isolation", () => {
 				shares: 20,
 				label: "Bid No 53¢ (≡47¢) · 20 sh",
 				sublabel: "open",
-				tone: "amber",
+				tone: "rose",
 				style: "solid",
 				extendsFuture: true,
 			},
@@ -438,9 +486,11 @@ describe("MarketTraceLens multi-line event and per-line P&L isolation", () => {
 		expect(screen.getByRole("button", { name: /60-61°F/ })).toBeTruthy();
 		expect(screen.getByRole("button", { name: /64°F\+/ })).toBeTruthy();
 		expect(screen.queryByText(/Highest Tempera/)).toBeNull();
-		// Both resting orders appear in the footer strip.
-		expect(screen.getByText("Bid No 53¢ (≡47¢) · 20 sh")).toBeTruthy();
-		expect(screen.getByText("Bid Yes 44¢ · 20 sh")).toBeTruthy();
+		// Both resting orders appear in the footer strip with Polymarket green/red directional tones.
+		const bidNoChip = screen.getByText("Bid No 53¢ (≡47¢) · 20 sh");
+		const bidYesChip = screen.getByText("Bid Yes 44¢ · 20 sh");
+		expect(bidNoChip.className).toContain("text-rose-300");
+		expect(bidYesChip.className).toContain("text-emerald-300");
 	});
 
 	it("shows single-line P/L in selectionScope='line' (never parent event total)", () => {
