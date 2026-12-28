@@ -507,6 +507,9 @@ export const GAMMA_LIVE_GAME_CLIENT_KEY =
 /** task.1791071173 — one shared sports-universe source per process. */
 export const SPORTS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.sports-universe-source";
+/** task.1791071402 — one shared Gamma eventProbSum reader per process. */
+export const GAMMA_EVENT_PROB_SUM_READER_KEY =
+	"poly.market-data.gamma-event-prob-sum-reader";
 let _decisionWriter: DecisionBatchWriter | null = null;
 let _temporalConnection: TemporalConnection | null = null;
 let _workflowClient: WorkflowClient | null = null;
@@ -812,6 +815,7 @@ export function resetContainer(): void {
 	clearProcessSingleton(DECISION_BATCH_WRITER_KEY);
 	clearProcessSingleton(GAMMA_LIVE_GAME_CLIENT_KEY);
 	clearProcessSingleton(SPORTS_UNIVERSE_SOURCE_KEY);
+	clearProcessSingleton(GAMMA_EVENT_PROB_SUM_READER_KEY);
 	clearProcessSingleton(MAKER_RISK_MARKS_KEY);
 	clearProcessSingleton("poly.market-data.short-horizon-crypto-source");
 	clearProcessSingleton("poly.volatility.scanner-service");
@@ -2766,6 +2770,7 @@ function createContainer(): Container {
 					metadataModule,
 					rewardsSelectorsModule,
 					rewardsScannerModule,
+					rewardsUniverseModule,
 					restBookTopModule,
 					metarFeedModule,
 					metarParserModule,
@@ -2787,6 +2792,7 @@ function createContainer(): Container {
 					),
 					import("@/features/algorithms/selectors"),
 					import("@/bootstrap/rewards-scanner"),
+					import("@/adapters/server/market-data/rewards-universe-source"),
 					import("@/bootstrap/jobs/rest-book-top"),
 					import("@/adapters/server/market-data/metar-weather-feed"),
 					import("@/adapters/server/market-data/metar-weather-parser"),
@@ -3012,8 +3018,13 @@ function createContainer(): Container {
 									now: Date.now,
 								})
 							: null;
+						const gammaEventProbSumReader = processSingleton(
+							GAMMA_EVENT_PROB_SUM_READER_KEY,
+							() => rewardsUniverseModule.createGammaEventProbSumReader(),
+						);
 						const mapRewardsCandidate = (
 							c: import("@cogni/poly-node-contracts").PolyRewardsCandidatesResponse["candidates"][number],
+							observedAtMs: number,
 						): import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket => ({
 							conditionId: c.conditionId,
 							eventId: null,
@@ -3038,6 +3049,12 @@ function createContainer(): Container {
 								maxSpreadCents: c.metrics.maxSpreadCents,
 								minSizeShares: c.metrics.minSizeShares,
 								netExpectedDailyUsd: c.metrics.netExpectedDailyUsd,
+								...(c.metrics.eventProbSum !== undefined
+									? {
+											eventSumProb: c.metrics.eventProbSum,
+											eventSumProbObservedAtMs: observedAtMs,
+										}
+									: {}),
 							},
 							resolutionSource: c.resolutionSource ?? null,
 							groupItemTitle: c.groupItemTitle ?? null,
@@ -3079,7 +3096,9 @@ function createContainer(): Container {
 							}
 							const degraded = outcome.snapshot.status === "degraded";
 							return {
-								markets: outcome.snapshot.candidates.map(mapRewardsCandidate),
+								markets: outcome.snapshot.candidates.map((c) =>
+									mapRewardsCandidate(c, outcome.snapshot.asOfMs),
+								),
 								truncatedByType: degraded ? { rewards_degraded: 1 } : {},
 								pageCapRows: null,
 							};
@@ -3101,7 +3120,9 @@ function createContainer(): Container {
 									(c) =>
 										c.conditionId.toLowerCase() === conditionId.toLowerCase(),
 								);
-								if (match) return mapRewardsCandidate(match);
+								if (match) {
+									return mapRewardsCandidate(match, outcome.snapshot.asOfMs);
+								}
 							}
 							const gammaRow = await readGammaMarket(conditionId).catch(
 								() => null,
@@ -3252,6 +3273,14 @@ function createContainer(): Container {
 												? {
 														eventSumProbObservedAtMs:
 															market.rewardsMeta.eventSumProbObservedAtMs,
+													}
+												: {}),
+											...(market?.eventSlug?.trim()
+												? {
+														readEventSumProb: () =>
+															gammaEventProbSumReader.read(
+																market.eventSlug as string,
+															),
 													}
 												: {}),
 											books: marketSources.books,
