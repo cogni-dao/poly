@@ -507,6 +507,9 @@ export const GAMMA_LIVE_GAME_CLIENT_KEY =
 /** task.1791071173 — one shared sports-universe source per process. */
 export const SPORTS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.sports-universe-source";
+/** task.1791071406 — one shared Kalshi WS v2 orderbook_delta externalFair feed per process (v3 lanes only). */
+export const POLY_KALSHI_FAIR_VALUE_FEED_KEY =
+	"poly.market-data.kalshi-fair-value-feed";
 /** task.1791071401, task.1791071402 — one shared active-slot Gamma eventProbSum reader per process. */
 export const GAMMA_EVENT_PROB_SUM_READER_KEY =
 	"poly.market-data.gamma-event-prob-sum-reader";
@@ -806,6 +809,16 @@ function clearGameReadStats(): void {
 	clearProcessSingleton(GAME_READ_STATS_KEY);
 }
 
+/** task.1791071406 — close and forget the shared Kalshi externalFair feed (tests and reset). */
+function clearKalshiFairValueFeed(): void {
+	const held = processSingleton<
+		| import("@/adapters/server/market-data/kalshi-fair-value-feed").KalshiFairValueFeed
+		| null
+	>(POLY_KALSHI_FAIR_VALUE_FEED_KEY, () => null);
+	held?.close();
+	clearProcessSingleton(POLY_KALSHI_FAIR_VALUE_FEED_KEY);
+}
+
 /**
  * Reset the singleton container.
  * For tests only - allows fresh container between test runs.
@@ -819,6 +832,7 @@ export function resetContainer(): void {
 	clearProcessSingleton(MAKER_RISK_MARKS_KEY);
 	clearProcessSingleton("poly.market-data.short-horizon-crypto-source");
 	clearProcessSingleton("poly.volatility.scanner-service");
+	clearKalshiFairValueFeed();
 	clearGameReadStats();
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
@@ -2870,6 +2884,39 @@ function createContainer(): Container {
 						},
 					});
 				_marketMakerQuoteStops.push(() => cancelAggregator.stop());
+				// task.1791071406: register the shared Kalshi externalFair singleton stop
+				// strictly once per startBackgroundJobs lifecycle (never in per-lane stopLane
+				// or boot catch, so sibling v3 lanes stay alive).
+				let kalshiFairFeedRegistered = false;
+				const toExternalFairMarketInfo = (
+					market:
+						| import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket
+						| null
+						| undefined,
+				):
+					| import("@/features/algorithms/market-maker/runtime").MarketMakerExternalFairMarketInfo
+					| null => {
+					if (market?.tokens?.length !== 2) {
+						return null;
+					}
+					const t0 = market.tokens[0];
+					const t1 = market.tokens[1];
+					if (!t0 || !t1) return null;
+					const startedAt = market.state?.startedAt;
+					const parsedStart = startedAt ? Date.parse(startedAt) : Number.NaN;
+					return {
+						conditionId: market.conditionId,
+						eventSlug: market.eventSlug,
+						marketSlug: market.marketSlug ?? null,
+						seriesSlug: market.seriesSlug ?? null,
+						eventTitle: market.eventTitle ?? null,
+						marketTitle: market.marketTitle ?? market.question ?? null,
+						sportsMarketType: market.sportsMarketType,
+						outcomes: [t0.outcome, t1.outcome],
+						gameStartMs: Number.isFinite(parsedStart) ? parsedStart : null,
+						endDate: market.endDate ?? null,
+					};
+				};
 				const bootLane = async (
 					control: import("@/features/algorithms/market-maker/runtime").MakerRuntimeControl,
 				): Promise<
@@ -3012,6 +3059,44 @@ function createContainer(): Container {
 						}
 						const isRewardsUniverse =
 							resolvedLane.market.kind === "rewards_ranked_universe";
+						const isV3Engine =
+							(policy.config as { engineVersion?: unknown }).engineVersion ===
+							"v3";
+						let kalshiFairFeed:
+							| import("@/adapters/server/market-data/kalshi-fair-value-feed").KalshiFairValueFeed
+							| null = null;
+						if (isV3Engine && !isRewardsUniverse) {
+							const kalshiFairFeedModule = await import(
+								"@/adapters/server/market-data/kalshi-fair-value-feed"
+							);
+							if (!current()) {
+								await marketSources.close();
+								return;
+							}
+							kalshiFairFeed = processSingleton(
+								POLY_KALSHI_FAIR_VALUE_FEED_KEY,
+								() => {
+									const env = serverEnv();
+									return kalshiFairFeedModule.createKalshiFairValueFeed({
+										apiKey: env.KALSHI_API_KEY,
+										apiSecret: env.KALSHI_API_SECRET,
+										logger: providerLog,
+										stateEventName: EVENT_NAMES.POLY_KALSHI_STREAM_STATE,
+										resolveMarket: async (conditionId) =>
+											toExternalFairMarketInfo(
+												await readGammaMarket(conditionId).catch(() => null),
+											),
+									});
+								},
+							);
+							if (!kalshiFairFeedRegistered) {
+								kalshiFairFeedRegistered = true;
+								_marketMakerQuoteStops.push(async () => {
+									kalshiFairFeed?.close();
+									clearProcessSingleton(POLY_KALSHI_FAIR_VALUE_FEED_KEY);
+								});
+							}
+						}
 						metarFeed = isRewardsUniverse
 							? metarFeedModule.createMetarWeatherFeed({
 									logger: providerLog,
@@ -3297,6 +3382,14 @@ function createContainer(): Container {
 									logger: providerLog,
 									lane: resolvedLane.lane,
 									mode: laneVenue,
+									...(kalshiFairFeed
+										? {
+												externalFair: {
+													port: kalshiFairFeed,
+													market: toExternalFairMarketInfo(market),
+												},
+											}
+										: {}),
 									// bug.5253: one recorder per process, one summary line per lane per minute.
 									gameReadStats: processSingleton(GAME_READ_STATS_KEY, () => {
 										const stats = feedModule.createGameReadStats({
