@@ -25,7 +25,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, ChevronDown, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import type { MarketsTableRowGroup } from "@/app/(app)/_components/markets-table/mergeSlate";
 import {
@@ -35,13 +35,12 @@ import {
 	formatPositionDirectionSummary,
 } from "@/features/algorithms/market-trace-position";
 import {
-	AnimatedNumber,
 	type CanvasMultiSeries,
 	type CanvasProbabilityPoint,
 	type ChartTimeframe,
 	type LiveFeedMarketTarget,
 	type LiveProbabilityAlgoOverlay,
-	LiveProbabilityCanvas,
+	MarketStreamShell,
 	type MultiHistoryTarget,
 	mergeSeriesPoints,
 	shortOutcomeLabel,
@@ -749,8 +748,6 @@ export function MarketTraceLens({
 		effectiveCid ?? normalizedCid,
 	);
 
-	const pctA = Math.round(liveMid * 100);
-	const pctB = 100 - pctA;
 	const availableTimeframes: readonly ChartTimeframe[] = hasGameStart
 		? ["ALL", "GAME", "LIVE"]
 		: ["ALL", "LIVE"];
@@ -801,347 +798,281 @@ export function MarketTraceLens({
 	const stageFallback = inspectedSib ? "No position" : rowStageSummary(row);
 	const reserveSiblingBar = isMultiLineEvent || Boolean(distinctEventSlug);
 
-	return (
-		<div
-			data-testid="market-trace-lens"
-			data-condition-id={effectiveCid}
-			data-view-mode={showEventMultiView ? "event" : "line"}
-			className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b0e14] text-slate-100"
-		>
-			{/* Quiet header (reserved min-height prevents CLS on market switches) */}
-			<div className="flex min-h-[60px] flex-col gap-2 px-4 pt-3.5 pb-2 sm:flex-row sm:items-start sm:justify-between">
-				<div className="min-w-0 flex-1 space-y-1">
-					<div className="flex min-w-0 items-center gap-1.5">
-						<h3 className="min-w-0 truncate font-medium text-slate-100 text-sm leading-snug sm:text-base">
-							{title}
-						</h3>
-						{liveFeed.wsStatus === "live" ? (
-							<span
-								role="img"
-								className="size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400"
-								title="Live stream"
-								aria-label="Live stream"
-							/>
-						) : null}
-						{pmUrl ? (
-							<a
-								href={pmUrl}
-								target="_blank"
-								rel="noopener noreferrer"
-								aria-label="Open on Polymarket"
-								title="Open on Polymarket"
-								className="shrink-0 text-slate-500 transition-colors hover:text-slate-200"
-							>
-								<ArrowUpRight className="size-3.5" aria-hidden="true" />
-							</a>
-						) : null}
-					</div>
+	const multiLineSummary = showEventMultiView ? (
+		<div className="flex items-baseline gap-2 text-slate-400 text-xs">
+			<span className="font-mono tabular-nums">
+				{eventSiblings.length} lines
+			</span>
+			{chartedSiblings.length < eventSiblings.length ? (
+				<span className="font-mono text-[11px] text-slate-500">
+					· top {chartedSiblings.length}
+				</span>
+			) : null}
+		</div>
+	) : undefined;
 
-					{showEventMultiView ? (
-						<div className="flex items-baseline gap-2 text-slate-400 text-xs">
-							<span className="font-mono tabular-nums">
-								{eventSiblings.length} lines
-							</span>
-							{chartedSiblings.length < eventSiblings.length ? (
-								<span className="font-mono text-[11px] text-slate-500">
-									· plotting top {chartedSiblings.length}
-								</span>
-							) : null}
-						</div>
-					) : (
-						<div className="flex items-baseline gap-4">
-							<div className="flex items-baseline gap-1.5">
-								<span className="font-mono font-semibold text-2xl text-[#6ca0ff] tabular-nums">
-									<AnimatedNumber value={pctA} format={(v) => `${v}%`} />
-								</span>
-								<span className="text-slate-400 text-xs">
-									{shortOutcomeLabel(effectiveOutcomes[0], 18)}
-								</span>
-							</div>
-							<div className="flex items-baseline gap-1.5">
-								<span className="font-mono font-medium text-slate-400 text-xl tabular-nums">
-									<AnimatedNumber value={pctB} format={(v) => `${v}%`} />
-								</span>
-								<span className="text-slate-500 text-xs">
-									{shortOutcomeLabel(effectiveOutcomes[1], 18)}
-								</span>
-							</div>
-						</div>
-					)}
-				</div>
-
-				<div className="flex shrink-0 items-center gap-2">
-					<fieldset
-						aria-label="Chart timeframe"
-						className="m-0 flex items-center gap-0.5 rounded-full border-0 bg-white/[0.04] p-0.5"
+	const subHeader = reserveSiblingBar ? (
+		<div className="flex min-h-[28px] flex-wrap items-center gap-1.5 px-4 pb-2 sm:px-5">
+			{isMultiLineEvent ? (
+				<>
+					<button
+						type="button"
+						aria-pressed={viewMode === "event"}
+						onClick={() => {
+							setInspectedUnheldCid(null);
+							setViewMode("event");
+						}}
+						className={cn(
+							"rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors",
+							viewMode === "event"
+								? "border-sky-400/50 bg-sky-400/15 text-sky-200"
+								: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
+						)}
 					>
-						{availableTimeframes.map((tf) => (
+						All lines
+					</button>
+					{eventSiblings.map((sib, idx) => {
+						const isInspected = inspectedSib?.conditionId === sib.conditionId;
+						const active =
+							viewMode === "line" &&
+							(isInspected ||
+								(!inspectedSib && sib.conditionId === normalizedCid));
+						const dotColor =
+							idx < MAX_EVENT_CURVES
+								? (MULTI_SERIES_COLORS[idx % MULTI_SERIES_COLORS.length] ??
+									"#6ca0ff")
+								: null;
+						const q = liveFeed.quotesByConditionId[sib.conditionId];
+						const pct = Math.round(
+							Math.min(1, Math.max(0, q?.mid ?? sib.lastPriceA ?? 0.5)) * 100,
+						);
+						return (
 							<button
-								key={tf}
+								key={sib.conditionId}
 								type="button"
-								aria-pressed={activeTimeframe === tf}
-								onClick={() => setTimeframe(tf)}
-								className={cn(
-									"rounded-full px-2 py-0.5 font-mono font-medium text-[11px] transition-colors",
-									activeTimeframe === tf
-										? "bg-white/15 text-white"
-										: "text-slate-400 hover:text-slate-200",
-								)}
-							>
-								{tf}
-							</button>
-						))}
-					</fieldset>
-				</div>
-			</div>
-
-			{/* Unified single-bar sibling switcher (reserved min-height prevents CLS when siblings arrive) */}
-			{reserveSiblingBar ? (
-				<div className="flex min-h-[28px] flex-wrap items-center gap-1.5 px-4 pb-2">
-					{isMultiLineEvent ? (
-						<>
-							<button
-								type="button"
-								aria-pressed={viewMode === "event"}
+								aria-pressed={active}
 								onClick={() => {
-									setInspectedUnheldCid(null);
-									setViewMode("event");
+									if (sib.isHeldOrQuoted) {
+										setInspectedUnheldCid(null);
+										setViewMode("line");
+										onSelectLine?.(sib.conditionId);
+									} else {
+										setInspectedUnheldCid(sib.conditionId);
+										setViewMode("line");
+									}
 								}}
 								className={cn(
-									"rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors",
-									viewMode === "event"
-										? "border-sky-400/50 bg-sky-400/15 text-sky-200"
-										: "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
+									"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
+									active
+										? "border-sky-400/50 bg-sky-400/15 text-white"
+										: sib.isHeldOrQuoted
+											? "border-white/10 bg-white/[0.03] text-slate-200 hover:text-white"
+											: "border-white/[0.06] bg-white/[0.02] text-slate-400 hover:text-slate-200",
 								)}
 							>
-								All lines
-							</button>
-							{eventSiblings.map((sib, idx) => {
-								const isInspected =
-									inspectedSib?.conditionId === sib.conditionId;
-								const active =
-									viewMode === "line" &&
-									(isInspected ||
-										(!inspectedSib && sib.conditionId === normalizedCid));
-								const dotColor =
-									idx < MAX_EVENT_CURVES
-										? (MULTI_SERIES_COLORS[idx % MULTI_SERIES_COLORS.length] ??
-											"#6ca0ff")
-										: null;
-								const q = liveFeed.quotesByConditionId[sib.conditionId];
-								const pct = Math.round(
-									Math.min(1, Math.max(0, q?.mid ?? sib.lastPriceA ?? 0.5)) *
-										100,
-								);
-								return (
-									<button
-										key={sib.conditionId}
-										type="button"
-										aria-pressed={active}
-										onClick={() => {
-											if (sib.isHeldOrQuoted) {
-												setInspectedUnheldCid(null);
-												setViewMode("line");
-												onSelectLine?.(sib.conditionId);
-											} else {
-												setInspectedUnheldCid(sib.conditionId);
-												setViewMode("line");
-											}
-										}}
-										className={cn(
-											"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
-											active
-												? "border-sky-400/50 bg-sky-400/15 text-white"
-												: sib.isHeldOrQuoted
-													? "border-white/10 bg-white/[0.03] text-slate-200 hover:text-white"
-													: "border-white/[0.06] bg-white/[0.02] text-slate-400 hover:text-slate-200",
-										)}
-									>
-										{dotColor ? (
-											<span
-												className="inline-block size-2 shrink-0 rounded-full"
-												style={{ backgroundColor: dotColor }}
-											/>
-										) : null}
-										<span>{sib.label}</span>
-										{sib.pnlUsd !== null ? (
-											<span
-												className={
-													sib.pnlUsd > 0
-														? "text-emerald-400"
-														: sib.pnlUsd < 0
-															? "text-rose-400"
-															: "text-slate-400"
-												}
-											>
-												{formatSignedUsd(sib.pnlUsd)}
-											</span>
-										) : (
-											<span className="text-slate-500">{pct}%</span>
-										)}
-									</button>
-								);
-							})}
-						</>
-					) : null}
-				</div>
-			) : null}
-
-			{/* Streaming canvas (fixed zero-CLS `account-trace` window) */}
-			<div className="px-3 pb-2">
-				<LiveProbabilityCanvas
-					marketKey={
-						showEventMultiView
-							? `event:${row?.groupKey ?? normalizedCid}`
-							: `${effectiveCid}:${effectiveTokenIds[0] || "pending"}`
-					}
-					points={canvasPoints}
-					outcomes={effectiveOutcomes}
-					tradePrints={tradePrints}
-					liveMid={liveMid}
-					timeframe={activeTimeframe}
-					algoOverlay={algoOverlay}
-					multiSeries={multiSeries}
-					showTradePrints={false}
-					layoutPreset="account-trace"
-					isLoading={isStreamLoading}
-					onRequestAllTimeframe={() => setTimeframe("ALL")}
-				/>
-			</div>
-
-			{/* Always-rendered essentials strip (prevents vertical shift on market switch) */}
-			<div className="min-h-[38px] border-white/[0.06] border-t bg-[#090c11] px-4 py-2 text-xs">
-				<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-					<div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
-						{displayedPnlUsd !== null && displayedPnlUsd !== undefined ? (
-							<span
-								className={
-									displayedPnlUsd > 0
-										? "text-emerald-400"
-										: displayedPnlUsd < 0
-											? "text-rose-400"
-											: "text-slate-400"
-								}
-							>
-								{formatSignedUsd(displayedPnlUsd)} {displayedPnlLabel}
-							</span>
-						) : hasActivity || inspectedSib ? null : (
-							<span className="text-slate-500">—</span>
-						)}
-						{positionDirectionText ? (
-							<span className="text-slate-200">{positionDirectionText}</span>
-						) : null}
-						{standingLines.length > 0 ? (
-							<span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-								{standingLines.slice(0, 2).map((line) => (
+								{dotColor ? (
 									<span
-										key={line.id}
-										className={cn(
-											"whitespace-nowrap",
-											line.tone === "emerald"
-												? "text-emerald-300"
+										className="inline-block size-2 shrink-0 rounded-full"
+										style={{ backgroundColor: dotColor }}
+									/>
+								) : null}
+								<span>{sib.label}</span>
+								{sib.pnlUsd !== null ? (
+									<span
+										className={
+											sib.pnlUsd > 0
+												? "text-emerald-400"
+												: sib.pnlUsd < 0
+													? "text-rose-400"
+													: "text-slate-400"
+										}
+									>
+										{formatSignedUsd(sib.pnlUsd)}
+									</span>
+								) : (
+									<span className="text-slate-500">{pct}%</span>
+								)}
+							</button>
+						);
+					})}
+				</>
+			) : null}
+		</div>
+	) : null;
+
+	const footer = (
+		<div className="min-h-[38px] border-white/[0.06] border-t bg-[#090c11] px-4 py-2 text-xs sm:px-5">
+			<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+				<div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+					{displayedPnlUsd !== null && displayedPnlUsd !== undefined ? (
+						<span
+							className={
+								displayedPnlUsd > 0
+									? "text-emerald-400"
+									: displayedPnlUsd < 0
+										? "text-rose-400"
+										: "text-slate-400"
+							}
+						>
+							{formatSignedUsd(displayedPnlUsd)} {displayedPnlLabel}
+						</span>
+					) : hasActivity || inspectedSib ? null : (
+						<span className="text-slate-500">—</span>
+					)}
+					{positionDirectionText ? (
+						<span className="text-slate-200">{positionDirectionText}</span>
+					) : null}
+					{standingLines.length > 0 ? (
+						<span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+							{standingLines.slice(0, 2).map((line) => (
+								<span
+									key={line.id}
+									className={cn(
+										"whitespace-nowrap",
+										line.tone === "emerald"
+											? "text-emerald-300"
+											: line.tone === "rose"
+												? "text-rose-300"
 												: line.tone === "amber"
 													? "text-amber-300"
 													: "text-sky-300",
-										)}
-									>
-										{line.label}
-									</span>
-								))}
-								{standingLines.length > 2 ? (
-									<span className="text-slate-400">
-										+{standingLines.length - 2} more
-									</span>
-								) : null}
-							</span>
-						) : stageFallback ? (
-							<span className="text-slate-400">{stageFallback}</span>
-						) : null}
-					</div>
-
-					{!showEventMultiView &&
-					!inspectedSib &&
-					traceData &&
-					(fillsCount > 0 || restingCount > 0) ? (
-						<button
-							type="button"
-							aria-expanded={ledgerOpen}
-							onClick={() => setLedgerOpen((prev) => !prev)}
-							className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-slate-300 transition-colors hover:bg-white/12 hover:text-white"
-						>
-							{ledgerOpen ? (
-								<ChevronUp className="size-3" aria-hidden="true" />
-							) : (
-								<ChevronDown className="size-3" aria-hidden="true" />
-							)}
-							Trades ({fillsCount}) · Orders ({restingCount})
-						</button>
+									)}
+								>
+									{line.label}
+								</span>
+							))}
+							{standingLines.length > 2 ? (
+								<span className="text-slate-400">
+									+{standingLines.length - 2} more
+								</span>
+							) : null}
+						</span>
+					) : stageFallback ? (
+						<span className="text-slate-400">{stageFallback}</span>
 					) : null}
 				</div>
 
-				{!showEventMultiView && !inspectedSib && ledgerOpen && traceData ? (
-					<div className="mt-2.5 grid gap-3 border-white/[0.06] border-t pt-2.5 sm:grid-cols-2">
-						<div>
-							<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
-								Open orders ({restingCount})
-							</div>
-							{traceData.resting_orders.length === 0 ? (
-								<p className="text-slate-500 text-xs">None</p>
-							) : (
-								<ul className="space-y-1 font-mono text-[11px] tabular-nums">
-									{traceData.resting_orders.slice(0, 12).map((o) => {
-										const isB = o.token_id === tokenIds[1];
-										const sideLabel = isB ? outcomes[1] : outcomes[0];
-										return (
-											<li
-												key={o.order_id}
-												className="flex items-center justify-between gap-2 text-slate-300"
-											>
-												<span className="truncate">
-													{o.side === "BUY" ? "Bid" : "Ask"}{" "}
-													{shortOutcomeLabel(sideLabel, 12)}
-												</span>
-												<span className="shrink-0 text-slate-400">
-													{Math.round(o.limit_price * 1000) / 10}¢
-													{o.shares !== null
-														? ` · ${o.shares.toFixed(1)} sh`
-														: ""}
-												</span>
-											</li>
-										);
-									})}
-								</ul>
-							)}
+				{!showEventMultiView &&
+				!inspectedSib &&
+				traceData &&
+				(fillsCount > 0 || restingCount > 0) ? (
+					<button
+						type="button"
+						aria-expanded={ledgerOpen}
+						onClick={() => setLedgerOpen((prev) => !prev)}
+						className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-slate-300 transition-colors hover:bg-white/12 hover:text-white"
+					>
+						{ledgerOpen ? (
+							<ChevronUp className="size-3" aria-hidden="true" />
+						) : (
+							<ChevronDown className="size-3" aria-hidden="true" />
+						)}
+						Trades ({fillsCount}) · Orders ({restingCount})
+					</button>
+				) : null}
+			</div>
+
+			{!showEventMultiView && !inspectedSib && ledgerOpen && traceData ? (
+				<div className="mt-2.5 grid gap-3 border-white/[0.06] border-t pt-2.5 sm:grid-cols-2">
+					<div>
+						<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
+							Open orders ({restingCount})
 						</div>
-						<div>
-							<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
-								Recent fills ({fillsCount})
-							</div>
-							{traceData.recent_fills.length === 0 ? (
-								<p className="text-slate-500 text-xs">None</p>
-							) : (
-								<ul className="space-y-1 font-mono text-[11px] tabular-nums">
-									{traceData.recent_fills.slice(0, 12).map((f) => (
+						{traceData.resting_orders.length === 0 ? (
+							<p className="text-slate-500 text-xs">None</p>
+						) : (
+							<ul className="space-y-1 font-mono text-[11px] tabular-nums">
+								{traceData.resting_orders.slice(0, 12).map((o) => {
+									const isB = o.token_id === tokenIds[1];
+									const sideLabel = isB ? outcomes[1] : outcomes[0];
+									return (
 										<li
-											key={f.id}
+											key={o.order_id}
 											className="flex items-center justify-between gap-2 text-slate-300"
 										>
 											<span className="truncate">
-												{f.side === "BUY" ? "Buy" : "Sell"}{" "}
-												{shortOutcomeLabel(f.outcome, 12)}
+												{o.side === "BUY" ? "Bid" : "Ask"}{" "}
+												{shortOutcomeLabel(sideLabel, 12)}
 											</span>
 											<span className="shrink-0 text-slate-400">
-												{Math.round(f.price * 1000) / 10}¢ ·{" "}
-												{f.shares.toFixed(1)} sh
+												{Math.round(o.limit_price * 1000) / 10}¢
+												{o.shares !== null
+													? ` · ${o.shares.toFixed(1)} sh`
+													: ""}
 											</span>
 										</li>
-									))}
-								</ul>
-							)}
-						</div>
+									);
+								})}
+							</ul>
+						)}
 					</div>
-				) : null}
-			</div>
+					<div>
+						<div className="mb-1 font-mono text-[10px] text-slate-500 uppercase tracking-wider">
+							Recent fills ({fillsCount})
+						</div>
+						{traceData.recent_fills.length === 0 ? (
+							<p className="text-slate-500 text-xs">None</p>
+						) : (
+							<ul className="space-y-1 font-mono text-[11px] tabular-nums">
+								{traceData.recent_fills.slice(0, 12).map((f) => (
+									<li
+										key={f.id}
+										className="flex items-center justify-between gap-2 text-slate-300"
+									>
+										<span className="truncate">
+											{f.side === "BUY" ? "Buy" : "Sell"}{" "}
+											{shortOutcomeLabel(f.outcome, 12)}
+										</span>
+										<span className="shrink-0 text-slate-400">
+											{Math.round(f.price * 1000) / 10}¢ · {f.shares.toFixed(1)}{" "}
+											sh
+										</span>
+									</li>
+								))}
+							</ul>
+						)}
+					</div>
+				</div>
+			) : null}
 		</div>
+	);
+
+	return (
+		<MarketStreamShell
+			testId="market-trace-lens"
+			dataAttributes={{
+				"data-condition-id": effectiveCid ?? undefined,
+				"data-view-mode": showEventMultiView ? "event" : "line",
+			}}
+			title={title}
+			isLive={liveFeed.wsStatus === "live"}
+			externalUrl={pmUrl}
+			externalLabel="Open on Polymarket"
+			outcomes={effectiveOutcomes}
+			liveMid={liveMid}
+			isMultiLine={showEventMultiView}
+			multiLineSummary={multiLineSummary}
+			timeframes={availableTimeframes}
+			activeTimeframe={activeTimeframe}
+			onSelectTimeframe={setTimeframe}
+			subHeader={subHeader}
+			canvasProps={{
+				marketKey: showEventMultiView
+					? `event:${row?.groupKey ?? normalizedCid}`
+					: `${effectiveCid}:${effectiveTokenIds[0] || "pending"}`,
+				points: canvasPoints,
+				outcomes: effectiveOutcomes,
+				tradePrints,
+				liveMid,
+				timeframe: activeTimeframe,
+				algoOverlay,
+				multiSeries,
+				showTradePrints: false,
+				layoutPreset: "account-trace",
+				isLoading: isStreamLoading,
+				onRequestAllTimeframe: () => setTimeframe("ALL"),
+			}}
+			footer={footer}
+		/>
 	);
 }

@@ -18,7 +18,6 @@ import {
 	MARKET_MAKER_ALGORITHM_ID,
 	type PolyAccountAlgorithmId,
 	PolyAccountAlgorithmIdSchema,
-	REWARDS_MAKER_ALGORITHM_ID,
 } from "@cogni/poly-node-contracts";
 import {
 	createContext,
@@ -41,11 +40,9 @@ const FocusedAlgorithmContext =
 	createContext<FocusedAlgorithmContextValue | null>(null);
 
 export function algorithmFocusLabel(algorithmId: string): string {
-	return algorithmId === REWARDS_MAKER_ALGORITHM_ID
-		? "Rewards maker"
-		: algorithmId === MARKET_MAKER_ALGORITHM_ID
-			? "Market maker"
-			: algorithmId;
+	return algorithmId === MARKET_MAKER_ALGORITHM_ID
+		? "Market maker"
+		: algorithmId;
 }
 
 function readAlgorithmFromUrl(): PolyAccountAlgorithmId | null {
@@ -53,7 +50,10 @@ function readAlgorithmFromUrl(): PolyAccountAlgorithmId | null {
 	const raw = new URLSearchParams(window.location.search).get("algo");
 	if (!raw) return null;
 	const parsed = PolyAccountAlgorithmIdSchema.safeParse(raw);
-	return parsed.success ? parsed.data : null;
+	if (!parsed.success) return null;
+	return parsed.data === MARKET_MAKER_ALGORITHM_ID
+		? parsed.data
+		: MARKET_MAKER_ALGORITHM_ID;
 }
 
 function writeAlgorithmToUrl(id: PolyAccountAlgorithmId): void {
@@ -68,42 +68,10 @@ function writeAlgorithmToUrl(id: PolyAccountAlgorithmId): void {
  * enabled with active slate -> enabled -> any with slate -> first controllable present -> market-maker.
  */
 export function resolveFocusedAlgorithmId(
-	algorithms: readonly Partial<AccountAlgorithm>[] | undefined,
-	requestedId: PolyAccountAlgorithmId | null,
+	_algorithms: readonly Partial<AccountAlgorithm>[] | undefined,
+	_requestedId: PolyAccountAlgorithmId | null,
 ): PolyAccountAlgorithmId {
-	if (requestedId) return requestedId;
-	const list = Array.isArray(algorithms) ? algorithms : [];
-	const controllable = list.filter(
-		(
-			item,
-		): item is Partial<AccountAlgorithm> & {
-			algorithmId: PolyAccountAlgorithmId;
-		} =>
-			item.algorithmId === MARKET_MAKER_ALGORITHM_ID ||
-			item.algorithmId === REWARDS_MAKER_ALGORITHM_ID,
-	);
-	const enabled = controllable.filter((item) => item.desiredEnabled === true);
-	const enabledWithActiveSlate = enabled.find(
-		(item) => (item.observation?.slate?.counts.active ?? 0) > 0,
-	);
-	if (enabledWithActiveSlate) return enabledWithActiveSlate.algorithmId;
-	const enabledWithSlate = enabled.find(
-		(item) => item.observation?.slate != null,
-	);
-	if (enabledWithSlate) return enabledWithSlate.algorithmId;
-	if (enabled[0]) return enabled[0].algorithmId;
-	const withSlate =
-		controllable.find(
-			(item) =>
-				item.algorithmId === MARKET_MAKER_ALGORITHM_ID &&
-				item.observation?.slate != null,
-		) ?? controllable.find((item) => item.observation?.slate != null);
-	if (withSlate) return withSlate.algorithmId;
-	const firstPresent =
-		controllable.find(
-			(item) => item.algorithmId === MARKET_MAKER_ALGORITHM_ID,
-		) ?? controllable[0];
-	return firstPresent?.algorithmId ?? MARKET_MAKER_ALGORITHM_ID;
+	return MARKET_MAKER_ALGORITHM_ID;
 }
 
 export function FocusedAlgorithmProvider({

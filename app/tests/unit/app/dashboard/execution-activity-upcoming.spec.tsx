@@ -494,33 +494,26 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 		expect(screen.getByText("Prepared Game 20")).toBeInTheDocument();
 	});
 
-	it("renders rewards-maker slate and selector version when rewards-maker is enabled and market-maker is stopped", () => {
+	it("renders converged market-maker rewards_ranked_universe slate and rewards-ranker version", () => {
 		state.algorithmsOverride = [
 			{
 				algorithmId: "poly.market-maker.two-sided",
-				desiredEnabled: false,
-				effectiveConfig: null,
-				observation: { slate: null },
-			},
-			{
-				algorithmId: "poly.rewards-maker",
 				desiredEnabled: true,
 				effectiveConfig: {
 					market: {
 						kind: "rewards_ranked_universe",
-						version: "rewards-ranker/v1",
+						version: "rewards-ranker/v4",
+						scoringSlotCapUsd: 25,
 					},
 					config: {
-						quoteOffsetFraction: 0.35,
-						maxQuoteOffsetCents: 1.5,
-						sizeShares: 25,
-						marketCapUsd: 50,
-						maxInventorySkewShares: 25,
-						requoteTicks: 1,
-						staleBookMs: 45_000,
-						minMid: 0.1,
-						maxMid: 0.9,
-						minHoursToExpiry: 1.5,
+						engineVersion: "v2",
+						pairSum: 0.99,
+						levels: 1,
+						sizeShares: 20,
+						maxSpreadCents: 6,
+						inventoryCapShares: 40,
+						marketCapUsd: 40,
+						realizedLegCap: true,
 					},
 					maxMarkets: 3,
 					risk: {
@@ -532,7 +525,7 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 				observation: {
 					slate: {
 						changedAt: "2026-12-26T16:00:00.000Z",
-						selectorVersion: "rewards-ranker/v1",
+						selectorVersion: "rewards-ranker/v4",
 						counts: { candidates: 12, eligible: 2, prepared: 0, active: 1 },
 						items: [
 							{
@@ -556,14 +549,17 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 
 		render(<ExecutionActivityCard principalId="acct-1" />);
 
-		expect(screen.getByText("rewards-ranker/v1")).toBeInTheDocument();
+		expect(screen.getByText("rewards-ranker/v4")).toBeInTheDocument();
 		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
 		expect(
 			screen.getByText(/1 quoting · 0 prepared · 2 eligible/i),
 		).toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: "Rewards maker" }),
+		).not.toBeInTheDocument();
 	});
 
-	it("follows ?algo= focus instead of rendering a bespoke dual-slate toggle (task.1791071362)", async () => {
+	it("normalizes stale ?algo=poly.rewards-maker URLs back to converged Market maker", async () => {
 		state.algorithmsOverride = [
 			{
 				algorithmId: "poly.market-maker.two-sided",
@@ -594,79 +590,18 @@ describe("ExecutionActivityCard Upcoming Top-K & empty banner", () => {
 			},
 			{
 				algorithmId: "poly.rewards-maker",
-				desiredEnabled: true,
-				effectiveConfig: null,
-				observation: {
-					slate: {
-						changedAt: "2026-12-26T16:00:00.000Z",
-						selectorVersion: "rewards-ranker/v1",
-						counts: { candidates: 12, eligible: 2, prepared: 0, active: 0 },
-						items: [
-							{
-								conditionId: "cond-rew-1",
-								eventSlug: "wx-nyc-high",
-								title: "NYC High Temp Dec 27",
-								sport: "weather_daily",
-								marketType: "rewards",
-								stage: "eligible",
-								startsAt: "2026-12-27T23:59:00.000Z",
-								rank: 1,
-								score: 1.85,
-								liquidityUsd: 4200,
-								spreadCents: 2,
-							},
-						],
-					},
-				},
-			},
-		];
-
-		window.history.replaceState(null, "", "/dashboard");
-		const { unmount } = render(<ExecutionActivityCard principalId="acct-1" />);
-
-		expect(screen.getByText("market-ranker/v1.9")).toBeInTheDocument();
-		expect(screen.getByText("BOS vs NYK Moneyline")).toBeInTheDocument();
-		// Bespoke 2-button slate toggle is removed (task.1791071362); focus follows ?algo=.
-		expect(
-			screen.queryByRole("button", { name: "Rewards maker" }),
-		).not.toBeInTheDocument();
-		unmount();
-
-		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
-		render(<ExecutionActivityCard principalId="acct-1" />);
-		expect(await screen.findByText("rewards-ranker/v1")).toBeInTheDocument();
-		expect(screen.getByText("NYC High Temp Dec 27")).toBeInTheDocument();
-		window.history.replaceState(null, "", "/");
-	});
-
-	it("shows explicit empty-slate notice when focused algorithm has no slate observation (task.1791071362)", async () => {
-		state.algorithmsOverride = [
-			{
-				algorithmId: "poly.market-maker.two-sided",
-				desiredEnabled: true,
-				effectiveConfig: null,
-				observation: {
-					slate: {
-						changedAt: "2026-12-26T16:00:00.000Z",
-						selectorVersion: "market-ranker/v1.9",
-						counts: { candidates: 10, eligible: 2, prepared: 0, active: 1 },
-						items: [],
-					},
-				},
-			},
-			{
-				algorithmId: "poly.rewards-maker",
 				desiredEnabled: false,
 				effectiveConfig: null,
 				observation: null,
 			},
 		];
+
 		window.history.replaceState(null, "", "/dashboard?algo=poly.rewards-maker");
 		render(<ExecutionActivityCard principalId="acct-1" />);
-		expect(
-			await screen.findByText("No slate observation for Rewards maker."),
-		).toBeInTheDocument();
-		expect(screen.queryByText("market-ranker/v1.9")).not.toBeInTheDocument();
+
+		expect(await screen.findByText("market-ranker/v1.9")).toBeInTheDocument();
+		expect(screen.getByText("BOS vs NYK Moneyline")).toBeInTheDocument();
+		expect(screen.queryByText(/Rewards maker/i)).not.toBeInTheDocument();
 		window.history.replaceState(null, "", "/");
 	});
 });

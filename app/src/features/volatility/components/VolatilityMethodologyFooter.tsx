@@ -121,116 +121,113 @@ export const VolatilityMethodologyFooter = memo(
 		admissionThresholds,
 	}: VolatilityMethodologyFooterProps): ReactElement {
 		return (
-			<section
-				aria-labelledby="vol-methodology-heading"
-				className="mt-2 rounded-2xl border border-white/8 bg-[#0b0e14] px-4 py-5 text-slate-300 sm:px-6"
-			>
-				<div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-white/8 border-b pb-3">
-					<h2
+			<footer className="mt-2 space-y-2">
+				<details className="group rounded-xl border border-white/[0.07] bg-[#0b0e14] text-slate-300">
+					<summary
 						id="vol-methodology-heading"
-						className="flex items-center gap-2 font-semibold text-sm text-white"
+						className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-2.5 text-xs hover:text-white"
 					>
-						<BookOpen className="size-4 text-sky-400" aria-hidden="true" />
-						<span>
-							Quant Definitions, Admission Filters &amp; Hub References
+						<span className="flex items-center gap-2 font-medium text-slate-300 group-open:text-white">
+							<BookOpen className="size-3.5 text-sky-400" aria-hidden="true" />
+							<span>Methodology</span>
 						</span>
-					</h2>
-					<span className="font-mono text-[11px] text-slate-400">
-						{selectorVersion}
-					</span>
-				</div>
+						<span className="font-mono text-[11px] text-slate-500">
+							{selectorVersion}
+						</span>
+					</summary>
+					<div className="border-white/[0.06] border-t px-4 pt-3.5 pb-4 sm:px-5">
+						<dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+							{QUANT_DEFINITIONS.map((item) => (
+								<div key={item.term} className="space-y-0.5">
+									<dt className="flex items-baseline gap-2 font-mono text-xs">
+										<span className="font-semibold text-sky-300">
+											{item.term}
+										</span>
+										<span className="text-[10px] text-slate-400">
+											{item.symbol} · {item.unit}
+										</span>
+									</dt>
+									<dd className="text-slate-400 text-xs leading-relaxed">
+										{item.summary}
+									</dd>
+								</div>
+							))}
+						</dl>
 
-				<dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
-					{QUANT_DEFINITIONS.map((item) => (
-						<div key={item.term} className="space-y-0.5">
-							<dt className="flex items-baseline gap-2 font-mono text-xs">
-								<span className="font-semibold text-sky-300">{item.term}</span>
-								<span className="text-[10px] text-slate-400">
-									{item.symbol} · {item.unit}
+						{admissionThresholds ? (
+							<div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 rounded-xl bg-white/[0.03] px-3.5 py-2.5 font-mono text-[11px] text-slate-400 tabular-nums">
+								<span className="text-slate-300">Filters:</span>
+								<span>
+									Sports ≥{" "}
+									{formatCompactUsd(
+										admissionThresholds.minLiquidityByClass.sports_esports,
+									)}{" "}
+									/{" "}
+									{formatCompactUsd(
+										admissionThresholds.minVolumeByClass.sports_esports,
+									)}
 								</span>
-							</dt>
-							<dd className="text-slate-400 text-xs leading-relaxed">
-								{item.summary}
-							</dd>
-						</div>
-					))}
-				</dl>
-
-				{admissionThresholds ? (
-					<div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 rounded-xl bg-white/[0.03] px-3.5 py-2.5 font-mono text-[11px] text-slate-400 tabular-nums">
-						<span className="text-slate-300">Active filters:</span>
-						<span>
-							Sports ≥{" "}
-							{formatCompactUsd(
-								admissionThresholds.minLiquidityByClass.sports_esports,
-							)}{" "}
-							liq /{" "}
-							{formatCompactUsd(
-								admissionThresholds.minVolumeByClass.sports_esports,
-							)}{" "}
-							vol
-						</span>
-						<span>
-							Crypto ≥{" "}
-							{formatCompactUsd(
-								admissionThresholds.minLiquidityByClass.crypto_short,
-							)}{" "}
-							liq /{" "}
-							{formatCompactUsd(
-								admissionThresholds.minVolumeByClass.crypto_short,
-							)}{" "}
-							vol
-						</span>
-						<span>Spread ≤ {admissionThresholds.maxSpreadCents}¢</span>
-						<span>
-							Mid {Math.round(admissionThresholds.minMid * 100)}–
-							{Math.round(admissionThresholds.maxMid * 100)}%
-						</span>
-						<span>Climax hold {admissionThresholds.climaxHoldSec}s</span>
-						<span>
-							Dedupe:{" "}
-							{admissionThresholds.dedupeMode === "event_and_type"
-								? "event + market type"
-								: "1 per event"}
-						</span>
-					</div>
-				) : null}
-
-				<div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-					{HUB_ATOMS.map((atom) => (
-						<a
-							key={atom.slug}
-							href={`/knowledge/${atom.slug}`}
-							className="group flex items-start justify-between gap-2 rounded-xl bg-white/[0.025] px-3 py-2.5 transition-colors hover:bg-white/[0.06]"
-						>
-							<div className="min-w-0">
-								<div className="truncate font-medium text-slate-200 text-xs group-hover:text-sky-300">
-									{atom.title}
-								</div>
-								<div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">
-									{atom.description}
-								</div>
+								<span>
+									Crypto ≥{" "}
+									{formatCompactUsd(
+										admissionThresholds.minLiquidityByClass.crypto_short,
+									)}{" "}
+									/{" "}
+									{formatCompactUsd(
+										admissionThresholds.minVolumeByClass.crypto_short,
+									)}
+								</span>
+								<span>Spread ≤ {admissionThresholds.maxSpreadCents}¢</span>
+								<span>
+									Mid {Math.round(admissionThresholds.minMid * 100)}–
+									{Math.round(admissionThresholds.maxMid * 100)}%
+								</span>
+								<span>Hold {admissionThresholds.climaxHoldSec}s</span>
+								<span>
+									{admissionThresholds.dedupeMode === "event_and_type"
+										? "event + type"
+										: "1 / event"}
+								</span>
 							</div>
-							<ArrowUpRight
-								className="mt-0.5 size-3.5 shrink-0 text-slate-400 group-hover:text-sky-300"
-								aria-hidden="true"
-							/>
-						</a>
-					))}
-				</div>
-				<p className="mt-4 text-[11px] text-slate-400">
-					This product includes GeoLite2 data created by{" "}
+						) : null}
+
+						<div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+							{HUB_ATOMS.map((atom) => (
+								<a
+									key={atom.slug}
+									href={`/knowledge/${atom.slug}`}
+									className="group/link flex items-start justify-between gap-2 rounded-xl bg-white/[0.025] px-3 py-2 transition-colors hover:bg-white/[0.06]"
+								>
+									<div className="min-w-0">
+										<div className="truncate font-medium text-slate-200 text-xs group-hover/link:text-sky-300">
+											{atom.title}
+										</div>
+										<div className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">
+											{atom.description}
+										</div>
+									</div>
+									<ArrowUpRight
+										className="mt-0.5 size-3.5 shrink-0 text-slate-400 group-hover/link:text-sky-300"
+										aria-hidden="true"
+									/>
+								</a>
+							))}
+						</div>
+					</div>
+				</details>
+				<p className="px-1 text-[11px] text-slate-500">
+					GeoLite2 data by{" "}
 					<a
 						href="https://www.maxmind.com"
 						target="_blank"
 						rel="noopener noreferrer"
-						className="underline decoration-slate-500 underline-offset-2 hover:text-slate-200"
+						className="underline decoration-slate-600 underline-offset-2 hover:text-slate-300"
 					>
 						MaxMind
 					</a>
 					.
 				</p>
-			</section>
+			</footer>
 		);
 	},
 );

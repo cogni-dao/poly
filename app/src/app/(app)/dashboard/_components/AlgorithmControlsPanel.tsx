@@ -3,10 +3,10 @@
 
 /**
  * Module: `@app/(app)/dashboard/_components/AlgorithmControlsPanel`
- * Purpose: Unified, entropy-free control card for every account-scoped
- *   controllable algorithm (`poly.market-maker.two-sided`, `poly.rewards-maker`).
- *   Surfaces one Algorithm switcher, Algorithm version selector, standardized
- *   Market selector (`market-ranker/v1.x`, `rewards-ranker/v1`, `Single market`),
+ * Purpose: Unified, entropy-free control card for the converged account-scoped
+ *   `poly.market-maker.two-sided` algorithm (`Market maker`).
+ *   Surfaces Engine version selector, standardized Market selector
+ *   (`market-ranker/v*`, `rewards-ranker/v*`, `Single market`, legacy kinds),
  *   status pill, `Config`/`Hide`, `Turn on`/`Turn off`, and compact risk limits.
  * Scope: Client component. Uses `/api/v1/poly/account/algorithms` (`account:read`,
  *   `poly.account:write`) and `/api/v1/poly/wallet/grants`.
@@ -23,8 +23,6 @@ import {
 	type PolyAccountAlgorithmId,
 	type PolyWalletGrantsPutInput,
 	REWARDS_MAKER_ALGORITHM_ID,
-	type RewardsMakerControlPolicy,
-	RewardsMakerControlPolicySchema,
 } from "@cogni/poly-node-contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, Radio, Settings2 } from "lucide-react";
@@ -46,7 +44,6 @@ import {
 	MARKET_RANKER_ABSENT_VERSION,
 	MARKET_RANKER_VERSIONS,
 	REWARDS_RANKER_ABSENT_VERSION,
-	REWARDS_RANKER_LATEST_VERSION,
 	REWARDS_RANKER_VERSIONS,
 } from "@/features/algorithms/selectors";
 import { cn } from "@/shared/util/cn";
@@ -75,7 +72,6 @@ type ControllableAlgorithmMeta = {
 
 const CONTROLLABLE_ALGORITHMS: ReadonlyArray<ControllableAlgorithmMeta> = [
 	{ id: MARKET_MAKER_ALGORITHM_ID, label: "Market maker" },
-	{ id: REWARDS_MAKER_ALGORITHM_ID, label: "Rewards maker" },
 ];
 
 const CONTROLLABLE_ID_SET: ReadonlySet<string> = new Set(
@@ -143,32 +139,6 @@ const DEFAULT_MAKER_POLICY: MarketMakerControlPolicy = {
 	maxMarkets: 8,
 	// ONE_CAP_LAYER: no risk number is a default. The editor starts these empty
 	// (`riskUnset`) and the owner enters them; these placeholders are never shown or sent.
-	risk: {
-		nightLossStopUsd: Number.NaN,
-		lossBudgetUsd: Number.NaN,
-		maxOpenCostUsd: Number.NaN,
-	},
-};
-
-const DEFAULT_REWARDS_POLICY: RewardsMakerControlPolicy = {
-	market: {
-		kind: "rewards_ranked_universe",
-		version: REWARDS_RANKER_LATEST_VERSION,
-	},
-	config: {
-		quoteOffsetFraction: 0.35,
-		maxQuoteOffsetCents: 1.5,
-		sizeShares: 25,
-		marketCapUsd: 50,
-		maxInventorySkewShares: 25,
-		requoteTicks: 1,
-		staleBookMs: 45_000,
-		minMid: 0.1,
-		maxMid: 0.9,
-		minHoursToExpiry: 1.5,
-	},
-	maxMarkets: 3,
-	// ONE_CAP_LAYER: risk limits stay blank until entered by the owner.
 	risk: {
 		nightLossStopUsd: Number.NaN,
 		lossBudgetUsd: Number.NaN,
@@ -363,25 +333,12 @@ function summarizeMakerPolicy(policy: MarketMakerControlPolicy): string {
 	parts.push(policy.config.engineVersion ?? "v0");
 	if (policy.market.kind === "ranked_universe") {
 		parts.push(policy.market.version ?? MARKET_RANKER_ABSENT_VERSION);
+	} else if (policy.market.kind === "rewards_ranked_universe") {
+		parts.push(policy.market.version ?? REWARDS_RANKER_ABSENT_VERSION);
 	} else if (policy.market.kind === "condition") {
 		parts.push("Single market");
 	} else {
 		parts.push("Legacy selector");
-	}
-	parts.push(
-		`${policy.maxMarkets} ${policy.maxMarkets === 1 ? "mkt" : "mkts"}`,
-	);
-	const budget = formatBudgetSummary(policy.risk.lossBudgetUsd);
-	if (budget) parts.push(budget);
-	return parts.join(" · ");
-}
-
-function summarizeRewardsPolicy(policy: RewardsMakerControlPolicy): string {
-	const parts: string[] = ["v0"];
-	if (policy.market.kind === "rewards_ranked_universe") {
-		parts.push(policy.market.version ?? REWARDS_RANKER_ABSENT_VERSION);
-	} else {
-		parts.push("Single market");
 	}
 	parts.push(
 		`${policy.maxMarkets} ${policy.maxMarkets === 1 ? "mkt" : "mkts"}`,
@@ -397,19 +354,13 @@ function encodeMakerSelector(
 	if (market.kind === "ranked_universe") {
 		return `ranked:${market.version ?? MARKET_RANKER_ABSENT_VERSION}`;
 	}
+	if (market.kind === "rewards_ranked_universe") {
+		return `rewards_ranked:${market.version ?? REWARDS_RANKER_ABSENT_VERSION}`;
+	}
 	if (market.kind === "condition") {
 		return "condition";
 	}
 	return `legacy:${market.kind}`;
-}
-
-function encodeRewardsSelector(
-	market: RewardsMakerControlPolicy["market"],
-): string {
-	if (market.kind === "rewards_ranked_universe") {
-		return `rewards_ranked:${market.version ?? REWARDS_RANKER_ABSENT_VERSION}`;
-	}
-	return "condition";
 }
 
 function isLegacyMarketKind(value: string): value is LegacyMarketKind {
@@ -586,6 +537,7 @@ export function AlgorithmControlsPanel({
 	const unknownIndependent = (inventory.data?.algorithms ?? []).filter(
 		(item) =>
 			!CONTROLLABLE_ID_SET.has(item.algorithmId) &&
+			item.algorithmId !== REWARDS_MAKER_ALGORITHM_ID &&
 			!item.algorithmId.startsWith("poly.copy-mirror."),
 	);
 
@@ -707,14 +659,11 @@ export function AlgorithmControlsPanel({
 						) : !inventory.data ? null : (
 							<div className="space-y-2.5">
 								<AlgorithmControlCard
-									entries={controllableEntries}
 									activeEntry={activeEntry}
 									billingAccountId={inventory.data.billing_account_id}
-									perOrderCapUsd={grant?.per_order_usdc_cap ?? null}
 									showConfig={activeShowConfig}
 									mutating={mutation.isPending}
 									mutationError={activeMutationError}
-									onSelectAlgorithm={(id) => setSelectedAlgorithmId(id)}
 									onToggleConfig={() => {
 										setSelectedAlgorithmId(activeEntry.meta.id);
 										setShowConfigByAlgo((prev) => ({
@@ -758,23 +707,6 @@ export function AlgorithmControlsPanel({
 											config,
 										});
 									}}
-									onSaveRewardsConfig={async (config) => {
-										if (!inventory.data?.billing_account_id) return;
-										const rewardsItem = inventory.data.algorithms.find(
-											(entry) =>
-												entry.algorithmId === REWARDS_MAKER_ALGORITHM_ID,
-										);
-										if (rewardsItem && rewardsItem.revision === null) return;
-										setSelectedAlgorithmId(REWARDS_MAKER_ALGORITHM_ID);
-										await mutation.mutateAsync({
-											billing_account_id: inventory.data.billing_account_id,
-											algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
-											action: "configure",
-											expected_revision: rewardsItem?.revision ?? 0,
-											idempotency_key: crypto.randomUUID(),
-											config,
-										});
-									}}
 								/>
 
 								{unknownIndependent.map((item) => {
@@ -808,53 +740,33 @@ export function AlgorithmControlsPanel({
 }
 
 function AlgorithmControlCard({
-	entries,
 	activeEntry,
 	billingAccountId,
-	perOrderCapUsd,
 	showConfig,
 	mutating,
 	mutationError,
-	onSelectAlgorithm,
 	onToggleConfig,
 	onToggleEnabled,
 	onSaveMakerConfig,
-	onSaveRewardsConfig,
 }: {
-	entries: readonly ControllableEntry[];
 	activeEntry: ControllableEntry;
 	billingAccountId: string | null;
-	perOrderCapUsd: number | null;
 	showConfig: boolean;
 	mutating: boolean;
 	mutationError: string | null;
-	onSelectAlgorithm: (id: PolyAccountAlgorithmId) => void;
 	onToggleConfig: () => void;
 	onToggleEnabled: () => void;
 	onSaveMakerConfig: (config: MarketMakerControlPolicy) => Promise<void>;
-	onSaveRewardsConfig: (config: RewardsMakerControlPolicy) => Promise<void>;
 }): ReactElement {
 	const { meta, item, state } = activeEntry;
 
 	const parsedMakerConfig = useMemo(() => {
-		if (meta.id !== MARKET_MAKER_ALGORITHM_ID || !item?.effectiveConfig) {
-			return null;
-		}
+		if (!item?.effectiveConfig) return null;
 		const parsed = MarketMakerControlPolicySchema.safeParse(
 			item.effectiveConfig,
 		);
 		return parsed.success ? parsed.data : null;
-	}, [meta.id, item?.effectiveConfig]);
-
-	const parsedRewardsConfig = useMemo(() => {
-		if (meta.id !== REWARDS_MAKER_ALGORITHM_ID || !item?.effectiveConfig) {
-			return null;
-		}
-		const parsed = RewardsMakerControlPolicySchema.safeParse(
-			item.effectiveConfig,
-		);
-		return parsed.success ? parsed.data : null;
-	}, [meta.id, item?.effectiveConfig]);
+	}, [item?.effectiveConfig]);
 
 	const isOn = item?.desiredEnabled === true;
 	const toggleDisabled =
@@ -868,46 +780,22 @@ function AlgorithmControlCard({
 	const summaryLine =
 		!showConfig && parsedMakerConfig
 			? summarizeMakerPolicy(parsedMakerConfig)
-			: !showConfig && parsedRewardsConfig
-				? summarizeRewardsPolicy(parsedRewardsConfig)
-				: null;
+			: null;
 
 	return (
 		<div className="flex flex-col gap-3 rounded-md border bg-background/40 p-4">
 			<div className="flex flex-wrap items-center justify-between gap-3">
 				<div className="flex min-w-0 flex-wrap items-center gap-2.5">
-					<fieldset
-						aria-label="Algorithm selector"
-						className="m-0 inline-flex min-w-0 flex-wrap items-center gap-1 rounded-md border bg-muted/30 p-0.5"
-					>
-						{entries.map((entry) => {
-							const isSelected = entry.meta.id === meta.id;
-							return (
-								<button
-									key={entry.meta.id}
-									type="button"
-									aria-pressed={isSelected}
-									title={`${entry.meta.label} — ${entry.state.badgeLabel}`}
-									onClick={() => onSelectAlgorithm(entry.meta.id)}
-									className={cn(
-										"inline-flex min-h-8 items-center gap-2 rounded-sm px-2.5 py-1 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-										isSelected
-											? "bg-background font-semibold text-foreground shadow-sm"
-											: "font-medium text-muted-foreground hover:text-foreground",
-									)}
-								>
-									<span
-										aria-hidden
-										className={cn(
-											"size-1.5 shrink-0 rounded-full",
-											statusDotClass(entry.state.tone),
-										)}
-									/>
-									<span>{entry.meta.label}</span>
-								</button>
-							);
-						})}
-					</fieldset>
+					<span className="inline-flex min-h-8 items-center gap-2 rounded-md border bg-muted/30 px-3 py-1 font-semibold text-foreground text-sm">
+						<span
+							aria-hidden
+							className={cn(
+								"size-1.5 shrink-0 rounded-full",
+								statusDotClass(state.tone),
+							)}
+						/>
+						<span>{meta.label}</span>
+					</span>
 
 					<span
 						className={cn(
@@ -980,35 +868,18 @@ function AlgorithmControlCard({
 			) : null}
 
 			{showConfig ? (
-				meta.id === MARKET_MAKER_ALGORITHM_ID ? (
-					<MakerPolicyEditor
-						policy={parsedMakerConfig ?? DEFAULT_MAKER_POLICY}
-						riskUnset={!parsedMakerConfig}
-						disabled={
-							!billingAccountId ||
-							isOn ||
-							mutating ||
-							(item !== undefined && item.revision === null)
-						}
-						isOn={isOn}
-						onSave={onSaveMakerConfig}
-					/>
-				) : (
-					<RewardsPolicyEditor
-						codeVersion={item?.codeVersion ?? null}
-						policy={parsedRewardsConfig ?? DEFAULT_REWARDS_POLICY}
-						riskUnset={!parsedRewardsConfig}
-						perOrderCapUsd={perOrderCapUsd}
-						disabled={
-							!billingAccountId ||
-							isOn ||
-							mutating ||
-							(item !== undefined && item.revision === null)
-						}
-						isOn={isOn}
-						onSave={onSaveRewardsConfig}
-					/>
-				)
+				<MakerPolicyEditor
+					policy={parsedMakerConfig ?? DEFAULT_MAKER_POLICY}
+					riskUnset={!parsedMakerConfig}
+					disabled={
+						!billingAccountId ||
+						isOn ||
+						mutating ||
+						(item !== undefined && item.revision === null)
+					}
+					isOn={isOn}
+					onSave={onSaveMakerConfig}
+				/>
 			) : null}
 		</div>
 	);
@@ -1045,6 +916,12 @@ function MakerPolicyEditor({
 		policy.market.kind === "ranked_universe"
 			? String(policy.market.paperSlots)
 			: "0",
+	);
+	const [scoringSlotCapUsd, setScoringSlotCapUsd] = useState(
+		policy.market.kind === "rewards_ranked_universe" &&
+			policy.market.scoringSlotCapUsd !== undefined
+			? String(policy.market.scoringSlotCapUsd)
+			: "",
 	);
 	const [conditionId, setConditionId] = useState(
 		policy.market.kind === "condition" ? policy.market.conditionId : "",
@@ -1089,6 +966,12 @@ function MakerPolicyEditor({
 			setLiveSlots(String(policy.market.liveSlots));
 			setPaperSlots(String(policy.market.paperSlots));
 		}
+		setScoringSlotCapUsd(
+			policy.market.kind === "rewards_ranked_universe" &&
+				policy.market.scoringSlotCapUsd !== undefined
+				? String(policy.market.scoringSlotCapUsd)
+				: "",
+		);
 		if (policy.market.kind === "condition") {
 			setConditionId(policy.market.conditionId);
 		}
@@ -1106,11 +989,29 @@ function MakerPolicyEditor({
 	}, [policy, riskUnset]);
 
 	const selectorOptions = useMemo(() => {
-		const options: Array<{ value: string; label: string }> =
-			MARKET_RANKER_VERSION_IDS.map((versionId) => ({
+		const options: Array<{ value: string; label: string }> = [
+			...MARKET_RANKER_VERSION_IDS.map((versionId) => ({
 				value: `ranked:${versionId}`,
 				label: versionId,
-			}));
+			})),
+			...REWARDS_RANKER_VERSION_IDS.map((versionId) => ({
+				value: `rewards_ranked:${versionId}`,
+				label: versionId,
+			})),
+		];
+		const savedEncoded = encodeMakerSelector(policy.market);
+		if (
+			(policy.market.kind === "ranked_universe" ||
+				policy.market.kind === "rewards_ranked_universe") &&
+			!options.some((opt) => opt.value === savedEncoded)
+		) {
+			const fallbackLabel =
+				policy.market.version ??
+				(policy.market.kind === "rewards_ranked_universe"
+					? REWARDS_RANKER_ABSENT_VERSION
+					: MARKET_RANKER_ABSENT_VERSION);
+			options.push({ value: savedEncoded, label: fallbackLabel });
+		}
 		options.push({ value: "condition", label: "Single market" });
 		if (isLegacyMarketKind(policy.market.kind)) {
 			options.push({
@@ -1119,7 +1020,7 @@ function MakerPolicyEditor({
 			});
 		}
 		return options;
-	}, [policy.market.kind]);
+	}, [policy.market]);
 
 	function buildCandidate(): MarketMakerControlPolicy | null {
 		let market: MarketMakerControlPolicy["market"];
@@ -1138,6 +1039,20 @@ function MakerPolicyEditor({
 					? { sports: policy.market.sports }
 					: {}),
 				...(keepAbsentVersion ? {} : { version: chosenVersion }),
+			};
+		} else if (selectorValue.startsWith("rewards_ranked:")) {
+			const chosenVersion = selectorValue.slice("rewards_ranked:".length);
+			const keepAbsentVersion =
+				!selectorTouched &&
+				policy.market.kind === "rewards_ranked_universe" &&
+				policy.market.version === undefined;
+			const trimmedSlotCap = scoringSlotCapUsd.trim();
+			market = {
+				kind: "rewards_ranked_universe",
+				...(keepAbsentVersion ? {} : { version: chosenVersion }),
+				...(trimmedSlotCap.length > 0
+					? { scoringSlotCapUsd: Number.parseFloat(trimmedSlotCap) }
+					: {}),
 			};
 		} else if (selectorValue === "condition") {
 			market = { kind: "condition", conditionId: conditionId.trim() };
@@ -1328,6 +1243,14 @@ function MakerPolicyEditor({
 									disabled={disabled || saving}
 								/>
 							</>
+						) : selectorValue.startsWith("rewards_ranked:") ? (
+							<NumericField
+								label="Slot cap"
+								prefix="$"
+								value={scoringSlotCapUsd}
+								onChange={setScoringSlotCapUsd}
+								disabled={disabled || saving}
+							/>
 						) : null}
 						<NumericField
 							label="Pair sum"
@@ -1382,382 +1305,6 @@ function MakerPolicyEditor({
 						<span>Realized leg cap</span>
 					</label>
 				</div>
-			) : null}
-
-			<EditorFooter
-				showAdvanced={showAdvanced}
-				onToggleAdvanced={() => setShowAdvanced((prev) => !prev)}
-				isOn={isOn}
-				disabled={disabled}
-				saving={saving}
-				onSave={() => void handleSave()}
-				validationError={validationError}
-			/>
-		</div>
-	);
-}
-
-function RewardsPolicyEditor({
-	codeVersion,
-	policy,
-	riskUnset,
-	perOrderCapUsd,
-	disabled,
-	isOn,
-	onSave,
-}: {
-	codeVersion: string | null;
-	policy: RewardsMakerControlPolicy;
-	riskUnset: boolean;
-	perOrderCapUsd: number | null;
-	disabled: boolean;
-	isOn: boolean;
-	onSave: (config: RewardsMakerControlPolicy) => Promise<void>;
-}): ReactElement {
-	const [showAdvanced, setShowAdvanced] = useState(false);
-	const [selectorValue, setSelectorValue] = useState<string>(() =>
-		encodeRewardsSelector(policy.market),
-	);
-	const [selectorTouched, setSelectorTouched] = useState(false);
-	const [conditionId, setConditionId] = useState(
-		policy.market.kind === "condition" ? policy.market.conditionId : "",
-	);
-	const [scoringSlotCapUsd, setScoringSlotCapUsd] = useState(
-		policy.market.kind === "rewards_ranked_universe" &&
-			policy.market.scoringSlotCapUsd !== undefined
-			? String(policy.market.scoringSlotCapUsd)
-			: "",
-	);
-	const [maxMarkets, setMaxMarkets] = useState(String(policy.maxMarkets));
-	const [sizeShares, setSizeShares] = useState(
-		String(policy.config.sizeShares),
-	);
-	const [marketCapUsd, setMarketCapUsd] = useState(
-		String(policy.config.marketCapUsd),
-	);
-	const [maxInventorySkewShares, setMaxInventorySkewShares] = useState(
-		String(policy.config.maxInventorySkewShares),
-	);
-	const [quoteOffsetFraction, setQuoteOffsetFraction] = useState(
-		String(policy.config.quoteOffsetFraction),
-	);
-	const [maxQuoteOffsetCents, setMaxQuoteOffsetCents] = useState(
-		String(policy.config.maxQuoteOffsetCents),
-	);
-	const [requoteTicks, setRequoteTicks] = useState(
-		String(policy.config.requoteTicks),
-	);
-	const [staleBookMs, setStaleBookMs] = useState(
-		String(policy.config.staleBookMs),
-	);
-	const [minMid, setMinMid] = useState(String(policy.config.minMid));
-	const [maxMid, setMaxMid] = useState(String(policy.config.maxMid));
-	const [minHoursToExpiry, setMinHoursToExpiry] = useState(
-		String(policy.config.minHoursToExpiry),
-	);
-	const [nightLossStopUsd, setNightLossStopUsd] = useState(
-		riskUnset ? "" : String(policy.risk.nightLossStopUsd),
-	);
-	const [lossBudgetUsd, setLossBudgetUsd] = useState(
-		riskUnset ? "" : String(policy.risk.lossBudgetUsd),
-	);
-	const [maxOpenCostUsd, setMaxOpenCostUsd] = useState(
-		riskUnset ? "" : String(policy.risk.maxOpenCostUsd),
-	);
-	const conditionFieldId = useId();
-	const [validationError, setValidationError] = useState<string | null>(null);
-	const [saving, setSaving] = useState(false);
-
-	useEffect(() => {
-		setSelectorValue(encodeRewardsSelector(policy.market));
-		setSelectorTouched(false);
-		if (policy.market.kind === "condition") {
-			setConditionId(policy.market.conditionId);
-		}
-		setScoringSlotCapUsd(
-			policy.market.kind === "rewards_ranked_universe" &&
-				policy.market.scoringSlotCapUsd !== undefined
-				? String(policy.market.scoringSlotCapUsd)
-				: "",
-		);
-		setMaxMarkets(String(policy.maxMarkets));
-		setSizeShares(String(policy.config.sizeShares));
-		setMarketCapUsd(String(policy.config.marketCapUsd));
-		setMaxInventorySkewShares(String(policy.config.maxInventorySkewShares));
-		setQuoteOffsetFraction(String(policy.config.quoteOffsetFraction));
-		setMaxQuoteOffsetCents(String(policy.config.maxQuoteOffsetCents));
-		setRequoteTicks(String(policy.config.requoteTicks));
-		setStaleBookMs(String(policy.config.staleBookMs));
-		setMinMid(String(policy.config.minMid));
-		setMaxMid(String(policy.config.maxMid));
-		setMinHoursToExpiry(String(policy.config.minHoursToExpiry));
-		setNightLossStopUsd(riskUnset ? "" : String(policy.risk.nightLossStopUsd));
-		setLossBudgetUsd(riskUnset ? "" : String(policy.risk.lossBudgetUsd));
-		setMaxOpenCostUsd(riskUnset ? "" : String(policy.risk.maxOpenCostUsd));
-		setValidationError(null);
-	}, [policy, riskUnset]);
-
-	const selectorOptions = useMemo(
-		() => [
-			...REWARDS_RANKER_VERSION_IDS.map((versionId) => ({
-				value: `rewards_ranked:${versionId}`,
-				label: versionId,
-			})),
-			{ value: "condition", label: "Single market" },
-		],
-		[],
-	);
-
-	function buildCandidate(): RewardsMakerControlPolicy | null {
-		let market: RewardsMakerControlPolicy["market"];
-		if (selectorValue.startsWith("rewards_ranked:")) {
-			const chosenVersion = selectorValue.slice("rewards_ranked:".length);
-			const keepAbsentVersion =
-				!selectorTouched &&
-				policy.market.kind === "rewards_ranked_universe" &&
-				policy.market.version === undefined;
-			const trimmedSlotCap = scoringSlotCapUsd.trim();
-			market = {
-				kind: "rewards_ranked_universe",
-				...(keepAbsentVersion ? {} : { version: chosenVersion }),
-				...(trimmedSlotCap.length > 0
-					? { scoringSlotCapUsd: Number.parseFloat(trimmedSlotCap) }
-					: {}),
-			};
-		} else {
-			market = { kind: "condition", conditionId: conditionId.trim() };
-		}
-
-		const candidate = {
-			market,
-			config: {
-				...policy.config,
-				quoteOffsetFraction: Number.parseFloat(quoteOffsetFraction),
-				maxQuoteOffsetCents: Number.parseFloat(maxQuoteOffsetCents),
-				sizeShares: Number.parseFloat(sizeShares),
-				marketCapUsd: Number.parseFloat(marketCapUsd),
-				maxInventorySkewShares: Number.parseFloat(maxInventorySkewShares),
-				requoteTicks: Number.parseInt(requoteTicks, 10),
-				staleBookMs: Number.parseInt(staleBookMs, 10),
-				minMid: Number.parseFloat(minMid),
-				maxMid: Number.parseFloat(maxMid),
-				minHoursToExpiry: Number.parseFloat(minHoursToExpiry),
-			},
-			maxMarkets: Number.parseInt(maxMarkets, 10),
-			risk: {
-				nightLossStopUsd: Number.parseFloat(nightLossStopUsd),
-				lossBudgetUsd: Number.parseFloat(lossBudgetUsd),
-				maxOpenCostUsd: Number.parseFloat(maxOpenCostUsd),
-			},
-		};
-
-		const parsed = RewardsMakerControlPolicySchema.safeParse(candidate);
-		if (!parsed.success) {
-			const issue = parsed.error.issues[0];
-			setValidationError(
-				issue
-					? `${issue.path.join(".") || "config"}: ${issue.message}`
-					: "Invalid config.",
-			);
-			return null;
-		}
-		return parsed.data;
-	}
-
-	async function handleSave() {
-		setValidationError(null);
-		const candidate = buildCandidate();
-		if (!candidate) return;
-		setSaving(true);
-		try {
-			await onSave(candidate);
-		} catch {
-			// Server failures surface once in AlgorithmControlCard's mutationError banner.
-		} finally {
-			setSaving(false);
-		}
-	}
-
-	const worstCaseLegUsd =
-		Number.parseFloat(sizeShares) * Number.parseFloat(maxMid);
-	const exceedsPerOrderCap =
-		perOrderCapUsd !== null &&
-		perOrderCapUsd > 0 &&
-		Number.isFinite(worstCaseLegUsd) &&
-		worstCaseLegUsd > perOrderCapUsd + 1e-6;
-
-	return (
-		<div className="space-y-3 border-t pt-3">
-			<div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-				<div className="col-span-2 flex min-w-0 flex-col gap-1 sm:col-span-1">
-					<span className="text-muted-foreground text-xs uppercase tracking-wide">
-						Version
-					</span>
-					<div
-						role="status"
-						aria-label="Algorithm version"
-						className="flex min-h-10 w-full min-w-0 items-center rounded-md border bg-muted/40 px-3 font-mono text-sm"
-					>
-						{codeVersion ?? "Unavailable"}
-					</div>
-				</div>
-				<div className="col-span-2 flex min-w-0 flex-col gap-1 sm:col-span-1">
-					<span className="text-muted-foreground text-xs uppercase tracking-wide">
-						Market selector
-					</span>
-					<Select
-						value={selectorValue}
-						onValueChange={(value) => {
-							setSelectorValue(value);
-							setSelectorTouched(true);
-						}}
-						disabled={disabled || saving}
-					>
-						<SelectTrigger
-							aria-label="Market selector"
-							className="min-h-10 w-full min-w-0"
-						>
-							<SelectValue />
-						</SelectTrigger>
-						<SelectContent>
-							{selectorOptions.map((option) => (
-								<SelectItem key={option.value} value={option.value}>
-									{option.label}
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
-				</div>
-				<NumericField
-					label="Max markets"
-					value={maxMarkets}
-					onChange={setMaxMarkets}
-					disabled={disabled || saving}
-				/>
-				<NumericField
-					label="Loss budget"
-					prefix="$"
-					value={lossBudgetUsd}
-					onChange={setLossBudgetUsd}
-					disabled={disabled || saving}
-				/>
-			</div>
-
-			{selectorValue === "condition" ? (
-				<label htmlFor={conditionFieldId} className="flex flex-col gap-1">
-					<span className="text-muted-foreground text-xs uppercase tracking-wide">
-						Condition ID
-					</span>
-					<Input
-						id={conditionFieldId}
-						value={conditionId}
-						disabled={disabled || saving}
-						onChange={(e) => setConditionId(e.target.value)}
-						placeholder="0x..."
-						className="min-h-10 font-mono text-base sm:text-sm"
-					/>
-				</label>
-			) : null}
-
-			{showAdvanced ? (
-				<div className="space-y-3 rounded-md bg-muted/30 p-3">
-					<div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-						<NumericField
-							label="Size (sh)"
-							value={sizeShares}
-							onChange={setSizeShares}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Market cap"
-							prefix="$"
-							value={marketCapUsd}
-							onChange={setMarketCapUsd}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Max skew (sh)"
-							value={maxInventorySkewShares}
-							onChange={setMaxInventorySkewShares}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Offset frac"
-							value={quoteOffsetFraction}
-							onChange={setQuoteOffsetFraction}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Max offset (¢)"
-							value={maxQuoteOffsetCents}
-							onChange={setMaxQuoteOffsetCents}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Requote ticks"
-							value={requoteTicks}
-							onChange={setRequoteTicks}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Stale book (ms)"
-							value={staleBookMs}
-							onChange={setStaleBookMs}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Min mid"
-							value={minMid}
-							onChange={setMinMid}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Max mid"
-							value={maxMid}
-							onChange={setMaxMid}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Min expiry (h)"
-							value={minHoursToExpiry}
-							onChange={setMinHoursToExpiry}
-							disabled={disabled || saving}
-						/>
-						{selectorValue.startsWith("rewards_ranked:") ? (
-							<NumericField
-								label="Slot cap"
-								prefix="$"
-								value={scoringSlotCapUsd}
-								onChange={setScoringSlotCapUsd}
-								disabled={disabled || saving}
-							/>
-						) : null}
-						<NumericField
-							label="Night stop"
-							prefix="$"
-							value={nightLossStopUsd}
-							onChange={setNightLossStopUsd}
-							disabled={disabled || saving}
-						/>
-						<NumericField
-							label="Open cost cap"
-							prefix="$"
-							value={maxOpenCostUsd}
-							onChange={setMaxOpenCostUsd}
-							disabled={disabled || saving}
-						/>
-					</div>
-				</div>
-			) : null}
-
-			{exceedsPerOrderCap && perOrderCapUsd !== null ? (
-				<p
-					role="status"
-					className="rounded-md border border-warning/30 bg-warning/10 px-3 py-1.5 text-warning text-xs"
-				>
-					Max leg (~${worstCaseLegUsd.toFixed(2)}) exceeds $
-					{perOrderCapUsd.toFixed(2)} per-trade cap.
-				</p>
 			) : null}
 
 			<EditorFooter

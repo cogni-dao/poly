@@ -193,6 +193,9 @@ export function projectLateSettleTrace(
 
 	for (const order of restingOrders) {
 		const isSecondary = order.tokenId === tokenB;
+		const isBullishYesOrder = isSecondary
+			? order.side === "SELL"
+			: order.side === "BUY";
 		const chartProbA = isSecondary
 			? round4(1 - order.limitPrice)
 			: round4(order.limitPrice);
@@ -215,7 +218,7 @@ export function projectLateSettleTrace(
 				shares: order.shares,
 			}),
 			sublabel: order.status,
-			tone: isSecondary ? "amber" : "emerald",
+			tone: isBullishYesOrder ? "emerald" : "rose",
 			style: "solid",
 			extendsFuture: true,
 		});

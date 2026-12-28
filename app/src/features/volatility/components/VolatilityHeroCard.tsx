@@ -61,10 +61,8 @@ import {
 	shortOutcomeLabel,
 	trimStartupRampPoints,
 } from "./format";
-import {
-	type CanvasProbabilityPoint,
-	LiveProbabilityCanvas,
-} from "./LiveProbabilityCanvas";
+import type { CanvasProbabilityPoint } from "./LiveProbabilityCanvas";
+import { MarketStreamShell } from "./MarketStreamShell";
 import { KalshiLogo, PolymarketLogo } from "./VenueLogos";
 import {
 	METRIC_DEFINITIONS,
@@ -311,9 +309,6 @@ export function VolatilityHeroCard({
 		? (kalshiEnvelope?.spreadCents ?? null)
 		: polySpreadCents;
 
-	const pctA = Math.round(displayedMid * 100);
-	const pctB = 100 - pctA;
-
 	const polyCanvasPoints = useMemo(
 		() =>
 			mergeSeriesPoints(
@@ -406,195 +401,92 @@ export function VolatilityHeroCard({
 		market.sportOrAsset,
 	);
 
-	return (
-		<section
-			aria-label="Hero impending volatility market"
-			data-venue={activeVenue}
-			className={cn(
-				"overflow-hidden rounded-2xl border bg-[#0b0e14] text-slate-100 shadow-2xl transition-colors",
-				activeVenue === "kalshi"
-					? "border-venue-kalshi/40"
-					: "border-white/[0.07]",
-			)}
-		>
-			{/* Top header */}
-			<div className="flex flex-wrap items-start justify-between gap-3 border-white/[0.06] border-b px-4 pt-4 pb-3 sm:px-6 sm:pt-5">
-				<div className="min-w-0 flex-1">
-					<div className="mb-2 flex flex-wrap items-center gap-1.5">
-						<span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 font-mono font-semibold text-amber-300 text-xs">
-							{isPinned ? (
-								<>
-									<Pin className="size-3" aria-hidden="true" />
-									PINNED #{market.rank}
-								</>
-							) : (
-								<>
-									<Flame className="size-3" aria-hidden="true" />#{market.rank}
-								</>
-							)}
-						</span>
-						<span className="rounded-full bg-white/[0.07] px-2.5 py-0.5 font-mono text-[11px] text-slate-300 uppercase tracking-wider">
-							{formatClassBadge(market)} ·{" "}
-							{formatShortMarketType(market.marketType)}
-						</span>
-						{market.phase === "climax_hold" ? (
-							<span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-300">
-								<Radio
-									className="size-3 animate-pulse motion-reduce:animate-none"
-									aria-hidden="true"
-								/>
-								CLIMAX {Math.round(market.climaxRemainingSec ?? 0)}s
-							</span>
-						) : null}
-						{isPinned ? (
-							<button
-								type="button"
-								onClick={onClearPin}
-								className="rounded-full bg-white/[0.08] px-2.5 py-0.5 text-[11px] text-slate-300 transition-colors hover:bg-white/15"
-							>
-								Resume auto
-							</button>
-						) : null}
-					</div>
+	const eyebrow = (
+		<>
+			<span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 font-mono font-semibold text-amber-300 text-xs">
+				{isPinned ? (
+					<>
+						<Pin className="size-3" aria-hidden="true" />
+						PINNED #{market.rank}
+					</>
+				) : (
+					<>
+						<Flame className="size-3" aria-hidden="true" />#{market.rank}
+					</>
+				)}
+			</span>
+			<span className="rounded-full bg-white/[0.07] px-2.5 py-0.5 font-mono text-[11px] text-slate-300 uppercase tracking-wider">
+				{formatClassBadge(market)} · {formatShortMarketType(market.marketType)}
+			</span>
+			{market.phase === "climax_hold" ? (
+				<span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-300">
+					<Radio
+						className="size-3 animate-pulse motion-reduce:animate-none"
+						aria-hidden="true"
+					/>
+					CLIMAX {Math.round(market.climaxRemainingSec ?? 0)}s
+				</span>
+			) : null}
+			{isPinned ? (
+				<button
+					type="button"
+					onClick={onClearPin}
+					className="rounded-full bg-white/[0.08] px-2.5 py-0.5 text-[11px] text-slate-300 transition-colors hover:bg-white/15"
+				>
+					Auto
+				</button>
+			) : null}
+		</>
+	);
 
-					<h2 className="font-semibold text-lg text-white leading-snug sm:text-2xl">
-						{humanTitle.title}
-					</h2>
-					{humanTitle.subtitle ? (
-						<p className="mt-0.5 text-slate-400 text-xs sm:text-sm">
-							{humanTitle.subtitle}
-						</p>
-					) : null}
-				</div>
-
-				{/* Clean score / countdown centerpiece (raw pipe strings purged) */}
-				<div className="flex shrink-0 flex-col items-end gap-1 text-right">
-					{displayScore ? (
-						<div className="rounded-xl bg-white/[0.05] px-3 py-1.5">
-							<div className="font-bold font-mono text-lg text-white tabular-nums sm:text-xl">
-								{displayScore.primary}
-							</div>
-							{displayScore.secondary ? (
-								<div className="font-mono text-[11px] text-slate-400 uppercase tabular-nums">
-									{displayScore.secondary}
-								</div>
-							) : null}
-						</div>
-					) : (
-						<div className="rounded-xl bg-white/[0.05] px-3 py-1.5">
-							<div className="inline-flex items-center gap-1 font-bold font-mono text-lg text-white tabular-nums sm:text-xl">
-								<Timer className="size-4 text-sky-400" aria-hidden="true" />
-								{tauLabel}
-							</div>
-							<div className="font-mono text-[11px] text-slate-400 uppercase">
-								Est. left
-							</div>
-						</div>
-					)}
-				</div>
+	const rightMeta = displayScore ? (
+		<div className="rounded-xl bg-white/[0.05] px-3 py-1.5 text-right">
+			<div className="font-bold font-mono text-lg text-white tabular-nums sm:text-xl">
+				{displayScore.primary}
 			</div>
-
-			{/* Main probability visualization */}
-			<div className="relative px-4 pt-4 pb-3 sm:px-6">
-				<div className="mb-2 flex flex-wrap items-end justify-between gap-4">
-					<div className="flex items-baseline gap-4">
-						<div>
-							<div
-								className={cn(
-									"font-medium text-xs uppercase tracking-wide",
-									showingKalshi ? "text-venue-kalshi" : "text-venue-polymarket",
-								)}
-							>
-								{shortOutcomeLabel(outcomeA, 20)}
-							</div>
-							<div
-								className={cn(
-									"font-bold font-mono text-3xl sm:text-4xl",
-									showingKalshi ? "text-venue-kalshi" : "text-venue-polymarket",
-								)}
-							>
-								<AnimatedNumber value={pctA} format={(v) => `${v}%`} />
-							</div>
-						</div>
-						<div className="border-white/10 border-l pl-4">
-							<div className="font-medium text-slate-400 text-xs uppercase tracking-wide">
-								{shortOutcomeLabel(outcomeB, 20)}
-							</div>
-							<div className="font-bold font-mono text-2xl text-slate-400 sm:text-3xl">
-								<AnimatedNumber value={pctB} format={(v) => `${v}%`} />
-							</div>
-						</div>
-					</div>
-
-					<div className="flex flex-col items-end gap-1.5">
-						{availableTimeframes.length >= 2 ? (
-							<fieldset className="m-0 flex min-w-0 items-center gap-1 rounded-full border-0 bg-white/[0.04] p-0.5">
-								<legend className="sr-only">Chart timeframe</legend>
-								{availableTimeframes.map((tf) => (
-									<button
-										key={tf}
-										type="button"
-										aria-pressed={activeTimeframe === tf}
-										onClick={() => setTimeframe(tf)}
-										className={cn(
-											"rounded-full px-2.5 py-0.5 font-mono font-semibold text-[11px] transition-colors",
-											activeTimeframe === tf
-												? "bg-white/15 text-white"
-												: "text-slate-400 hover:text-slate-200",
-										)}
-									>
-										{tf}
-									</button>
-								))}
-							</fieldset>
-						) : null}
-						{!showingKalshi && historyLoading && canvasPoints.length < 2 ? (
-							<div className="text-right font-mono text-[11px] text-slate-400 tabular-nums">
-								Loading lifecycle history…
-							</div>
-						) : null}
-					</div>
+			{displayScore.secondary ? (
+				<div className="font-mono text-[11px] text-slate-400 uppercase tabular-nums">
+					{displayScore.secondary}
 				</div>
-
-				{activeVenue === "kalshi" && !kalshiLive ? (
-					<div className="mb-2 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-slate-300 text-xs">
-						<KalshiLogo className="size-3.5 text-venue-kalshi" />
-						<span>
-							{kalshiUnavailableLabel} — showing {venueLinks.polymarketLabel}
-						</span>
-					</div>
-				) : null}
-
-				<LiveProbabilityCanvas
-					marketKey={`${market.conditionId}:${displayVenue}`}
-					points={canvasPoints}
-					outcomes={market.outcomes}
-					tradePrints={showingKalshi ? [] : tradePrints}
-					liveMid={displayedMid}
-					timeframe={activeTimeframe}
-					venueTheme={displayVenue}
-				/>
-
-				{/* Challenger banner when auto-swap timer is armed */}
-				{!isPinned && challenger ? (
-					<div className="mt-2 flex items-center justify-between gap-3 rounded-lg bg-sky-500/12 px-3 py-1.5 font-mono text-sky-200 text-xs">
-						<span>Challenger leading +{challenger.leadPct.toFixed(1)}%</span>
-						<span className="tabular-nums">
-							Swap in{" "}
-							{Math.max(
-								0,
-								Math.round(challenger.requiredSeconds - challenger.heldSeconds),
-							)}
-							s
-						</span>
-					</div>
-				) : null}
+			) : null}
+		</div>
+	) : (
+		<div className="rounded-xl bg-white/[0.05] px-3 py-1.5 text-right">
+			<div className="inline-flex items-center gap-1 font-bold font-mono text-lg text-white tabular-nums sm:text-xl">
+				<Timer className="size-4 text-sky-400" aria-hidden="true" />
+				{tauLabel}
 			</div>
+			<div className="font-mono text-[11px] text-slate-400 uppercase">Left</div>
+		</div>
+	);
 
-			{/* Humanized metric tiles with 3rd-grade explanation & formula popovers */}
+	const subHeader =
+		activeVenue === "kalshi" && !kalshiLive ? (
+			<div className="mx-4 mb-2 flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-slate-300 text-xs sm:mx-5">
+				<KalshiLogo className="size-3.5 text-venue-kalshi" />
+				<span>
+					{kalshiUnavailableLabel} · {venueLinks.polymarketLabel}
+				</span>
+			</div>
+		) : null;
+
+	const belowCanvas = (
+		<>
+			{!isPinned && challenger ? (
+				<div className="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg bg-sky-500/12 px-3 py-1.5 font-mono text-sky-200 text-xs sm:mx-5">
+					<span>Challenger +{challenger.leadPct.toFixed(1)}%</span>
+					<span className="tabular-nums">
+						{Math.max(
+							0,
+							Math.round(challenger.requiredSeconds - challenger.heldSeconds),
+						)}
+						s
+					</span>
+				</div>
+			) : null}
 			{showingKalshi ? (
-				<div className="border-white/[0.06] border-t bg-[#0b0e14] px-3 py-1 font-mono text-[10px] text-slate-400">
-					Volatility metrics below are derived from {venueLinks.polymarketLabel}
+				<div className="border-white/[0.06] border-t bg-[#0b0e14] px-4 py-1 font-mono text-[10px] text-slate-400 sm:px-5">
+					Metrics from {venueLinks.polymarketLabel}
 				</div>
 			) : null}
 			<div className="grid grid-cols-2 gap-px border-white/[0.06] border-t border-b bg-white/[0.06] sm:grid-cols-6">
@@ -837,6 +729,43 @@ export function VolatilityHeroCard({
 					</div>
 				</div>
 			</div>
-		</section>
+		</>
+	);
+
+	return (
+		<MarketStreamShell
+			ariaLabel="Hero impending volatility market"
+			venueAccent={activeVenue}
+			title={humanTitle.title}
+			subtitle={humanTitle.subtitle}
+			isLive={_wsStatus === "live"}
+			externalUrl={
+				showingKalshi ? venueLinks.kalshiUrl : venueLinks.polymarketUrl
+			}
+			externalLabel={
+				showingKalshi
+					? "Open on Kalshi"
+					: `Open on ${venueLinks.polymarketLabel}`
+			}
+			eyebrow={eyebrow}
+			rightMeta={rightMeta}
+			outcomes={market.outcomes}
+			liveMid={displayedMid}
+			timeframes={availableTimeframes}
+			activeTimeframe={activeTimeframe}
+			onSelectTimeframe={setTimeframe}
+			subHeader={subHeader}
+			canvasProps={{
+				marketKey: `${market.conditionId}:${displayVenue}`,
+				points: canvasPoints,
+				outcomes: market.outcomes,
+				tradePrints: showingKalshi ? [] : tradePrints,
+				liveMid: displayedMid,
+				timeframe: activeTimeframe,
+				venueTheme: displayVenue,
+				isLoading: !showingKalshi && historyLoading && canvasPoints.length < 2,
+			}}
+			belowCanvas={belowCanvas}
+		/>
 	);
 }
