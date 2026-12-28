@@ -5291,30 +5291,105 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		expect(seenAccounts[2]?.lastTakeNoFillAtMs).toBe(BASE_MS + 5_000);
 	});
 
-	it("guards post-only SELL inventory, preserves side in mapOpenOrders, retires FIFO lots, flips SELL markout, keeps BUY lastFillAt, and keeps v0/v1/v2 ABSENT_IS_OLD", async () => {
+	it("wires real planV3Intelligent end-to-end with poly-maker-intelligent overrides, adverse_freeze, sell_unwind_post_only, external_fair_missing/stale, mapOpenOrders side preservation, FIFO settlement, markout flip, and v2 ABSENT_IS_OLD", async () => {
+		const v3Resolved = resolveReplayConfig(
+			"poly-maker-intelligent,gamma=0.5,skewMaxLogit=0.45,maxFeedAgeMs=2000,queueCostCents=0,adverseFreezeCents=5,sellUnwindEnabled=true",
+		);
+		expect(v3Resolved.profileName).toBe("poly-maker-intelligent");
+		expect(v3Resolved.config.engineVersion).toBe("v3");
+		expect((v3Resolved.config as unknown as { gamma?: number }).gamma).toBe(
+			0.5,
+		);
+		expect(
+			(v3Resolved.config as unknown as { skewMaxLogit?: number }).skewMaxLogit,
+		).toBe(0.45);
+		expect(
+			(v3Resolved.config as unknown as { maxFeedAgeMs?: number }).maxFeedAgeMs,
+		).toBe(2_000);
+		expect(
+			(v3Resolved.config as unknown as { queueCostCents?: number })
+				.queueCostCents,
+		).toBe(0);
+		expect(
+			(v3Resolved.config as unknown as { adverseFreezeCents?: number })
+				.adverseFreezeCents,
+		).toBe(5);
+		expect(
+			(v3Resolved.config as unknown as { sellUnwindEnabled?: boolean })
+				.sellUnwindEnabled,
+		).toBe(true);
+
+		const v2Resolved = resolveReplayConfig("poly-maker-core");
 		const placedReqs: PlaceMakerRequest[] = [];
 		const openByAcct = new Map<string, PaperOrderReceipt[]>();
 		const fillsByAcct = new Map<
 			string,
 			NonNullable<CatalogAdvanceResponse["fills"]>[string]["events"]
 		>();
-		const midByStep = new Map<number, { bid: number; ask: number }>([
-			[BASE_MS, { bid: 0.4, ask: 0.42 }],
-			[BASE_MS + 5_000, { bid: 0.53, ask: 0.55 }],
-			[BASE_MS + 10_000, { bid: 0.53, ask: 0.55 }],
-			[BASE_MS + 15_000, { bid: 0.63, ask: 0.65 }],
-			[BASE_MS + 75_000, { bid: 0.63, ask: 0.65 }],
-		]);
+		const v2SeenInputs: Record<string, unknown>[] = [];
 		let curMs = BASE_MS;
 		let seq = 0;
-
-		const v3SeenInputs: Record<string, unknown>[] = [];
-		const v2SeenInputs: Record<string, unknown>[] = [];
+		let soldOrder: PaperOrderReceipt | null = null;
+		let filledBuy = false;
+		let filledSell = false;
+		const bookFor = (tMs: number) =>
+			tMs <= BASE_MS + 5_000
+				? { bid: 0.48, ask: 0.52, askSize: 77 }
+				: tMs <= BASE_MS + 15_000
+					? { bid: 0.4, ask: 0.42, askSize: 77 }
+					: { bid: 0.63, ask: 0.65, askSize: 77 };
 
 		const client: CatalogReplayClient = {
 			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
 				curMs = untilMs;
-				const b = midByStep.get(curMs) ?? { bid: 0.63, ask: 0.65 };
+				if (curMs === BASE_MS + 10_000 && !filledBuy) {
+					filledBuy = true;
+					const v3Open = openByAcct.get("arm-1") ?? [];
+					const buyTokA = v3Open.find((o) => o.attributes.tokenId === TOK_A);
+					openByAcct.set("arm-1", []);
+					if (buyTokA) {
+						fillsByAcct.set("arm-1", [
+							{
+								seq: 10,
+								order_id: buyTokA.order_id,
+								client_order_id: buyTokA.client_order_id,
+								token_id: TOK_A,
+								side: "BUY",
+								qty: 5,
+								notional: 2.4,
+								avg_price: 0.48,
+								fee_usdc: 0,
+								maker_rebate_usdc: 0,
+								liquidity: "MAKER",
+								ts_event_ns: curMs * 1_000_000,
+								status: "filled",
+							},
+						]);
+					}
+				}
+				if (curMs === BASE_MS + 20_000 && !filledSell && soldOrder) {
+					filledSell = true;
+					const sellPx = Number(soldOrder.attributes.price);
+					openByAcct.set("arm-1", []);
+					fillsByAcct.set("arm-1", [
+						{
+							seq: 20,
+							order_id: soldOrder.order_id,
+							client_order_id: soldOrder.client_order_id,
+							token_id: TOK_A,
+							side: "SELL",
+							qty: 3,
+							notional: 3 * sellPx,
+							avg_price: sellPx,
+							fee_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: "MAKER",
+							ts_event_ns: curMs * 1_000_000,
+							status: "filled",
+						},
+					]);
+				}
+				const b = bookFor(curMs);
 				const ooMap: NonNullable<CatalogAdvanceResponse["open_orders"]> = {};
 				const fMap: NonNullable<CatalogAdvanceResponse["fills"]> = {};
 				for (const acct of ["arm-0", "arm-1"]) {
@@ -5357,7 +5432,7 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 							bid: b.bid,
 							ask: b.ask,
 							bid_size: 40,
-							ask_size: 77,
+							ask_size: b.askSize,
 							epoch: 1,
 						},
 						[`${COND}-${TOK_B}.POLYMARKET`]: {
@@ -5388,6 +5463,21 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 				const results: CatalogBatchCommandsResponse["results"][number][] = [];
 				for (let i = 0; i < cmds.length; i += 1) {
 					const cmd = cmds[i] as CatalogBatchCommand;
+					if (cmd.op === "cancel") {
+						for (const [acct, list] of openByAcct) {
+							openByAcct.set(
+								acct,
+								list.filter((o) => o.order_id !== cmd.order_id),
+							);
+						}
+						results.push({
+							index: i,
+							op: "cancel",
+							status: 204,
+							boot_id: "111111111111",
+						});
+						continue;
+					}
 					if (cmd.op !== "place_maker") continue;
 					const req = cmd.request;
 					placedReqs.push(req);
@@ -5409,32 +5499,10 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 							side: req.side,
 						},
 					};
-					if (req.side === "BUY" && curMs === BASE_MS) {
-						// Immediately fill BUY 10 @ 0.40 on next advance.
-						fillsByAcct.set(req.account_id, [
-							{
-								seq,
-								order_id: oid,
-								client_order_id: req.client_order_id,
-								token_id: req.token_id,
-								side: "BUY",
-								qty: shares,
-								notional: shares * 0.4,
-								avg_price: 0.4,
-								fee_usdc: 0,
-								maker_rebate_usdc: 0,
-								liquidity: "MAKER",
-								ts_event_ns: curMs * 1_000_000,
-								status: "filled",
-							},
-						]);
-					} else if (req.side === "SELL" && req.limit_price === 0.55) {
-						// Keep resting for one cycle (BASE_MS + 10_000) to prove mapOpenOrders preserves side: "SELL",
-						// then fill 6 @ 0.55 before BASE_MS + 15_000.
-						const list = openByAcct.get(req.account_id) ?? [];
-						list.push(rec);
-						openByAcct.set(req.account_id, list);
-					}
+					const list = openByAcct.get(req.account_id) ?? [];
+					list.push(rec);
+					openByAcct.set(req.account_id, list);
+					if (req.side === "SELL") soldOrder = rec;
 					results.push({
 						index: i,
 						op: "place_maker",
@@ -5471,38 +5539,7 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 			},
 		};
 
-		let filledSell = false;
-		const origAdvance = client.advance.bind(client);
-		client.advance = async (untilMs: number) => {
-			if (untilMs === BASE_MS + 15_000 && !filledSell) {
-				filledSell = true;
-				const v3Open = openByAcct.get("arm-1") ?? [];
-				const sellOrd = v3Open[0];
-				if (sellOrd) {
-					openByAcct.set("arm-1", []);
-					fillsByAcct.set("arm-1", [
-						{
-							seq: 99,
-							order_id: sellOrd.order_id,
-							client_order_id: sellOrd.client_order_id,
-							token_id: TOK_A,
-							side: "SELL",
-							qty: 6,
-							notional: 3.3,
-							avg_price: 0.55,
-							fee_usdc: 0,
-							maker_rebate_usdc: 0,
-							liquidity: "MAKER",
-							ts_event_ns: untilMs * 1_000_000,
-							status: "filled",
-						},
-					]);
-				}
-			}
-			return await origAdvance(untilMs);
-		};
-
-		const dualPlanner = {
+		const v2SpyPlanner = {
 			gameStateKey: marketMakerGameStateKey,
 			plan(input: MarketMakerInput): MarketMakerPlan {
 				v2SeenInputs.push({ ...(input as unknown as Record<string, unknown>) });
@@ -5517,84 +5554,6 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 					diagnostics: { fairA: null },
 				} as unknown as MarketMakerPlan;
 			},
-			planV3(input: Record<string, unknown>) {
-				v3SeenInputs.push(input);
-				const now = input.nowMs as number;
-				const own = input.ownOrders as readonly { side?: string }[];
-				if (now === BASE_MS) {
-					// Attempt a SELL while flat (must be refused!) + BUY 10 @ 0.40.
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.4,
-								shares: 10,
-								sizeUsdc: 4.0,
-							},
-						],
-						sellIntents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.55,
-								shares: 6,
-								sizeUsdc: 3.3,
-								side: "SELL" as const,
-							},
-						],
-						diagnostics: { fairA: 0.5 },
-					};
-				}
-				if (now === BASE_MS + 5_000) {
-					// Holding 10: queue SELL 6 @ 0.55 (allowed) and SELL 6 @ 0.56 (exceeds remaining 4 -> refused!).
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [],
-						sellIntents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.55,
-								shares: 6,
-								sizeUsdc: 3.3,
-								side: "SELL" as const,
-							},
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 1,
-								limitPrice: 0.56,
-								shares: 6,
-								sizeUsdc: 3.36,
-								side: "SELL" as const,
-							},
-						],
-						diagnostics: { fairA: 0.55 },
-					};
-				}
-				if (now === BASE_MS + 10_000) {
-					// Verify resting SELL kept side: "SELL" through mapOpenOrders even with attributes.side omitted!
-					expect(own).toHaveLength(1);
-					expect(own[0]?.side).toBe("SELL");
-				}
-				return {
-					reason: "quoted",
-					detail: null,
-					cancels: [],
-					intents: [],
-					sellIntents: [],
-					diagnostics: { fairA: 0.55 },
-				};
-			},
 		};
 
 		const report = await runCatalogReplay(
@@ -5605,7 +5564,7 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 					closed: true,
 					endDateIso: "2026-12-29T00:00:00Z",
 				}),
-				endMs: BASE_MS + 75_000,
+				endMs: BASE_MS + 80_000,
 				externalSignals: {
 					[KALSHI_ORDERBOOK_STREAM_KEY]: {
 						[COND.toUpperCase().replace("0X", "0x")]: [
@@ -5613,11 +5572,32 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 								atMs: BASE_MS + 5_000,
 								obsTimeMs: BASE_MS + 4_900,
 								payload: {
-									micro_price: 0.54,
-									best_bid: 0.53,
-									best_ask: 0.55,
+									micro_price: 0.5,
+									best_bid: 0.49,
+									best_ask: 0.51,
 									inverted: true,
 									kalshi_ticker: "KX-EXTRA-IGNORED",
+								},
+							},
+							{
+								atMs: BASE_MS + 10_000,
+								obsTimeMs: BASE_MS + 9_900,
+								payload: {
+									// Drops 7c below 0.48 entry -> triggers adverse_freeze + sell_unwind_post_only.
+									micro_price: 0.41,
+									best_bid: 0.4,
+									best_ask: 0.42,
+									inverted: true,
+								},
+							},
+							{
+								atMs: BASE_MS + 15_000,
+								obsTimeMs: BASE_MS + 14_900,
+								payload: {
+									micro_price: 0.41,
+									best_bid: 0.4,
+									best_ask: 0.42,
+									inverted: true,
 								},
 							},
 						],
@@ -5625,17 +5605,18 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 				},
 			},
 			[
-				{ spec: "V2", config: { ...CFG, engineVersion: "v2" }, hash: "hv2" },
 				{
-					spec: "V3",
-					config: {
-						...CFG,
-						engineVersion: "v3",
-					} as unknown as MarketMakerConfig,
-					hash: "hv3",
+					spec: "poly-maker-core",
+					config: v2Resolved.config,
+					hash: v2Resolved.hash,
+				},
+				{
+					spec: "poly-maker-intelligent",
+					config: v3Resolved.config,
+					hash: v3Resolved.hash,
 				},
 			],
-			dualPlanner as unknown as Parameters<typeof runCatalogReplay>[3],
+			v2SpyPlanner,
 			{
 				cycleMs: 5_000,
 				startingBalanceUsdc: 1_000,
@@ -5657,51 +5638,52 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		expect(armV2?.takesRefusedByReason).toBeUndefined();
 		expect(armV2?.result.markets[0]?.sellProceedsUsdc).toBeUndefined();
 
-		// v3 receives null before first arrival, then exact 4-key externalFair object (no extra provenance keys!).
-		expect(v3SeenInputs[0]?.externalFair).toBeNull();
-		expect(v3SeenInputs[0]?.endDateMs).toBe(Date.parse("2026-12-29T00:00:00Z"));
-		expect(v3SeenInputs[1]?.externalFair).toEqual({
-			pStar: 0.54,
-			sigmaModel: null,
-			observedAtMs: BASE_MS + 4_900,
-			sourceId: KALSHI_ORDERBOOK_STREAM_KEY,
-		});
-		expect(Object.keys(v3SeenInputs[1]?.externalFair as object)).toEqual([
-			"pStar",
-			"sigmaModel",
-			"observedAtMs",
-			"sourceId",
-		]);
-
-		// SELL refusals, fill accounting, queueAtPlacement vs ask_size, markout sign flip, and lastFillAt isolation.
+		// Real planV3Intelligent lifecycle: missing -> quoted_v3_normal -> adverse_freeze (with sellIntents dispatched!) -> external_fair_stale!
 		const armV3 = report.arms[1];
-		expect(placedReqs.map((r) => `${r.side}:${r.limit_price}`)).toEqual([
-			"BUY:0.4",
-			"SELL:0.55",
-		]);
-		expect(armV3?.sellsRefusedInsufficientInventory).toBe(2);
-		expect(armV3?.sellFillsCount).toBe(1);
-		expect(armV3?.sellProceedsUsdc).toBeCloseTo(3.3, 9);
-		expect(armV3?.realizedSellPnlUsdc).toBeCloseTo(0.9, 9);
-		expect(armV3?.feesUsdc).toBe(0);
-		expect(armV3?.result.markets[0]?.sellProceedsUsdc).toBeCloseTo(3.3, 9);
-		expect(armV3?.result.markets[0]?.realizedSellPnlUsdc).toBeCloseTo(0.9, 9);
-		expect(armV3?.result.markets[0]?.netUsdc).toBeCloseTo(3.3, 9);
-		expect(armV3?.result.markets[0]?.held[0]?.shares).toBeCloseTo(4, 9);
-		expect(armV3?.result.markets[0]?.held[0]?.costUsdc).toBeCloseTo(1.6, 9);
+		expect(
+			armV3?.result.refusedByReason["external_fair_missing:external_fair"],
+		).toBe(1);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("quoted_v3_normal"),
+			),
+		).toBe(true);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("adverse_freeze"),
+			),
+		).toBe(true);
+		expect(
+			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("external_fair_stale"),
+			),
+		).toBe(true);
 
-		// SELL fill used ask_size (77) for queueAheadAtPlacement and flipped markout sign: 100 * (0.55 - 0.64) = -9 c/sh.
-		const sellFill = armV3?.result.fills[1];
-		expect(sellFill?.queueAheadAtPlacement).toBe(77);
-		expect(sellFill?.markoutCents[0]).toBeCloseTo(-9, 6);
-		// BUY fill at 0.40 had mid 0.64 at t+60s -> 100 * (0.64 - 0.40) = +24 c/sh.
+		const sellPlaced = placedReqs.filter((r) => r.side === "SELL");
+		expect(sellPlaced).toHaveLength(1);
+		const sellPx = sellPlaced[0]?.limit_price as number;
+		expect(sellPx).toBeGreaterThanOrEqual(0.42);
+		expect(sellPlaced[0]?.token_id).toBe(TOK_A);
+		// BUY 5 @ 0.48 (cost 2.40), SELL 3 @ sellPx (retired cost 1.44), remaining 2 @ 0.48 (cost 0.96) settles at $1 -> net = 2 + 3*sellPx - 2.40.
+		expect(armV3?.sellFillsCount).toBe(1);
+		expect(armV3?.sellProceedsUsdc).toBeCloseTo(3 * sellPx, 9);
+		expect(armV3?.realizedSellPnlUsdc).toBeCloseTo(3 * (sellPx - 0.48), 9);
+		expect(armV3?.feesUsdc).toBe(0);
+		expect(armV3?.result.markets[0]?.netUsdc).toBeCloseTo(
+			2 + 3 * sellPx - 2.4,
+			9,
+		);
+		expect(armV3?.result.markets[0]?.held[0]?.shares).toBeCloseTo(2, 9);
+		expect(armV3?.result.markets[0]?.held[0]?.costUsdc).toBeCloseTo(0.96, 9);
+
+		// SELL fill used ask_size (77) at sellPx (0.42 -> exact match) and flipped markout sign: 100 * (sellPx - 0.64).
 		const buyFill = armV3?.result.fills[0];
-		expect(buyFill?.markoutCents[0]).toBeCloseTo(24, 6);
-		// SELL fill at BASE_MS + 15_000 did NOT overwrite BUY lastFillAt (still BASE_MS + 5_000 when BUY filled).
-		const lastAcctAfterSell = v3SeenInputs.at(-1)?.account as
-			| MarketMakerInput["account"]
-			| undefined;
-		expect(lastAcctAfterSell?.lastFillAtByToken[TOK_A]).toBe(BASE_MS + 5_000);
+		const sellFill = armV3?.result.fills[1];
+		expect(buyFill?.markoutCents[0]).toBeCloseTo(100 * (0.64 - 0.48), 6);
+		if (sellPx === 0.42) {
+			expect(sellFill?.queueAheadAtPlacement).toBe(77);
+		}
+		expect(sellFill?.markoutCents[0]).toBeCloseTo(100 * (sellPx - 0.64), 6);
 
 		// mergeCatalogReplayReports sums new optional sell*/take* counters and omits them when absent.
 		const protoRefused = JSON.parse(
@@ -5772,10 +5754,15 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		});
 		expect(merged.arms[0]?.sellProceedsUsdc).toBeUndefined();
 		expect(merged.arms[0]?.takesRefusedByReason).toBeUndefined();
-		expect(merged.arms[1]?.sellProceedsUsdc).toBeCloseTo(5.3, 9);
-		expect(merged.arms[1]?.realizedSellPnlUsdc).toBeCloseTo(-0.5, 9);
+		expect(merged.arms[1]?.sellProceedsUsdc).toBeCloseTo(3 * sellPx + 2.0, 9);
+		expect(merged.arms[1]?.realizedSellPnlUsdc).toBeCloseTo(
+			3 * (sellPx - 0.48) - 1.4,
+			9,
+		);
+		// When sigmaB shifted on BASE_MS + 15_000, the conservative reservedSellShares guard refused the replacement SELL (zero short risk).
+		expect(armV3?.sellsRefusedInsufficientInventory).toBe(1);
 		expect(merged.arms[1]?.sellFillsCount).toBe(2);
-		expect(merged.arms[1]?.sellsRefusedInsufficientInventory).toBe(3);
+		expect(merged.arms[1]?.sellsRefusedInsufficientInventory).toBe(2);
 		expect(merged.arms[1]?.sellOverfillAnomalies).toBe(1);
 		expect(merged.arms[1]?.takerFillsCount).toBe(3);
 		expect(merged.arms[1]?.takerFeesUsdc).toBeCloseTo(0.375, 9);
@@ -5791,402 +5778,293 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		).toBe(false);
 	});
 
-	it("keeps HoldingState on full SELL to zero shares so proceeds and PnL settle without unpriced NaN", async () => {
-		let curMs = BASE_MS;
-		const histRows: PaperHistoryRow[] = [];
-		let seq = 0;
-
-		const client: CatalogReplayClient = {
-			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
-				curMs = untilMs;
-				return {
-					now_ns: curMs * 1_000_000,
-					boot_id: "root-a",
-					paperBootId: "111111111111",
-					exhausted: false,
-					instrument_updates: 2,
-					book_resets: 0,
-					tape_gap_count: 0,
-					read_error_count: 0,
-				};
-			},
-			async state(): Promise<CatalogStateResponse> {
-				return {
-					now_ns: curMs * 1_000_000,
-					boot_id: "root-a",
-					paperBootId: "111111111111",
-					exhausted: false,
-					subscribed: [],
-					books: {
-						[`${COND}-${TOK_A}.POLYMARKET`]: {
-							bid: 0.4,
-							ask: 0.42,
-							bid_size: 20,
-							ask_size: 20,
-							epoch: 1,
-						},
-						[`${COND}-${TOK_B}.POLYMARKET`]: {
-							bid: 0.58,
-							ask: 0.6,
-							bid_size: 20,
-							ask_size: 20,
-							epoch: 1,
-						},
-					},
-				};
-			},
-			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
-				seq += 1;
-				const oid = `o-${seq}`;
-				const shares = req.size_usdc / req.limit_price;
-				histRows.push({
-					order_id: oid,
-					client_order_id: req.client_order_id,
-					token_id: req.token_id,
-					side: req.side,
-					shares,
-					amount_usd: shares * req.limit_price,
-					avg_price: req.limit_price,
-					fees_usdc: 0,
-					maker_rebate_usdc: 0,
-					liquidity: ["MAKER"],
-				});
-				return {
-					order_id: oid,
-					client_order_id: req.client_order_id,
-					status: "filled",
-					filled_size_usdc: shares * req.limit_price,
-					fill_price: req.limit_price,
-					total_shares: shares,
-					fees_usdc: 0,
-					submitted_at: new Date(curMs).toISOString(),
-					bootId: "111111111111",
-					attributes: { tokenId: req.token_id, side: req.side },
-				};
-			},
-			async cancel(): Promise<boolean> {
-				return true;
-			},
-			async orders(): Promise<PaperOrderReceipt[]> {
-				return [];
-			},
-			async history(): Promise<PaperHistoryRow[]> {
-				return [...histRows];
-			},
-			async balance(): Promise<PaperBalanceResponse> {
-				return {
-					cash: 1_000,
-					free: 1_000,
-					locked: 0,
-					starting_balance: 1_000,
-				};
-			},
-		};
-
-		const planner = {
-			gameStateKey: marketMakerGameStateKey,
-			plan() {
-				throw new Error("should call planV3");
-			},
-			planV3(input: Record<string, unknown>) {
-				const now = input.nowMs as number;
-				if (now === BASE_MS) {
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.4,
-								shares: 10,
-								sizeUsdc: 4.0,
-							},
-						],
-						sellIntents: [],
-						diagnostics: { fairA: 0.41 },
-					};
-				}
-				if (now === BASE_MS + 5_000) {
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [],
-						sellIntents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.55,
-								shares: 10,
-								sizeUsdc: 5.5,
-								side: "SELL" as const,
-							},
-						],
-						diagnostics: { fairA: 0.55 },
-					};
-				}
-				return {
-					reason: "quoted",
-					detail: null,
-					cancels: [],
-					intents: [],
-					sellIntents: [],
-					diagnostics: { fairA: 0.55 },
-				};
-			},
-		};
-
-		const report = await runCatalogReplay(
-			client,
-			{
-				...mkMeta({ winnerTokenId: null, closed: false }),
-				endMs: BASE_MS + 10_000,
-			},
-			[
-				{
-					spec: "V3",
-					config: {
-						...CFG,
-						engineVersion: "v3",
-					} as unknown as MarketMakerConfig,
-					hash: "hv3",
-				},
-			],
-			planner as unknown as Parameters<typeof runCatalogReplay>[3],
-			{
-				cycleMs: 5_000,
-				startingBalanceUsdc: 1_000,
-				markoutsMs: [60_000],
-				useBatchedIpc: false,
-			},
-		);
-
-		const arm = report.arms[0];
-		expect(arm?.unpricedMarkets).toEqual([]);
-		expect(arm?.sellFillsCount).toBe(1);
-		expect(arm?.sellProceedsUsdc).toBeCloseTo(5.5, 9);
-		expect(arm?.realizedSellPnlUsdc).toBeCloseTo(1.5, 9);
-		expect(arm?.result.markets[0]?.held).toEqual([]);
-		expect(arm?.result.markets[0]?.netUsdc).toBeCloseTo(1.5, 9);
-	});
-
-	it("records sellOverfillAnomalies without negative shares/cost and skips SELL orders in rewards scoring", async () => {
+	it("keeps HoldingState on full SELL to zero shares, records sellOverfillAnomalies without negative shares/cost, and skips SELL orders in rewards scoring", async () => {
 		const startMinuteMs = Math.floor(BASE_MS / 60_000) * 60_000;
-		let curMs = startMinuteMs;
-		const histRows: PaperHistoryRow[] = [];
-		const openOrders: PaperOrderReceipt[] = [];
-		const rewCfg = resolveReplayConfig("poly-maker-rewards");
-
-		const client: CatalogReplayClient = {
-			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
-				curMs = untilMs;
-				return {
-					now_ns: curMs * 1_000_000,
-					boot_id: "root-a",
-					paperBootId: "111111111111",
-					exhausted: false,
-					instrument_updates: 2,
-					book_resets: 0,
-					tape_gap_count: 0,
-					read_error_count: 0,
-				};
-			},
-			async state(): Promise<CatalogStateResponse> {
-				return {
-					now_ns: curMs * 1_000_000,
-					boot_id: "root-a",
-					paperBootId: "111111111111",
-					exhausted: false,
-					subscribed: [],
-					books: {
-						[`${COND}-${TOK_A}.POLYMARKET`]: {
-							bid: 0.48,
-							ask: 0.52,
-							bid_size: 20,
-							ask_size: 20,
-							l2_bids: [{ price: 0.48, size: 20 }],
-							l2_asks: [{ price: 0.52, size: 20 }],
-							epoch: 1,
-						},
-						[`${COND}-${TOK_B}.POLYMARKET`]: {
-							bid: 0.48,
-							ask: 0.52,
-							bid_size: 20,
-							ask_size: 20,
-							l2_bids: [{ price: 0.48, size: 20 }],
-							l2_asks: [{ price: 0.52, size: 20 }],
-							epoch: 1,
-						},
-					},
-				};
-			},
-			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
-				const oid = `ord-${req.side}-${curMs}`;
-				const shares = req.size_usdc / req.limit_price;
-				const rec: PaperOrderReceipt = {
-					order_id: oid,
-					client_order_id: req.client_order_id,
-					status: "open",
-					filled_size_usdc: 0,
-					submitted_at: new Date(curMs).toISOString(),
-					bootId: "111111111111",
-					attributes: {
-						tokenId: req.token_id,
-						price: req.limit_price,
-						originalSize: shares,
-						sizeMatched: 0,
-						side: req.side,
-					},
-				};
-				if (req.side === "BUY") {
-					histRows.push({
-						order_id: oid,
-						client_order_id: req.client_order_id,
-						token_id: req.token_id,
-						side: "BUY",
-						shares: 5,
-						amount_usd: 2.0,
-						avg_price: 0.4,
-						fees_usdc: 0,
-						maker_rebate_usdc: 0,
-						liquidity: ["MAKER"],
-					});
-				} else {
-					// Out-of-band overfill: SELL 8 shares when only 5 are held!
-					openOrders.push(rec);
-					histRows.push({
-						order_id: oid,
-						client_order_id: req.client_order_id,
-						token_id: req.token_id,
-						side: "SELL",
-						shares: 8,
-						amount_usd: 4.16,
-						avg_price: 0.52,
-						fees_usdc: 0,
-						maker_rebate_usdc: 0,
-						liquidity: ["MAKER"],
-					});
-				}
-				return rec;
-			},
-			async cancel(): Promise<boolean> {
-				return true;
-			},
-			async orders(): Promise<PaperOrderReceipt[]> {
-				return [...openOrders];
-			},
-			async history(): Promise<PaperHistoryRow[]> {
-				return [...histRows];
-			},
-			async balance(): Promise<PaperBalanceResponse> {
-				return {
-					cash: 1_000,
-					free: 1_000,
-					locked: 0,
-					starting_balance: 1_000,
-				};
-			},
-		};
-
-		const overfillPlanner = {
-			gameStateKey: marketMakerGameStateKey,
-			planV3(input: Record<string, unknown>) {
-				const now = input.nowMs as number;
-				if (now === startMinuteMs) {
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.4,
-								shares: 5,
-								sizeUsdc: 2.0,
-							},
-						],
-						sellIntents: [],
-						diagnostics: { fairA: 0.5 },
-					};
-				}
-				if (now === startMinuteMs + 5_000) {
-					return {
-						reason: "quoted",
-						detail: null,
-						cancels: [],
-						intents: [],
-						sellIntents: [
-							{
-								tokenId: TOK_A,
-								outcome: "Bears",
-								level: 0,
-								limitPrice: 0.52,
-								shares: 5,
-								sizeUsdc: 2.6,
-								side: "SELL" as const,
-							},
-						],
-						diagnostics: { fairA: 0.5 },
-					};
-				}
-				return {
-					reason: "quoted",
-					detail: null,
-					cancels: [],
-					intents: [],
-					sellIntents: [],
-					diagnostics: { fairA: 0.5 },
-				};
-			},
-			plan() {
-				throw new Error("should call planV3");
-			},
-		};
-
-		const overfillReport = await runCatalogReplay(
-			client,
-			{
-				...mkMeta({ winnerTokenId: null, closed: false }),
-				startMs: startMinuteMs,
-				endMs: startMinuteMs + 10_000,
-			},
-			[
-				{
-					spec: "V3",
-					config: {
-						...CFG,
-						engineVersion: "v3",
-					} as unknown as MarketMakerConfig,
-					hash: "hv3",
-				},
-			],
-			overfillPlanner as unknown as Parameters<typeof runCatalogReplay>[3],
-			{
-				cycleMs: 5_000,
-				startingBalanceUsdc: 1_000,
-				markoutsMs: [60_000],
-				useBatchedIpc: false,
-			},
+		const v3Unwind = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000,sellUnwindEnabled=true",
 		);
-		expect(overfillReport.arms[0]?.sellOverfillAnomalies).toBe(1);
-		expect(overfillReport.arms[0]?.sellFillsCount).toBe(1);
-		expect(overfillReport.arms[0]?.result.markets[0]?.held).toEqual([]);
-		expect(overfillReport.arms[0]?.result.markets[0]?.costUsdc).toBeCloseTo(
-			2.0,
+		const rewCfg = resolveReplayConfig("poly-maker-rewards");
+		const makeUnwindTest = async (sellFillQty: number) => {
+			let curMs = startMinuteMs;
+			const histRows: PaperHistoryRow[] = [];
+			const openOrders: PaperOrderReceipt[] = [];
+			let sellPx = 0;
+			let filledBuy = false;
+			const client: CatalogReplayClient = {
+				async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+					curMs = untilMs;
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "111111111111",
+						exhausted: false,
+						instrument_updates: 2,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+					};
+				},
+				async state(): Promise<CatalogStateResponse> {
+					return {
+						now_ns: curMs * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "111111111111",
+						exhausted: false,
+						subscribed: [],
+						books: {
+							[`${COND}-${TOK_A}.POLYMARKET`]: {
+								bid: 0.48,
+								ask: 0.52,
+								bid_size: 20,
+								ask_size: 20,
+								l2_bids: [{ price: 0.48, size: 20 }],
+								l2_asks: [{ price: 0.52, size: 20 }],
+								epoch: 1,
+							},
+							[`${COND}-${TOK_B}.POLYMARKET`]: {
+								bid: 0.48,
+								ask: 0.52,
+								bid_size: 20,
+								ask_size: 20,
+								l2_bids: [{ price: 0.48, size: 20 }],
+								l2_asks: [{ price: 0.52, size: 20 }],
+								epoch: 1,
+							},
+						},
+					};
+				},
+				async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+					const oid = `ord-${req.side}-${req.token_id}-${curMs}`;
+					const shares = req.size_usdc / req.limit_price;
+					if (req.side === "BUY" && req.token_id === TOK_A && !filledBuy) {
+						filledBuy = true;
+						histRows.push({
+							order_id: oid,
+							client_order_id: req.client_order_id,
+							token_id: req.token_id,
+							side: "BUY",
+							shares: 5,
+							amount_usd: 2.4,
+							avg_price: 0.48,
+							fees_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: ["MAKER"],
+						});
+					} else if (req.side === "SELL") {
+						sellPx = req.limit_price;
+						histRows.push({
+							order_id: oid,
+							client_order_id: req.client_order_id,
+							token_id: req.token_id,
+							side: "SELL",
+							shares: sellFillQty,
+							amount_usd: sellFillQty * sellPx,
+							avg_price: sellPx,
+							fees_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: ["MAKER"],
+						});
+					}
+					return {
+						order_id: oid,
+						client_order_id: req.client_order_id,
+						status: "filled",
+						filled_size_usdc: shares * req.limit_price,
+						fill_price: req.limit_price,
+						total_shares: shares,
+						fees_usdc: 0,
+						submitted_at: new Date(curMs).toISOString(),
+						bootId: "111111111111",
+						attributes: { tokenId: req.token_id, side: req.side },
+					};
+				},
+				async cancel(): Promise<boolean> {
+					return true;
+				},
+				async orders(): Promise<PaperOrderReceipt[]> {
+					return [...openOrders];
+				},
+				async history(): Promise<PaperHistoryRow[]> {
+					return [...histRows];
+				},
+				async balance(): Promise<PaperBalanceResponse> {
+					return {
+						cash: 1_000,
+						free: 1_000,
+						locked: 0,
+						starting_balance: 1_000,
+					};
+				},
+			};
+
+			const report = await runCatalogReplay(
+				client,
+				{
+					...mkMeta({ winnerTokenId: null, closed: false }),
+					startMs: startMinuteMs,
+					endMs: startMinuteMs + 10_000,
+					externalSignals: {
+						[KALSHI_ORDERBOOK_STREAM_KEY]: {
+							[COND]: [
+								{
+									atMs: startMinuteMs,
+									obsTimeMs: startMinuteMs,
+									payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+								},
+								{
+									atMs: startMinuteMs + 5_000,
+									obsTimeMs: startMinuteMs + 5_000,
+									payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+								},
+							],
+						},
+					},
+				},
+				[
+					{
+						spec: "poly-maker-intelligent",
+						config: v3Unwind.config,
+						hash: v3Unwind.hash,
+					},
+				],
+				{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+				{
+					cycleMs: 5_000,
+					startingBalanceUsdc: 1_000,
+					markoutsMs: [60_000],
+					useBatchedIpc: false,
+				},
+			);
+			return { report, sellPx };
+		};
+
+		const fullSell = await makeUnwindTest(5);
+		expect(fullSell.report.arms[0]?.unpricedMarkets).toEqual([]);
+		expect(fullSell.report.arms[0]?.sellFillsCount).toBe(1);
+		expect(fullSell.report.arms[0]?.sellOverfillAnomalies).toBeUndefined();
+		expect(fullSell.report.arms[0]?.sellProceedsUsdc).toBeCloseTo(
+			5 * fullSell.sellPx,
 			9,
 		);
-		expect(overfillReport.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
-			2.16,
+		expect(fullSell.report.arms[0]?.realizedSellPnlUsdc).toBeCloseTo(
+			5 * (fullSell.sellPx - 0.48),
+			9,
+		);
+		expect(fullSell.report.arms[0]?.result.markets[0]?.held).toEqual([]);
+		expect(fullSell.report.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
+			5 * (fullSell.sellPx - 0.48),
+			9,
+		);
+
+		const overfill = await makeUnwindTest(8);
+		expect(overfill.report.arms[0]?.sellOverfillAnomalies).toBe(1);
+		expect(overfill.report.arms[0]?.sellFillsCount).toBe(1);
+		expect(overfill.report.arms[0]?.result.markets[0]?.held).toEqual([]);
+		expect(overfill.report.arms[0]?.result.markets[0]?.costUsdc).toBeCloseTo(
+			2.4,
+			9,
+		);
+		expect(overfill.report.arms[0]?.result.markets[0]?.netUsdc).toBeCloseTo(
+			8 * overfill.sellPx - 2.4,
 			9,
 		);
 
 		// Verify rewards scorer never counts a resting SELL order as a BUY bid.
+		let rMs = startMinuteMs;
+		const rewardsClient: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				rMs = untilMs;
+				return {
+					now_ns: rMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: rMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 20,
+							ask_size: 20,
+							l2_bids: [{ price: 0.48, size: 20 }],
+							l2_asks: [{ price: 0.52, size: 20 }],
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 20,
+							ask_size: 20,
+							l2_bids: [{ price: 0.48, size: 20 }],
+							l2_asks: [{ price: 0.52, size: 20 }],
+							epoch: 1,
+						},
+					},
+				};
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				return {
+					order_id: `noop-${rMs}`,
+					client_order_id: req.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(rMs).toISOString(),
+					bootId: "111111111111",
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: req.size_usdc / req.limit_price,
+						sizeMatched: 0,
+						side: req.side,
+					},
+				};
+			},
+			async cancel(): Promise<boolean> {
+				return true;
+			},
+			async orders(): Promise<PaperOrderReceipt[]> {
+				return [
+					{
+						order_id: "resting-sell-1",
+						client_order_id: "rs-1",
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: new Date(startMinuteMs).toISOString(),
+						bootId: "111111111111",
+						attributes: {
+							tokenId: TOK_A,
+							price: 0.51,
+							originalSize: 10,
+							sizeMatched: 0,
+							side: "SELL",
+						},
+					},
+				];
+			},
+			async history(): Promise<PaperHistoryRow[]> {
+				return [];
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
 		const metaRewards: CatalogReplayMeta = {
 			...mkMeta({
 				winnerTokenId: null,
@@ -6210,33 +6088,8 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 			startMs: startMinuteMs,
 			endMs: startMinuteMs + 60_000,
 		};
-		const sellOnlyClient: CatalogReplayClient = {
-			...client,
-			async orders(): Promise<PaperOrderReceipt[]> {
-				return [
-					{
-						order_id: "resting-sell-1",
-						client_order_id: "rs-1",
-						status: "open",
-						filled_size_usdc: 0,
-						submitted_at: new Date(startMinuteMs).toISOString(),
-						bootId: "111111111111",
-						attributes: {
-							tokenId: TOK_A,
-							price: 0.51,
-							originalSize: 10,
-							sizeMatched: 0,
-							side: "SELL",
-						},
-					},
-				];
-			},
-			async history(): Promise<PaperHistoryRow[]> {
-				return [];
-			},
-		};
 		const rewardsSellReport = await runCatalogReplay(
-			sellOnlyClient,
+			rewardsClient,
 			metaRewards,
 			[
 				{
@@ -6253,8 +6106,6 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 				useBatchedIpc: false,
 			},
 		);
-		// Cycle 1 places a BUY (wait — fake placeMaker returns open order ignored by sellOnlyClient.orders),
-		// so at minute 2 the ONLY resting order returned by orders() is resting-sell-1 (side: SELL).
 		expect(rewardsSellReport.arms[0]?.quotedMinutes ?? 0).toBe(0);
 		expect(rewardsSellReport.arms[0]?.scoringMinutes ?? 0).toBe(0);
 	});

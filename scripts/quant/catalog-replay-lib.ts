@@ -25,7 +25,6 @@ import type {
 	MarketMakerConfig,
 	MarketMakerGameState,
 	MarketMakerHoldingLot,
-	MarketMakerInput,
 	MarketMakerOwnOrder,
 	MarketMakerTokenFacts,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
@@ -34,6 +33,12 @@ import {
 	type MarketMakerRewardsFacts,
 	planRewardsOverlay,
 } from "../../app/src/features/algorithms/market-maker/rewards-overlay";
+import {
+	type MarketMakerExternalFairFact,
+	type MarketMakerV3Config,
+	type MarketMakerV3Input,
+	planV3Intelligent,
+} from "../../app/src/features/algorithms/market-maker/v3-intelligent";
 import {
 	planRewardsMakerQuotes,
 	type RewardsMakerConfig,
@@ -126,18 +131,6 @@ export function computeTakerFeeUsdc(
 	return Math.round(shares * takerFeeRate * price * (1 - price) * 1e5) / 1e5;
 }
 
-export interface ExternalFairSampleWire {
-	readonly pStar: number;
-	readonly sigmaModel: number | null;
-	readonly observedAtMs: number;
-	readonly sourceId: string;
-}
-
-export interface V3PlannerInput extends MarketMakerInput {
-	readonly externalFair: ExternalFairSampleWire | null;
-	readonly endDateMs: number | null;
-}
-
 interface ReplayIntentLike {
 	readonly tokenId: string;
 	readonly outcome: string;
@@ -148,22 +141,9 @@ interface ReplayIntentLike {
 	readonly side?: "BUY" | "SELL";
 }
 
-export interface V3PlanResultLike {
-	readonly reason: string;
-	readonly detail: string | null;
-	readonly cancels: readonly { readonly orderId: string }[];
-	readonly intents: readonly ReplayIntentLike[];
-	readonly sellIntents?: readonly ReplayIntentLike[];
-	readonly diagnostics: {
-		readonly fairA: number | null;
-		readonly hedgeCapBound?: boolean;
-		readonly hedgeLotsUnknown?: boolean;
-	};
-}
-
 function toExternalFairWire(
 	sample: KalshiExternalFairSample | null,
-): ExternalFairSampleWire | null {
+): MarketMakerExternalFairFact | null {
 	if (!sample) return null;
 	// Strictly 4 keys so extra provenance never enters hashed planner facts.
 	return {
@@ -172,27 +152,6 @@ function toExternalFairWire(
 		observedAtMs: sample.observedAtMs,
 		sourceId: sample.sourceId,
 	};
-}
-
-// TODO(rebase-on-1405): replace this isolated hook with direct
-// `import { planV3Intelligent }` once task.1791071405 (PR A) merges to main.
-function v3Dispatch(
-	planner: ReplayPlanner,
-	input: V3PlannerInput,
-	config: MarketMakerConfig,
-): V3PlanResultLike {
-	const maybeV3Planner = planner as ReplayPlanner & {
-		planV3?: (
-			v3Input: V3PlannerInput,
-			v3Config: MarketMakerConfig,
-		) => V3PlanResultLike;
-	};
-	return typeof maybeV3Planner.planV3 === "function"
-		? maybeV3Planner.planV3(input, config)
-		: (planner.plan(
-				input as unknown as MarketMakerInput,
-				config,
-			) as unknown as V3PlanResultLike);
 }
 
 function resolvePitTakerFeeRate(
@@ -3669,7 +3628,7 @@ export async function runCatalogReplay(
 									tokenId: tok.tokenId,
 									shares: h.shares,
 									costUsdc: h.costUsdc,
-									...(mmCfg.hedgeCapBasis !== undefined
+									...(mmCfg.hedgeCapBasis !== undefined || isV3Arm(mmCfg)
 										? { lots: h.lots }
 										: {}),
 								};
@@ -3765,19 +3724,19 @@ export async function runCatalogReplay(
 						const externalFair = toExternalFairWire(
 							kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
 						);
-						const v3Plan = v3Dispatch(
-							planner,
-							{
-								nowMs,
-								conditionId: m.conditionId,
-								tokens,
-								game,
-								account,
-								ownOrders,
-								externalFair,
-								endDateMs: parseStartMs(m.endDateIso),
-							},
-							mmCfg,
+						const v3Input: MarketMakerV3Input = {
+							nowMs,
+							conditionId: m.conditionId,
+							tokens,
+							game,
+							account,
+							ownOrders,
+							externalFair,
+							endDateMs: parseStartMs(m.endDateIso),
+						};
+						const v3Plan = planV3Intelligent(
+							v3Input,
+							mmCfg as unknown as MarketMakerV3Config,
 						);
 						const rk = v3Plan.detail
 							? `${v3Plan.reason}:${v3Plan.detail}`
@@ -3787,8 +3746,8 @@ export async function runCatalogReplay(
 						if (v3Plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
 						if (v3Plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
 						planCancels = v3Plan.cancels;
-						planIntents = [...v3Plan.intents, ...(v3Plan.sellIntents ?? [])];
-						fairA = v3Plan.diagnostics.fairA;
+						planIntents = [...v3Plan.intents, ...v3Plan.sellIntents];
+						fairA = v3Plan.diagnostics.pStarA;
 						gameKey = planner.gameStateKey(game);
 					} else {
 						const game = gameStateAt(
