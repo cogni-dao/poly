@@ -296,7 +296,20 @@ export const MarketMakerControlPolicySchema = z
 		maxMarkets: z.number().int().min(1).max(MARKET_MAKER_MAX_LIVE_SLOTS),
 		risk: MarketMakerRiskPolicySchema,
 	})
-	.strict();
+	.strict()
+	.superRefine((policy, ctx) => {
+		const isRewardsOrExpiry =
+			policy.config.rewardsBand !== undefined ||
+			policy.config.entryPhase === "always_open_until_expiry";
+		if (isRewardsOrExpiry && policy.market.kind !== "rewards_ranked_universe") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["market", "kind"],
+				message:
+					'rewardsBand and entryPhase "always_open_until_expiry" require market.kind "rewards_ranked_universe"',
+			});
+		}
+	});
 
 export type MarketMakerControlPolicy = z.infer<
 	typeof MarketMakerControlPolicySchema

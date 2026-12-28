@@ -4,6 +4,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { expectsWeatherFloor } from "@/adapters/server/market-data/metar-weather-parser";
 import { parseTopFromRestBook } from "@/bootstrap/jobs/rest-book-top";
+import {
+	planRewardsOverlay,
+	staleOwnedRewardsBids,
+} from "@/features/algorithms/market-maker";
 import type { MarketMakerEntryConfig } from "@/features/algorithms/market-maker/entry-config";
 import {
 	createRewardsFactsFeed,
@@ -12,6 +16,7 @@ import {
 	type MarketMakerAssignment,
 	type MarketMakerGameMarket,
 	type MarketMakerMarketFacts,
+	type RewardsEventSumProbReading,
 	type RewardsWeatherFloorPort,
 	startMarketMakerLane,
 } from "@/features/algorithms/market-maker/runtime";
@@ -1044,6 +1049,251 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			await new Promise((resolve) => setTimeout(resolve, 25));
 			expect(closedStarted).toEqual([]);
 			await closedLane.stop();
+		});
+	});
+
+	describe("task.1791071401 live eventSumProb feed hardening", () => {
+		it("wires live readEventSumProb with seed replacement, ordering guard, 3rd timer, and error safety", async () => {
+			const timerCallbacks: Array<() => void> = [];
+			const clearIntervalFn = vi.fn();
+			const onUpdate = vi.fn();
+			const pendingResolvers: Array<
+				(res: RewardsEventSumProbReading | null) => void
+			> = [];
+			let nextBehavior:
+				| (() => Promise<RewardsEventSumProbReading | null>)
+				| undefined;
+			const readEventSumProb = vi.fn(() => {
+				if (nextBehavior) return nextBehavior();
+				return new Promise<RewardsEventSumProbReading | null>((resolve) => {
+					pendingResolvers.push(resolve);
+				});
+			});
+
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				eventSlug: "nyc-high-temp",
+				eventSumProb: 1.0,
+				eventSumProbObservedAtMs: NOW + 500,
+				readEventSumProb,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				now: () => NOW,
+				setInterval: ((cb: () => void) => {
+					timerCallbacks.push(cb);
+					return timerCallbacks.length;
+				}) as unknown as typeof globalThis.setInterval,
+				clearInterval:
+					clearIntervalFn as unknown as typeof globalThis.clearInterval,
+			});
+			feed.subscribe(onUpdate);
+			expect(timerCallbacks).toHaveLength(3);
+
+			// First live read replaces static init seed even if observedAtMs < init timestamp.
+			const refresh1 = feed.refresh();
+			pendingResolvers.shift()?.({
+				eventSumProb: 1.06,
+				observedAtMs: NOW + 100,
+			});
+			await refresh1;
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.06);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 100,
+			);
+			expect(onUpdate).toHaveBeenCalledWith(NOW + 100);
+
+			// Feed live output into planRewardsOverlay / staleOwnedRewardsBids: 1.06 > 1.03 triggers shield.
+			const shieldCfg = {
+				...REWARDS_CONFIG,
+				rewardsBand: {
+					...REWARDS_CONFIG.rewardsBand,
+					maxEventSumProb: 1.03,
+				},
+			};
+			const overroundFacts = feed.current();
+			if (!overroundFacts) throw new Error("missing facts");
+			const overroundInput = {
+				nowMs: NOW + 200,
+				conditionId: "cond-1",
+				tokens: TOKENS.map((t) => ({
+					tokenId: t.tokenId,
+					outcome: t.outcome,
+					book: {
+						bestBid: 0.44,
+						bestAsk: 0.56,
+						bestBidShares: 50,
+						bestAskShares: 50,
+						observedAtMs: NOW + 100,
+					},
+					metadata: {
+						tickSize: 0.01,
+						minOrderShares: 5,
+						minOrderUsdc: 1,
+						feeRateBps: 0,
+						negRisk: false,
+						acceptingOrders: true,
+						observedAtMs: NOW + 100,
+					},
+				})),
+				game: null,
+				account: {
+					holdings: [
+						{
+							tokenId: "yes-1",
+							shares: 10,
+							costUsdc: 5,
+							lots: [{ shares: 10, costUsdc: 5 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW + 100,
+				},
+				ownOrders: [
+					{
+						orderId: "open-yes",
+						tokenId: "yes-1",
+						level: 1,
+						limitPrice: 0.44,
+						shares: 10,
+					},
+					{
+						orderId: "hedge-no",
+						tokenId: "no-1",
+						level: 1,
+						limitPrice: 0.44,
+						shares: 10,
+					},
+				],
+				rewards: overroundFacts.rewards,
+				endDateMs: overroundFacts.endDateMs,
+				externalSignals: overroundFacts.externalSignals,
+			};
+			expect(
+				staleOwnedRewardsBids(overroundInput, shieldCfg as never).map(
+					(c) => c.orderId,
+				),
+			).toEqual(["open-yes"]);
+
+			// Out-of-order / older live response after a newer one is ignored.
+			nextBehavior = undefined;
+			const eventSumProbTimer = timerCallbacks[2];
+			if (!eventSumProbTimer) throw new Error("missing eventSumProbTimer");
+			eventSumProbTimer();
+			eventSumProbTimer();
+			const olderReq = pendingResolvers.shift();
+			const newerReq = pendingResolvers.shift();
+			newerReq?.({ eventSumProb: 1.01, observedAtMs: NOW + 300 });
+			await Promise.resolve();
+			await Promise.resolve();
+			olderReq?.({ eventSumProb: 1.2, observedAtMs: NOW + 400 });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 300,
+			);
+
+			// Dropping back to 1.01 <= 1.03 resumes two-sided quoting.
+			const healthyPlan = planRewardsOverlay(
+				{
+					...overroundInput,
+					tokens: overroundInput.tokens.map((t) => ({
+						...t,
+						book: t.book ? { ...t.book, bestBid: 0.49, bestAsk: 0.51 } : null,
+					})),
+					account: {
+						holdings: [],
+						foreignExposure: [],
+						observedAtMs: NOW + 200,
+					},
+					ownOrders: [],
+					externalSignals: feed.current()?.externalSignals,
+				},
+				shieldCfg as never,
+			);
+			expect(healthyPlan.status).toBe("quoted");
+			expect(healthyPlan.intents).toHaveLength(2);
+
+			// Throw and null failure never reject refresh() or overwrite cached value.
+			nextBehavior = () => Promise.reject(new Error("gamma_down"));
+			await expect(feed.refresh()).resolves.toBeUndefined();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			nextBehavior = () => Promise.resolve(null);
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			// Older observedAtMs on subsequent live read is ignored.
+			nextBehavior = () =>
+				Promise.resolve({ eventSumProb: 1.09, observedAtMs: NOW + 200 });
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.01);
+
+			// { eventSumProb: null, observedAtMs } clears cleanly.
+			nextBehavior = () =>
+				Promise.resolve({ eventSumProb: null, observedAtMs: NOW + 500 });
+			await feed.refresh();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBeNull();
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 500,
+			);
+
+			// TTL-hit identical (value, observedAtMs) skips redundant subscriber emit.
+			const emitCountBeforeDup = onUpdate.mock.calls.length;
+			await feed.refresh();
+			expect(onUpdate).toHaveBeenCalledTimes(emitCountBeforeDup);
+
+			// Failed newer read (null) must NOT drop a valid older in-flight read.
+			nextBehavior = undefined;
+			eventSumProbTimer();
+			eventSumProbTimer();
+			const validOlderReq = pendingResolvers.shift();
+			const failedNewerReq = pendingResolvers.shift();
+			failedNewerReq?.(null);
+			await Promise.resolve();
+			await Promise.resolve();
+			validOlderReq?.({
+				eventSumProb: 1.07,
+				observedAtMs: NOW + 60_000,
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
+			expect(feed.current()?.externalSignals?.eventSumProbObservedAtMs).toBe(
+				NOW + 60_000,
+			);
+
+			// Stopped feed ignores late in-flight read and clears all 3 timers.
+			nextBehavior = undefined;
+			eventSumProbTimer();
+			const lateReq = pendingResolvers.shift();
+			feed.stop();
+			expect(clearIntervalFn).toHaveBeenCalledTimes(3);
+			lateReq?.({ eventSumProb: 1.5, observedAtMs: NOW + 999_999 });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(feed.current()?.externalSignals?.eventSumProb).toBe(1.07);
+
+			// Blank eventSlug never invokes readEventSumProb.
+			const blankSpy = vi.fn();
+			const blankFeed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				eventSlug: "   ",
+				readEventSumProb: blankSpy,
+				books: { subscribe: () => () => {} },
+				readRestBookTop: () => Promise.resolve(null),
+				readMetadata: () => Promise.resolve(null),
+				setInterval: (() => 1) as unknown as typeof globalThis.setInterval,
+				clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+			});
+			await blankFeed.refresh();
+			expect(blankSpy).not.toHaveBeenCalled();
+			blankFeed.stop();
 		});
 	});
 });

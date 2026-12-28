@@ -105,6 +105,7 @@ export interface RewardsFactsFeedInit {
 	readonly assignment: MarketMakerAssignment;
 	readonly rewardsMeta: MarketMakerRewardsFacts | null;
 	readonly endDateMs: number | null;
+	readonly eventSlug?: string | null | undefined;
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
@@ -172,6 +173,14 @@ export function createRewardsFactsFeed(
 	const slotByToken = new Map(slots.map((s) => [s.tokenId, s]));
 	const listeners = new Set<(observedAtMs: number) => void>();
 	let stopped = false;
+	const eventSlug = init.eventSlug;
+	const hasValidSlug =
+		eventSlug === undefined ||
+		eventSlug === null ||
+		eventSlug.trim().length > 0;
+	let hasLiveEventSumProb = false;
+	let eventSumProbSeq = 0;
+	let appliedEventSumProbSeq = 0;
 
 	const emit = (observedAtMs: number) => {
 		if (stopped) return;
@@ -214,6 +223,67 @@ export function createRewardsFactsFeed(
 		if (changed) emit(atMs);
 	};
 
+	const refreshEventSumProb = async () => {
+		if (stopped || !init.readEventSumProb || !hasValidSlug) return;
+		const reqSeq = ++eventSumProbSeq;
+		const result = await init.readEventSumProb().catch(() => null);
+		if (stopped || result === null) return;
+		if (!Number.isFinite(result.observedAtMs)) return;
+		if (
+			result.eventSumProb !== null &&
+			(typeof result.eventSumProb !== "number" ||
+				!Number.isFinite(result.eventSumProb) ||
+				result.eventSumProb <= 0)
+		) {
+			return;
+		}
+		if (hasLiveEventSumProb) {
+			if (reqSeq <= appliedEventSumProbSeq) return;
+			if (
+				typeof eventSumProbObservedAtMs === "number" &&
+				result.observedAtMs < eventSumProbObservedAtMs
+			) {
+				return;
+			}
+		} else if (
+			eventSumProbObservedAtMs !== undefined &&
+			eventSumProbObservedAtMs !== null &&
+			result.observedAtMs < eventSumProbObservedAtMs
+		) {
+			// Replace static init seed only if values differ or no seed exists;
+			// allows first live `_cb` read to replace a stale CDN-cached seed while
+			// preserving monotonic rejection of older polls when values already match.
+			if (
+				eventSumProb !== undefined &&
+				eventSumProb !== null &&
+				result.eventSumProb !== null &&
+				Math.abs(result.eventSumProb - eventSumProb) <= 1e-9
+			) {
+				return;
+			}
+		}
+		const prevSum = eventSumProb;
+		const prevObsMs = eventSumProbObservedAtMs;
+		appliedEventSumProbSeq = reqSeq;
+		hasLiveEventSumProb = true;
+		eventSumProb = result.eventSumProb;
+		eventSumProbObservedAtMs = result.observedAtMs;
+		const becameFresh =
+			prevObsMs === undefined ||
+			prevObsMs === null ||
+			result.observedAtMs - prevObsMs > eventSumProbRefreshMs * 1.5;
+		const sumChanged =
+			(prevSum === undefined || prevSum === null) !==
+				(result.eventSumProb === null) ||
+			(prevSum !== undefined &&
+				prevSum !== null &&
+				result.eventSumProb !== null &&
+				Math.abs(result.eventSumProb - prevSum) > 1e-9);
+		if (becameFresh || sumChanged) {
+			emit(result.observedAtMs);
+		}
+	};
+
 	const refreshMetadata = async () => {
 		if (stopped) return;
 		const results = await Promise.all(
@@ -238,38 +308,6 @@ export function createRewardsFactsFeed(
 			}
 		}
 		if (latestObservedAtMs !== null) emit(latestObservedAtMs);
-	};
-
-	const refreshEventSumProb = async () => {
-		if (stopped || !init.readEventSumProb) return;
-		const result = await init.readEventSumProb().catch(() => null);
-		if (stopped || result === null) return;
-		if (!Number.isFinite(result.observedAtMs)) return;
-		if (
-			eventSumProbObservedAtMs !== undefined &&
-			eventSumProbObservedAtMs !== null &&
-			result.observedAtMs < eventSumProbObservedAtMs
-		) {
-			return;
-		}
-		const prevSum = eventSumProb;
-		const prevObsMs = eventSumProbObservedAtMs;
-		eventSumProb = result.eventSumProb;
-		eventSumProbObservedAtMs = result.observedAtMs;
-		const becameFresh =
-			prevObsMs === undefined ||
-			prevObsMs === null ||
-			result.observedAtMs - prevObsMs > eventSumProbRefreshMs * 1.5;
-		const sumChanged =
-			(prevSum === undefined || prevSum === null) !==
-				(result.eventSumProb === null) ||
-			(prevSum !== undefined &&
-				prevSum !== null &&
-				result.eventSumProb !== null &&
-				Math.abs(result.eventSumProb - prevSum) > 1e-9);
-		if (becameFresh || sumChanged) {
-			emit(result.observedAtMs);
-		}
 	};
 
 	// Seed immediately from cached WS state if present before subscribing.
@@ -328,10 +366,7 @@ export function createRewardsFactsFeed(
 	let inFlightRefresh: Promise<void> | null = null;
 	const refresh = (): Promise<void> => {
 		if (inFlightRefresh) return inFlightRefresh;
-		const tasks: Array<Promise<void>> = [
-			refreshRestBooks(),
-			refreshMetadata(),
-		];
+		const tasks: Array<Promise<void>> = [refreshRestBooks(), refreshMetadata()];
 		if (init.readEventSumProb) tasks.push(refreshEventSumProb());
 		inFlightRefresh = Promise.all(tasks).then(
 			() => {

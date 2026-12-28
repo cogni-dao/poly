@@ -507,7 +507,7 @@ export const GAMMA_LIVE_GAME_CLIENT_KEY =
 /** task.1791071173 — one shared sports-universe source per process. */
 export const SPORTS_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.sports-universe-source";
-/** task.1791071402 — one shared Gamma eventProbSum reader per process. */
+/** task.1791071401, task.1791071402 — one shared active-slot Gamma eventProbSum reader per process. */
 export const GAMMA_EVENT_PROB_SUM_READER_KEY =
 	"poly.market-data.gamma-event-prob-sum-reader";
 let _decisionWriter: DecisionBatchWriter | null = null;
@@ -3018,13 +3018,13 @@ function createContainer(): Container {
 									now: Date.now,
 								})
 							: null;
-						const gammaEventProbSumReader = processSingleton(
-							GAMMA_EVENT_PROB_SUM_READER_KEY,
-							() => rewardsUniverseModule.createGammaEventProbSumReader(),
-						);
+						const gammaEventProbSumReader = isRewardsUniverse
+							? processSingleton(GAMMA_EVENT_PROB_SUM_READER_KEY, () =>
+									rewardsUniverseModule.createGammaEventProbSumReader(),
+								)
+							: null;
 						const mapRewardsCandidate = (
 							c: import("@cogni/poly-node-contracts").PolyRewardsCandidatesResponse["candidates"][number],
-							observedAtMs: number,
 						): import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket => ({
 							conditionId: c.conditionId,
 							eventId: null,
@@ -3045,16 +3045,12 @@ function createContainer(): Container {
 							liquidityUsd: c.liquidityUsd,
 							bestBid: c.bestBid,
 							bestAsk: c.bestAsk,
+							// Intentionally omit CDN-cached `c.metrics.eventProbSum` / `asOfMs` here
+							// (`task.1791071401`); live `_cb` `readEventSumProb` populates fresh reads.
 							rewardsMeta: {
 								maxSpreadCents: c.metrics.maxSpreadCents,
 								minSizeShares: c.metrics.minSizeShares,
 								netExpectedDailyUsd: c.metrics.netExpectedDailyUsd,
-								...(c.metrics.eventProbSum !== undefined
-									? {
-											eventSumProb: c.metrics.eventProbSum,
-											eventSumProbObservedAtMs: observedAtMs,
-										}
-									: {}),
 							},
 							resolutionSource: c.resolutionSource ?? null,
 							groupItemTitle: c.groupItemTitle ?? null,
@@ -3096,9 +3092,7 @@ function createContainer(): Container {
 							}
 							const degraded = outcome.snapshot.status === "degraded";
 							return {
-								markets: outcome.snapshot.candidates.map((c) =>
-									mapRewardsCandidate(c, outcome.snapshot.asOfMs),
-								),
+								markets: outcome.snapshot.candidates.map(mapRewardsCandidate),
 								truncatedByType: degraded ? { rewards_degraded: 1 } : {},
 								pageCapRows: null,
 							};
@@ -3120,9 +3114,7 @@ function createContainer(): Container {
 									(c) =>
 										c.conditionId.toLowerCase() === conditionId.toLowerCase(),
 								);
-								if (match) {
-									return mapRewardsCandidate(match, outcome.snapshot.asOfMs);
-								}
+								if (match) return mapRewardsCandidate(match);
 							}
 							const gammaRow = await readGammaMarket(conditionId).catch(
 								() => null,
@@ -3265,17 +3257,8 @@ function createContainer(): Container {
 											resolutionSource: market?.resolutionSource ?? null,
 											groupItemTitle: market?.groupItemTitle ?? null,
 											question: market?.question ?? null,
-											...(market?.rewardsMeta?.eventSumProb !== undefined
-												? { eventSumProb: market.rewardsMeta.eventSumProb }
-												: {}),
-											...(market?.rewardsMeta?.eventSumProbObservedAtMs !==
-											undefined
-												? {
-														eventSumProbObservedAtMs:
-															market.rewardsMeta.eventSumProbObservedAtMs,
-													}
-												: {}),
-											...(market?.eventSlug?.trim()
+											eventSlug: market?.eventSlug ?? null,
+											...(gammaEventProbSumReader && market?.eventSlug?.trim()
 												? {
 														readEventSumProb: () =>
 															gammaEventProbSumReader.read(

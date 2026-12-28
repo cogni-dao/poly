@@ -73,8 +73,10 @@ const NESTED_OVERRIDE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> =
 			"requoteTicks",
 			"minHoursToExpiry",
 			"skewEnabled",
+			"dropCancelEager",
+			"maxEventSumProb",
 		]),
-		weatherFloor: new Set(["enabled"]),
+		weatherFloor: new Set(["enabled", "failClosed"]),
 	};
 
 const REWARDS_SELECTOR_KEYS = new Set([
@@ -253,7 +255,7 @@ export interface ResolvedReplayConfig {
  * `"poly-maker-rewards"`, deprecated read-only aliases (`RN1_V2*`), or any
  * frozen `presets.ts` id/name + allowlisted overrides (supports `key=unset`,
  * `rewardsBand=default`, `weatherFloor=true|false`, dotted `rewardsBand.*` /
- * `weatherFloor.enabled`, and replay-only `rewardsSelector*` overrides).
+ * `weatherFloor.*`, and replay-only `rewardsSelector*` overrides).
  */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
@@ -335,7 +337,7 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 				merged[key] = { enabled: value };
 			} else {
 				throw new Error(
-					`invalid shorthand weatherFloor=${String(value)} (use true, false, "unset", or weatherFloor.enabled=true|false)`,
+					`invalid shorthand weatherFloor=${String(value)} (use true, false, "unset", or weatherFloor.<field>=<value>)`,
 				);
 			}
 			continue;

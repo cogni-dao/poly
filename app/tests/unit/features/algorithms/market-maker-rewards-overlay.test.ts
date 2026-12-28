@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import {
+	MarketMakerControlPolicySchema,
 	MarketMakerMarketSelectorSchema,
 	MarketMakerPlannerConfigSchema,
 	marketMakerTargetLiveSlots,
@@ -1345,5 +1346,82 @@ describe("rewards-ranker/v3, guard seam, and ledger sweep guards", () => {
 		expect(re.test("2026-12-28T16:00:00+00:00")).toBe(true);
 		expect(re.test("not-a-date")).toBe(false);
 		expect(re.test("2026-12-28")).toBe(false);
+	});
+});
+
+describe("task.1791071401 MarketMakerControlPolicySchema rewards/expiry selector guard", () => {
+	it("rejects non-rewards_ranked_universe selectors paired with rewardsBand or always_open_until_expiry", () => {
+		const basePolicy = {
+			maxMarkets: 2,
+			risk: {
+				nightLossStopUsd: 25,
+				lossBudgetUsd: 50,
+				maxOpenCostUsd: 100,
+			},
+		};
+		const rewardsCfg = baseRewardsConfig({
+			entryPhase: "always_open_until_expiry",
+		} as never);
+		const expiryOnlyCfg = {
+			...DEFAULT_MARKET_MAKER_CONFIG,
+			entryPhase: "always_open_until_expiry" as const,
+		};
+		const rewardsBandOnlyCfg = baseRewardsConfig();
+
+		const disallowedSelectors = [
+			{ kind: "ranked_universe" as const, liveSlots: 2, paperSlots: 0 },
+			{ kind: "live_soccer_then_nba" as const },
+			{ kind: "first_live_nba_moneyline" as const },
+			{ kind: "live_nba_moneyline_and_total" as const },
+			{ kind: "condition" as const, conditionId: "0xabc123" },
+		];
+		for (const market of disallowedSelectors) {
+			for (const config of [rewardsCfg, expiryOnlyCfg, rewardsBandOnlyCfg]) {
+				const parsed = MarketMakerControlPolicySchema.safeParse({
+					...basePolicy,
+					market,
+					config,
+				});
+				expect(parsed.success).toBe(false);
+				if (!parsed.success) {
+					expect(
+						parsed.error.issues.some((i) => i.path.join(".") === "market.kind"),
+					).toBe(true);
+				}
+			}
+		}
+
+		// Allowed: rewards_ranked_universe with rewards/expiry config.
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: {
+					kind: "rewards_ranked_universe",
+					version: REWARDS_RANKER_V3_VERSION,
+					scoringSlotCapUsd: 40,
+				},
+				config: rewardsCfg,
+			}).success,
+		).toBe(true);
+
+		// Allowed: condition and ranked_universe without rewardsBand / always_open_until_expiry.
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: { kind: "condition", conditionId: "0xabc123" },
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			}).success,
+		).toBe(true);
+		expect(
+			MarketMakerControlPolicySchema.safeParse({
+				...basePolicy,
+				market: {
+					kind: "ranked_universe",
+					liveSlots: 2,
+					paperSlots: 0,
+				},
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			}).success,
+		).toBe(true);
 	});
 });
