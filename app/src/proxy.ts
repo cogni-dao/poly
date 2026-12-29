@@ -25,6 +25,7 @@ import {
 	evaluateGeoDomainAccess,
 	GEO_HEADERS,
 	type GeoDomainDecision,
+	isGeoRedirectEligiblePage,
 	resolveRequestHostname,
 	resolveSiteJurisdiction,
 } from "@/features/geo";
@@ -314,7 +315,6 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	// --- User-boundary IP/country-domain awareness (runs before public early return) ---
 	const trustCloudflareHeaders =
 		process.env.POLY_TRUST_CLOUDFLARE_HEADERS === "true";
-	const redirectEnabled = process.env.POLY_GEO_REDIRECT_ENABLED === "true";
 	const extraUsHostsCsv = process.env.POLY_US_HOSTS;
 	const globalHostOverride = process.env.POLY_GLOBAL_HOST;
 	const siteHost = resolveRequestHostname(
@@ -344,7 +344,8 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 		siteHost,
 		countryClass: visitorGeo.countryClass,
 		routeClass,
-		redirectEnabled: redirectEnabled && isSafeRedirectMethod,
+		redirectEnabled:
+			isSafeRedirectMethod && isGeoRedirectEligiblePage(pathname),
 		extraUsHostsCsv,
 		globalHostOverride,
 	});

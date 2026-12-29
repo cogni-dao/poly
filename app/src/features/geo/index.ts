@@ -31,6 +31,7 @@ export {
 	type GeoAlignment,
 	type GeoDomainDecision,
 	type GeoRouteClass,
+	isGeoRedirectEligiblePage,
 	isIso2CountryClass,
 	NON_PROD_EXEMPT_ENVS,
 	OFAC_FULL_BLOCK_COUNTRIES,

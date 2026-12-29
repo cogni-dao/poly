@@ -10,6 +10,7 @@ import {
 	evaluateAlgorithmApplyGeo,
 	evaluateGeoDomainAccess,
 	FRONTEND_ONLY_COUNTRIES,
+	isGeoRedirectEligiblePage,
 	OFAC_FULL_BLOCK_COUNTRIES,
 	pickStrictestCountry,
 	RESTRICTED_COUNTRIES,
@@ -65,6 +66,9 @@ describe("host jurisdiction & closed redirect allow-list", () => {
 		expect(
 			resolveRequestHostname("poly.cognidao.org", "poly-us-test.cognidao.org"),
 		).toBe("poly.cognidao.org");
+		expect(
+			resolveRequestHostname("poly-test.cognidao.org", "evil.example"),
+		).toBe("poly-test.cognidao.org");
 
 		expect(
 			resolveRedirectHost({
@@ -78,12 +82,40 @@ describe("host jurisdiction & closed redirect allow-list", () => {
 				targetJurisdiction: "global",
 			}),
 		).toBe("poly-test.cognidao.org");
-		expect(
-			resolveRedirectHost({
-				siteHost: "evil.example.com",
-				targetJurisdiction: "us",
-			}),
-		).toBeNull();
+		for (const unmapped of [
+			"localhost",
+			"127.0.0.1",
+			"poly-teabcdef.cognidao.org",
+			"teabcdef.cognidao.org",
+			"evil.example",
+			"evil.example.com",
+		]) {
+			expect(
+				resolveRedirectHost({
+					siteHost: unmapped,
+					targetJurisdiction: "us",
+				}),
+			).toBeNull();
+		}
+	});
+
+	it("limits default-on geo redirects to /volatility and /volatility/*", () => {
+		for (const eligible of [
+			"/volatility",
+			"/volatility/live",
+			"/volatility/abc/def",
+		]) {
+			expect(isGeoRedirectEligiblePage(eligible)).toBe(true);
+		}
+		for (const ineligible of [
+			"/",
+			"/chat",
+			"/dashboard",
+			"/volatility-other",
+			"/api/v1/public/poly/volatility",
+		]) {
+			expect(isGeoRedirectEligiblePage(ineligible)).toBe(false);
+		}
 	});
 });
 
@@ -228,6 +260,46 @@ describe("route classification & decision matrix", () => {
 			effectiveJurisdiction: "us",
 			alignment: "misaligned_served",
 			action: "header_us_fallback",
+		});
+
+		for (const path of ["/version", "/readyz", "/livez", "/api/metrics"]) {
+			const rc = classifyGeoRoute({
+				pathname: path,
+				method: "GET",
+				hasAgentBearerSyntax: false,
+			});
+			expect(rc).toBe("infra");
+			expect(
+				evaluateGeoDomainAccess({
+					siteJurisdiction: "global",
+					siteHost: "poly.cognidao.org",
+					countryClass: "us",
+					routeClass: rc,
+					redirectEnabled: true,
+				}),
+			).toMatchObject({
+				status: 200,
+				redirectHost: null,
+			});
+		}
+
+		const qualRc = classifyGeoRoute({
+			pathname: "/api/v1/deploy/qualification",
+			method: "POST",
+			hasAgentBearerSyntax: false,
+		});
+		expect(qualRc).toBe("public_api");
+		expect(
+			evaluateGeoDomainAccess({
+				siteJurisdiction: "global",
+				siteHost: "poly.cognidao.org",
+				countryClass: "us",
+				routeClass: qualRc,
+				redirectEnabled: true,
+			}),
+		).toMatchObject({
+			status: 200,
+			redirectHost: null,
 		});
 	});
 
