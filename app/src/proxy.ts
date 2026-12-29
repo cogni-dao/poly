@@ -320,6 +320,7 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 		aliasHostPairs,
 		countryClass: visitorGeo.countryClass,
 		routeClass,
+		method: req.method,
 		redirectEnabled:
 			isSafeRedirectMethod && isGeoRedirectEligiblePage(pathname),
 	});

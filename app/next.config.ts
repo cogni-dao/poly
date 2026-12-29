@@ -70,7 +70,8 @@ const nextConfig: NextConfig = {
     "/**": [
       "**/node_modules/drizzle-orm/**/*",
       "**/node_modules/postgres/**/*",
-      "**/node_modules/geoip-country/data/**/*",
+      // task.1791071427: geo-perimeter 0.2.0 loads its optional geoip-country peer via createRequire; trace the whole package.
+      "**/node_modules/geoip-country/**/*",
     ],
   },
   // Temporary containment (bug.0157): WalletConnect pulls pino@7 → thread-stream

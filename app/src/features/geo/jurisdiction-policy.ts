@@ -4,9 +4,10 @@
 /**
  * Module: `@features/geo/jurisdiction-policy`
  * Purpose: Pure, zero-IO Polymarket-aligned user-boundary jurisdiction policy
- *   backed by `@cogni/geo-perimeter`: ISO-3166-1 alpha-2 country tiers, dynamic
- *   `APP_BASE_URL` / `APP_ALIAS_HOSTS` closed redirect pairing, route class
- *   precedence, and country/domain alignment decision matrix.
+ *   on `@cogni/geo-perimeter@0.2.0`: Poly-owned ISO-3166-1 alpha-2 country lists
+ *   and route taxonomy (open/exit writes, unwind exemptions), package-delegated
+ *   `APP_BASE_URL` / `APP_ALIAS_HOSTS` closed redirect pairing and page/read
+ *   host alignment.
  * Scope: Safe for both server and client bundles. Zero Node or GeoIP imports.
  * Invariants:
  *   - EXACT_SETS: 37 unique restricted codes (4 OFAC + 33 close-only), 5
@@ -16,10 +17,14 @@
  *     X-Forwarded-Host values into Location headers.
  *   - UNWIND_SAFE: DELETE /wallet/auto-wrap/consent and POST /account/algorithms
  *     with action="disable" remain permitted for US/close-only unwind.
+ *   - CLASS_IDENTITY: `GeoDomainDecision.countryClass` is always the input Poly
+ *     class verbatim; the package tier passed for host alignment never flows back
+ *     into `x-poly-country-class` or the 451 body.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/polymarket-two-geo-boundaries,
  *   https://poly.cognidao.org/knowledge/poly-geo-perimeter-adoption,
  *   work/items/task.1791071341, work/items/task.1791071421,
+ *   work/items/task.1791071427,
  *   https://cognidao.org/work/items/story.5055
  * @public
  */
@@ -29,11 +34,11 @@ import {
 	buildSanitizedGeoHeaders,
 	createAliasHostPairs,
 	createGeoHeaderNames,
-	type GeoCountryClass,
+	type GeoCountryTier,
 	type GeoPolicyConfig,
+	type GeoRouteKind,
 	type GeoAction as PackageGeoAction,
 	type GeoDecision as PackageGeoDecision,
-	type GeoRouteClass as PackageGeoRouteClass,
 	parseAppAliasHosts,
 	classifyCountryCode as pkgClassifyCountryCode,
 	evaluateGeoAccess as pkgEvaluateGeoAccess,
@@ -150,27 +155,47 @@ export type GeoRouteClass =
 	| "page_read";
 
 export const POLY_GEO_HEADER_PREFIX = "x-poly-";
+/**
+ * `0.2.0` renamed the header key `countryClass` to `countryTier`; the override
+ * keeps Poly's wire name `x-poly-country-class` that route handlers read.
+ */
 export const POLY_GEO_HEADER_OVERRIDES = {
 	alignment: "x-poly-geo-alignment",
+	countryTier: "x-poly-country-class",
 } as const;
 
-export const GEO_HEADERS = createGeoHeaderNames(
+const PACKAGE_GEO_HEADERS = createGeoHeaderNames(
 	POLY_GEO_HEADER_PREFIX,
 	POLY_GEO_HEADER_OVERRIDES,
 );
 
+export const GEO_HEADERS = {
+	siteJurisdiction: PACKAGE_GEO_HEADERS.siteJurisdiction,
+	effectiveJurisdiction: PACKAGE_GEO_HEADERS.effectiveJurisdiction,
+	visitorCountry: PACKAGE_GEO_HEADERS.visitorCountry,
+	countryClass: PACKAGE_GEO_HEADERS.countryTier,
+	alignment: PACKAGE_GEO_HEADERS.alignment,
+} as const;
+
+const POLY_REDIRECT_COUNTRY = "US";
+
+/**
+ * Package tiers: `blocked` = OFAC, `redirect` = US (default alias `-us`),
+ * `restricted` = close-only. Frontend-only stays a Poly-local refinement of
+ * `allowed`. Jurisdiction labels must stay `global` / `us` (package defaults
+ * are `primary` / `alias`).
+ */
 export const POLY_GEO_POLICY_CONFIG: GeoPolicyConfig = {
-	fullBlockCountries: OFAC_FULL_BLOCK_COUNTRIES,
-	aliasTargetCountries: new Set(["US"]),
-	closeOnlyCountries: CLOSE_ONLY_COUNTRIES,
-	frontendOnlyCountries: FRONTEND_ONLY_COUNTRIES,
+	blockedCountries: OFAC_FULL_BLOCK_COUNTRIES,
+	redirectCountries: [POLY_REDIRECT_COUNTRY],
+	restrictedCountries: CLOSE_ONLY_COUNTRIES,
 	aliasLabel: "us",
 	primaryJurisdiction: "global",
 	aliasJurisdiction: "us",
 	headerPrefix: POLY_GEO_HEADER_PREFIX,
 	headerOverrides: POLY_GEO_HEADER_OVERRIDES,
 	trustCloudflareHeaders: true,
-	aliasTargetBlocksOpenWrite: true,
+	blockMisalignedWrites: true,
 };
 
 /** Valid `(site_jurisdiction, alignment, action)` label tuples pre-zeroed at boot. */
@@ -327,28 +352,75 @@ export function resolveRedirectHost(input: {
 	return hostMap[clean] ?? null;
 }
 
+/**
+ * Map a package tier (plus the classified country) to Poly's `CountryClass`.
+ * `frontend_only` is Poly-local: the package classifies those codes `allowed`.
+ */
 export function toPolyCountryClass(
-	countryClass: GeoCountryClass,
+	tier: GeoCountryTier,
+	country: string | null | undefined,
 ): CountryClass {
-	return countryClass === "alias_target" ? "us" : countryClass;
-}
-
-function toPackageCountryClass(countryClass: CountryClass): GeoCountryClass {
-	return countryClass === "us" ? "alias_target" : countryClass;
-}
-
-function toPackageGeoRouteClass(
-	routeClass: GeoRouteClass,
-): PackageGeoRouteClass {
-	switch (routeClass) {
-		case "trading_open_write":
-			return "open_write";
-		case "trading_exit_write":
-			return "exit_write";
-		case "algorithm_apply_route":
-			return "guarded_write";
+	switch (tier) {
+		case "blocked":
+			return "restricted_full";
+		case "redirect":
+			return "us";
+		case "restricted":
+			return "restricted_close_only";
+		case "allowed": {
+			const code = country?.trim().toUpperCase() ?? "";
+			return FRONTEND_ONLY_COUNTRIES.has(code) ? "frontend_only" : "allowed";
+		}
 		default:
-			return routeClass;
+			return tier;
+	}
+}
+
+/**
+ * Tier passed to the package for host alignment ONLY (page_read/public_api).
+ * Every non-US class is `allowed` so the package never 451s a read page;
+ * write enforcement lives in Poly's local route taxonomy. Never mapped back.
+ */
+function toAlignmentTier(countryClass: CountryClass): GeoCountryTier {
+	switch (countryClass) {
+		case "us":
+			return "redirect";
+		case "internal":
+		case "lookup_unavailable":
+			return countryClass;
+		default:
+			return "allowed";
+	}
+}
+
+/** Wire tier for `buildSanitizedGeoHeaders`; Poly overwrites the header with its own class. */
+function toPackageCountryTier(countryClass: CountryClass): GeoCountryTier {
+	switch (countryClass) {
+		case "us":
+			return "redirect";
+		case "restricted_full":
+			return "blocked";
+		case "restricted_close_only":
+			return "restricted";
+		case "frontend_only":
+			return "allowed";
+		default:
+			return countryClass;
+	}
+}
+
+function toPackageRouteKind(routeClass: GeoRouteClass): GeoRouteKind {
+	switch (routeClass) {
+		case "infra":
+			return "infra";
+		case "page_read":
+			return "page";
+		case "public_api":
+			return "read";
+		case "agent_api":
+			return "api";
+		default:
+			return "write";
 	}
 }
 
@@ -388,6 +460,7 @@ export function classifyCountryCode(
 ): CountryClass {
 	return toPolyCountryClass(
 		pkgClassifyCountryCode(country, POLY_GEO_POLICY_CONFIG, availability),
+		country,
 	);
 }
 
@@ -504,8 +577,11 @@ export interface GeoDomainDecision {
 }
 
 /**
- * Evaluate geo-domain access using `siteHost` + `aliasHostPairs` as the single
- * source of truth for site role/jurisdiction (delegated to `@cogni/geo-perimeter`).
+ * Evaluate geo-domain access with the exact Poly matrix (hub
+ * `poly-geo-perimeter-adoption`). Write/session classes are Poly-local
+ * Polymarket taxonomy; `page_read` / `public_api` host alignment delegates to
+ * `@cogni/geo-perimeter` with `siteHost` + `aliasHostPairs` as the single
+ * source of truth. `countryClass` is returned verbatim (CLASS_IDENTITY).
  */
 export function evaluateGeoDomainAccess(input: {
 	readonly siteHost: string | null;
@@ -513,27 +589,105 @@ export function evaluateGeoDomainAccess(input: {
 	readonly countryClass: CountryClass;
 	readonly routeClass: GeoRouteClass;
 	readonly redirectEnabled: boolean;
+	readonly method?: string | undefined;
 }): GeoDomainDecision {
+	const { routeClass, countryClass } = input;
+	const siteJurisdiction = resolveSiteJurisdiction(
+		input.siteHost,
+		input.aliasHostPairs,
+	);
+	const decide = (
+		overrides: Partial<GeoDomainDecision> = {},
+	): GeoDomainDecision => ({
+		routeClass,
+		siteJurisdiction,
+		effectiveJurisdiction: siteJurisdiction,
+		countryClass,
+		alignment: "aligned",
+		action: "pass",
+		status: 200,
+		redirectHost: null,
+		countMetric: true,
+		...overrides,
+	});
+	const block = (): GeoDomainDecision =>
+		decide({
+			alignment: "misaligned_blocked",
+			action: "block_451",
+			status: 451,
+		});
+	const isInternalOrUnknown =
+		countryClass === "internal" || countryClass === "lookup_unavailable";
+
+	switch (routeClass) {
+		case "infra":
+			return decide({ alignment: "internal_or_unknown", countMetric: false });
+		case "trading_open_write":
+			if (countryClass === "internal") {
+				return decide({ alignment: "internal_or_unknown" });
+			}
+			if (
+				countryClass === "restricted_full" ||
+				countryClass === "restricted_close_only" ||
+				countryClass === "us" ||
+				countryClass === "lookup_unavailable"
+			) {
+				return block();
+			}
+			return decide();
+		case "trading_exit_write":
+			if (countryClass === "restricted_full") return block();
+			if (isInternalOrUnknown) {
+				return decide({ alignment: "internal_or_unknown" });
+			}
+			return decide();
+		case "algorithm_apply_route":
+		case "agent_api":
+		case "session_api":
+			return decide({
+				alignment: "internal_or_unknown",
+				effectiveJurisdiction:
+					countryClass === "us"
+						? "us"
+						: isInternalOrUnknown
+							? siteJurisdiction
+							: "global",
+			});
+		case "page_read":
+		case "public_api":
+			break;
+	}
+
+	const pairs = input.aliasHostPairs;
+	const cleanHost = sanitizeHostname(input.siteHost);
+	// 0.2.0 treats an unpaired host as primary and would redirect from it; Poly
+	// redirects only from APP_BASE_URL or a paired alias (CLOSED_REDIRECT_HOSTS).
+	const isPairedHost =
+		cleanHost !== null &&
+		pairs !== undefined &&
+		(cleanHost === pairs.primaryHost ||
+			Object.hasOwn(pairs.aliasToPrimary, cleanHost));
 	const decision = pkgEvaluateGeoAccess({
 		siteHost: input.siteHost,
-		aliasHostPairs: input.aliasHostPairs,
-		countryClass: toPackageCountryClass(input.countryClass),
+		aliasHostPairs: pairs,
+		// 0.2.0 picks the redirect target from the country's rule, so the `us`
+		// class carries Poly's single redirect country; other tiers need no code.
+		country: countryClass === "us" ? POLY_REDIRECT_COUNTRY : null,
+		countryTier: toAlignmentTier(countryClass),
 		policy: POLY_GEO_POLICY_CONFIG,
-		routeClass: toPackageGeoRouteClass(input.routeClass),
-		redirectEnabled: input.redirectEnabled,
+		routeKind: toPackageRouteKind(routeClass),
+		method: input.method ?? "GET",
+		redirectEnabled: input.redirectEnabled && isPairedHost,
 	});
-	return {
-		routeClass: input.routeClass,
-		siteJurisdiction: decision.siteJurisdiction === "us" ? "us" : "global",
+	return decide({
 		effectiveJurisdiction:
 			decision.effectiveJurisdiction === "us" ? "us" : "global",
-		countryClass: toPolyCountryClass(decision.countryClass),
 		alignment: decision.alignment,
 		action: fromPackageGeoAction(decision.action),
 		status: decision.status,
 		redirectHost: decision.redirectHost,
 		countMetric: decision.countMetric,
-	};
+	});
 }
 
 /**
@@ -546,11 +700,11 @@ export function buildPolySanitizedGeoHeaders(
 	country: string | null,
 ): Headers {
 	const pkgDecision: PackageGeoDecision = {
-		routeClass: toPackageGeoRouteClass(decision.routeClass),
+		routeKind: toPackageRouteKind(decision.routeClass),
 		siteRole: decision.siteJurisdiction === "us" ? "alias" : "primary",
 		siteJurisdiction: decision.siteJurisdiction,
 		effectiveJurisdiction: decision.effectiveJurisdiction,
-		countryClass: toPackageCountryClass(decision.countryClass),
+		countryTier: toPackageCountryTier(decision.countryClass),
 		alignment: decision.alignment,
 		action: toPackageGeoAction(decision.action),
 		status: decision.status,
@@ -561,7 +715,7 @@ export function buildPolySanitizedGeoHeaders(
 		headerPrefix: POLY_GEO_HEADER_PREFIX,
 		headerOverrides: POLY_GEO_HEADER_OVERRIDES,
 	});
-	// Preserve Poly's "us" wire token for downstream route handlers instead of package "alias_target".
+	// CLASS_IDENTITY: Poly's class token (`us`, `restricted_close_only`, ...) is the wire value, never the package tier.
 	sanitized.set(GEO_HEADERS.countryClass, decision.countryClass);
 	return sanitized;
 }

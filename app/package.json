@@ -32,7 +32,7 @@
     "@cogni/db-schema": "workspace:*",
     "@cogni/extension-kit": "https://github.com/cogni-dao/node-template/releases/download/extension-kit-v0.1.0/cogni-dao-extension-kit-0.1.0.tgz",
     "@cogni/financial-ledger": "workspace:*",
-    "@cogni/geo-perimeter": "https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz",
+    "@cogni/geo-perimeter": "https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz",
     "@cogni/graph-execution-core": "workspace:*",
     "@cogni/graph-execution-host": "https://github.com/cogni-dao/node-template/releases/download/graph-execution-v0.1.5/cogni-dao-graph-execution-0.1.5.tgz",
     "@cogni/ids": "workspace:*",
