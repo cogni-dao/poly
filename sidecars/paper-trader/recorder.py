@@ -1157,8 +1157,8 @@ class Recorder:
                     await asyncio.wait_for(self._wake.wait(), timeout=cfg.flush_seconds)
                 except asyncio.TimeoutError:
                     pass
-                self._wake.clear()
             drain_now = False
+            self._wake.clear()
             try:
                 await self.flush()
                 drain_now = not self._pending and self._open.events >= cfg.flush_events
@@ -1240,6 +1240,11 @@ class Recorder:
                             )
                             continue
                     await self._upload(batch, _on_released)
+                except asyncio.CancelledError:
+                    flushed_bytes = self._drain_uploaded()
+                    if flushed_events or flushed_bytes:
+                        self._record_flush(flushed_events, flushed_bytes)
+                    raise
                 except Exception as exc:  # noqa: BLE001 - retry at the next flush
                     self._upload_failures += 1
                     log.warning(
