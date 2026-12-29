@@ -35,6 +35,18 @@ export type {
 	MarketMakerEntryPhase,
 } from "./entry-config";
 export {
+	LOGIT_OSCILLATOR_CYCLE_REASON_CLASSES,
+	LOGIT_OSCILLATOR_CYCLE_REASONS,
+	type LogitOscillatorAnchorMode,
+	type LogitOscillatorCycleConfig,
+	type LogitOscillatorCycleInput,
+	type LogitOscillatorCycleReason,
+	type LogitOscillatorFeatureSnapshot,
+	type LogitOscillatorSellCycleMode,
+	planLogitOscillatorCycle,
+	staleOwnedLogitOscillatorOrders,
+} from "./logit-oscillator-cycle-maker";
+export {
 	joinMarketMakerInput,
 	MARKET_MAKER_INPUT_CONTRACT_V2,
 	type MarketMakerFactOwnOrderV2,

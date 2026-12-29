@@ -42,7 +42,7 @@ export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_V3_PLANNER_DIGEST =
-	"53ee88d1af845efda69e556c4c61e222c4aac3ba";
+	"d18d98736468923079798d30005e5a4f212b4be5";
 
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {

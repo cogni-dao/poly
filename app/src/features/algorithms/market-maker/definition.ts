@@ -19,6 +19,7 @@ import {
 } from "../contract";
 import type { AlgorithmMarketTraceInput } from "../market-trace-types";
 import { MARKET_MAKER_CONTROL } from "./control";
+import type { LogitOscillatorCycleConfig } from "./logit-oscillator-cycle-maker";
 import { projectMarketMakerTrace } from "./market-trace";
 import {
 	joinMarketMakerInput,
@@ -44,6 +45,7 @@ import {
 	type MarketMakerExternalFairFact,
 	type MarketMakerV3Config,
 	type MarketMakerV3FactsV2,
+	type MarketMakerV3Input,
 	type MarketMakerV3OwnOrder,
 	type MarketMakerV3RunFactsV2,
 	planV3Intelligent,
@@ -53,6 +55,7 @@ import {
 type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+	readonly features?: MarketMakerV3Input["features"];
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -69,7 +72,8 @@ type MarketMakerCombinedConfig = Omit<
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
 		| "netExposureCap"
-	>;
+	> &
+	LogitOscillatorCycleConfig;
 
 const MarketMakerRewardsBandSchema = z
 	.object({
@@ -141,9 +145,93 @@ export const MarketMakerConfigSchema = z
 		sellUnwindEnabled: z.boolean().optional(),
 		// Opt-in FIFO matched-pair decoupling for marketCapUsd (task.1791071408); no Zod default (ABSENT_IS_OLD).
 		netExposureCap: z.boolean().optional(),
+		// Opt-in logit oscillator cycle knobs (ABSENT_IS_OLD, no defaults).
+		cycleMode: z.literal("logit_oscillator").optional(),
+		anchorMode: z.enum(["external_only", "micro_hybrid"]).optional(),
+		sellCycleMode: z
+			.enum(["mark_as", "tp_anchored", "hybrid_unmatched"])
+			.optional(),
+		baseHalfSpreadCents: z.number().finite().min(0).max(10).optional(),
+		sellSpreadMult: z.number().finite().min(0.25).max(3).optional(),
+		takeProfitCents: z.number().finite().min(0).max(20).optional(),
+		minCycleSpreadTicks: z.number().int().min(1).max(20).optional(),
+		buyLadderLevels: z.number().int().min(1).max(5).optional(),
+		sellLadderLevels: z.number().int().min(1).max(5).optional(),
+		ladderStepTicks: z.number().int().min(1).max(10).optional(),
+		ladderSizeMult: z.number().finite().min(0.5).max(3).optional(),
+		obiSkewLogit: z.number().finite().min(0).max(1).optional(),
+		oscillatorWeight: z.number().finite().min(0).max(2).optional(),
+		driftFreezeLogit: z.number().finite().min(0.01).max(1).optional(),
+		jumpFreezeThreshold: z.number().finite().min(0.1).max(1).optional(),
+		depthCollapseRatio: z.number().finite().min(0.05).max(0.95).optional(),
+		requoteHysteresisTicks: z.number().int().min(0).max(5).optional(),
+		biasMaxFrac: z.number().finite().min(0).max(1).optional(),
+		biasTimeExponent: z.number().finite().min(0.25).max(5).optional(),
+		biasMinProbEdge: z.number().finite().min(0).max(0.45).optional(),
+		lateReduceRho: z.number().finite().min(0.1).max(1).optional(),
+		rewardsBandCents: z.number().finite().min(0).max(10).optional(),
+		rewardsMinClipShares: z.number().finite().min(0).max(200).optional(),
+		minObiBuy: z.number().finite().min(-1).max(1).optional(),
+		postFillCooldownMs: z.number().int().min(0).max(120_000).optional(),
+		sellStopLossCents: z.number().finite().min(0).max(50).optional(),
+		minL1DepthShares: z.number().finite().min(0).max(5_000).optional(),
+		invSkewLogit: z.number().finite().min(0).max(2).optional(),
+		sellReleaseClips: z.number().finite().min(0).max(20).optional(),
+		biasHoldCore: z.boolean().optional(),
+		minOpenPrice: z.number().finite().min(0.05).max(0.9).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		const cycleKeys = [
+			"anchorMode",
+			"sellCycleMode",
+			"baseHalfSpreadCents",
+			"sellSpreadMult",
+			"takeProfitCents",
+			"minCycleSpreadTicks",
+			"buyLadderLevels",
+			"sellLadderLevels",
+			"ladderStepTicks",
+			"ladderSizeMult",
+			"obiSkewLogit",
+			"oscillatorWeight",
+			"driftFreezeLogit",
+			"jumpFreezeThreshold",
+			"depthCollapseRatio",
+			"requoteHysteresisTicks",
+			"biasMaxFrac",
+			"biasTimeExponent",
+			"biasMinProbEdge",
+			"lateReduceRho",
+			"rewardsBandCents",
+			"rewardsMinClipShares",
+			"minObiBuy",
+			"postFillCooldownMs",
+			"sellStopLossCents",
+			"minL1DepthShares",
+			"invSkewLogit",
+			"sellReleaseClips",
+			"biasHoldCore",
+			"minOpenPrice",
+		] as const;
+		if (cfg.cycleMode !== undefined && cfg.engineVersion !== "v3") {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["cycleMode"],
+				message: 'cycleMode requires engineVersion "v3"',
+			});
+		}
+		if (cfg.cycleMode !== "logit_oscillator") {
+			for (const key of cycleKeys) {
+				if (cfg[key] !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [key],
+						message: `${key} requires cycleMode "logit_oscillator"`,
+					});
+				}
+			}
+		}
 		const v3OnlyKeys = [
 			"gamma",
 			"skewMaxLogit",
