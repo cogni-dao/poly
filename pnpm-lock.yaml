@@ -132,8 +132,8 @@ importers:
         specifier: workspace:*
         version: link:../packages/financial-ledger
       '@cogni/geo-perimeter':
-        specifier: https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz
-        version: '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz'
+        specifier: https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz
+        version: '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz(geoip-country@5.0.202612260319)'
       '@cogni/graph-execution-core':
         specifier: workspace:*
         version: link:../packages/graph-execution-core
@@ -1552,9 +1552,14 @@ packages:
       '@cogni/agent-grants': '>=0.11.0'
       '@cogni/ai-tools': '>=0.26.0'
 
-  '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz':
-    resolution: {integrity: sha512-NAaNi5Pu91WIWmyLesZjjMCyxujkzAmknOaS/BT6sTDwAHw3zsuIOp9j4fqqBUhT3y36t7QlxeuNURRXzFiphQ==, tarball: https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz}
-    version: 0.1.0
+  '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz':
+    resolution: {integrity: sha512-KfuOQfpjLMVxPMOGSV+weKgVBWF3mTADCCyM6u/OLXezNopRMvQXndXmUmzw+JiL+J8bMR4dvIJqk1ldpNRbxg==, tarball: https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz}
+    version: 0.2.0
+    peerDependencies:
+      geoip-country: ^5.0.0
+    peerDependenciesMeta:
+      geoip-country:
+        optional: true
 
   '@cogni-dao/graph-execution@https://github.com/cogni-dao/node-template/releases/download/graph-execution-v0.1.5/cogni-dao-graph-execution-0.1.5.tgz':
     resolution: {integrity: sha512-ylflR+j/yUPth1L94aJw2KC7A9znzbSUUp7EEJPUqhVbftj+N4fIjZMI6q7xW1prtSeQ1MU6rxFskfVPYzq0jw==, tarball: https://github.com/cogni-dao/node-template/releases/download/graph-execution-v0.1.5/cogni-dao-graph-execution-0.1.5.tgz}
@@ -10335,8 +10340,8 @@ snapshots:
       '@cogni/agent-grants': '@cogni-dao/agent-grants@https://github.com/cogni-dao/node-template/releases/download/agent-grants-v0.16.0/cogni-dao-agent-grants-0.16.0.tgz(bufferutil@4.1.0)(drizzle-orm@0.44.7(@opentelemetry/api@1.9.1)(postgres@3.4.9(patch_hash=fux5zxnjvcl5durhcguouaxpzi)))(utf-8-validate@5.0.10)'
       '@cogni/ai-tools': link:packages/ai-tools
 
-  '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.1.0/cogni-dao-geo-perimeter-0.1.0.tgz':
-    dependencies:
+  '@cogni-dao/geo-perimeter@https://github.com/cogni-dao/node-template/releases/download/geo-perimeter-v0.2.0/cogni-dao-geo-perimeter-0.2.0.tgz(geoip-country@5.0.202612260319)':
+    optionalDependencies:
       geoip-country: 5.0.202612260319
 
   '@cogni-dao/graph-execution@https://github.com/cogni-dao/node-template/releases/download/graph-execution-v0.1.5/cogni-dao-graph-execution-0.1.5.tgz': {}

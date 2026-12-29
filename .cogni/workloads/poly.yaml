@@ -48,6 +48,10 @@ containers:
       # Still to add, in a reviewed change with its evidence: the CEO's Poly candidate account
       # (that user's own GET /api/v1/users/me on poly-test; the account that turns node-ai `sandbox:exec` On at /admin/ai-access).
       COGNI_CODING_ACTOR_IDS: "edf43d78-c778-48a7-9630-7d1017c8da1a,17e43aa4-c0fd-41f3-bbcb-4201febe844c,a4933db5-8b01-4a23-8200-4e1d4b46435d"
+      # task.1791071427 (operator task.5560): explicit Score route output. The operator resolves it per env to the comma-joined
+      # env-derived aliases of resources.web (poly-us-test / poly-us-preview / poly-us) and omits it on te* test envs (no aliases).
+      # Replaces the deprecated implicit APP_ALIAS_HOSTS fallback (task.5561). Read by features/geo for host pairing.
+      APP_ALIAS_HOSTS: "${resources.web.aliasHosts}"
     resources:
       requests:
         cpu: "2"
