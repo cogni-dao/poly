@@ -155,9 +155,11 @@ export const GET = wrapRouteHandlerWithLogging(
 		};
 		const runs = [...merged.values()]
 			.sort((a, b) => {
-				const diff = parseEpoch(b.startedAt) - parseEpoch(a.startedAt);
-				if (diff !== 0) return diff;
-				return b.runId.localeCompare(a.runId);
+				const epochA = parseEpoch(a.startedAt);
+				const epochB = parseEpoch(b.startedAt);
+				if (epochB !== epochA) return epochB > epochA ? 1 : -1;
+				if (b.runId === a.runId) return 0;
+				return b.runId > a.runId ? 1 : -1;
 			})
 			.slice(0, limit);
 

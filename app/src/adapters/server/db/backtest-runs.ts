@@ -145,9 +145,11 @@ function scrubbedHypothesisOrNull(
 	if (typeof value !== "string") return null;
 	const trimmed = value.trim();
 	if (trimmed.length === 0) return null;
-	const scrubbed = scrubBacktestOutput(trimmed, MAX_HYPOTHESIS_LEN).trim();
-	return scrubbed.length > 0
-		? sliceCodePoints(scrubbed, MAX_HYPOTHESIS_LEN)
+	const cleaned = scrubBacktestOutput(trimmed, MAX_HYPOTHESIS_LEN)
+		.replace(/^[\uDC00-\uDFFF]+/, "")
+		.trim();
+	return cleaned.length > 0
+		? sliceCodePoints(cleaned, MAX_HYPOTHESIS_LEN)
 		: null;
 }
 
@@ -381,9 +383,10 @@ export function buildBacktestRunRowFromStatus(params: {
 		durationSeconds: nonNegIntOrNull(summary?.durationSeconds),
 		totalMarkets: nonNegIntOrNull(firstArm?.totalMarkets),
 		settledMarkets: nonNegIntOrNull(firstArm?.settledMarkets),
-		armCount: summary?.catalogArms
-			? summary.catalogArms.length
-			: (armsSummary?.length ?? null),
+		armCount:
+			summary?.catalogArms && summary.catalogArms.length > 0
+				? summary.catalogArms.length
+				: (armsSummary?.length ?? null),
 		accountFaults: nonNegIntOrNull(health?.accountFaults),
 		readErrors: nonNegIntOrNull(health?.readErrors),
 		tapeGaps: nonNegIntOrNull(health?.tapeGaps),
@@ -408,10 +411,9 @@ export function buildBacktestRunRowFromStatus(params: {
 	};
 }
 
-const ARMS_SUMMARY_PICK_SQL = `CASE
-	WHEN EXCLUDED.arms_summary IS NULL THEN poly_backtest_runs.arms_summary
-	WHEN poly_backtest_runs.arms_summary IS NULL THEN EXCLUDED.arms_summary
-	WHEN (
+const ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL = `EXCLUDED.arms_summary IS NOT NULL AND (
+	poly_backtest_runs.arms_summary IS NULL
+	OR (
 		CASE
 			WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(EXCLUDED.arms_summary) AS e WHERE jsonb_typeof(e->'settledCostUsdc') = 'number') THEN 3
 			WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(EXCLUDED.arms_summary) AS e WHERE jsonb_typeof(e->'feesUsdc') = 'number' OR jsonb_typeof(e->'makerRebateUsdc') = 'number') THEN 2
@@ -423,9 +425,8 @@ const ARMS_SUMMARY_PICK_SQL = `CASE
 			WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(poly_backtest_runs.arms_summary) AS e WHERE jsonb_typeof(e->'feesUsdc') = 'number' OR jsonb_typeof(e->'makerRebateUsdc') = 'number') THEN 2
 			ELSE 1
 		END
-	) THEN EXCLUDED.arms_summary
-	ELSE poly_backtest_runs.arms_summary
-END`;
+	)
+)`;
 
 export const UPSERT_BACKTEST_RUN_SQL = `
 INSERT INTO poly_backtest_runs (
@@ -505,9 +506,9 @@ ON CONFLICT (environment, run_id) DO UPDATE SET
 	hypothesis = COALESCE(EXCLUDED.hypothesis, poly_backtest_runs.hypothesis),
 	boot_id = COALESCE(EXCLUDED.boot_id, poly_backtest_runs.boot_id),
 	env_prefix = COALESCE(EXCLUDED.env_prefix, poly_backtest_runs.env_prefix),
-	best_settled_net_usdc = CASE WHEN (${ARMS_SUMMARY_PICK_SQL}) IS DISTINCT FROM poly_backtest_runs.arms_summary THEN EXCLUDED.best_settled_net_usdc ELSE COALESCE(poly_backtest_runs.best_settled_net_usdc, EXCLUDED.best_settled_net_usdc) END,
-	best_m60_cents = CASE WHEN (${ARMS_SUMMARY_PICK_SQL}) IS DISTINCT FROM poly_backtest_runs.arms_summary THEN EXCLUDED.best_m60_cents ELSE COALESCE(poly_backtest_runs.best_m60_cents, EXCLUDED.best_m60_cents) END,
-	arms_summary = ${ARMS_SUMMARY_PICK_SQL}
+	best_settled_net_usdc = CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.best_settled_net_usdc ELSE poly_backtest_runs.best_settled_net_usdc END,
+	best_m60_cents = CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.best_m60_cents ELSE poly_backtest_runs.best_m60_cents END,
+	arms_summary = CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.arms_summary ELSE poly_backtest_runs.arms_summary END
 WHERE (
 	poly_backtest_runs.status = 'running'
 	OR EXCLUDED.status = poly_backtest_runs.status
@@ -555,9 +556,9 @@ AND (
 	COALESCE(EXCLUDED.hypothesis, poly_backtest_runs.hypothesis),
 	COALESCE(EXCLUDED.boot_id, poly_backtest_runs.boot_id),
 	COALESCE(EXCLUDED.env_prefix, poly_backtest_runs.env_prefix),
-	CASE WHEN (${ARMS_SUMMARY_PICK_SQL}) IS DISTINCT FROM poly_backtest_runs.arms_summary THEN EXCLUDED.best_settled_net_usdc ELSE COALESCE(poly_backtest_runs.best_settled_net_usdc, EXCLUDED.best_settled_net_usdc) END,
-	CASE WHEN (${ARMS_SUMMARY_PICK_SQL}) IS DISTINCT FROM poly_backtest_runs.arms_summary THEN EXCLUDED.best_m60_cents ELSE COALESCE(poly_backtest_runs.best_m60_cents, EXCLUDED.best_m60_cents) END,
-	${ARMS_SUMMARY_PICK_SQL}
+	CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.best_settled_net_usdc ELSE poly_backtest_runs.best_settled_net_usdc END,
+	CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.best_m60_cents ELSE poly_backtest_runs.best_m60_cents END,
+	CASE WHEN (${ARMS_SUMMARY_ACCEPT_EXCLUDED_SQL}) THEN EXCLUDED.arms_summary ELSE poly_backtest_runs.arms_summary END
 )
 `;
 
@@ -634,6 +635,10 @@ export async function upsertBacktestRun(
 	sql: Sql,
 	row: BacktestRunRowInput,
 ): Promise<number> {
+	const cappedArms =
+		row.armsSummary && row.armsSummary.length > 0
+			? capArmsSummaryBytes(row.armsSummary)
+			: [];
 	return sql.begin(async (tx) => {
 		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
 		const res = await tx.unsafe(UPSERT_BACKTEST_RUN_SQL, [
@@ -662,9 +667,7 @@ export async function upsertBacktestRun(
 			boundedTextOrNull(row.envPrefix),
 			finiteOrNull(row.bestSettledNetUsdc),
 			finiteOrNull(row.bestM60Cents),
-			row.armsSummary && row.armsSummary.length > 0
-				? JSON.stringify(capArmsSummaryBytes(row.armsSummary))
-				: null,
+			cappedArms.length > 0 ? JSON.stringify(cappedArms) : null,
 		]);
 		return affectedCount(res);
 	});

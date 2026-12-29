@@ -35,7 +35,7 @@ export const GET = wrapRouteHandlerWithLogging<{
 	params: Promise<{ runId: string }>;
 }>(
 	{ routeId: "poly.backtest.status", auth: { mode: "none" } },
-	async (_ctx, request, _sessionUser, routeContext) => {
+	async (ctx, request, _sessionUser, routeContext) => {
 		const access = await requireBacktestAccess(
 			request,
 			"poly.backtest.read",
@@ -117,8 +117,15 @@ export const GET = wrapRouteHandlerWithLogging<{
 							{ status: 200, headers: { "cache-control": "no-store" } },
 						);
 					}
-				} catch {
-					// Fail soft to the original sandbox 404 if DB lookup fails.
+				} catch (err) {
+					ctx.log.warn(
+						{
+							event: "poly.backtest.evicted_db_unavailable",
+							runId: runIdParsed.data,
+							error: err instanceof Error ? err.message : String(err),
+						},
+						"Persisted backtest lookup unavailable; falling back to sandbox 404",
+					);
 				}
 			}
 			return NextResponse.json(

@@ -27,6 +27,7 @@ const io = vi.hoisted(() => ({
 	hasCap: true,
 	info: vi.fn(),
 	warn: vi.fn(),
+	routeWarn: vi.fn(),
 }));
 
 vi.mock("@/app/_lib/auth/session", () => ({
@@ -54,7 +55,7 @@ vi.mock("@/bootstrap/http", () => ({
 		) =>
 		(req: Request, routeContext?: unknown) =>
 			handler(
-				{ log: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } },
+				{ log: { error: vi.fn(), info: vi.fn(), warn: io.routeWarn } },
 				req,
 				undefined,
 				routeContext,
@@ -683,6 +684,84 @@ describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop 
 		expect(fallbackBody.phase).toBe("evicted_persisted");
 		expect(fallbackBody.hypothesis).toBe("evicted hyp");
 		expect(fallbackBody.bestSettledNetUsdc).toBe(-4);
+
+		// Two runs without parseable startedAt sort deterministically by runId desc (no NaN comparator).
+		const runA = "aaaaaaaa-1111-4111-8111-111111111111";
+		const runB = "bbbbbbbb-1111-4111-8111-111111111111";
+		io.listRuns.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runs: [
+					{
+						runId: runA,
+						status: "done",
+						phase: "done",
+						startedAt: null,
+						updatedAt: "2026-12-28T20:05:00Z",
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: null,
+						parentTrialId: null,
+						hypothesis: null,
+						lossTerm: null,
+						changedComponent: null,
+					},
+					{
+						runId: runB,
+						status: "done",
+						phase: "done",
+						startedAt: "not-a-date",
+						updatedAt: "2026-12-28T20:05:00Z",
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: null,
+						parentTrialId: null,
+						hypothesis: null,
+						lossTerm: null,
+						changedComponent: null,
+					},
+				],
+			},
+		});
+		io.listPersisted.mockResolvedValueOnce([]);
+		const tieRes = await LIST(
+			new Request(`${postUrl}?limit=10`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+		);
+		expect(tieRes.status).toBe(200);
+		const tieBody = await tieRes.json();
+		expect(tieBody.runs.map((r: { runId: string }) => r.runId)).toEqual([
+			runB,
+			runA,
+		]);
+
+		// [runId] DB lookup error fails soft to sandbox 404 and logs a warning.
+		io.routeWarn.mockClear();
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "missing",
+		});
+		io.getPersisted.mockRejectedValueOnce(new Error("db offline"));
+		const failSoftRes = await GET(
+			new Request(`${postUrl}/${evictedId}`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+			{ params: Promise.resolve({ runId: evictedId }) },
+		);
+		expect(failSoftRes.status).toBe(404);
+		expect(io.routeWarn).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "poly.backtest.evicted_db_unavailable",
+				runId: evictedId,
+				error: "db offline",
+			}),
+			expect.any(String),
+		);
 	});
 
 	it("stops a run idempotently and rejects invalid UUIDs / missing runs", async () => {

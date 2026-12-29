@@ -330,6 +330,79 @@ describe("backtest-runs SQL & row builders", () => {
 		]);
 		expect(best.bestSettledNetUsdc).toBeNull();
 		expect(Object.is(best.bestM60Cents, 0)).toBe(true);
+
+		// SQL must not leak tier-2 best_* onto a tier-3 row when arms_summary is rejected.
+		expect(UPSERT_BACKTEST_RUN_SQL).not.toContain(
+			"COALESCE(poly_backtest_runs.best_settled_net_usdc",
+		);
+		expect(UPSERT_BACKTEST_RUN_SQL).not.toContain(
+			"COALESCE(poly_backtest_runs.best_m60_cents",
+		);
+
+		// Empty catalogArms with plannerSummary fallback populates armCount and strips split low surrogate.
+		const splitHypothesis = `${"🚀".repeat(257)}b`;
+		expect(splitHypothesis.slice(-512).charCodeAt(0)).toBeGreaterThanOrEqual(
+			0xdc00,
+		);
+		const fallbackRow = buildBacktestRunRowFromStatus({
+			environment: "production",
+			status: {
+				runId: RUN_ID,
+				status: "done",
+				phase: "done",
+				commitSha: null,
+				envPrefix: "preview/",
+				bootId: "boot1",
+				sinceHours: 24,
+				startedAt: STARTED,
+				updatedAt: FINISHED,
+				errorCode: null,
+				message: null,
+				hypothesis: splitHypothesis,
+				summary: {
+					runId: RUN_ID,
+					status: "done",
+					commitSha: null,
+					envPrefix: "preview/",
+					bootId: "boot1",
+					sinceHours: 0,
+					config: "core",
+					versus: "",
+					heapMb: 2048,
+					waveMb: 768,
+					catalogArms: [],
+					waves: 1,
+					maxWaveBytes: 10,
+					convertPeakKb: null,
+					replayPeakKb: null,
+					parityPeakKb: null,
+					parityExit: 0,
+					parity: null,
+					tapeBytes: 10,
+					tapeObjects: 1,
+					roots: [],
+					plannerSummary: [
+						"summary poly-maker-core: fills 10; markout 60s mean -1.25 c/sh (n 5); 300s mean n/a c/sh (n 0); markets with fills 4; settled 4 net -2.00 USDC; unsettled 0",
+					],
+					durationSeconds: 10,
+					startedAt: STARTED,
+					finishedAt: FINISHED,
+				},
+				manifest: null,
+				logTail: null,
+				note: "note",
+			},
+		});
+		expect(fallbackRow.armCount).toBe(1);
+		expect(fallbackRow.hypothesis).not.toBeNull();
+		expect(
+			/[\uD800-\uDFFF]/.test(
+				(fallbackRow.hypothesis ?? "").replace(
+					/[\uD800-\uDBFF][\uDC00-\uDFFF]/g,
+					"",
+				),
+			),
+		).toBe(false);
 	});
 
 	it("caps serialized armsSummary <= 6500 UTF-8 bytes with surrogate-safe Unicode slicing", () => {
