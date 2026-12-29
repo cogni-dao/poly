@@ -11,6 +11,11 @@ import {
 	planV3Intelligent,
 	staleOwnedV3Bids,
 } from "@/features/algorithms/market-maker";
+import {
+	MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST,
+	MARKET_MAKER_V3_PLANNER_DIGEST,
+	plannerDigestForPolicy,
+} from "@/features/algorithms/market-maker/runtime/planner-digest";
 import type {
 	MarketMakerV3Config,
 	MarketMakerV3Input,
@@ -1178,5 +1183,285 @@ describe("logit-oscillator-cycle-maker", () => {
 			withRew.intents.find((q) => q.tokenId === "tok-a")?.limitPrice ?? 0;
 		expect(bidNo).toBeLessThan(0.47);
 		expect(bidNo).toBeLessThan(bidRew);
+	});
+
+	it("routes MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST separately from plain v3 (B1)", () => {
+		expect(MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST).toMatch(
+			/^[a-f0-9]{40}$/,
+		);
+		expect(MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST).not.toBe(
+			MARKET_MAKER_V3_PLANNER_DIGEST,
+		);
+		expect(
+			plannerDigestForPolicy({
+				engineVersion: "v3",
+				cycleMode: "logit_oscillator",
+			}),
+		).toBe(MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST);
+		expect(plannerDigestForPolicy({ engineVersion: "v3" })).toBe(
+			MARKET_MAKER_V3_PLANNER_DIGEST,
+		);
+	});
+
+	it("caps replacement SELL emissions by sellable minus open SELL under preserveLockedPairs (B2)", () => {
+		const cfg = {
+			...BASE_CFG,
+			preserveLockedPairs: true,
+			biasHoldCore: false,
+			sellLadderLevels: 1,
+		};
+		const input = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: "tok-a",
+						shares: 10,
+						costUsdc: 5,
+						lots: [{ shares: 10, costUsdc: 5 }],
+					},
+					{
+						tokenId: "tok-b",
+						shares: 5,
+						costUsdc: 2.5,
+						lots: [{ shares: 5, costUsdc: 2.5 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW,
+				lastFillAtByToken: {},
+			},
+			ownOrders: [
+				{
+					orderId: "s1",
+					tokenId: "tok-a",
+					level: 0,
+					limitPrice: 0.7,
+					shares: 3,
+					placedAtMs: NOW - 5_000,
+					gameStateKeyAtPlacement: null,
+					side: "SELL",
+				},
+			],
+		});
+		const plan = planLogitOscillatorCycle(input, cfg);
+		expect(plan.cancels.some((c) => c.orderId === "s1")).toBe(true);
+		expect(plan.sellIntents.filter((s) => s.tokenId === "tok-a")).toEqual([]);
+	});
+
+	it("clamps oscFav BUY boost to invRoom on the 5/5 preset instead of refusing with inventory_cap (B3)", () => {
+		const dipInput = makeInput(
+			{
+				tokens: [
+					{
+						...makeInput().tokens[0]!,
+						book: {
+							bestBid: 0.49,
+							bestBidShares: 40,
+							bestAsk: 0.51,
+							bestAskShares: 40,
+							observedAtMs: NOW,
+						},
+						bookHistory: [
+							{
+								bestBid: 0.5,
+								bestAsk: 0.52,
+								observedAtMs: NOW - 2_000,
+								bidDepthWithin2c: 100,
+							},
+							{
+								bestBid: 0.49,
+								bestAsk: 0.51,
+								observedAtMs: NOW,
+								bidDepthWithin2c: 100,
+							},
+						],
+					},
+					{
+						...makeInput().tokens[1]!,
+						bookHistory: [
+							{
+								bestBid: 0.48,
+								bestAsk: 0.5,
+								observedAtMs: NOW - 2_000,
+								bidDepthWithin2c: 100,
+							},
+							{
+								bestBid: 0.49,
+								bestAsk: 0.51,
+								observedAtMs: NOW,
+								bidDepthWithin2c: 100,
+							},
+						],
+					},
+				],
+			},
+			0.01,
+			0.49,
+			0.51,
+			0.49,
+			0.51,
+		);
+		const plan = planLogitOscillatorCycle(dipInput, BASE_CFG);
+		const buyA = plan.intents.find(
+			(q) => q.tokenId === "tok-a" && q.level === 0,
+		);
+		expect(buyA).toBeDefined();
+		expect(buyA?.shares).toBe(5);
+	});
+
+	it("does not falsely jump-freeze on 2-frame 1-tick moves or smooth 3-frame linear drift (B4)", () => {
+		const twoFrame = makeInput({
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.5,
+						bestBidShares: 40,
+						bestAsk: 0.52,
+						bestAskShares: 40,
+						observedAtMs: NOW,
+					},
+					bookHistory: [
+						{
+							bestBid: 0.49,
+							bestAsk: 0.51,
+							observedAtMs: NOW - 2_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.5,
+							bestAsk: 0.52,
+							observedAtMs: NOW,
+							bidDepthWithin2c: 100,
+						},
+					],
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.48,
+						bestBidShares: 40,
+						bestAsk: 0.5,
+						bestAskShares: 40,
+						observedAtMs: NOW,
+					},
+					bookHistory: [
+						{
+							bestBid: 0.49,
+							bestAsk: 0.51,
+							observedAtMs: NOW - 2_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.48,
+							bestAsk: 0.5,
+							observedAtMs: NOW,
+							bidDepthWithin2c: 100,
+						},
+					],
+				},
+			],
+		});
+		const twoPlan = planLogitOscillatorCycle(twoFrame, {
+			...BASE_CFG,
+			driftFreezeLogit: 0.06,
+		});
+		expect(twoPlan.status).not.toBe("refused");
+		expect(twoPlan.intents.length).toBeGreaterThan(0);
+
+		const threeFrame = makeInput({
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.51,
+						bestBidShares: 40,
+						bestAsk: 0.53,
+						bestAskShares: 40,
+						observedAtMs: NOW,
+					},
+					bookHistory: [
+						{
+							bestBid: 0.49,
+							bestAsk: 0.51,
+							observedAtMs: NOW - 4_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.5,
+							bestAsk: 0.52,
+							observedAtMs: NOW - 2_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.51,
+							bestAsk: 0.53,
+							observedAtMs: NOW,
+							bidDepthWithin2c: 100,
+						},
+					],
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.47,
+						bestBidShares: 40,
+						bestAsk: 0.49,
+						bestAskShares: 40,
+						observedAtMs: NOW,
+					},
+					bookHistory: [
+						{
+							bestBid: 0.49,
+							bestAsk: 0.51,
+							observedAtMs: NOW - 4_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.48,
+							bestAsk: 0.5,
+							observedAtMs: NOW - 2_000,
+							bidDepthWithin2c: 100,
+						},
+						{
+							bestBid: 0.47,
+							bestAsk: 0.49,
+							observedAtMs: NOW,
+							bidDepthWithin2c: 100,
+						},
+					],
+				},
+			],
+		});
+		const threePlan = planLogitOscillatorCycle(threeFrame, {
+			...BASE_CFG,
+			driftFreezeLogit: 0.1,
+		});
+		expect(threePlan.reason).not.toBe("adverse_freeze");
+		expect(threePlan.intents.length).toBeGreaterThan(0);
+	});
+
+	it("rejects minOpenPrice >= maxOpenPrice in schema and direct planner calls (B5)", () => {
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...POLY_MAKER_OSCILLATOR_CYCLE_CONFIG,
+				minOpenPrice: 0.7,
+				maxOpenPrice: 0.6,
+			}).success,
+		).toBe(false);
+		expect(
+			MarketMakerConfigSchema.safeParse({
+				...POLY_MAKER_OSCILLATOR_CYCLE_CONFIG,
+				minOpenPrice: 0.6,
+				maxOpenPrice: 0.6,
+			}).success,
+		).toBe(false);
+		const plan = planLogitOscillatorCycle(makeInput(), {
+			...BASE_CFG,
+			minOpenPrice: 0.7,
+			maxOpenPrice: 0.6,
+		});
+		expect(plan.status).toBe("blocked");
+		expect(plan.reason).toBe("invalid_input");
 	});
 });

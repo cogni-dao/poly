@@ -304,7 +304,9 @@ function histDyn(
 			}
 		}
 		vel = lgt(mids[mids.length - 1] as number) - lgt(mids[0] as number);
-		jump = rv > 1e-12 ? cl(1 - (BNS * bp) / rv, 0, 1) : 0;
+		const M = mids.length - 1;
+		jump =
+			M >= 2 && rv > 1e-12 ? cl(1 - ((M / (M - 1)) * BNS * bp) / rv, 0, 1) : 0;
 		eff = sumAbs > 1e-12 ? cl(Math.abs(vel) / sumAbs, 0, 1) : 0;
 		if (maxM - minM >= 1 / scale)
 			stoch = cl((2 * (mid - minM)) / (maxM - minM) - 1, -1, 1);
@@ -429,7 +431,14 @@ export function planLogitOscillatorCycle(
 		!fp(cfg.marketCapUsd) ||
 		(cfg.minFairPrice !== undefined &&
 			cfg.maxFairPrice !== undefined &&
-			cfg.minFairPrice >= cfg.maxFairPrice)
+			cfg.minFairPrice >= cfg.maxFairPrice) ||
+		(cfg.minOpenPrice !== undefined &&
+			cfg.maxOpenPrice !== undefined &&
+			cfg.minOpenPrice >= cfg.maxOpenPrice) ||
+		(cfg.minOpenPrice !== undefined &&
+			(!Number.isFinite(cfg.minOpenPrice) || cfg.minOpenPrice >= 1)) ||
+		(cfg.maxOpenPrice !== undefined &&
+			(!Number.isFinite(cfg.maxOpenPrice) || cfg.maxOpenPrice <= 0))
 	) {
 		return halt("blocked", own, "invalid_input", "config");
 	}
@@ -809,6 +818,7 @@ export function planLogitOscillatorCycle(
 	const releaseClips = cfg.sellReleaseClips ?? 2;
 	const staleAfterMs = Math.max(0, Math.trunc(cfg.staleUnwindAfterMs ?? 0));
 	const staleLossCents = cfg.staleUnwindLossCents ?? 3;
+	const sellableCap: [number, number] = [0, 0];
 	if (sellOn) {
 		for (const i of [0, 1] as const) {
 			if (held[i].shares <= EPS) continue;
@@ -818,9 +828,12 @@ export function planLogitOscillatorCycle(
 				held[i].shares,
 				Math.max(0, cfg.inventoryCapShares + held[i].shares - otherHeld),
 			);
+			const rawAvg = held[i].costUsdc / held[i].shares;
 			const basis =
-				unmatchedHeavyBasis(held[i], held[i].shares) ??
-				(held[i].costUsdc / held[i].shares || pFairs[i]);
+				unmatchedHeavyBasis(
+					held[i],
+					unmatched[i] > CAP_DUST ? unmatched[i] : held[i].shares,
+				) ?? (Number.isFinite(rawAvg) ? rawAvg : pFairs[i]);
 			const convexFloorOk = pFairs[i] >= 0.18 - EPS;
 			const lfSell = input.account?.lastFillAtByToken?.[toks[i].tokenId];
 			const staleUnwind =
@@ -837,6 +850,7 @@ export function planLogitOscillatorCycle(
 					: held[i].shares;
 			const pairCap = cfg.preserveLockedPairs ? unmatched[i] : held[i].shares;
 			const sellable = Math.min(rawSellable, maxSellByUnm, pairCap);
+			sellableCap[i] = sellable;
 			if (sellable < metas[i].minOrderShares - EPS) continue;
 			const top = tops[i] as Top;
 			const lateUnfav = isLate && i === unfavIdx && convexFloorOk;
@@ -923,7 +937,7 @@ export function planLogitOscillatorCycle(
 					outcome: toks[i].outcome,
 					level: lvl,
 					limitPrice,
-					shares: r6(sh),
+					shares: Math.floor((sh + 1e-12) * 1e6) / 1e6,
 					sizeUsdc,
 					side: "SELL",
 					positionBranch: "oscillator_cycle_sell",
@@ -1093,7 +1107,7 @@ export function planLogitOscillatorCycle(
 						EPS,
 				),
 			);
-			const shares = Math.max(
+			const rawShares = Math.max(
 				minClip,
 				Math.round(
 					Math.max(cfg.sizeShares, minClip) *
@@ -1108,6 +1122,10 @@ export function planLogitOscillatorCycle(
 					? unmatched[heavyIdx] + CAP_DUST - legSh
 					: cfg.inventoryCapShares + CAP_DUST - unmatched[i] - legSh;
 			const invRoom = Math.min(grossRoom, unmRoom);
+			const shares =
+				rawShares > invRoom && minClip <= invRoom
+					? Math.max(minClip, Math.floor(invRoom))
+					: rawShares;
 			if (shares > invRoom) {
 				if (lvl === 0) withhold[i] = "inventory_cap";
 				break;
@@ -1161,8 +1179,8 @@ export function planLogitOscillatorCycle(
 	const kept = new Set<string>();
 	const cancels: MarketMakerV3Cancel[] = [];
 	const sellRem: [number, number] = [
-		Math.max(0, held[0].shares - openSell[0]),
-		Math.max(0, held[1].shares - openSell[1]),
+		Math.max(0, sellableCap[0] - openSell[0]),
+		Math.max(0, sellableCap[1] - openSell[1]),
 	];
 	for (const o of own.slice().sort(cmpO)) {
 		const side = o.side ?? "BUY";

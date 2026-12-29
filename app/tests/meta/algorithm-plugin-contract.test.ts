@@ -991,6 +991,25 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						]),
 					pattern: /^[a-f0-9]{40}$/,
 				},
+				{
+					exportName: "MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"market-maker/runtime/planner-digest.ts",
+					),
+					// 40-char flat git tree SHA-1 over planner, v3-intelligent.ts, logit-oscillator-cycle-maker.ts, and market-ranker rules.
+					compute: () =>
+						computeGitTreeSha1Digest([
+							path.join(ALGORITHMS_DIR, "market-maker/planner"),
+							path.join(ALGORITHMS_DIR, "market-maker/v3-intelligent.ts"),
+							path.join(
+								ALGORITHMS_DIR,
+								"market-maker/logit-oscillator-cycle-maker.ts",
+							),
+							path.join(SELECTORS_DIR, "market-ranker/rules"),
+						]),
+					pattern: /^[a-f0-9]{40}$/,
+				},
 			],
 			"rewards-maker": [
 				{

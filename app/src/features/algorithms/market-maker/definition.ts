@@ -357,6 +357,17 @@ export const MarketMakerConfigSchema = z
 				message: "maxFairPrice must be greater than minFairPrice",
 			});
 		}
+		if (
+			cfg.minOpenPrice !== undefined &&
+			cfg.maxOpenPrice !== undefined &&
+			cfg.minOpenPrice >= cfg.maxOpenPrice
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxOpenPrice"],
+				message: "maxOpenPrice must be greater than minOpenPrice",
+			});
+		}
 	});
 
 function marketMakerInputParser(
