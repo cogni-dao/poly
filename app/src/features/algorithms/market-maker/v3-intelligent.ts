@@ -35,6 +35,13 @@
 
 import type { AlgorithmReasonClass } from "../contract";
 import {
+	type LogitOscillatorCycleConfig,
+	type LogitOscillatorCycleReason,
+	type LogitOscillatorFeatureSnapshot,
+	planLogitOscillatorCycle,
+	staleOwnedLogitOscillatorOrders,
+} from "./logit-oscillator-cycle-maker";
+import {
 	ageIsFresh,
 	isDepthCollapsePauseActive,
 	isMarketMakerEarlyLive,
@@ -92,7 +99,10 @@ export const MARKET_MAKER_V3_REASONS = [
 ] as const;
 
 export type MarketMakerV3Reason = (typeof MARKET_MAKER_V3_REASONS)[number];
-export type MarketMakerV3AllReason = MarketMakerReason | MarketMakerV3Reason;
+export type MarketMakerV3AllReason =
+	| MarketMakerReason
+	| MarketMakerV3Reason
+	| LogitOscillatorCycleReason;
 
 export const MARKET_MAKER_V3_REASON_CLASSES = Object.freeze({
 	external_fair_missing: "failure",
@@ -120,29 +130,33 @@ export type MarketMakerV3Input = Omit<MarketMakerInput, "ownOrders"> & {
 	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly endDateMs?: number | null | undefined;
+	readonly features?:
+		| Readonly<Record<string, LogitOscillatorFeatureSnapshot>>
+		| undefined;
 };
 
-export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> & {
-	readonly engineVersion?: MarketMakerV3EngineVersion | undefined;
-	readonly entryPhase?: "live" | "always_open_until_expiry" | undefined;
-	readonly gamma?: number | undefined;
-	readonly skewMaxLogit?: number | undefined;
-	readonly maxFeedAgeMs?: number | undefined;
-	readonly queueCostCents?: number | undefined;
-	readonly adverseFreezeCents?: number | undefined;
-	readonly sellUnwindEnabled?: boolean | undefined;
-	readonly netExposureCap?: boolean | undefined;
-};
+export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> &
+	LogitOscillatorCycleConfig & {
+		readonly engineVersion?: MarketMakerV3EngineVersion | undefined;
+		readonly entryPhase?: "live" | "always_open_until_expiry" | undefined;
+		readonly gamma?: number | undefined;
+		readonly skewMaxLogit?: number | undefined;
+		readonly maxFeedAgeMs?: number | undefined;
+		readonly queueCostCents?: number | undefined;
+		readonly adverseFreezeCents?: number | undefined;
+		readonly sellUnwindEnabled?: boolean | undefined;
+		readonly netExposureCap?: boolean | undefined;
+	};
 
 export interface MarketMakerV3SellQuote {
 	readonly tokenId: string;
 	readonly outcome: string;
-	readonly level: 0;
+	readonly level: number;
 	readonly limitPrice: number;
 	readonly shares: number;
 	readonly sizeUsdc: number;
 	readonly side: "SELL";
-	readonly positionBranch: "v3_sell_unwind";
+	readonly positionBranch: "v3_sell_unwind" | "oscillator_cycle_sell";
 }
 
 export interface MarketMakerV3Cancel {
@@ -727,8 +741,23 @@ export function staleOwnedV3Bids(
 		"nowMs" | "tokens" | "ownOrders" | "externalFair"
 	>,
 	config: Pick<MarketMakerV3Config, "pairSum" | "maxSpreadCents"> &
-		Partial<Pick<MarketMakerV3Config, "maxFeedAgeMs" | "queueCostCents">>,
+		Partial<
+			Pick<
+				MarketMakerV3Config,
+				| "maxFeedAgeMs"
+				| "queueCostCents"
+				| "cycleMode"
+				| "driftFreezeLogit"
+				| "jumpFreezeThreshold"
+			>
+		>,
 ): MarketMakerV3Cancel[] {
+	if (config.cycleMode === "logit_oscillator") {
+		return staleOwnedLogitOscillatorOrders(
+			input,
+			config as MarketMakerV3Config,
+		);
+	}
 	if (input.ownOrders.length === 0 || input.tokens.length !== 2) return [];
 	if (!Number.isFinite(input.nowMs)) return [];
 	const [tokenA, tokenB] = input.tokens;
@@ -824,6 +853,9 @@ export function planV3Intelligent(
 	input: MarketMakerV3Input,
 	config: MarketMakerV3Config,
 ): V3IntelligentPlan {
+	if (config.cycleMode === "logit_oscillator") {
+		return planLogitOscillatorCycle(input, config);
+	}
 	const ownOrders = Array.isArray(input.ownOrders) ? input.ownOrders : [];
 	if (!validV3Config(config)) {
 		return blockedPlan(ownOrders, "invalid_input", "config");

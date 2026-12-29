@@ -42,7 +42,20 @@ export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_V3_PLANNER_DIGEST =
-	"53ee88d1af845efda69e556c4c61e222c4aac3ba";
+	"d18d98736468923079798d30005e5a4f212b4be5";
+
+/**
+ * Planner digest when `config.engineVersion === "v3"` and
+ * `config.cycleMode === "logit_oscillator"` (`spike.5039`):
+ * flat git tree hash over `market-maker/planner/*.ts`,
+ * `market-maker/v3-intelligent.ts`,
+ * `market-maker/logit-oscillator-cycle-maker.ts`, and
+ * `selectors/market-ranker/rules/*.ts`.
+ * Verified by `app/tests/unit/features/algorithms/logit-oscillator-cycle-maker.test.ts`
+ * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
+ */
+export const MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST =
+	"a7c604dec57af873bed16d942983f17703532de8";
 
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {
@@ -51,6 +64,12 @@ export function plannerDigestForPolicy(config: unknown): string {
 			"engineVersion" in config &&
 			(config as { engineVersion?: unknown }).engineVersion === "v3"
 		) {
+			if (
+				"cycleMode" in config &&
+				(config as { cycleMode?: unknown }).cycleMode === "logit_oscillator"
+			) {
+				return MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST;
+			}
 			return MARKET_MAKER_V3_PLANNER_DIGEST;
 		}
 		if (

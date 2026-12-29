@@ -17,6 +17,10 @@
  */
 
 import type { AlgorithmReasonClass } from "../contract";
+import {
+	LOGIT_OSCILLATOR_CYCLE_REASON_CLASSES,
+	type LogitOscillatorCycleReason,
+} from "./logit-oscillator-cycle-maker";
 import type { MarketMakerReason } from "./planner/plan";
 import {
 	MARKET_MAKER_REWARDS_REASON_CLASSES,
@@ -59,7 +63,12 @@ export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	...MARKET_MAKER_REWARDS_REASON_CLASSES,
 	// Opt-in v3 intelligent MM reasons (task.1791071405; outside planner/).
 	...MARKET_MAKER_V3_REASON_CLASSES,
+	// Opt-in logit oscillator cycle reasons (outside planner/).
+	...LOGIT_OSCILLATOR_CYCLE_REASON_CLASSES,
 } as const satisfies Record<
-	MarketMakerReason | MarketMakerRewardsReason | MarketMakerV3Reason,
+	| MarketMakerReason
+	| MarketMakerRewardsReason
+	| MarketMakerV3Reason
+	| LogitOscillatorCycleReason,
 	AlgorithmReasonClass
 >);

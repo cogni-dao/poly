@@ -456,11 +456,70 @@ export const POLY_MAKER_INTELLIGENT_CONFIG: PolyMakerProfileConfig =
 		sellUnwindEnabled: false,
 	});
 
+/** Opt-in resting-maker logit oscillator cycle profile. */
+export const POLY_MAKER_OSCILLATOR_CYCLE_CONFIG: PolyMakerProfileConfig =
+	Object.freeze({
+		engineVersion: "v3",
+		cycleMode: "logit_oscillator",
+		anchorMode: "micro_hybrid",
+		sellCycleMode: "tp_anchored",
+		sellUnwindEnabled: true,
+		netExposureCap: true,
+		entryPhase: "always_open_until_expiry",
+		pairSum: 0.99,
+		levels: 1,
+		sizeShares: 5,
+		maxSpreadCents: 8,
+		inventoryCapShares: 5,
+		marketCapUsd: 250,
+		maxUnhedgedCostUsd: 6,
+		maxHedgePairSum: 1.0,
+		hedgeCapBasis: "unmatched",
+		minFairPrice: 0.1,
+		maxFairPrice: 0.9,
+		minOpenPrice: 0.45,
+		minHalfSpreadCents: 1,
+		observationSlots: 20,
+		firstEntryWindowMs: 30_000,
+		realizedLegCap: false,
+		lookaheadMs: 7_200_000,
+		gamma: 0.5,
+		skewMaxLogit: 0.5,
+		baseHalfSpreadCents: 1.0,
+		sellSpreadMult: 0.85,
+		takeProfitCents: 1,
+		minCycleSpreadTicks: 1,
+		buyLadderLevels: 1,
+		sellLadderLevels: 2,
+		ladderStepTicks: 1,
+		ladderSizeMult: 1,
+		invSkewLogit: 0.1,
+		obiSkewLogit: 0.25,
+		oscillatorWeight: 0.35,
+		driftFreezeLogit: 0.06,
+		jumpFreezeThreshold: 0.85,
+		depthCollapseRatio: 0.35,
+		requoteHysteresisTicks: 1,
+		biasHoldCore: true,
+		biasMaxFrac: 0.5,
+		biasTimeExponent: 1.5,
+		biasMinProbEdge: 0.08,
+		lateReduceRho: 0.72,
+		rewardsBandCents: 3,
+		rewardsMinClipShares: 5,
+		minObiBuy: -1,
+		postFillCooldownMs: 1_500,
+		sellStopLossCents: 0,
+		sellReleaseClips: 2,
+		minL1DepthShares: 25,
+	});
+
 export type PolyMakerProfileId =
 	| "poly-maker-core"
 	| "poly-maker-at-bb"
 	| "poly-maker-rewards"
-	| "poly-maker-intelligent";
+	| "poly-maker-intelligent"
+	| "poly-maker-oscillator-cycle";
 
 export type PolyMakerLegacyAlias = "RN1_V2" | "RN1_V2_AT_BB" | "RN1_V2_REWARDS";
 
@@ -523,6 +582,17 @@ export const POLY_MAKER_PROFILES: readonly PolyMakerProfile[] = Object.freeze([
 		description:
 			"Opt-in v3 external-fair logit-AS maker profile with queue-value jump defense (sellUnwindEnabled false).",
 		config: POLY_MAKER_INTELLIGENT_CONFIG,
+	},
+	{
+		id: "poly-maker-oscillator-cycle",
+		name: "poly-maker-oscillator-cycle",
+		title: "Poly Maker Oscillator Cycle",
+		semver: "0.5.0",
+		aliasSuffix: "osc",
+		deprecatedAliases: Object.freeze([] as const),
+		description:
+			"Resting post-only logit oscillator cycle maker with multi-level BUY/SELL ladders, toxicity shields, resolution-aware bias, and rewards band alignment.",
+		config: POLY_MAKER_OSCILLATOR_CYCLE_CONFIG,
 	},
 ] satisfies readonly PolyMakerProfile[]);
 
