@@ -281,10 +281,33 @@ async function readBoundedJson(res: Response): Promise<unknown> {
 	if (lenHeader && Number(lenHeader) > MAX_HTTP_BYTES) {
 		throw new ResearchCliError("response body exceeds size cap");
 	}
-	const text = await res.text();
-	if (Buffer.byteLength(text, "utf8") > MAX_HTTP_BYTES) {
-		throw new ResearchCliError("response body exceeds size cap");
+	if (!res.body) {
+		const text = await res.text();
+		if (Buffer.byteLength(text, "utf8") > MAX_HTTP_BYTES) {
+			throw new ResearchCliError("response body exceeds size cap");
+		}
+		return text.length > 0 ? JSON.parse(text) : {};
 	}
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > MAX_HTTP_BYTES) {
+				await reader.cancel().catch(() => undefined);
+				throw new ResearchCliError("response body exceeds size cap");
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	const text = Buffer.concat(
+		chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+	).toString("utf8");
 	return text.length > 0 ? JSON.parse(text) : {};
 }
 

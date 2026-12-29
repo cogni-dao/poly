@@ -1210,7 +1210,10 @@ export function scrubBacktestOutput(
 }
 
 /** Recursively redact secret shapes in JSON string leaves without breaking JSON structure. */
-export function scrubJsonSecrets(value: unknown): unknown {
+export function scrubJsonSecrets(value: unknown, depth = 0): unknown {
+	if (depth > 32) {
+		return "[TRUNCATED_DEPTH]";
+	}
 	if (typeof value === "string") {
 		let text = value;
 		for (const pattern of SECRET_PATTERNS) {
@@ -1219,7 +1222,7 @@ export function scrubJsonSecrets(value: unknown): unknown {
 		return text;
 	}
 	if (Array.isArray(value)) {
-		return value.map((item) => scrubJsonSecrets(item));
+		return value.map((item) => scrubJsonSecrets(item, depth + 1));
 	}
 	if (value !== null && typeof value === "object") {
 		const out: Record<string, unknown> = {};
@@ -1227,7 +1230,7 @@ export function scrubJsonSecrets(value: unknown): unknown {
 			if (key === "__proto__" || key === "constructor" || key === "prototype") {
 				continue;
 			}
-			out[key] = scrubJsonSecrets(val);
+			out[key] = scrubJsonSecrets(val, depth + 1);
 		}
 		return out;
 	}

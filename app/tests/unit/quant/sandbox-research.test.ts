@@ -26,12 +26,39 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	createSandboxResearchCapability,
+	RESEARCH_LAUNCH_COMMAND,
+	RESEARCH_LIST_COMMAND,
+	RESEARCH_OUTPUT_CHUNK_COMMAND,
+	RESEARCH_STATUS_COMMAND,
+	RESEARCH_STOP_COMMAND,
+} from "@/bootstrap/capabilities/sandbox-research";
+import {
+	MAX_RESEARCH_RESULT_JSON_BYTES,
+	RESEARCH_STATUS_SENTINEL,
+} from "@/features/backtest/research-contract";
 import {
 	normalizeOrigin,
 	parseResearchCliArgs,
 	runResearchCli,
 } from "../../../../scripts/quant/sandbox-research-run";
+
+const execdMock = vi.hoisted(() => ({ runCommand: vi.fn() }));
+vi.mock("@cogni/sandbox", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@cogni/sandbox")>();
+	return {
+		...actual,
+		ExecdSandboxClient: class {
+			runCommand = execdMock.runCommand;
+		},
+		SandboxRequestError: class SandboxRequestError extends Error {},
+	};
+});
+vi.mock("@/shared/config", () => ({
+	getNodeName: () => "poly",
+}));
 
 const REPO_ROOT = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -267,5 +294,165 @@ describe("sandbox-research-run CLI", () => {
 			mode: "repo_script",
 			scriptPath: "scripts/quant/shadow-non-sports-flb.ts",
 		});
+	});
+});
+
+describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
+	it("passes bash -n and Python AST parsing for every exported command template", () => {
+		const templates = {
+			RESEARCH_LAUNCH_COMMAND,
+			RESEARCH_STATUS_COMMAND,
+			RESEARCH_OUTPUT_CHUNK_COMMAND,
+			RESEARCH_LIST_COMMAND,
+			RESEARCH_STOP_COMMAND,
+		};
+		for (const [name, script] of Object.entries(templates)) {
+			const res = spawnSync("bash", ["-n"], {
+				input: script,
+				encoding: "utf8",
+			});
+			expect(res.status, `${name}: ${res.stderr}`).toBe(0);
+
+			// Parse every embedded <<'PY' ... PY heredoc with Python ast.parse.
+			const matches = script.matchAll(/<<'PY'[^\n]*\n([\s\S]*?)\nPY(?:\s|$)/g);
+			for (const m of matches) {
+				const pySrc = m[1] ?? "";
+				const pyRes = spawnSync(
+					"python3",
+					["-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())"],
+					{ input: pySrc, encoding: "utf8" },
+				);
+				expect(pyRes.status, `${name} python heredoc: ${pyRes.stderr}`).toBe(0);
+			}
+		}
+
+		// Also validate inner `nohup setsid bash -c '...'` payload with bash -n.
+		const innerMatch = RESEARCH_LAUNCH_COMMAND.match(
+			/nohup setsid bash -c '([\s\S]*?)' _ /,
+		);
+		expect(innerMatch).not.toBeNull();
+		const innerScript = (innerMatch?.[1] ?? "").replaceAll("'\\''", "'");
+		const innerRes = spawnSync("bash", ["-n"], {
+			input: innerScript,
+			encoding: "utf8",
+		});
+		expect(innerRes.status, `inner bash -c: ${innerRes.stderr}`).toBe(0);
+	});
+
+	it("redacts secrets in getRunStatus args, tails, and resultJson", async () => {
+		const runId = "11111111-2222-4333-8444-555555555555";
+		const cap = createSandboxResearchCapability({
+			SANDBOX_EXECD_TOKEN: "a".repeat(64),
+			APP_BASE_URL: "https://poly-test.cognidao.org",
+		} as never);
+		expect(cap).not.toBeNull();
+		if (!cap) return;
+		execdMock.runCommand.mockResolvedValueOnce({
+			exitCode: 0,
+			output: `${RESEARCH_STATUS_SENTINEL}${JSON.stringify({
+				outcome: "found",
+				alive: false,
+				status: {
+					runId,
+					status: "done",
+					phase: "done",
+					mode: "inline_script",
+					slot: 1,
+					exitCode: 0,
+				},
+				summary: {
+					args: [
+						"--token",
+						"COGNI_NODE_API_KEY=cogni_ag_sk_v1_secretvalue999",
+						"GH_TOKEN=ghp_123456789012345678901234567890123456",
+					],
+				},
+				resultJson: {
+					ok: true,
+					leak: "EXECD_ACCESS_TOKEN=supersecret123456",
+				},
+				stdoutTail: "DATABASE_URL=postgres://user:pass@host/db",
+				stderrTail: "Bearer abcdefghijklmnopqrstuvwxyz",
+				resultBytes: 64,
+				stdoutBytes: 32,
+				stderrBytes: 32,
+			})}`,
+		});
+		const res = await cap.getRunStatus(runId);
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.data.args).toEqual(["--token", "[REDACTED]", "[REDACTED]"]);
+		expect(JSON.stringify(res.data.resultJson)).not.toContain(
+			"supersecret123456",
+		);
+		expect(res.data.stdoutTail).toBe("[REDACTED]");
+		expect(res.data.stderrTail).toBe("[REDACTED]");
+	});
+
+	it("rejects result.json > 256 KiB and symlinks in run-sandbox-research.sh validator", () => {
+		const shSrc = readFileSync(
+			path.join(REPO_ROOT, "scripts/quant/run-sandbox-research.sh"),
+			"utf8",
+		);
+		const m = shSrc.match(/MAX_RESULT_BYTES" <<'PY'\n([\s\S]*?)\nPY/);
+		expect(m).not.toBeNull();
+		const validatorPy = m?.[1] ?? "";
+		const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), "poly-res-cap-")));
+		try {
+			const dst = path.join(tmp, "dst.json");
+			const big = path.join(tmp, "big.json");
+			writeFileSync(
+				big,
+				JSON.stringify({ data: "x".repeat(MAX_RESEARCH_RESULT_JSON_BYTES) }),
+			);
+			const bigRes = spawnSync(
+				"python3",
+				[
+					"-I",
+					"-c",
+					validatorPy,
+					big,
+					dst,
+					String(MAX_RESEARCH_RESULT_JSON_BYTES),
+				],
+				{ encoding: "utf8" },
+			);
+			expect(bigRes.status).not.toBe(0);
+
+			const target = path.join(tmp, "target.json");
+			const sym = path.join(tmp, "sym.json");
+			writeFileSync(target, '{"ok":true}');
+			symlinkSync(target, sym);
+			const symRes = spawnSync(
+				"python3",
+				[
+					"-I",
+					"-c",
+					validatorPy,
+					sym,
+					dst,
+					String(MAX_RESEARCH_RESULT_JSON_BYTES),
+				],
+				{ encoding: "utf8" },
+			);
+			expect(symRes.status).not.toBe(0);
+
+			const okRes = spawnSync(
+				"python3",
+				[
+					"-I",
+					"-c",
+					validatorPy,
+					target,
+					dst,
+					String(MAX_RESEARCH_RESULT_JSON_BYTES),
+				],
+				{ encoding: "utf8" },
+			);
+			expect(okRes.status).toBe(0);
+			expect(JSON.parse(readFileSync(dst, "utf8"))).toEqual({ ok: true });
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 });

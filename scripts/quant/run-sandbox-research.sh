@@ -62,6 +62,58 @@ SLOT_LOCK="${SLOTS_DIR}/slot-${SLOT}.lock"
 TERMINAL_WRITTEN=0
 CHILD_PID=""
 PEAK_RSS_MB=0
+NODE_LOCK_HELD=0
+NODE_LOCK="${CACHE_DIR}/node.lock"
+
+release_node_lock() {
+  if [ "$NODE_LOCK_HELD" -eq 1 ]; then
+    rm -rf "$NODE_LOCK" 2>/dev/null || true
+    NODE_LOCK_HELD=0
+  fi
+}
+
+kill_pid_tree() {
+  local root_pid="$1" sig_name="$2"
+  [[ "$root_pid" =~ ^[1-9][0-9]*$ ]] && [ "$root_pid" -gt 1 ] || return 0
+  if [ -n "${PY_BIN:-}" ]; then
+    "$PY_BIN" -I - "$root_pid" "$sig_name" <<'PY' 2>/dev/null || true
+import os, signal, sys
+from pathlib import Path
+root = int(sys.argv[1])
+sig = getattr(signal, f"SIG{sys.argv[2]}", signal.SIGTERM)
+children_map = {}
+proc = Path("/proc")
+if proc.is_dir():
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8")
+            ppid = int(stat_txt.rsplit(") ", 1)[-1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children_map.setdefault(ppid, []).append(pid)
+order = []
+stack = [root]
+seen = set()
+while stack:
+    p = stack.pop()
+    if p in seen or p <= 1:
+        continue
+    seen.add(p)
+    order.append(p)
+    stack.extend(children_map.get(p, ()))
+for p in reversed(order):
+    try:
+        os.kill(p, sig)
+    except OSError:
+        pass
+PY
+  else
+    kill "-${sig_name}" -- "-${root_pid}" 2>/dev/null || kill "-${sig_name}" "$root_pid" 2>/dev/null || true
+  fi
+}
 
 is_stopped() {
   [ -f "$STATUS_FILE" ] && [ "$(jq -r '.status // empty' "$STATUS_FILE" 2>/dev/null || true)" = "stopped" ]
@@ -203,10 +255,11 @@ fail_with() {
 cleanup() {
   local rc=$?
   if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
-    kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
+    kill_pid_tree "$CHILD_PID" TERM
     sleep 0.2
-    kill -KILL -- "-$CHILD_PID" 2>/dev/null || kill -KILL "$CHILD_PID" 2>/dev/null || true
+    kill_pid_tree "$CHILD_PID" KILL
   fi
+  release_node_lock
   rm -f "${RUN_DIR}/inline-script.ts" 2>/dev/null || true
   rm -rf "$WORK_DIR" 2>/dev/null || true
   if [ "$TERMINAL_WRITTEN" -ne 1 ]; then
@@ -261,13 +314,13 @@ else
   SCRIPT_SHA256="$("$PY_BIN" -I -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "${REPO_DIR}/${ENTRY_REL}")"
 fi
 
-# Atomic cached Node runtime (zod + tsx) under /workspace/.research/cache/node (isolated from .backtest-cache).
-NODE_CACHE="${CACHE_DIR}/node"
-NODE_LOCK="${CACHE_DIR}/node.lock"
+# Version-keyed Node runtime cache (zod + tsx) so concurrent slots never replace an active cache dir.
 mkdir -p "$CACHE_DIR"
 ZOD_VER="$(jq -r '.dependencies.zod // "4.1.12"' "$REPO_DIR/app/package.json" | sed 's/^[^0-9]*//')"
 TSX_VER="$(jq -r '.devDependencies.tsx // "4.20.6"' "$REPO_DIR/package.json" | sed 's/^[^0-9]*//')"
-NODE_SENTINEL="${NODE_CACHE}/.deps-zod-${ZOD_VER}-tsx-${TSX_VER}-v1"
+CACHE_KEY="zod-${ZOD_VER}-tsx-${TSX_VER}-v1"
+NODE_CACHE="${CACHE_DIR}/node-${CACHE_KEY}"
+NODE_SENTINEL="${NODE_CACHE}/.deps-${CACHE_KEY}"
 
 if [ ! -f "$NODE_SENTINEL" ]; then
   [ -n "$PNPM_BIN" ] || fail_with "node_deps_install_failed" "pnpm not found for node cache bootstrap" 1
@@ -275,6 +328,7 @@ if [ ! -f "$NODE_SENTINEL" ]; then
   for _try in $(seq 1 120); do
     if mkdir "$NODE_LOCK" 2>/dev/null; then
       lock_got=1
+      NODE_LOCK_HELD=1
       date +%s > "$NODE_LOCK/ts"
       break
     fi
@@ -289,24 +343,26 @@ if [ ! -f "$NODE_SENTINEL" ]; then
   [ "$lock_got" -eq 1 ] || fail_with "node_deps_install_failed" "timed out waiting for node.lock" 1
   if [ ! -f "$NODE_SENTINEL" ]; then
     echo "[research] installing zod@${ZOD_VER} tsx@${TSX_VER} into $NODE_CACHE"
-    TMP_NODE="${CACHE_DIR}/node.tmp.$$"
+    TMP_NODE="${CACHE_DIR}/node-${CACHE_KEY}.tmp.$$"
     rm -rf "$TMP_NODE"
     mkdir -p "$TMP_NODE"
     printf '{"name":"poly-research-deps","private":true}\n' > "$TMP_NODE/package.json"
     if ! HOME="$CACHE_DIR" "$PNPM_BIN" --dir "$TMP_NODE" add --ignore-scripts --save-exact "zod@${ZOD_VER}" "tsx@${TSX_VER}"; then
-      rm -rf "$TMP_NODE" "$NODE_LOCK"
+      rm -rf "$TMP_NODE"
+      release_node_lock
       fail_with "node_deps_install_failed" "failed to install zod/tsx into research cache" 1
     fi
-    touch "${TMP_NODE}/.deps-zod-${ZOD_VER}-tsx-${TSX_VER}-v1"
-    OLD_NODE="${CACHE_DIR}/node.old.$$"
-    rm -rf "$OLD_NODE"
-    if [ -d "$NODE_CACHE" ]; then
-      mv "$NODE_CACHE" "$OLD_NODE"
+    touch "${TMP_NODE}/.deps-${CACHE_KEY}"
+    if [ -d "$NODE_CACHE" ] && [ ! -f "$NODE_SENTINEL" ]; then
+      mv "$NODE_CACHE" "${CACHE_DIR}/node-${CACHE_KEY}.stale.$$"
     fi
-    mv "$TMP_NODE" "$NODE_CACHE"
-    rm -rf "$OLD_NODE"
+    if [ ! -d "$NODE_CACHE" ]; then
+      mv "$TMP_NODE" "$NODE_CACHE"
+    else
+      rm -rf "$TMP_NODE"
+    fi
   fi
-  rm -rf "$NODE_LOCK"
+  release_node_lock
 fi
 
 # Static pre-bundle inside clean env (blocks banned builtins, symlinks, and imports outside scripts/quant or app/src/features).
@@ -378,7 +434,7 @@ chmod 600 "$STDOUT_LOG" "$STDERR_LOG"
 set +e
 (
   cd "$OUT_DIR_REAL"
-  exec nice -n 19 timeout --signal=TERM --kill-after=10 "${TIMEOUT_S}s" \
+  exec setsid nice -n 19 timeout --foreground --signal=TERM --kill-after=10 "${TIMEOUT_S}s" \
     env -i \
     PATH="$SAFE_PATH" \
     HOME="$OUT_DIR_REAL" \
@@ -401,7 +457,9 @@ RSS_KILL_MB=$((HEAP_MB + 512))
 MEMORY_KILLED=0
 while kill -0 "$CHILD_PID" 2>/dev/null; do
   if is_stopped; then
-    kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
+    kill_pid_tree "$CHILD_PID" TERM
+    sleep 0.5
+    kill_pid_tree "$CHILD_PID" KILL
     break
   fi
   stats="$("$PY_BIN" -I - "$CHILD_PID" <<'PY'
@@ -459,9 +517,9 @@ PY
   if [ "$cur_rss" -gt "$RSS_KILL_MB" ] || [ "$cur_pct" -ge "$CONTAINER_YIELD_PCT" ]; then
     MEMORY_KILLED=1
     echo "[research] watchdog killing child pid=$CHILD_PID rssMb=${cur_rss} limitMb=${RSS_KILL_MB} containerPct=${cur_pct} yieldPct=${CONTAINER_YIELD_PCT}" >&2
-    kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
+    kill_pid_tree "$CHILD_PID" TERM
     sleep 0.5
-    kill -KILL -- "-$CHILD_PID" 2>/dev/null || kill -KILL "$CHILD_PID" 2>/dev/null || true
+    kill_pid_tree "$CHILD_PID" KILL
     break
   fi
   sleep "$WATCHDOG_POLL_S"

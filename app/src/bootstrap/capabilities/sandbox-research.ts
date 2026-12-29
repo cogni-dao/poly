@@ -25,6 +25,8 @@ import { ExecdSandboxClient, SandboxRequestError } from "@cogni/sandbox";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import {
 	extractSentinelJson,
+	MAX_RESEARCH_ARG_CHARS,
+	MAX_RESEARCH_LOG_TAIL_CHARS,
 	MAX_RESEARCH_OUTPUT_BYTES,
 	MAX_RESEARCH_RESULT_JSON_BYTES,
 	RESEARCH_LAUNCH_SENTINEL,
@@ -159,7 +161,14 @@ if [ "$acquired_alloc" -ne 1 ]; then
   exit 0
 fi
 
+created_slot_lock=""
 cleanup_alloc() {
+  if [ -n "$created_slot_lock" ] && [ -d "$created_slot_lock" ]; then
+    if [ "$(cat "$created_slot_lock/runId" 2>/dev/null || true)" = "$RS_RUN_ID" ]; then
+      rm -rf "$created_slot_lock" 2>/dev/null || true
+    fi
+    created_slot_lock=""
+  fi
   if [ "$acquired_alloc" -eq 1 ]; then
     rm -rf "$ALLOC_LOCK" 2>/dev/null || true
     acquired_alloc=0
@@ -193,6 +202,7 @@ for s in 1 2; do
   fi
   if mkdir "$sl" 2>/dev/null; then
     chosen_slot="$s"
+    created_slot_lock="$sl"
     printf '%s\n' "$RS_RUN_ID" > "$sl/runId"
     printf '%s\n' "$started_at" > "$sl/startedAt"
     break
@@ -235,6 +245,7 @@ jq -nc \
 chmod 600 "$tmp_status"
 mv "$tmp_status" "$RUN_DIR/status.json"
 
+created_slot_lock=""
 cleanup_alloc
 trap - EXIT
 
@@ -244,7 +255,7 @@ export RS_REPO_URL="${DEFAULT_REPO_URL}"
 nohup setsid bash -c '
   set -euo pipefail
   umask 077
-  RUN_DIR="$1"; SLOT_LOCK="$2"; CACHE="$3"; REPO="$4"; RUN_ID="$5"; COMMIT_SHA="$6"; REPO_URL="$7"; STARTED_AT="$8"; SLOT="$9"
+  RUN_DIR="$1"; SLOT_LOCK="$2"; CACHE="$3"; REPO="$4"; RUN_ID="$5"; COMMIT_SHA="$6"; REPO_URL="$7"; STARTED_AT="$8"; SLOT="$9"; RS_MODE="\${10}"; RS_SCRIPT_PATH="\${11}"; RS_SCRIPT_SHA="\${12}"; RS_LABEL="\${13}"
   WORK_DIR="$RUN_DIR/work"
   GIT_LOCK="$CACHE/git.lock"
   release_slot() {
@@ -254,11 +265,11 @@ nohup setsid bash -c '
   }
   fail_boot() {
     local code="$1"; local msg="$2"
-    if [ "$(jq -r '''.status // empty''' "$RUN_DIR/status.json" 2>/dev/null || true)" != "stopped" ]; then
+    if [ "$(jq -r '\\''.status // empty'\\'' "$RUN_DIR/status.json" 2>/dev/null || true)" != "stopped" ]; then
       now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       tmp="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
-      jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg code "$code" --arg msg "$msg" --arg commitSha "$COMMIT_SHA" --argjson slot "$SLOT" --argjson pid "$$" \
-        '''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,slot:$slot,commitSha:(if $commitSha=="" then null else $commitSha end),startedAt:$startedAt,updatedAt:$now,finishedAt:$now,durationSeconds:null,exitCode:null,peakRssMb:null,errorCode:$code,message:$msg}''' \
+      jq -nc --arg runId "$RUN_ID" --arg startedAt "$STARTED_AT" --arg now "$now" --arg code "$code" --arg msg "$msg" --arg mode "$RS_MODE" --arg scriptPath "$RS_SCRIPT_PATH" --arg scriptSha "$RS_SCRIPT_SHA" --arg commitSha "$COMMIT_SHA" --arg label "$RS_LABEL" --argjson slot "$SLOT" --argjson pid "$$" \
+        '\\''{runId:$runId,status:"failed",phase:"bootstrapping",pid:$pid,slot:$slot,mode:$mode,scriptPath:(if $scriptPath=="" then null else $scriptPath end),scriptSha256:(if $scriptSha=="" then null else $scriptSha end),commitSha:(if $commitSha=="" then null else $commitSha end),label:(if $label=="" then null else $label end),startedAt:$startedAt,updatedAt:$now,finishedAt:$now,durationSeconds:null,exitCode:null,peakRssMb:null,errorCode:$code,message:$msg}'\\'' \
         > "$tmp" && mv "$tmp" "$RUN_DIR/status.json"
     fi
     rm -rf "$WORK_DIR" 2>/dev/null || true
@@ -278,7 +289,7 @@ nohup setsid bash -c '
     fi
     now_ep="$(date +%s)"
     lm="$(stat -c %Y "$GIT_LOCK" 2>/dev/null || echo "$now_ep")"
-    if [ $((now_ep - lm)) -ge 60 ]; then
+    if [ $((now_ep - lm)) -ge 180 ]; then
       rm -rf "$GIT_LOCK"
       continue
     fi
@@ -309,12 +320,12 @@ nohup setsid bash -c '
   trap - EXIT
 
   tmp_req="$(mktemp "$RUN_DIR/request.XXXXXX.tmp")"
-  jq --arg sha "$RESOLVED_SHA" '''. + {resolvedCommitSha: $sha}''' "$RUN_DIR/request.json" > "$tmp_req"
+  jq --arg sha "$RESOLVED_SHA" '\\''. + {resolvedCommitSha: $sha}'\\'' "$RUN_DIR/request.json" > "$tmp_req"
   chmod 600 "$tmp_req"
   mv "$tmp_req" "$RUN_DIR/request.json"
   echo "[research] archived $RESOLVED_SHA into $WORK_DIR/repo"
   exec bash "$WORK_DIR/repo/scripts/quant/run-sandbox-research.sh" "$RUN_DIR/request.json"
-' _ "$RUN_DIR" "$SLOT_LOCK" "$CACHE" "$REPO" "$RS_RUN_ID" "$RS_COMMIT_SHA" "$RS_REPO_URL" "$started_at" "$chosen_slot" </dev/null >> "$RUN_DIR/runner.log" 2>&1 &
+' _ "$RUN_DIR" "$SLOT_LOCK" "$CACHE" "$REPO" "$RS_RUN_ID" "$RS_COMMIT_SHA" "$RS_REPO_URL" "$started_at" "$chosen_slot" "$RS_MODE" "\${RS_SCRIPT_PATH:-}" "$RS_SCRIPT_SHA256" "\${RS_LABEL:-}" </dev/null >> "$RUN_DIR/runner.log" 2>&1 &
 pid=$!
 printf '%s\n' "$pid" > "$SLOT_LOCK/pid"
 printf '%s\n' "$pid" > "$RUN_DIR/pid"
@@ -558,8 +569,12 @@ jq -nc --argjson runs "\${runs_json:-[]}" '{outcome:"ok",runs:$runs}' | sed "s/^
 export const RESEARCH_STOP_COMMAND = `set -euo pipefail
 ROOT="/workspace/.research"
 SLOTS="$ROOT/slots"
-RUN_DIR="$ROOT/runs/$RS_RUN_ID"
 SENTINEL="${RESEARCH_STOP_SENTINEL}"
+if [[ ! "$RS_RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  jq -nc '{outcome:"not_found"}' | sed "s/^/$SENTINEL/"
+  exit 0
+fi
+RUN_DIR="$ROOT/runs/$RS_RUN_ID"
 if [ ! -d "$RUN_DIR" ] || [ -L "$RUN_DIR" ]; then
   jq -nc '{outcome:"not_found"}' | sed "s/^/$SENTINEL/"
   exit 0
@@ -595,17 +610,56 @@ jq -nc --arg runId "$RS_RUN_ID" --arg now "$now" --slurpfile prev "$sf" '
 chmod 600 "$tmp"
 mv "$tmp" "$RUN_DIR/status.json"
 
+kill_pid_tree() {
+  local root_pid="$1" sig_name="$2"
+  [[ "$root_pid" =~ ^[1-9][0-9]*$ ]] && [ "$root_pid" -gt 1 ] || return 0
+  python3 -I - "$root_pid" "$sig_name" <<'PY' 2>/dev/null || true
+import os, signal, sys
+from pathlib import Path
+root = int(sys.argv[1])
+sig = getattr(signal, f"SIG{sys.argv[2]}", signal.SIGTERM)
+children_map = {}
+proc = Path("/proc")
+if proc.is_dir():
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8")
+            ppid = int(stat_txt.rsplit(") ", 1)[-1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children_map.setdefault(ppid, []).append(pid)
+order = []
+stack = [root]
+seen = set()
+while stack:
+    p = stack.pop()
+    if p in seen or p <= 1:
+        continue
+    seen.add(p)
+    order.append(p)
+    stack.extend(children_map.get(p, ()))
+for p in reversed(order):
+    try:
+        os.kill(p, sig)
+    except OSError:
+        pass
+PY
+}
+
 for s in 1 2; do
   sl="$SLOTS/slot-\${s}.lock"
   if [ -d "$sl" ] && [ "$(cat "$sl/runId" 2>/dev/null || true)" = "$RS_RUN_ID" ]; then
     if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -gt 1 ]; then
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      kill_pid_tree "$pid" TERM
       for _i in 1 2 3 4 5 6 7 8 9 10; do
         if ! kill -0 "$pid" 2>/dev/null; then break; fi
         sleep 0.1
       done
       if [ -d "$sl" ] && [ "$(cat "$sl/runId" 2>/dev/null || true)" = "$RS_RUN_ID" ]; then
-        kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+        kill_pid_tree "$pid" KILL
       fi
     fi
     if [ "$(cat "$sl/runId" 2>/dev/null || true)" = "$RS_RUN_ID" ]; then
@@ -946,10 +1000,16 @@ export function createSandboxResearchCapability(
 				}
 
 				const stdoutTail = parsed.data.stdoutTail
-					? scrubBacktestOutput(parsed.data.stdoutTail)
+					? scrubBacktestOutput(
+							parsed.data.stdoutTail,
+							MAX_RESEARCH_LOG_TAIL_CHARS,
+						)
 					: "";
 				const stderrTail = parsed.data.stderrTail
-					? scrubBacktestOutput(parsed.data.stderrTail)
+					? scrubBacktestOutput(
+							parsed.data.stderrTail,
+							MAX_RESEARCH_LOG_TAIL_CHARS,
+						)
 					: "";
 
 				return {
@@ -968,7 +1028,9 @@ export function createSandboxResearchCapability(
 						commitSha:
 							asNullableString(rawStatus.commitSha) ??
 							asNullableString(rawSummary.commitSha),
-						args: asStringArray(rawSummary.args ?? rawStatus.args),
+						args: asStringArray(rawSummary.args ?? rawStatus.args).map((a) =>
+							scrubBacktestOutput(a, MAX_RESEARCH_ARG_CHARS),
+						),
 						label:
 							asNullableString(rawStatus.label) ??
 							asNullableString(rawSummary.label),

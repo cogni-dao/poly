@@ -81,6 +81,8 @@ export const GET = wrapRouteHandlerWithLogging(
 	},
 );
 
+const MAX_POST_BODY_BYTES = 128 * 1024;
+
 export const POST = wrapRouteHandlerWithLogging(
 	{ routeId: "poly.backtest.research.start", auth: { mode: "none" } },
 	async (_ctx, request) => {
@@ -102,9 +104,29 @@ export const POST = wrapRouteHandlerWithLogging(
 			);
 		}
 
+		const contentLength = request.headers.get("content-length");
+		if (contentLength !== null && Number(contentLength) > MAX_POST_BODY_BYTES) {
+			return NextResponse.json(
+				{
+					error: "payload_too_large",
+					message: `request body exceeds ${MAX_POST_BODY_BYTES} bytes`,
+				},
+				{ status: 400, headers: { "cache-control": "no-store" } },
+			);
+		}
+
 		let rawBody: unknown;
 		try {
 			const text = await request.text();
+			if (Buffer.byteLength(text, "utf8") > MAX_POST_BODY_BYTES) {
+				return NextResponse.json(
+					{
+						error: "payload_too_large",
+						message: `request body exceeds ${MAX_POST_BODY_BYTES} bytes`,
+					},
+					{ status: 400, headers: { "cache-control": "no-store" } },
+				);
+			}
 			rawBody = text.length > 0 ? JSON.parse(text) : {};
 		} catch {
 			return NextResponse.json(

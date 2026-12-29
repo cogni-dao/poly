@@ -170,6 +170,17 @@ describe("poly backtest research routes", () => {
 					makeBearerReq(
 						BASE_URL,
 						"POST",
+						JSON.stringify({ inlineScript: "x".repeat(130 * 1024) }),
+					),
+				)
+			).status,
+		).toBe(400);
+		expect(
+			(
+				await START(
+					makeBearerReq(
+						BASE_URL,
+						"POST",
 						JSON.stringify({ scriptPath: "../etc/passwd" }),
 					),
 				)
