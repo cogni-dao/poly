@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_MARKET_MAKER_CONFIG } from "@/features/algorithms/market-maker";
 import {
 	createMarketMakerFactsFeed,
+	createRewardsFactsFeed,
 	type MarketMakerBookSource,
 	type MarketMakerBookUpdate,
 	type MarketMakerTradeUpdate,
@@ -22,6 +23,7 @@ import {
 	createStreamingFeatureEngine,
 	type StreamingBookObservation,
 } from "@/features/market-features";
+import { EVENT_NAMES } from "@/shared/observability/events";
 import { createCatalogStreamingFeatureTracker } from "../../../../../scripts/quant/catalog-replay-lib";
 
 const SILENT_LOGGER = {
@@ -486,5 +488,121 @@ describe("StreamingFeatureEngine (story.5071 / task.1791071413)", () => {
 		expect(recovered.lastTradePrice).toBe(0.49);
 		expect(recovered.lastTradeSide).toBe("SELL");
 		expect(recovered.lastTradeAgeMs).toBe(100);
+	});
+
+	it("wires createRewardsFactsFeed with StreamingFeatureEngine, subscribeTrades, and bounded telemetry", () => {
+		const TOKEN_A = "rew-yes";
+		const TOKEN_B = "rew-no";
+		const baseMs = 1_700_000_000_000;
+		let wallMs = baseMs;
+		let bookListener: ((u: MarketMakerBookUpdate) => void) | null = null;
+		let tradeListener: ((t: MarketMakerTradeUpdate) => void) | null = null;
+		const logged: Array<Record<string, unknown>> = [];
+		const logger = {
+			debug() {},
+			info(obj: Record<string, unknown>) {
+				logged.push(obj);
+			},
+			warn() {},
+			error() {},
+			child() {
+				return logger;
+			},
+		};
+		const books: MarketMakerBookSource = {
+			subscribe(_ids, cb) {
+				bookListener = cb;
+				return () => {
+					bookListener = null;
+				};
+			},
+			subscribeTrades(_ids, cb) {
+				tradeListener = cb;
+				return () => {
+					tradeListener = null;
+				};
+			},
+		};
+		const assignment = marketMakerAssignment(
+			{
+				lane: "candidate-a",
+				billingAccountId: "c424c617-a5d2-4653-b928-72944df5a147",
+				createdByUserId: "22222222-2222-4222-8222-222222222222",
+				venue: "paper",
+				market: { kind: "first_live_nba_moneyline" },
+				config: DEFAULT_MARKET_MAKER_CONFIG,
+			},
+			`0x${"22".repeat(32)}`,
+			[
+				{ tokenId: TOKEN_A, outcome: "Yes" },
+				{ tokenId: TOKEN_B, outcome: "No" },
+			],
+		);
+		const feed = createRewardsFactsFeed({
+			assignment,
+			rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+			endDateMs: baseMs + 3_600_000,
+			books,
+			readRestBookTop: async () => null,
+			readMetadata: async () => null,
+			now: () => wallMs,
+			logger,
+			lane: "candidate-a",
+			mode: "paper",
+			setInterval: (() => 0) as unknown as typeof globalThis.setInterval,
+			clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+		});
+		for (let i = 0; i < 6; i++) {
+			wallMs = baseMs + i * 500;
+			bookListener?.({
+				tokenId: TOKEN_A,
+				book: {
+					bestBid: 0.48,
+					bestBidShares: 20 + i,
+					bestAsk: 0.52,
+					bestAskShares: 18,
+					observedAtMs: wallMs,
+				},
+				unavailableReason: null,
+				tickSize: 0.01,
+				bidDepthWithin2c: 60,
+				askDepthWithin2c: 40,
+				topBids: [
+					{ price: 0.48, size: 20 + i },
+					{ price: 0.47, size: 40 },
+				],
+				topAsks: [
+					{ price: 0.52, size: 18 },
+					{ price: 0.53, size: 22 },
+				],
+				observedAtMs: wallMs,
+			});
+		}
+		wallMs += 50;
+		tradeListener?.({
+			tokenId: TOKEN_A,
+			price: 0.51,
+			size: 9,
+			side: "BUY",
+			observedAtMs: wallMs,
+		});
+		const snap = feed.current()?.streamingFeatures?.[TOKEN_A];
+		expect(snap?.warmedUp).toBe(true);
+		expect(snap?.obiL5Levels).toBe(2);
+		expect(snap?.askDepthWithin2c).toBe(40);
+		expect(snap?.lastTradePrice).toBe(0.51);
+		const featLogs = logged.filter(
+			(e) => e.event === EVENT_NAMES.POLY_MARKET_MAKER_STREAMING_FEATURES,
+		);
+		expect(featLogs.length).toBe(3); // initial, warmed_up transition, first trade
+		expect(featLogs.at(-1)).toMatchObject({
+			feed_kind: "rewards",
+			obi_l5_levels: 2,
+			ask_depth_2c: 40,
+			warmed_up: true,
+			has_last_trade: true,
+			last_trade_price: 0.51,
+		});
+		feed.stop();
 	});
 });

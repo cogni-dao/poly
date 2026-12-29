@@ -740,6 +740,103 @@ export function gamePollPhaseMs(conditionId: string, periodMs: number): number {
 	return hash % Math.floor(periodMs);
 }
 
+export type StreamingFeatureFeedKind = "sports" | "rewards";
+
+export interface StreamingFeatureTelemetryEmitter {
+	observe(
+		tokenId: string,
+		snapshot: StreamingFeatureSnapshot,
+		nowMs: number,
+	): void;
+}
+
+const STREAMING_FEATURE_LOG_EVERY_MS = 60_000;
+
+/**
+ * Bounded observability emitter for `StreamingFeatureEngine` (story.5071).
+ * Logs at most one summary line per `(conditionId, tokenId)` per 60s plus
+ * first `warmed_up` / first `last_trade` transitions. Never throws or alters quotes.
+ */
+export function createStreamingFeatureTelemetryEmitter(deps: {
+	readonly logger: LoggerPort;
+	readonly feedKind: StreamingFeatureFeedKind;
+	readonly billingAccountId: string;
+	readonly conditionId: string;
+	readonly lane?: string | undefined;
+	readonly mode?: string | undefined;
+	readonly intervalMs?: number | undefined;
+}): StreamingFeatureTelemetryEmitter {
+	const intervalMs = deps.intervalMs ?? STREAMING_FEATURE_LOG_EVERY_MS;
+	const stateByToken = new Map<
+		string,
+		{
+			lastEmitMs: number | null;
+			sawWarmedUp: boolean;
+			sawTrade: boolean;
+		}
+	>();
+	return {
+		observe(tokenId, snap, nowMs) {
+			try {
+				if (snap.mid === null && snap.lastTradePrice === null) return;
+				const prev = stateByToken.get(tokenId) ?? {
+					lastEmitMs: null,
+					sawWarmedUp: false,
+					sawTrade: false,
+				};
+				const hasTrade = snap.lastTradePrice !== null;
+				const warmupTransition = snap.warmedUp && !prev.sawWarmedUp;
+				const tradeTransition = hasTrade && !prev.sawTrade;
+				const periodicDue =
+					prev.lastEmitMs === null || nowMs - prev.lastEmitMs >= intervalMs;
+				if (!warmupTransition && !tradeTransition && !periodicDue) return;
+				stateByToken.set(tokenId, {
+					lastEmitMs: nowMs,
+					sawWarmedUp: prev.sawWarmedUp || snap.warmedUp,
+					sawTrade: prev.sawTrade || hasTrade,
+				});
+				deps.logger.info(
+					{
+						event: EVENT_NAMES.POLY_MARKET_MAKER_STREAMING_FEATURES,
+						feed_kind: deps.feedKind,
+						billing_account_id: deps.billingAccountId,
+						...(deps.lane ? { lane: deps.lane } : {}),
+						...(deps.mode ? { mode: deps.mode } : {}),
+						condition_id: deps.conditionId,
+						token_id: tokenId,
+						sample_count: snap.sampleCount,
+						span_ms: snap.spanMs,
+						warmed_up: snap.warmedUp,
+						mid: snap.mid,
+						spread_cents: snap.spreadCents,
+						micro_price: snap.microPrice,
+						obi_l1: snap.obiL1,
+						obi_l5: snap.obiL5,
+						obi_l5_levels: snap.obiL5Levels,
+						bid_depth_2c: snap.bidDepthWithin2c,
+						ask_depth_2c: snap.askDepthWithin2c,
+						depth_imbalance_2c: snap.depthImbalance2c,
+						ofi_1s: snap.ofi1s,
+						ofi_5s: snap.ofi5s,
+						ofi_30s: snap.ofi30s,
+						rv: snap.rv,
+						bv: snap.bv,
+						jump_ratio: snap.jumpRatio,
+						hawkes_lambda: snap.hawkesLambda,
+						pin_gamma: snap.pinGamma,
+						has_last_trade: hasTrade,
+						last_trade_price: snap.lastTradePrice,
+						last_trade_side: snap.lastTradeSide,
+					},
+					"streaming microstructure features snapshot",
+				);
+			} catch {
+				// Pure observability: never throws or mutates feed state.
+			}
+		},
+	};
+}
+
 export function createMarketMakerFactsFeed(
 	deps: MarketMakerFactsFeedDeps,
 ): MarketMakerFactsFeedHandle {
@@ -767,6 +864,14 @@ export function createMarketMakerFactsFeed(
 			createStreamingFeatureEngine({ endDateMs: initialEndDateMs }),
 		]),
 	);
+	const featureTelemetry = createStreamingFeatureTelemetryEmitter({
+		logger: log,
+		feedKind: "sports",
+		billingAccountId: assignment.billingAccountId,
+		conditionId: assignment.conditionId,
+		lane: deps.lane,
+		mode: deps.mode,
+	});
 	const metadata = new Map<string, MarketMakerTokenMetadata | null>();
 	let game: MarketMakerGameState | null = null;
 	let gameSignature: string | null = null;
@@ -857,24 +962,24 @@ export function createMarketMakerFactsFeed(
 		}
 		const engine = featureEngines.get(update.tokenId);
 		if (engine) {
-			if (validBook && update.book !== null) {
-				engine.observeBook(
-					{
-						observedAtMs: update.observedAtMs,
-						bestBid: update.book.bestBid as number,
-						bestBidShares: update.book.bestBidShares ?? 0,
-						bestAsk: update.book.bestAsk as number,
-						bestAskShares: update.book.bestAskShares ?? 0,
-						bidDepthWithin2c: update.bidDepthWithin2c ?? null,
-						askDepthWithin2c: update.askDepthWithin2c ?? null,
-						topBids: update.topBids ?? null,
-						topAsks: update.topAsks ?? null,
-					},
-					update.observedAtMs,
-				);
-			} else {
-				engine.observeBook(null, update.observedAtMs);
-			}
+			const snap =
+				validBook && update.book !== null
+					? engine.observeBook(
+							{
+								observedAtMs: update.observedAtMs,
+								bestBid: update.book.bestBid as number,
+								bestBidShares: update.book.bestBidShares ?? 0,
+								bestAsk: update.book.bestAsk as number,
+								bestAskShares: update.book.bestAskShares ?? 0,
+								bidDepthWithin2c: update.bidDepthWithin2c ?? null,
+								askDepthWithin2c: update.askDepthWithin2c ?? null,
+								topBids: update.topBids ?? null,
+								topAsks: update.topAsks ?? null,
+							},
+							update.observedAtMs,
+						)
+					: engine.observeBook(null, update.observedAtMs);
+			featureTelemetry.observe(update.tokenId, snap, update.observedAtMs);
 		}
 		if (update.tickSize !== null)
 			streamTicks.set(update.tokenId, update.tickSize);
@@ -911,6 +1016,11 @@ export function createMarketMakerFactsFeed(
 					size: trade.size,
 					side: trade.side,
 				});
+				featureTelemetry.observe(
+					trade.tokenId,
+					engine.snapshot(trade.observedAtMs),
+					trade.observedAtMs,
+				);
 			})
 		: null;
 

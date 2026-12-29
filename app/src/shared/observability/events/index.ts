@@ -328,6 +328,9 @@ export const EVENT_NAMES = {
 	// telemetry on maker WS books; never cancels or alters quotes/plans.
 	POLY_MARKET_MAKER_SHADOW_DEPTH_COLLAPSE:
 		"poly.market_maker.shadow_depth_collapse",
+	// story.5071 (task.1791071413): bounded per-token StreamingFeatureEngine telemetry
+	// (max 1 line/token/60s plus first warmedUp/trade transition); never alters quotes/plans.
+	POLY_MARKET_MAKER_STREAMING_FEATURES: "poly.market_maker.streaming_features",
 	// Market-data facts (task.1791071064, `@cogni/poly-market-provider` POLYMARKET_BOOK_EVENTS and
 	// POLYMARKET_TOKEN_METADATA_EVENTS): the names repeat the package's values. One book `summary` per
 	// subscribed token per minute, `refused` the first time per interval a token enters a refusal
