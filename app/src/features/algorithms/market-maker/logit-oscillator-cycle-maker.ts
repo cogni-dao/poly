@@ -5,6 +5,11 @@
  * Pure resting post-only logit oscillator cycle planner (`cycleMode: "logit_oscillator"`).
  * Zero I/O, zero clocks, zero randomness. Enforces NEVER_CROSS, NEVER_SHORT,
  * ZERO_SELL_OVER_RESERVATION, NO_PING_PONG, and calm rewards-band alignment.
+ * Links:
+ *   https://poly.cognidao.org/knowledge/oscillator-cycle-maker-mechanics
+ *   https://poly.cognidao.org/knowledge/oscillator-cycle-maker-visual
+ *   https://poly.cognidao.org/knowledge/poly-algorithm-contract
+ *   https://poly.cognidao.org/knowledge/trader-0x831449c4
  */
 
 import type { AlgorithmReasonClass } from "../contract";
