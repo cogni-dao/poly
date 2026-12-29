@@ -323,8 +323,8 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 			owner: OWNER_B,
 			observedAt: TIED_AT,
 		});
-		await getSeedDb().execute(sql`ANALYZE poly_copy_trade_fills`);
-		await getSeedDb().execute(sql`ANALYZE poly_copy_trade_decisions`);
+		await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+		await getAppDb().execute(sql`ANALYZE poly_copy_trade_decisions`);
 	});
 
 	afterAll(async () => {
@@ -442,43 +442,145 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 		expect(plan).not.toContain("Seq Scan");
 		expect(plan).toContain("poly_copy_trade_fills");
 
-		const corrCompiled = new PgDialect().sqlToQuery(
-			makerOrderLifecyclePlannerDigestsSelect({
-				accountId: ACCOUNT_A,
-				correlationIds: [`sess-primary-${tag}:1`],
-			}),
-		);
-		const corrRows = await getAppDb().$client.begin(async (tx) => {
-			await tx`SELECT set_config('app.current_user_id', ${OWNER_A}, true)`;
-			await tx`SET LOCAL enable_seqscan = off`;
-			return tx.unsafe(
-				`EXPLAIN (FORMAT JSON) ${corrCompiled.sql}`,
-				corrCompiled.params as never[],
-			);
-		});
-		const corrPlan = JSON.stringify(corrRows);
-		expect(corrPlan).not.toContain("Seq Scan");
-		expect(corrPlan).toContain("poly_copy_trade_decisions_correlation_idx");
+		const planOwner = randomUUID();
+		const planBgOwner = randomUUID();
+		const planAccount = randomUUID();
+		const planBgAccount = randomUUID();
+		const planTargetId = randomUUID();
+		const mmBaseIso = new Date(NOW - 20 * 86_400_000).toISOString();
+		const nullBaseIso = new Date(NOW - 10 * 86_400_000).toISOString();
+		const bgBaseIso = new Date(NOW - 2 * 86_400_000).toISOString();
+		const seed = getSeedDb();
+		try {
+			await seed.insert(users).values([
+				{
+					id: planOwner,
+					name: `maker-order-lifecycle-plan-${tag}`,
+					walletAddress: hex40(),
+				},
+				{
+					id: planBgOwner,
+					name: `maker-order-lifecycle-plan-bg-${tag}`,
+					walletAddress: hex40(),
+				},
+			]);
+			await seed.insert(billingAccounts).values([
+				{ id: planAccount, ownerUserId: planOwner, balanceCredits: 0n },
+				{ id: planBgAccount, ownerUserId: planBgOwner, balanceCredits: 0n },
+			]);
+			await seed.execute(sql`
+				INSERT INTO poly_copy_trade_decisions (
+					billing_account_id, created_by_user_id, target_id, fill_id,
+					outcome, reason, intent, decided_at, mode,
+					algorithm_id, algorithm_version_id, config_hash,
+					input_snapshot_id, assignment_id, correlation_id
+				)
+				SELECT
+					${planAccount}::text,
+					${planOwner}::text,
+					${planTargetId}::uuid,
+					'plan-mm-' || ${tag}::text || '-' || n,
+					'placed',
+					NULL,
+					'{}'::jsonb,
+					${mmBaseIso}::timestamptz + n * INTERVAL '1 second',
+					'live',
+					${ALGO}::text,
+					${sha("a")}::text,
+					${sha("b")}::text,
+					${sha("c")}::text,
+					${ASSIGNMENT_ID}::text,
+					'plan-corr-' || ${tag}::text || ':' || n
+				FROM generate_series(1, 8000) AS n
+				UNION ALL
+				SELECT
+					${planAccount}::text,
+					${planOwner}::text,
+					${planTargetId}::uuid,
+					'plan-null-' || ${tag}::text || '-' || n,
+					'skipped',
+					'plan_noise',
+					'{}'::jsonb,
+					${nullBaseIso}::timestamptz + n * INTERVAL '1 second',
+					'live',
+					NULL,
+					NULL,
+					NULL,
+					NULL,
+					NULL,
+					NULL
+				FROM generate_series(1, 8000) AS n
+				UNION ALL
+				SELECT
+					${planBgAccount}::text,
+					${planBgOwner}::text,
+					${planTargetId}::uuid,
+					'plan-bg-' || ${tag}::text || '-' || n,
+					'placed',
+					NULL,
+					'{}'::jsonb,
+					${bgBaseIso}::timestamptz + n * INTERVAL '1 second',
+					'live',
+					${ALGO}::text,
+					${sha("a")}::text,
+					${sha("b")}::text,
+					${sha("c")}::text,
+					'plan-bg',
+					'plan-bg-corr-' || ${tag}::text || ':' || n
+				FROM generate_series(1, 2000) AS n
+			`);
+			await getAppDb().execute(sql`ANALYZE poly_copy_trade_decisions`);
 
-		const fbCompiled = new PgDialect().sqlToQuery(
-			makerOrderLifecycleSessionPlannerDigestsSelect({
-				accountId: ACCOUNT_A,
-				algorithmId: ALGO,
-				maxObservedAt: new Date(NOW),
-			}),
-		);
-		const fbRows = await getAppDb().$client.begin(async (tx) => {
-			await tx`SELECT set_config('app.current_user_id', ${OWNER_A}, true)`;
-			await tx`SET LOCAL enable_seqscan = off`;
-			return tx.unsafe(
-				`EXPLAIN (FORMAT JSON) ${fbCompiled.sql}`,
-				fbCompiled.params as never[],
+			const corrCompiled = new PgDialect().sqlToQuery(
+				makerOrderLifecyclePlannerDigestsSelect({
+					accountId: planAccount,
+					correlationIds: [`plan-corr-${tag}:1`],
+				}),
 			);
-		});
-		const fbPlan = JSON.stringify(fbRows);
-		expect(fbPlan).not.toContain("Seq Scan");
-		expect(fbPlan).toContain(
-			"poly_copy_trade_decisions_account_algorithm_tape_idx",
-		);
-	});
+			const corrRows = await getAppDb().$client.begin(async (tx) => {
+				await tx`SELECT set_config('app.current_user_id', ${planOwner}, true)`;
+				await tx`SET LOCAL enable_seqscan = off`;
+				return tx.unsafe(
+					`EXPLAIN (FORMAT JSON) ${corrCompiled.sql}`,
+					corrCompiled.params as never[],
+				);
+			});
+			const corrPlan = JSON.stringify(corrRows);
+			expect(corrPlan).not.toContain("Seq Scan");
+			expect(corrPlan).toContain("poly_copy_trade_decisions_correlation_idx");
+
+			const fbCompiled = new PgDialect().sqlToQuery(
+				makerOrderLifecycleSessionPlannerDigestsSelect({
+					accountId: planAccount,
+					algorithmId: ALGO,
+					maxObservedAt: new Date(NOW),
+				}),
+			);
+			const fbRows = await getAppDb().$client.begin(async (tx) => {
+				await tx`SELECT set_config('app.current_user_id', ${planOwner}, true)`;
+				await tx`SET LOCAL enable_seqscan = off`;
+				return tx.unsafe(
+					`EXPLAIN (FORMAT JSON) ${fbCompiled.sql}`,
+					fbCompiled.params as never[],
+				);
+			});
+			const fbPlan = JSON.stringify(fbRows);
+			expect(fbPlan).not.toContain("Seq Scan");
+			expect(fbPlan).toContain(
+				"poly_copy_trade_decisions_account_algorithm_tape_idx",
+			);
+		} finally {
+			const planAccounts = [planAccount, planBgAccount];
+			await seed
+				.delete(polyCopyTradeDecisions)
+				.where(inArray(polyCopyTradeDecisions.billingAccountId, planAccounts));
+			await seed
+				.delete(billingAccounts)
+				.where(inArray(billingAccounts.id, planAccounts));
+			await seed
+				.delete(users)
+				.where(inArray(users.id, [planOwner, planBgOwner]));
+			await getAppDb().execute(sql`ANALYZE poly_copy_trade_decisions`);
+		}
+	}, 60_000);
 });
