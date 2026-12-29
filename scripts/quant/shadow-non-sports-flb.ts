@@ -123,7 +123,9 @@ async function runOneCycle(cycle: number, opts: FlbShadowArgs): Promise<void> {
 			const endMs = Date.parse(m.endDate || "");
 			const hToEnd = (endMs - nowMs) / 3_600_000;
 			if (!Number.isFinite(hToEnd) || hToEnd < 12 || hToEnd > 180) continue;
-			const pYes = parseJsonArray<string>(m.outcomePrices).map(Number)[0] ?? 0;
+			const ops = parseJsonArray<string>(m.outcomePrices).map(Number);
+			if (ops.length !== 2 || !Number.isFinite(ops[0])) continue;
+			const pYes = ops[0] as number;
 			if ((pYes >= 0.75 && pYes <= 0.95) || (pYes >= 0.05 && pYes <= 0.25)) {
 				candidates.push({ ev, m, cat, hToEnd, pYes });
 			}
@@ -154,8 +156,12 @@ async function runOneCycle(cycle: number, opts: FlbShadowArgs): Promise<void> {
 		const sideBook = buySide === "BUY_YES" ? yb : nb;
 		const fairSide = buySide === "BUY_YES" ? pHat : 1 - pHat;
 		const ask25 = walkBookVwap(sideBook.asks, 25);
-		const fee = ask25 !== null ? computeTakerFeePerShare(ask25, cm?.fd) : 0;
-		const edgeTakerDiag = ask25 !== null ? fairSide - ask25 - fee : null;
+		const feeLookupFailed = cm === null;
+		const fdR = cm ? (cm.fd?.r ?? 0) : null;
+		const fee =
+			cm && ask25 !== null ? computeTakerFeePerShare(ask25, cm.fd) : null;
+		const edgeTakerDiag =
+			ask25 !== null && fee !== null ? fairSide - ask25 - fee : null;
 		const passiveBid = sideBook.bestBid;
 		const edgeMakerZeroFee = passiveBid !== null ? fairSide - passiveBid : null;
 		const action =
@@ -177,7 +183,8 @@ async function runOneCycle(cycle: number, opts: FlbShadowArgs): Promise<void> {
 			endDate: m.endDate,
 			hoursToEnd: Number(hToEnd.toFixed(1)),
 			slopeB: opts.slopeB,
-			fdR: cm?.fd?.r ?? 0,
+			feeLookupFailed,
+			fdR,
 			midYes: Number(yb.mid.toFixed(4)),
 			spread: Number((yb.spread ?? 0).toFixed(4)),
 			pHatTempScaled: Number(pHat.toFixed(4)),
@@ -198,7 +205,7 @@ async function runOneCycle(cycle: number, opts: FlbShadowArgs): Promise<void> {
 					.reduce((s, l) => s + l.size, 0)
 					.toFixed(0),
 			),
-			feePerShDiag: Number(fee.toFixed(5)),
+			feePerShDiag: fee !== null ? Number(fee.toFixed(5)) : null,
 			estTakerEdgeAfterFeeDiag:
 				edgeTakerDiag !== null ? Number(edgeTakerDiag.toFixed(4)) : null,
 			action,

@@ -28,6 +28,7 @@ import {
 	getClobMarket,
 	getMarketTradesV2,
 	isEthicsBlocked,
+	logNon404,
 	mean,
 	parseCliFlag,
 	parseJsonArray,
@@ -114,6 +115,18 @@ export function parseReplicateArgs(args: string[]): ReplicateArgs {
 	);
 	const weatherEvents = Number(parseCliFlag(args, "--weather-events") ?? 65);
 	const cryptoDays = Number(parseCliFlag(args, "--crypto-days") ?? 70);
+	if (
+		!Number.isFinite(weatherEvents) ||
+		weatherEvents < 1 ||
+		weatherEvents > 500
+	) {
+		throw new Error(
+			`Invalid --weather-events: ${weatherEvents} (expected 1..500)`,
+		);
+	}
+	if (!Number.isFinite(cryptoDays) || cryptoDays < 1 || cryptoDays > 365) {
+		throw new Error(`Invalid --crypto-days: ${cryptoDays} (expected 1..365)`);
+	}
 	const outPath = resolve(
 		process.cwd(),
 		parseCliFlag(args, "--out") ??
@@ -127,8 +140,8 @@ export function parseReplicateArgs(args: string[]): ReplicateArgs {
 		outPath,
 		cacheDir,
 		bps,
-		weatherEvents: Math.max(1, Math.floor(weatherEvents)),
-		cryptoDays: Math.max(1, Math.floor(cryptoDays)),
+		weatherEvents: Math.floor(weatherEvents),
+		cryptoDays: Math.floor(cryptoDays),
 	};
 }
 
@@ -270,7 +283,10 @@ async function runBp1(opts: ReplicateArgs, nowSec: number) {
 					cacheDir: opts.cacheDir,
 					ttlMs: 86_400_000,
 				},
-			).catch(() => ({ data: [] }));
+			).catch((err) => {
+				logNon404(`bp1.pricesHistory(${toks[0]})`, err);
+				return { data: [] };
+			});
 			const pts = h?.data ?? [];
 			if (pts.length < 6) continue;
 			let pDec: number | null = null;
@@ -536,6 +552,7 @@ async function runBp2b(opts: ReplicateArgs) {
 	}
 
 	const audited: Array<Record<string, unknown>> = [];
+	let feeLookupFailures = 0;
 	const dedup = new Set<string>();
 	for (const p of matches.slice(0, 25)) {
 		if (!p.noneLeg.conditionId || !p.bm.conditionId) continue;
@@ -567,8 +584,12 @@ async function runBp2b(opts: ReplicateArgs) {
 		) {
 			continue;
 		}
-		const nFd = nCm?.fd ?? null;
-		const bFd = bCm?.fd ?? null;
+		if (!nCm || !bCm) {
+			feeLookupFailures++;
+			continue;
+		}
+		const nFd = nCm.fd ?? null;
+		const bFd = bCm.fd ?? null;
 		const costA =
 			nYes.bestAsk +
 			bYes.bestAsk +
@@ -596,6 +617,7 @@ async function runBp2b(opts: ReplicateArgs) {
 	return {
 		rawPairsMatched: matches.length,
 		livePairsAudited: audited.length,
+		feeLookupFailures,
 		pairs: audited,
 	};
 }
@@ -627,7 +649,10 @@ async function runBp3(opts: ReplicateArgs, nowSec: number) {
 					cacheDir: opts.cacheDir,
 					ttlMs: 86_400_000,
 				},
-			).catch(() => [] as GammaEventLike[]);
+			).catch((err) => {
+				logNon404(`bp3.event(${slug})`, err);
+				return [] as GammaEventLike[];
+			});
 			const ev = es?.[0];
 			if (!ev) continue;
 			const sampleEndSec = Math.floor(Date.parse(ev.endDate || "") / 1000);
@@ -650,6 +675,7 @@ async function runBp3(opts: ReplicateArgs, nowSec: number) {
 				const endSec = Math.floor(
 					Date.parse(m.endDate || ev.endDate || "") / 1000,
 				);
+				if (!Number.isFinite(endSec) || endSec <= 0) continue;
 				const h = await cachedFetchJson<{
 					data?: Array<{ timestamp: number; price: number }>;
 				}>(
@@ -659,7 +685,10 @@ async function runBp3(opts: ReplicateArgs, nowSec: number) {
 						cacheDir: opts.cacheDir,
 						ttlMs: 86_400_000,
 					},
-				).catch(() => ({ data: [] }));
+				).catch((err) => {
+					logNon404(`bp3.pricesHistory(${toks[0]})`, err);
+					return { data: [] };
+				});
 				const pts = h?.data ?? [];
 				let p30m: number | null = null;
 				for (const pt of pts) {
@@ -695,10 +724,10 @@ async function runBp3(opts: ReplicateArgs, nowSec: number) {
 					endSec,
 					strike,
 					spot: Number(causal30m.spot.toFixed(2)),
-					zScore: Number(zScore.toFixed(2)),
+					zScore,
 					side: isFavYes ? "YES" : "NO",
-					favP: Number(favP.toFixed(4)),
-					askP: Number(askP.toFixed(4)),
+					favP,
+					askP,
 					won,
 					takerRet: tPnl / askP,
 					takerPnl: tPnl,
@@ -779,9 +808,14 @@ async function runBp3(opts: ReplicateArgs, nowSec: number) {
 				bypassCache: true,
 				ttlMs: 1,
 			},
-		).catch(() => [] as GammaEventLike[]);
+		).catch((err) => {
+			logNon404(`bp3.liveEvent(${s.slug})`, err);
+			return [] as GammaEventLike[];
+		});
 		for (const m of es?.[0]?.markets ?? []) {
-			const p = parseJsonArray<string>(m.outcomePrices).map(Number)[0] ?? 0;
+			const ops = parseJsonArray<string>(m.outcomePrices).map(Number);
+			if (ops.length !== 2 || !Number.isFinite(ops[0])) continue;
+			const p = ops[0] as number;
 			const favYes = p >= 0.92;
 			const favNo = p <= 0.08;
 			if (!favYes && !favNo) continue;
@@ -822,7 +856,10 @@ async function runBp4(opts: ReplicateArgs) {
 			cacheDir: opts.cacheDir,
 			ttlMs: 1_800_000,
 		},
-	).catch(() => [] as GammaEventLike[]);
+	).catch((err) => {
+		logNon404("bp4.activeCryptoEvents", err);
+		return [] as GammaEventLike[];
+	});
 
 	const rows: Array<
 		TradeRow & { slug?: string; fills: number; pairs: number }

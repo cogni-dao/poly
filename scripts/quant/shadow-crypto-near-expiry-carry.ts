@@ -25,6 +25,7 @@ import {
 	getBinanceSpotAndVol7d,
 	getBook,
 	getClobMarket,
+	logNon404,
 	parseCliFlag,
 	parseJsonArray,
 	parseStrikeFromQuestion,
@@ -179,7 +180,10 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 				bypassCache: true,
 				ttlMs: 1,
 			},
-		).catch(() => [] as GammaEventLike[]);
+		).catch((err) => {
+			logNon404(`carry.event(${s.slug})`, err);
+			return [] as GammaEventLike[];
+		});
 		const ev = evs?.[0];
 		if (!ev || ev.closed) continue;
 
@@ -193,7 +197,8 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 			if (!Number.isFinite(secRem) || secRem <= 0) continue;
 
 			const ops = parseJsonArray<string>(m.outcomePrices).map(Number);
-			const pYes = ops[0] ?? 0;
+			if (ops.length !== 2 || !Number.isFinite(ops[0])) continue;
+			const pYes = ops[0] as number;
 			const isFavYes = pYes >= 0.9;
 			const isFavNo = pYes <= 0.1;
 			if (!isFavYes && !isFavNo) continue;
@@ -213,7 +218,8 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 			const zScore =
 				Math.abs(Math.log(sv.spot / strike)) /
 				Math.max(1e-6, sv.annVol7d * Math.sqrt(tRemYr));
-			const fd = cm?.fd ?? { r: 0.01, e: 1, to: true };
+			const feeLookupFailed = cm === null;
+			const fdR = cm ? (cm.fd?.r ?? 0) : null;
 			const takerAsk = bk.bestAsk;
 			const refPrice = takerAsk ?? bk.bestBid ?? (isFavYes ? pYes : 1 - pYes);
 			const gate = classifyCarryGate(zScore, refPrice);
@@ -221,9 +227,9 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 			if (gate.bannedGt995) bannedGt995Count++;
 
 			const takerFee =
-				takerAsk !== null ? computeTakerFee(1, takerAsk, fd) : null;
+				cm && takerAsk !== null ? computeTakerFee(1, takerAsk, cm.fd) : null;
 			const rawCarryPct =
-				takerAsk !== null && takerFee !== null
+				takerAsk !== null && takerAsk > 0 && takerFee !== null
 					? ((1 - takerAsk - takerFee) / takerAsk) * 100
 					: null;
 
@@ -242,7 +248,8 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 				bannedGt995: gate.bannedGt995,
 				dangerZoneZLt15: gate.dangerZoneZLt15,
 				safeGateZ25P95Cap995: gate.safeGateZ25P95Cap995,
-				fdR: fd.r,
+				feeLookupFailed,
+				fdR,
 				bestBid: bk.bestBid,
 				bidQueueTopSh: Number((bk.bids[0]?.size ?? 0).toFixed(0)),
 				bidQueueTop3Sh: Number(
@@ -264,7 +271,7 @@ async function runCycle(cycle: number, opts: CarryShadowArgs): Promise<void> {
 				diagTakerCarryIfWinPct:
 					rawCarryPct !== null ? Number(rawCarryPct.toFixed(3)) : null,
 				passiveBidCarryIfWinPct:
-					bk.bestBid !== null
+					bk.bestBid !== null && bk.bestBid > 0
 						? Number((((1 - bk.bestBid) / bk.bestBid) * 100).toFixed(3))
 						: null,
 			});

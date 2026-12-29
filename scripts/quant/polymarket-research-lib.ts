@@ -11,6 +11,8 @@
  * @internal
  */
 
+// biome-ignore-all lint/suspicious/noConsole: CLI research helper
+
 import { createHash } from "node:crypto";
 import {
 	appendFileSync,
@@ -229,9 +231,18 @@ export function computeTakerFee(
 	price: number,
 	fd?: FeeDescriptor | null,
 ): number {
-	if (!fd?.r || fd.r <= 0) return 0;
+	if (
+		!Number.isFinite(shares) ||
+		!Number.isFinite(price) ||
+		!fd?.r ||
+		!Number.isFinite(fd.r) ||
+		fd.r <= 0
+	) {
+		return 0;
+	}
 	if (price <= 0 || price >= 1 || shares <= 0) return 0;
 	const exp = fd.e ?? 1;
+	if (!Number.isFinite(exp)) return 0;
 	const raw = shares * fd.r * (price * (1 - price)) ** exp;
 	return Math.round(raw * 100_000) / 100_000;
 }
@@ -243,7 +254,14 @@ export function computeTakerFeePerShare(
 	return computeTakerFee(1, price, fd);
 }
 
-class HostLimiter {
+export function logNon404(label: string, err: unknown): void {
+	const status = (err as RetryableError | undefined)?.status;
+	if (status === 404) return;
+	const msg = err instanceof Error ? err.message : String(err);
+	console.error(`[quant-research] ${label}: ${msg}`);
+}
+
+export class HostLimiter {
 	private active = 0;
 	private lastStart = 0;
 	private queue: Array<() => void> = [];
@@ -257,9 +275,10 @@ class HostLimiter {
 		await this.acquire();
 		try {
 			const now = Date.now();
-			const wait = Math.max(0, this.lastStart + this.minSpacingMs - now);
+			const scheduled = Math.max(now, this.lastStart + this.minSpacingMs);
+			this.lastStart = scheduled;
+			const wait = scheduled - now;
 			if (wait > 0) await sleep(wait);
-			this.lastStart = Date.now();
 			return await fn();
 		} finally {
 			this.release();
@@ -327,13 +346,22 @@ export async function cachedFetchJson<T = unknown>(
 
 	if (!opts?.bypassCache && existsSync(file)) {
 		try {
-			const wrapped = JSON.parse(readFileSync(file, "utf8")) as {
-				fetchedAt: number;
-				url: string;
-				data: T;
-			};
-			if (!opts?.ttlMs || Date.now() - wrapped.fetchedAt < opts.ttlMs) {
-				return wrapped.data;
+			const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+			if (
+				raw &&
+				typeof raw === "object" &&
+				"data" in raw &&
+				"fetchedAt" in raw &&
+				typeof (raw as { fetchedAt: unknown }).fetchedAt === "number"
+			) {
+				const wrapped = raw as {
+					fetchedAt: number;
+					url?: string;
+					data: T;
+				};
+				if (!opts?.ttlMs || Date.now() - wrapped.fetchedAt < opts.ttlMs) {
+					return wrapped.data;
+				}
 			}
 		} catch {
 			// Re-fetch corrupt cache entries.
@@ -341,7 +369,7 @@ export async function cachedFetchJson<T = unknown>(
 	}
 
 	const limiter = getLimiter(url);
-	const maxRetries = opts?.maxRetries ?? 4;
+	const maxRetries = Math.max(0, Math.floor(opts?.maxRetries ?? 4));
 	const timeoutMs = opts?.timeoutMs ?? 12_000;
 
 	let lastErr: unknown;
@@ -360,9 +388,11 @@ export async function cachedFetchJson<T = unknown>(
 						},
 					});
 					if (res.status === 429 || res.status >= 500) {
+						await res.body?.cancel().catch(() => {});
 						const ra = res.headers.get("retry-after");
+						const raMs = ra ? Math.max(0, Number(ra) * 1000) : 0;
 						const waitMs = ra
-							? Math.min(30_000, Number(ra) * 1000 || 2000)
+							? Math.min(30_000, raMs || 2000)
 							: Math.min(20_000, 1200 * 2 ** attempt);
 						const err: RetryableError = new Error(`HTTP ${res.status} ${url}`);
 						err.retryable = true;
@@ -385,7 +415,7 @@ export async function cachedFetchJson<T = unknown>(
 				}
 			});
 
-			if (!opts?.bypassCache || opts?.cacheDir) {
+			if (!opts?.bypassCache) {
 				mkdirSync(dirname(file), { recursive: true });
 				writeFileSync(
 					file,
@@ -485,7 +515,8 @@ export async function getClobMarket(
 			`https://clob.polymarket.com/clob-markets/${conditionId}`,
 			{ namespace: "clob-markets", ttlMs, maxRetries: 2, cacheDir },
 		);
-	} catch {
+	} catch (err) {
+		logNon404(`getClobMarket(${conditionId})`, err);
 		return null;
 	}
 }
@@ -502,7 +533,8 @@ export async function getBook(
 			{ namespace: "books", ttlMs, bypassCache, maxRetries: 2, cacheDir },
 		);
 		return normalizeBook(raw);
-	} catch {
+	} catch (err) {
+		logNon404(`getBook(${tokenId})`, err);
 		return null;
 	}
 }
@@ -516,6 +548,13 @@ export async function getPriceHistory(
 	ttlMs = 0,
 	cacheDir = DEFAULT_CACHE_ROOT,
 ): Promise<PriceHistoryPoint[]> {
+	if (
+		!Number.isFinite(startSec) ||
+		!Number.isFinite(endSec) ||
+		startSec >= endSec
+	) {
+		return [];
+	}
 	const maxSpan = 14 * 86_400;
 	const out: PriceHistoryPoint[] = [];
 	let s = Math.floor(startSec);
@@ -537,8 +576,8 @@ export async function getPriceHistory(
 				cacheDir,
 			});
 			if (Array.isArray(res?.data)) out.push(...res.data);
-		} catch {
-			// Leave missing segment empty.
+		} catch (err) {
+			logNon404(`getPriceHistory(${tokenId}, ${s}..${segEnd})`, err);
 		}
 		s = segEnd;
 	}
@@ -567,7 +606,8 @@ export async function getMarketTradesV2(
 			cacheDir,
 		});
 		return Array.isArray(res?.data) ? res.data : [];
-	} catch {
+	} catch (err) {
+		logNon404(`getMarketTradesV2(${conditionId})`, err);
 		return [];
 	}
 }
@@ -621,8 +661,11 @@ export async function getBinanceSpotAndVol7d(
 			maxRetries: 3,
 		});
 		const closed = (Array.isArray(ks) ? ks : []).filter(
-			(k): k is (string | number)[] =>
-				Array.isArray(k) && Number(k[6]) <= endMs,
+			(k): k is (string | number)[] => {
+				if (!Array.isArray(k) || k.length < 7) return false;
+				const closeMs = Number(k[6]);
+				return Number.isFinite(closeMs) && closeMs > 0 && closeMs <= endMs;
+			},
 		);
 		if (closed.length < 40) return null;
 		const closes = closed.map((k) => Number(k[4]));
@@ -630,7 +673,14 @@ export async function getBinanceSpotAndVol7d(
 		for (let i = 1; i < closes.length; i++) {
 			const prev = closes[i - 1];
 			const curr = closes[i];
-			if (prev !== undefined && curr !== undefined && prev > 0 && curr > 0) {
+			if (
+				prev !== undefined &&
+				curr !== undefined &&
+				Number.isFinite(prev) &&
+				Number.isFinite(curr) &&
+				prev > 0 &&
+				curr > 0
+			) {
 				rets.push(Math.log(curr / prev));
 			}
 		}
@@ -652,7 +702,8 @@ export async function getBinanceSpotAndVol7d(
 		}
 		if (!Number.isFinite(spot) || spot <= 0) return null;
 		return { spot, annVol7d: stddev(rets) * Math.sqrt(8760) };
-	} catch {
+	} catch (err) {
+		logNon404(`getBinanceSpotAndVol7d(${symbol})`, err);
 		return null;
 	}
 }
@@ -823,6 +874,11 @@ export function n95Required(sigma: number, r: number): number | null {
 }
 
 export function brierScore(preds: number[], outs: number[]): number {
+	if (preds.length !== outs.length) {
+		throw new Error(
+			`Length mismatch: preds(${preds.length}) !== outs(${outs.length})`,
+		);
+	}
 	if (preds.length === 0) return 0;
 	let s = 0;
 	for (let i = 0; i < preds.length; i++) {
@@ -833,6 +889,11 @@ export function brierScore(preds: number[], outs: number[]): number {
 }
 
 export function logLoss(preds: number[], outs: number[]): number {
+	if (preds.length !== outs.length) {
+		throw new Error(
+			`Length mismatch: preds(${preds.length}) !== outs(${outs.length})`,
+		);
+	}
 	if (preds.length === 0) return 0;
 	let s = 0;
 	for (let i = 0; i < preds.length; i++) {

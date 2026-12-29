@@ -12,7 +12,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,6 +25,8 @@ import {
 	clusterEventStats,
 	computeTakerFee,
 	computeTakerFeePerShare,
+	getPriceHistory,
+	HostLimiter,
 	isEthicsBlocked,
 	isSportsEvent,
 	logit,
@@ -35,8 +37,10 @@ import {
 	parseJsonArray,
 	parseStrikeFromQuestion,
 	sigmoid,
+	sleep,
 	walkBookVwap,
 } from "./polymarket-research-lib";
+import { parseReplicateArgs } from "./replicate-non-rn1-archetypes";
 import {
 	buildUpcomingCryptoDailySlugs,
 	classifyCarryGate,
@@ -53,6 +57,15 @@ test("computeTakerFee matches exact formula and 5dp rounding", () => {
 	assert.equal(computeTakerFee(100, 0.5, { r: 0, e: 1, to: true }), 0);
 	assert.equal(computeTakerFee(100, 0, { r: 0.01, e: 1, to: true }), 0);
 	assert.equal(computeTakerFee(100, 1, { r: 0.01, e: 1, to: true }), 0);
+	assert.equal(
+		computeTakerFee(Number.NaN, 0.5, { r: 0.01, e: 1, to: true }),
+		0,
+	);
+	assert.equal(
+		computeTakerFee(100, Number.POSITIVE_INFINITY, { r: 0.01, e: 1, to: true }),
+		0,
+	);
+	assert.equal(computeTakerFee(100, 0.5, { r: Number.NaN, e: 1, to: true }), 0);
 	assert.equal(
 		computeTakerFeePerShare(0.5, { r: 0.01, e: 1, to: true }),
 		0.0025,
@@ -142,7 +155,7 @@ test("ethics, sports, category, strike, and math helpers", () => {
 	assert.ok(logLoss([0.9], [1]) < logLoss([0.5], [1]));
 });
 
-test("cachedFetchJson hits disk cache without repeating requests", async () => {
+test("cachedFetchJson hits disk cache without repeating requests and skips write on bypassCache", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "poly-research-cache-"));
 	let hits = 0;
 	const server = createServer((_req, res) => {
@@ -150,10 +163,12 @@ test("cachedFetchJson hits disk cache without repeating requests", async () => {
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(JSON.stringify({ ok: true, hit: hits }));
 	});
-	await new Promise<void>((resolveFn) =>
-		server.listen(0, "127.0.0.1", resolveFn),
-	);
+	server.on("error", () => {});
 	try {
+		await new Promise<void>((resolveFn, rejectFn) => {
+			server.once("error", rejectFn);
+			server.listen(0, "127.0.0.1", resolveFn);
+		});
 		const port = (server.address() as AddressInfo).port;
 		const url = `http://127.0.0.1:${port}/sample`;
 		const first = await cachedFetchJson<{ ok: boolean; hit: number }>(url, {
@@ -169,10 +184,64 @@ test("cachedFetchJson hits disk cache without repeating requests", async () => {
 		assert.deepEqual(first, { ok: true, hit: 1 });
 		assert.deepEqual(second, { ok: true, hit: 1 });
 		assert.equal(hits, 1);
+
+		const bypassUrl = `http://127.0.0.1:${port}/bypass`;
+		await cachedFetchJson(bypassUrl, {
+			namespace: "bypass-ns",
+			cacheDir: dir,
+			bypassCache: true,
+			ttlMs: 60_000,
+		});
+		assert.equal(hits, 2);
+		assert.equal(readdirSync(dir).includes("bypass-ns"), false);
 	} finally {
-		server.close();
+		server.closeAllConnections?.();
+		await new Promise<void>((resolveFn) => server.close(() => resolveFn()));
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("HostLimiter enforces concurrent spacing, bounds checks, and length mismatches", async () => {
+	const limiter = new HostLimiter(2, 40);
+	const starts: number[] = [];
+	await Promise.all(
+		[0, 1, 2].map(() =>
+			limiter.run(async () => {
+				starts.push(Date.now());
+				await sleep(5);
+			}),
+		),
+	);
+	assert.equal(starts.length, 3);
+	assert.ok((starts[1] ?? 0) - (starts[0] ?? 0) >= 35);
+	assert.ok((starts[2] ?? 0) - (starts[1] ?? 0) >= 35);
+
+	assert.deepEqual(
+		await getPriceHistory("tok", Number.NEGATIVE_INFINITY, 100),
+		[],
+	);
+	assert.deepEqual(await getPriceHistory("tok", Number.NaN, 100), []);
+	assert.deepEqual(await getPriceHistory("tok", 200, 100), []);
+
+	assert.throws(() => brierScore([0.5], [1, 0]), /Length mismatch/);
+	assert.throws(() => logLoss([0.5, 0.2], [1]), /Length mismatch/);
+
+	assert.throws(
+		() => parseReplicateArgs(["--crypto-days", "Infinity"]),
+		/Invalid --crypto-days/,
+	);
+	assert.throws(
+		() => parseReplicateArgs(["--crypto-days", "abc"]),
+		/Invalid --crypto-days/,
+	);
+	assert.throws(
+		() => parseReplicateArgs(["--weather-events", "0"]),
+		/Invalid --weather-events/,
+	);
+	assert.throws(
+		() => parseReplicateArgs(["--weather-events", "9999"]),
+		/Invalid --weather-events/,
+	);
 });
 
 test("shadow carry gate bans >0.995 and flags z<1.5; FLB defaults match audit", () => {
