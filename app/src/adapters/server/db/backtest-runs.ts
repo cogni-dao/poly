@@ -482,7 +482,7 @@ INSERT INTO poly_backtest_runs (
 	$23::text,
 	$24::double precision,
 	$25::double precision,
-	$26::jsonb
+	$26::text::jsonb
 )
 ON CONFLICT (environment, run_id) DO UPDATE SET
 	replay_engine = CASE WHEN $20::boolean THEN EXCLUDED.replay_engine ELSE poly_backtest_runs.replay_engine END,

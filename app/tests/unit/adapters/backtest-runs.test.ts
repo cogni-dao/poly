@@ -338,6 +338,8 @@ describe("backtest-runs SQL & row builders", () => {
 		expect(UPSERT_BACKTEST_RUN_SQL).not.toContain(
 			"COALESCE(poly_backtest_runs.best_m60_cents",
 		);
+		// Must cast via ::text::jsonb so postgres.js does not double-stringify JSON.stringify(cappedArms) under OID 3802.
+		expect(UPSERT_BACKTEST_RUN_SQL).toContain("$26::text::jsonb");
 
 		// Empty catalogArms with plannerSummary fallback populates armCount and strips split low surrogate.
 		const splitHypothesis = `${"🚀".repeat(257)}b`;
