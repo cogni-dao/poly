@@ -107,13 +107,21 @@ describe("poly.backtest-accuracy@1", () => {
 			},
 			makeCtx(),
 		);
-		expect(absBias).toMatchObject({ value: 1.2346, unit: "%", complete: true });
+		expect(absBias).toMatchObject({
+			value: 1.2346,
+			unit: "%",
+			complete: true,
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
+		});
 		expect(absBias.evidenceRefs).toEqual(
 			expect.arrayContaining([
 				"calibration_id:cal-20261227-mm",
 				"cohort_id:cohort-dec27",
 				"overlap_markets:25",
 				"policy_hash:sha256:policy-v1",
+				`evaluated_at:${VALID_ROW.evaluated_at}`,
 			]),
 		);
 
@@ -121,7 +129,14 @@ describe("poly.backtest-accuracy@1", () => {
 			{ algorithm_id: "poly.market-maker.two-sided", output: "edge_wmae_pct" },
 			makeCtx(),
 		);
-		expect(wmae).toMatchObject({ value: 2.3457, unit: "%", complete: true });
+		expect(wmae).toMatchObject({
+			value: 2.3457,
+			unit: "%",
+			complete: true,
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
+		});
 
 		const fill = await calc.compute(
 			{ algorithm_id: "poly.market-maker.two-sided", output: "fill_ratio" },
@@ -131,6 +146,9 @@ describe("poly.backtest-accuracy@1", () => {
 			value: 0.9123,
 			unit: "ratio",
 			complete: true,
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
 		});
 
 		const rewards = await calc.compute(
@@ -141,6 +159,9 @@ describe("poly.backtest-accuracy@1", () => {
 			value: 1.0543,
 			unit: "ratio",
 			complete: true,
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
 		});
 	});
 
@@ -178,8 +199,33 @@ describe("poly.backtest-accuracy@1", () => {
 		expect(staleWindow).toMatchObject({
 			complete: false,
 			reason: "insufficient_history",
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
 		});
 		expect(staleWindow.evidenceRefs).toContain("detail=no_calibration_row");
+
+		// max_age_days=7 expiry still fails closed with insufficient_history.
+		const sevenDayStart = new Date(END_MS - 7 * 86_400_000).toISOString();
+		const expiredRowAt = new Date(END_MS - 8 * 86_400_000).toISOString();
+		const expired = await createBacktestAccuracyCalculator({
+			read: makeReader([{ ...VALID_ROW, evaluated_at: expiredRowAt }]).read,
+		}).compute(
+			{
+				algorithm_id: "poly.market-maker.two-sided",
+				output: "edge_abs_bias_pct",
+				max_age_days: 7,
+			},
+			makeCtx(sevenDayStart, END),
+		);
+		expect(expired).toMatchObject({
+			complete: false,
+			reason: "insufficient_history",
+			sourceWatermarks: [
+				{ source: "postgres.poly_backtest_calibrations", asOf: END },
+			],
+		});
+		expect(expired.evidenceRefs).toContain("detail=no_calibration_row");
 
 		const lowOverlap = await createBacktestAccuracyCalculator({
 			read: makeReader([{ ...VALID_ROW, overlap_markets: 19 }]).read,
@@ -193,9 +239,18 @@ describe("poly.backtest-accuracy@1", () => {
 		expect(lowOverlap).toMatchObject({
 			complete: false,
 			reason: "insufficient_history",
+			sourceWatermarks: [
+				{
+					source: "postgres.poly_backtest_calibrations",
+					asOf: VALID_ROW.evaluated_at,
+				},
+			],
 		});
 		expect(lowOverlap.evidenceRefs).toContain(
 			"detail=below_min_overlap_markets",
+		);
+		expect(lowOverlap.evidenceRefs).toContain(
+			`evaluated_at:${VALID_ROW.evaluated_at}`,
 		);
 
 		const badWindow = await createBacktestAccuracyCalculator({

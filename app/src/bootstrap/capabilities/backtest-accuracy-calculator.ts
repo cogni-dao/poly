@@ -265,6 +265,7 @@ export function createBacktestAccuracyCalculator(deps: {
 				...(policyHash ? [`policy_hash:${policyHash}`] : []),
 				...(plannerDigest ? [`planner_digest:${plannerDigest}`] : []),
 				...(configHash ? [`config_hash:${configHash}`] : []),
+				`evaluated_at:${evaluatedAt}`,
 			];
 
 			const staleFlag = row.stale_policy !== false;
@@ -341,7 +342,7 @@ export function createBacktestAccuracyCalculator(deps: {
 					value,
 					unit,
 					complete: true,
-					sourceWatermarks: [{ source: SOURCE, asOf: evaluatedAt }],
+					sourceWatermarks: [{ source: SOURCE, asOf: windowEnd.toISOString() }],
 					evidenceRefs: refs,
 				};
 			};

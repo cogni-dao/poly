@@ -17,7 +17,10 @@
  *     `status = 'failed'` rows (including `total_markets IS NULL` crashes and
  *     `< min_markets` failures) plus `status = 'done'` rows meeting `total_markets >= min_markets`,
  *     so passing smoke runs below `min_markets` never depress the reliability rate while
- *     failures cannot dodge the denominator.
+ *     failures cannot dodge the denominator. Overloaded error codes (`no_tape_roots`,
+ *     `patch_outside_allowlist`, `patch_apply_failed`, `invalid_request`) intentionally
+ *     remain in the denominator (bug.5368) and are broken out as diagnostic counts so
+ *     caller rejections and runtime/policy regressions stay distinguishable without hiding failures.
  *   - BOUNDED_ACQUIRE_AND_RUN: `SET LOCAL statement_timeout = '2s'` inside `sql.begin(...)`
  *     plus a 2.5 s client race timer and the engine `AbortSignal`. Timeouts, aborts, `53300`,
  *     and `57014` throw so the engine records `source_failed`.
@@ -64,6 +67,25 @@ SELECT
 		  AND total_markets >= $5::integer
 		  AND (duration_seconds IS NULL OR account_faults IS NULL OR read_errors IS NULL)
 	)::bigint AS missing_duration_or_health_runs,
+	COUNT(*) FILTER (
+		WHERE status = 'failed'
+		  AND error_code = 'no_tape_roots'
+	)::bigint AS no_tape_roots_runs,
+	COUNT(*) FILTER (
+		WHERE status = 'failed'
+		  AND error_code IN ('patch_outside_allowlist', 'patch_apply_failed')
+	)::bigint AS patch_guard_failed_runs,
+	COUNT(*) FILTER (
+		WHERE status = 'failed'
+		  AND error_code = 'invalid_request'
+	)::bigint AS invalid_request_failed_runs,
+	COUNT(*) FILTER (
+		WHERE status = 'failed'
+		  AND (
+			error_code IS NULL
+			OR error_code NOT IN ('no_tape_roots', 'patch_outside_allowlist', 'patch_apply_failed', 'invalid_request')
+		  )
+	)::bigint AS other_failed_runs,
 	COUNT(*) FILTER (
 		WHERE status = 'done'
 		  AND total_markets IS NOT NULL

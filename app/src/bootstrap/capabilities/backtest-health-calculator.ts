@@ -28,9 +28,10 @@
  *     `preview/b7b6ed5b4f4a` catalog), `state_lost_events`, and `feed_gap_unknown_events`
  *     are reported via `evidenceRefs` (`tape_gap_runs`, `state_or_feed_fault_runs`,
  *     `tape_gaps_excluded_from_clean_gate=true`) rather than zeroing the clean gate.
- *   - ANTI_GAMING_REFS: `below_min_markets_done_runs`, `stopped_runs`, `p50_arm_count`,
- *     and `p50_sec_per_100_market_arms` stay visible in `evidenceRefs` so sub-floor runs,
- *     operator stops, and single-arm runtime shrinking cannot hide behind green KPIs.
+ *   - ANTI_GAMING_REFS: `below_min_markets_done_runs`, `stopped_runs`, `fail_diag`,
+ *     `p50_arm_count`, and `p50_sec_per_100_market_arms` stay visible in `evidenceRefs`
+ *     so sub-floor runs, operator stops, failure buckets, and single-arm runtime shrinking
+ *     cannot hide behind green KPIs.
  * Side-effects: IO (one bounded service-pool Postgres read via injected reader).
  * Links: https://poly.cognidao.org/knowledge/poly-runtime-budgets,
  *   https://poly.cognidao.org/knowledge/poly-database-expert, work/items/task.1791071317
@@ -136,6 +137,10 @@ interface ParsedAggregate {
 	missingDurationOrHealthRuns: number;
 	tapeGapRuns: number;
 	stateOrFeedFaultRuns: number;
+	noTapeRootsRuns: number;
+	patchGuardFailedRuns: number;
+	invalidRequestFailedRuns: number;
+	otherFailedRuns: number;
 	p50SecPer100Markets: number | null;
 	p50SecPer100MarketArms: number | null;
 	p50ArmCount: number | null;
@@ -169,6 +174,12 @@ function parseAggregateRow(
 	const stateOrFeedFaultRuns = parseNonNegativeInt(
 		row.state_or_feed_fault_runs,
 	);
+	const noTapeRootsRuns = parseNonNegativeInt(row.no_tape_roots_runs);
+	const patchGuardFailedRuns = parseNonNegativeInt(row.patch_guard_failed_runs);
+	const invalidRequestFailedRuns = parseNonNegativeInt(
+		row.invalid_request_failed_runs,
+	);
+	const otherFailedRuns = parseNonNegativeInt(row.other_failed_runs);
 	const p50Sec = parseNullableNonNegativeFloat(row.p50_sec_per_100_markets);
 	const p50SecArms = parseNullableNonNegativeFloat(
 		row.p50_sec_per_100_market_arms,
@@ -184,6 +195,10 @@ function parseAggregateRow(
 		missingDurationOrHealthRuns === null ||
 		tapeGapRuns === null ||
 		stateOrFeedFaultRuns === null ||
+		noTapeRootsRuns === null ||
+		patchGuardFailedRuns === null ||
+		invalidRequestFailedRuns === null ||
+		otherFailedRuns === null ||
 		!p50Sec.ok ||
 		!p50SecArms.ok ||
 		!p50Arms.ok
@@ -196,7 +211,12 @@ function parseAggregateRow(
 		completedRuns > terminalNonStoppedRuns ||
 		missingDurationOrHealthRuns > completedRuns ||
 		tapeGapRuns > completedRuns ||
-		stateOrFeedFaultRuns > completedRuns
+		stateOrFeedFaultRuns > completedRuns ||
+		BigInt(noTapeRootsRuns) +
+			BigInt(patchGuardFailedRuns) +
+			BigInt(invalidRequestFailedRuns) +
+			BigInt(otherFailedRuns) !==
+			BigInt(terminalNonStoppedRuns - completedRuns)
 	) {
 		return { ok: false, detail: "inconsistent_counts" };
 	}
@@ -212,6 +232,10 @@ function parseAggregateRow(
 			missingDurationOrHealthRuns,
 			tapeGapRuns,
 			stateOrFeedFaultRuns,
+			noTapeRootsRuns,
+			patchGuardFailedRuns,
+			invalidRequestFailedRuns,
+			otherFailedRuns,
 			p50SecPer100Markets: p50Sec.value,
 			p50SecPer100MarketArms: p50SecArms.value,
 			p50ArmCount: p50Arms.value,
@@ -318,6 +342,7 @@ export function createBacktestHealthCalculator(deps: {
 				...base,
 				`counts:completed_runs=${d.completedRuns},below_min_markets_done_runs=${d.belowMinMarketsDoneRuns},terminal_non_stopped_runs=${d.terminalNonStoppedRuns},clean_success_runs=${d.cleanSuccessRuns},stopped_runs=${d.stoppedRuns},missing_duration_or_health_runs=${d.missingDurationOrHealthRuns}`,
 				`health_diag:tape_gap_runs=${d.tapeGapRuns},state_or_feed_fault_runs=${d.stateOrFeedFaultRuns}`,
+				`fail_diag:no_tape_roots=${d.noTapeRootsRuns},patch_guard=${d.patchGuardFailedRuns},invalid_request=${d.invalidRequestFailedRuns},other=${d.otherFailedRuns}`,
 				`p50_arm_count:${d.p50ArmCount === null ? "null" : round1(d.p50ArmCount)}`,
 				`p50_sec_per_100_market_arms:${d.p50SecPer100MarketArms === null ? "null" : round1(d.p50SecPer100MarketArms)}`,
 			];
