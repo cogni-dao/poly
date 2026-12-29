@@ -34,12 +34,17 @@ import {
 	createSandboxBacktestCapability,
 	type SandboxBacktestCapability,
 } from "@/bootstrap/capabilities/sandbox-backtest";
+import {
+	createSandboxResearchCapability,
+	type SandboxResearchCapability,
+} from "@/bootstrap/capabilities/sandbox-research";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env/server-env";
 import { processSingleton } from "@/shared/util/process-singleton";
 
 const SINGLETON_KEY = "poly.sandbox-backtest";
+const RESEARCH_SINGLETON_KEY = "poly.sandbox-research";
 
 export function createServiceBacktestRunRecorder(
 	environment: string,
@@ -103,4 +108,17 @@ export async function getPersistedBacktestRunForEnv(
 		environment,
 		runId,
 	});
+}
+
+/**
+ * Return the process-wide `SandboxResearchCapability` (or null when sandbox env is absent).
+ * Only caches non-null instances so tests or late env setup are not frozen at null.
+ */
+export function getSharedSandboxResearchCapability(): SandboxResearchCapability | null {
+	const env = serverEnv();
+	if (!env.SANDBOX_EXECD_TOKEN) return null;
+	if (!resolveSandboxWorkspaceOrigin(env, getNodeName())) return null;
+	return processSingleton(RESEARCH_SINGLETON_KEY, () =>
+		createSandboxResearchCapability(env),
+	);
 }

@@ -61,7 +61,11 @@ export async function requireBacktestAccess(
 		| "poly.backtest.status"
 		| "poly.backtest.stop"
 		| "poly.backtest.calibrations.list"
-		| "poly.backtest.calibrations.write",
+		| "poly.backtest.calibrations.write"
+		| "poly.backtest.research.start"
+		| "poly.backtest.research.list"
+		| "poly.backtest.research.status"
+		| "poly.backtest.research.stop",
 ): Promise<BacktestAccessResult> {
 	const container = getContainer();
 	const user = await getSessionUser().catch(() => "unavailable" as const);
