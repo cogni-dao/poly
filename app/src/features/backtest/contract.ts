@@ -15,6 +15,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import {
 	DevelopmentCountermetricsSchema,
@@ -23,6 +24,276 @@ import {
 } from "./evaluator";
 
 export const MAX_CANDIDATE_PATCH_BYTES = 65_536;
+export const LIVE_ORDERS_MAX_B64_CHARS = 1_500_000;
+export const LIVE_ORDERS_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+export const LIVE_ORDERS_MAX_LINES = 30_000;
+export const LIVE_ORDERS_MAX_PROFILES = 6;
+export const LIVE_ORDERS_MIN_OFFSET_MS = -5_000;
+export const LIVE_ORDERS_MAX_OFFSET_MS = 5_000;
+const LIVE_PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const STRICT_B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export const BacktestLiveLatencyProfileSchema = z
+	.object({
+		name: z
+			.string()
+			.regex(
+				LIVE_PROFILE_NAME_RE,
+				"latency profile name must match ^[a-z0-9][a-z0-9_-]{0,47}$",
+			),
+		place_offset_ms: z
+			.number()
+			.int()
+			.min(LIVE_ORDERS_MIN_OFFSET_MS)
+			.max(LIVE_ORDERS_MAX_OFFSET_MS),
+		cancel_offset_ms: z
+			.number()
+			.int()
+			.min(LIVE_ORDERS_MIN_OFFSET_MS)
+			.max(LIVE_ORDERS_MAX_OFFSET_MS),
+	})
+	.strict();
+
+export type BacktestLiveLatencyProfile = z.infer<
+	typeof BacktestLiveLatencyProfileSchema
+>;
+
+export const DEFAULT_LIVE_LATENCY_PROFILES: readonly BacktestLiveLatencyProfile[] =
+	[
+		{ name: "raw_ledger", place_offset_ms: 0, cancel_offset_ms: 0 },
+		{ name: "paper_zero_latency", place_offset_ms: 0, cancel_offset_ms: -70 },
+		{ name: "live_clob_rtt", place_offset_ms: 410, cancel_offset_ms: -35 },
+	];
+
+export const BacktestLiveOrdersReplayInputSchema = z
+	.object({
+		liveOrdersGzipB64: z.string().min(1).max(LIVE_ORDERS_MAX_B64_CHARS),
+		replayBalanceUsdc: z
+			.number()
+			.finite()
+			.positive()
+			.max(10_000_000)
+			.default(100_000),
+		dualBounds: z.boolean().default(true),
+		latencyProfiles: z
+			.array(BacktestLiveLatencyProfileSchema)
+			.min(1)
+			.max(LIVE_ORDERS_MAX_PROFILES)
+			.default(() => DEFAULT_LIVE_LATENCY_PROFILES.map((p) => ({ ...p }))),
+	})
+	.strict()
+	.refine(
+		(v) =>
+			new Set(v.latencyProfiles.map((p) => p.name)).size ===
+			v.latencyProfiles.length,
+		{
+			message: "latencyProfiles names must be unique",
+			path: ["latencyProfiles"],
+		},
+	);
+
+export type BacktestLiveOrdersReplayInput = z.infer<
+	typeof BacktestLiveOrdersReplayInputSchema
+>;
+
+export const BacktestLiveOrdersManifestMetaSchema = z.object({
+	liveOrdersSha256: z.string().regex(/^[0-9a-f]{64}$/),
+	liveOrdersBytes: z.number().int().positive(),
+	liveOrdersLineCount: z.number().int().positive().max(LIVE_ORDERS_MAX_LINES),
+	replayBalanceUsdc: z.number().finite().positive().max(10_000_000),
+	dualBounds: z.boolean(),
+	latencyProfiles: z
+		.array(BacktestLiveLatencyProfileSchema)
+		.min(1)
+		.max(LIVE_ORDERS_MAX_PROFILES),
+});
+
+export type BacktestLiveOrdersManifestMeta = z.infer<
+	typeof BacktestLiveOrdersManifestMetaSchema
+>;
+
+export const BacktestLiveReplayCellMetricsSchema = z
+	.object({
+		profile: z.string(),
+		place_offset_ms: z.number().int(),
+		cancel_offset_ms: z.number().int(),
+		queue_position: z.boolean(),
+		total_orders: z.number().int().nonnegative(),
+		scored_orders: z.number().int().nonnegative(),
+		coverage: z.number().finite(),
+		exclusion_breakdown: z.record(z.string(), z.number().int().nonnegative()),
+		clamped_cancels: z.number().int().nonnegative(),
+		live_filled_orders: z.number().int().nonnegative(),
+		live_filled_shares: z.number().finite(),
+		replay_filled_orders: z.number().int().nonnegative(),
+		replay_filled_shares: z.number().finite(),
+		fill_capture_ratio_shares: z.number().finite().nullable(),
+		fill_capture_ratio_orders: z.number().finite().nullable(),
+		fill_error: z.number().finite().nullable(),
+		tp_orders: z.number().int().nonnegative(),
+		fn_orders: z.number().int().nonnegative(),
+		fp_orders: z.number().int().nonnegative(),
+		precision: z.number().finite().nullable(),
+		recall: z.number().finite().nullable(),
+		opening_leg_price_bias_cents: z.number().finite().nullable(),
+		hedge_leg_price_bias_cents: z.number().finite().nullable(),
+		overall_price_bias_cents: z.number().finite().nullable(),
+		paired_conditions_both: z.number().int().nonnegative(),
+		live_pair_cost_cents: z.number().finite().nullable(),
+		replay_pair_cost_cents: z.number().finite().nullable(),
+		pair_cost_bias_cents: z.number().finite().nullable(),
+	})
+	.passthrough();
+
+export type BacktestLiveReplayCellMetrics = z.infer<
+	typeof BacktestLiveReplayCellMetricsSchema
+>;
+
+export const BacktestLiveOrderReplaySummarySchema = z
+	.object({
+		mode: z.literal("live_orders"),
+		live_orders_total: z.number().int().nonnegative(),
+		dual_bounds: z.boolean(),
+		queue_position: z.boolean(),
+		matrix: z.array(BacktestLiveReplayCellMetricsSchema).max(24),
+	})
+	.passthrough();
+
+export type BacktestLiveOrderReplaySummary = z.infer<
+	typeof BacktestLiveOrderReplaySummarySchema
+>;
+
+export type LiveOrdersValidationResult =
+	| {
+			readonly ok: true;
+			readonly sha256: string;
+			readonly compressedBytes: number;
+			readonly decompressedBytes: number;
+			readonly lineCount: number;
+	  }
+	| {
+			readonly ok: false;
+			readonly error: "invalid_request";
+			readonly message: string;
+	  };
+
+/** Pure validator for gzipped base64 live-order JSONL payloads before sandbox staging. */
+export function validateLiveOrdersGzipB64(
+	b64: string,
+): LiveOrdersValidationResult {
+	if (typeof b64 !== "string" || b64.length === 0) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "liveOrdersGzipB64 must not be empty",
+		};
+	}
+	if (b64.length > LIVE_ORDERS_MAX_B64_CHARS) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: `liveOrdersGzipB64 exceeds ${LIVE_ORDERS_MAX_B64_CHARS} chars`,
+		};
+	}
+	if (b64.length % 4 !== 0 || !STRICT_B64_RE.test(b64)) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "liveOrdersGzipB64 is not valid strict base64",
+		};
+	}
+	const compressed = Buffer.from(b64, "base64");
+	if (
+		compressed.length < 2 ||
+		compressed[0] !== 0x1f ||
+		compressed[1] !== 0x8b
+	) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "liveOrdersGzipB64 is not valid gzip data",
+		};
+	}
+	let raw: Buffer;
+	try {
+		raw = gunzipSync(compressed, {
+			maxOutputLength: LIVE_ORDERS_MAX_DECOMPRESSED_BYTES,
+		});
+	} catch {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: `liveOrdersGzipB64 failed gzip decompression or exceeded ${LIVE_ORDERS_MAX_DECOMPRESSED_BYTES} bytes`,
+		};
+	}
+	const lines = raw.toString("utf8").split(/\r?\n/);
+	let lineCount = 0;
+	for (let i = 0; i < lines.length; i += 1) {
+		const trimmed = (lines[i] ?? "").trim();
+		if (trimmed.length === 0) continue;
+		lineCount += 1;
+		if (lineCount > LIVE_ORDERS_MAX_LINES) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: `liveOrdersGzipB64 exceeds ${LIVE_ORDERS_MAX_LINES} lines`,
+			};
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: `liveOrdersGzipB64 line ${i + 1} is invalid JSON`,
+			};
+		}
+		if (
+			typeof parsed !== "object" ||
+			parsed === null ||
+			Array.isArray(parsed)
+		) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: `liveOrdersGzipB64 line ${i + 1} must be a JSON object`,
+			};
+		}
+		const rec = parsed as Record<string, unknown>;
+		if (typeof rec.order_id !== "string" || rec.order_id.trim().length === 0) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: `liveOrdersGzipB64 line ${i + 1} missing non-empty order_id`,
+			};
+		}
+		if (
+			typeof rec.observed_at !== "string" ||
+			!Number.isFinite(Date.parse(rec.observed_at))
+		) {
+			return {
+				ok: false,
+				error: "invalid_request",
+				message: `liveOrdersGzipB64 line ${i + 1} missing valid ISO observed_at`,
+			};
+		}
+	}
+	if (lineCount === 0) {
+		return {
+			ok: false,
+			error: "invalid_request",
+			message: "liveOrdersGzipB64 contains zero live order records",
+		};
+	}
+	return {
+		ok: true,
+		sha256: createHash("sha256").update(compressed).digest("hex"),
+		compressedBytes: compressed.length,
+		decompressedBytes: raw.length,
+		lineCount,
+	};
+}
 export const CANDIDATE_PATCH_PREFIX =
 	"app/src/features/algorithms/market-maker/";
 export const CANDIDATE_PATCH_PREFIXES = [
@@ -215,9 +486,20 @@ export const BacktestStartInputSchema = z
 			.optional(),
 		split: BacktestDatasetSplitSchema.optional(),
 		confirmLockbox: z.boolean().optional(),
+		liveOrdersReplay: BacktestLiveOrdersReplayInputSchema.optional(),
 		trial: BacktestTrialInputSchema.optional(),
 	})
 	.strict()
+	.refine(
+		(v) =>
+			v.liveOrdersReplay === undefined ||
+			(v.candidatePatch === undefined && v.datasetId === undefined),
+		{
+			message:
+				"liveOrdersReplay cannot be combined with candidatePatch or datasetId",
+			path: ["liveOrdersReplay"],
+		},
+	)
 	.refine((v) => !(v.skipParity && v.forceParity), {
 		message: "skipParity and forceParity cannot both be true",
 		path: ["forceParity"],
@@ -324,6 +606,7 @@ export const BacktestManifestBodySchema = z.object({
 	datasetId: z.string().regex(DATASET_ID_RE).nullable().optional(),
 	datasetSplit: BacktestDatasetSplitSchema.nullable().optional(),
 	datasetManifestSha256: z.string().regex(SHA256_RE).nullable().optional(),
+	liveOrdersReplay: BacktestLiveOrdersManifestMetaSchema.optional(),
 	trial: BacktestTrialInputSchema.nullable(),
 });
 
@@ -599,6 +882,7 @@ export const BacktestSummarySchema = z.object({
 	parityExit: z.number().int(),
 	parityStatus: z
 		.enum([
+			"skipped",
 			"skipped_requested",
 			"skipped_cached",
 			"ran_forced",
@@ -606,6 +890,7 @@ export const BacktestSummarySchema = z.object({
 			"ran_partial",
 		])
 		.optional(),
+	liveOrderReplay: BacktestLiveOrderReplaySummarySchema.optional(),
 	parityCacheHits: z.number().int().nonnegative().optional(),
 	parityBootsChecked: z.number().int().nonnegative().optional(),
 	tapeReusedObjects: z.number().int().nonnegative().optional(),
@@ -679,6 +964,11 @@ export const BacktestStatusResponseSchema = z.object({
 	manifest: BacktestManifestSchema.nullable().optional(),
 	developmentReadings: z
 		.array(BacktestDevelopmentReadingEntrySchema)
+		.optional(),
+	liveReplayRecordsStatus: BacktestCatalogArtifactStatusSchema.optional(),
+	liveReplayRecords: z
+		.array(z.record(z.string(), z.unknown()))
+		.max(LIVE_ORDERS_MAX_LINES)
 		.optional(),
 	logTail: z.string().nullable(),
 	note: z.string(),
@@ -773,6 +1063,7 @@ export function computeIdempotencyKeyHash(idempotencyKey: string): string {
 export function computeRequestDigest(
 	input: BacktestStartInput,
 	patchSha256: string | null,
+	liveOrdersMeta: BacktestLiveOrdersManifestMeta | null = null,
 ): string {
 	const trialNorm = input.trial
 		? {
@@ -812,6 +1103,18 @@ export function computeRequestDigest(
 						confirmLockbox: input.confirmLockbox === true,
 					}
 				: {}),
+			...(liveOrdersMeta !== null
+				? {
+						liveOrdersReplay: {
+							liveOrdersSha256: liveOrdersMeta.liveOrdersSha256,
+							liveOrdersBytes: liveOrdersMeta.liveOrdersBytes,
+							liveOrdersLineCount: liveOrdersMeta.liveOrdersLineCount,
+							replayBalanceUsdc: liveOrdersMeta.replayBalanceUsdc,
+							dualBounds: liveOrdersMeta.dualBounds,
+							latencyProfiles: liveOrdersMeta.latencyProfiles,
+						},
+					}
+				: {}),
 		}),
 	);
 }
@@ -824,6 +1127,7 @@ export function buildBacktestManifest(params: {
 	readonly patchSha256: string | null;
 	readonly patchedFiles: readonly string[];
 	readonly requestDigest: string;
+	readonly liveOrdersMeta?: BacktestLiveOrdersManifestMeta | null;
 }): BacktestManifest {
 	const body = {
 		schemaVersion: 1 as const,
@@ -858,6 +1162,9 @@ export function buildBacktestManifest(params: {
 					datasetManifestSha256: null,
 				}
 			: {}),
+		...(params.liveOrdersMeta
+			? { liveOrdersReplay: params.liveOrdersMeta }
+			: {}),
 		trial: params.input.trial ?? null,
 	};
 	return {
@@ -868,6 +1175,9 @@ export function buildBacktestManifest(params: {
 
 export const BACKTEST_NOTE =
 	"DIRECTION ONLY: planner replay chooses an experiment and never judges a preset (REPLAY_CHOOSES_NEVER_JUDGES).";
+
+export const LIVE_ORDERS_REPLAY_NOTE =
+	"CALIBRATION ONLY: liveOrdersReplay scores historical live orders in NautilusTrader 1.231.0 (NO_POLY_FILL_CODE) and never judges a strategy or updates poly.backtest-health@1.";
 
 const SECRET_PATTERNS: readonly RegExp[] = [
 	/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b/g,
@@ -942,6 +1252,10 @@ export const LaunchFrameSchema = z.discriminatedUnion("outcome", [
 		outcome: z.literal("launch_failed"),
 		message: z.string(),
 	}),
+	z.object({
+		outcome: z.literal("live_orders_sha256_mismatch"),
+		message: z.string().optional(),
+	}),
 ]);
 
 export type LaunchFrame = z.infer<typeof LaunchFrameSchema>;
@@ -958,6 +1272,7 @@ export const StatusFrameSchema = z.discriminatedUnion("outcome", [
 		manifest: z.unknown().nullable().optional(),
 		detailBytes: z.number().int().nonnegative().nullable().optional(),
 		fillsBytes: z.number().int().nonnegative().nullable().optional(),
+		liveReplayBytes: z.number().int().nonnegative().nullable().optional(),
 		logTail: z.string(),
 	}),
 ]);
@@ -985,6 +1300,7 @@ export type BacktestIncludeParseResult =
 			readonly ok: true;
 			readonly includeMarkets: boolean;
 			readonly includeFills: boolean;
+			readonly includeLiveReplay: boolean;
 	  }
 	| {
 			readonly ok: false;
@@ -993,7 +1309,7 @@ export type BacktestIncludeParseResult =
 
 /**
  * Pure parser for `GET /api/v1/poly/backtest/:runId?include=...`.
- * Default (absent/empty single value) includes `markets` + `eventNets` and omits `fills`.
+ * Default (absent/empty single value) includes `markets` + `eventNets` and omits `fills` and `liveReplay`.
  */
 export function parseBacktestIncludeParam(
 	raw: string | readonly string[] | null,
@@ -1015,7 +1331,12 @@ export function parseBacktestIncludeParam(
 	}
 
 	if (value === null || value.trim() === "") {
-		return { ok: true, includeMarkets: true, includeFills: false };
+		return {
+			ok: true,
+			includeMarkets: true,
+			includeFills: false,
+			includeLiveReplay: false,
+		};
 	}
 
 	const parts = value.split(",").map((s) => s.trim().toLowerCase());
@@ -1027,26 +1348,38 @@ export function parseBacktestIncludeParam(
 	}
 	const tokens = new Set(parts);
 	for (const tok of tokens) {
-		if (tok !== "summary" && tok !== "markets" && tok !== "fills") {
+		if (
+			tok !== "summary" &&
+			tok !== "markets" &&
+			tok !== "fills" &&
+			tok !== "livereplay"
+		) {
 			return {
 				ok: false,
-				message: `unsupported include token "${tok}" (expected summary, markets, or fills)`,
+				message: `unsupported include token "${tok}" (expected summary, markets, fills, or liveReplay)`,
 			};
 		}
 	}
 	if (tokens.has("summary") && tokens.size > 1) {
 		return {
 			ok: false,
-			message: "include=summary cannot be combined with markets or fills",
+			message:
+				"include=summary cannot be combined with markets, fills, or liveReplay",
 		};
 	}
 	if (tokens.has("summary")) {
-		return { ok: true, includeMarkets: false, includeFills: false };
+		return {
+			ok: true,
+			includeMarkets: false,
+			includeFills: false,
+			includeLiveReplay: false,
+		};
 	}
 	return {
 		ok: true,
 		includeMarkets: tokens.has("markets"),
 		includeFills: tokens.has("fills"),
+		includeLiveReplay: tokens.has("livereplay"),
 	};
 }
 

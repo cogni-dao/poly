@@ -297,6 +297,8 @@ export interface QuoteDecision {
 	 * absent when the assignment carries none.
 	 */
 	readonly entryConfigHash?: string;
+	/** Planner digest stamped on order rows as `attributes.planner_digest` (bug.5351). */
+	readonly plannerDigest?: string;
 	/** Decision-row intent body: plan, diagnostics, planner digest. */
 	readonly record: Record<string, unknown>;
 	/** Bid/ask spread of the first outcome in cents, when its book is known. */
@@ -3028,6 +3030,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 				...(decision.entryConfigHash
 					? { entry_config_hash: decision.entryConfigHash }
 					: {}),
+				...(decision.plannerDigest
+					? { planner_digest: decision.plannerDigest }
+					: {}),
 			},
 		};
 		// bug.5301: the place_timing line reads the age of the account read this plan used.
@@ -3560,6 +3565,9 @@ export function startQuoteSession(deps: QuoteSessionDeps): QuoteSessionHandle {
 			lineage: carried.lineage,
 			...(decision.entryConfigHash
 				? { entryConfigHash: decision.entryConfigHash }
+				: {}),
+			...(decision.plannerDigest
+				? { plannerDigest: decision.plannerDigest }
 				: {}),
 		});
 		take = { clientOrderId, terminalAtMs: null, uncertain: false };

@@ -568,19 +568,18 @@ describe("qualification route body admission", () => {
 	});
 });
 
-describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () => {
+describe("proxy — user-boundary geo/domain awareness (task.1791071341, task.1791071417)", () => {
 	beforeEach(() => {
 		mockGetToken.mockReset();
 		mockLoggerInfo.mockReset();
 		mockGeoInc.mockReset();
-		delete process.env.POLY_GEO_REDIRECT_ENABLED;
 		delete process.env.POLY_TRUST_CLOUDFLARE_HEADERS;
 	});
 
-	it("keeps /volatility public, strips spoofed x-poly-* headers, and logs zero raw IPs", async () => {
+	it("keeps aligned /volatility public, strips spoofed x-poly-* headers, and logs zero raw IPs", async () => {
 		mockGetToken.mockResolvedValue(null);
 		const res = await proxy(
-			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+			new NextRequest(new URL("/volatility", "https://poly-us.cognidao.org"), {
 				headers: {
 					"x-real-ip": "8.8.8.8",
 					"x-poly-effective-jurisdiction": "global",
@@ -590,7 +589,7 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 		);
 		expect(res.status).toBe(200);
 		expect(mockGetToken).not.toHaveBeenCalled();
-		expect(res.headers.get("x-poly-site-jurisdiction")).toBe("global");
+		expect(res.headers.get("x-poly-site-jurisdiction")).toBe("us");
 		expect(
 			res.headers.get("x-middleware-request-x-poly-effective-jurisdiction"),
 		).toBe("us");
@@ -627,8 +626,7 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 		expect(revoke.status).toBe(200);
 	});
 
-	it("307-redirects US page reads to poly-us.cognidao.org when redirect flag is true", async () => {
-		process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+	it("307-redirects US /volatility reads to poly-us.cognidao.org by default", async () => {
 		const res = await proxy(
 			new NextRequest(
 				new URL("/volatility?tab=crypto", "https://poly.cognidao.org"),
@@ -637,15 +635,64 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 		);
 		expect(res.status).toBe(307);
 		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("x-poly-site-jurisdiction")).toBe("global");
 		expect(res.headers.get("location")).toBe(
 			"https://poly-us.cognidao.org/volatility?tab=crypto",
 		);
+		expect(JSON.stringify(mockLoggerInfo.mock.calls)).not.toContain("8.8.8.8");
 	});
 
-	it.each(["//evil.com", "/\\evil.com", "/volatility/../..//evil.com"])(
-		"pins 307 redirect origin against open-redirect path %s",
+	it("307-redirects non-US /volatility reads from poly-us.cognidao.org to poly.cognidao.org by default", async () => {
+		const res = await proxy(
+			new NextRequest(
+				new URL("/volatility?tab=crypto", "https://poly-us.cognidao.org"),
+				{ headers: { "x-real-ip": "187.40.63.53" } },
+			),
+		);
+		expect(res.status).toBe(307);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("x-poly-site-jurisdiction")).toBe("us");
+		expect(res.headers.get("location")).toBe(
+			"https://poly.cognidao.org/volatility?tab=crypto",
+		);
+	});
+
+	it("ignores forged X-Forwarded-Host on both non-internal and internal Host headers", async () => {
+		const nonInternal = await proxy(
+			new NextRequest(
+				new URL("/volatility", "https://poly-test.cognidao.org"),
+				{
+					headers: {
+						"x-real-ip": "8.8.8.8",
+						"x-forwarded-host": "evil.example",
+					},
+				},
+			),
+		);
+		expect(nonInternal.status).toBe(307);
+		expect(nonInternal.headers.get("location")).toBe(
+			"https://poly-us-test.cognidao.org/volatility",
+		);
+
+		const internal = await proxy(
+			new NextRequest(new URL("/volatility", "http://0.0.0.0:3200"), {
+				headers: {
+					"x-real-ip": "8.8.8.8",
+					"x-forwarded-host": "evil.example",
+				},
+			}),
+		);
+		expect(internal.status).toBe(200);
+		expect(internal.headers.get("location")).toBeNull();
+	});
+
+	it.each([
+		"/volatility//evil.com",
+		"/volatility/\\evil.com",
+		"/volatility/..%2f..%2fevil.com",
+	])(
+		"pins 307 redirect origin against eligible open-redirect path %s",
 		async (badPath) => {
-			process.env.POLY_GEO_REDIRECT_ENABLED = "true";
 			const req = new NextRequest(`https://poly.cognidao.org${badPath}`, {
 				headers: { "x-real-ip": "8.8.8.8" },
 			});
@@ -657,8 +704,82 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341)", () =>
 		},
 	);
 
-	it("records misaligned_served (not redirect_us) for non-GET/HEAD page_read when redirect flag is true", async () => {
-		process.env.POLY_GEO_REDIRECT_ENABLED = "true";
+	it.each([
+		"//evil.com",
+		"/\\evil.com",
+		"/volatility/../..//evil.com",
+		"/volatility-other",
+		"/volatility%2f..%2fchat",
+	])(
+		"does not geo-redirect paths outside /volatility*: %s",
+		async (ineligiblePath) => {
+			const req = new NextRequest(
+				`https://poly.cognidao.org${ineligiblePath}`,
+				{
+					headers: { "x-real-ip": "8.8.8.8" },
+				},
+			);
+			const res = await proxy(req);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("location")).toBeNull();
+		},
+	);
+
+	it("keeps / and authenticated /chat on header fallback to avoid single-host auth breakage", async () => {
+		mockGetToken.mockResolvedValue(null);
+		const landing = await proxy(
+			new NextRequest(new URL("/", "https://poly.cognidao.org"), {
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(landing.status).toBe(200);
+		expect(landing.headers.get("location")).toBeNull();
+		expect(mockGeoInc).toHaveBeenCalledWith({
+			site_jurisdiction: "global",
+			alignment: "misaligned_served",
+			action: "header_us_fallback",
+		});
+
+		mockGetToken.mockResolvedValue({ id: "user-1" });
+		const chat = await proxy(
+			new NextRequest(new URL("/chat", "https://poly.cognidao.org"), {
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(chat.status).toBe(200);
+		expect(chat.headers.get("location")).toBeNull();
+	});
+
+	it.each([
+		"http://localhost:3000/volatility",
+		"http://127.0.0.1:3200/volatility",
+		"https://poly-teabcdef.cognidao.org/volatility",
+		"https://teabcdef.cognidao.org/volatility",
+	])("leaves unpaired host unredirected: %s", async (url) => {
+		const res = await proxy(
+			new NextRequest(url, { headers: { "x-real-ip": "8.8.8.8" } }),
+		);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("location")).toBeNull();
+	});
+
+	it.each([
+		"/version",
+		"/readyz",
+		"/livez",
+		"/api/metrics",
+		"/api/v1/deploy/qualification",
+	])("never redirects infra or public_api path %s", async (path) => {
+		const res = await proxy(
+			new NextRequest(new URL(path, "https://poly.cognidao.org"), {
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("location")).toBeNull();
+	});
+
+	it("records misaligned_served (not redirect_us) for non-GET/HEAD /volatility", async () => {
 		mockGeoInc.mockClear();
 		const res = await proxy(
 			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {

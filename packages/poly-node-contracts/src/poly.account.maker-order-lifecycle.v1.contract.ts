@@ -88,6 +88,12 @@ export const PolyMakerOrderLifecycleRowSchema = z.object({
 	algorithm_id: z.string().nullable(),
 	algorithm_version_id: z.string().nullable(),
 	decision_config_hash: z.string().nullable(),
+	/** Resolved entry config hash from `attributes.entry_config_hash` (bug.5351). */
+	entry_config_hash: z.string().nullable().optional(),
+	/** Per-algorithm planner digest (40-hex for market-maker, `sha256:<64-hex>` for rewards-maker). */
+	planner_digest: z.string().nullable().optional(),
+	/** Identity-verified cancel acknowledgement timestamp (`venue_cancel_ack`). */
+	cancel_ack_at: z.string().nullable().optional(),
 });
 export type PolyMakerOrderLifecycleRow = z.infer<
 	typeof PolyMakerOrderLifecycleRowSchema

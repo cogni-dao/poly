@@ -24,6 +24,12 @@
  * @public
  */
 
+import type { LoggerPort } from "@cogni/poly-market-provider";
+import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
 import type {
 	MarketMakerBookTop,
 	MarketMakerTokenMetadata,
@@ -33,11 +39,12 @@ import type {
 	MarketMakerWeatherFloorFact,
 } from "../../rewards-overlay";
 import type { MarketMakerAssignment, MarketMakerMarketFacts } from "../runtime";
-import type {
-	MarketMakerBookSource,
-	MarketMakerBookUpdate,
-	MarketMakerFactsFeedHandle,
-	MarketMakerMetadataReader,
+import {
+	createStreamingFeatureTelemetryEmitter,
+	type MarketMakerBookSource,
+	type MarketMakerBookUpdate,
+	type MarketMakerFactsFeedHandle,
+	type MarketMakerMetadataReader,
 } from "./facts-feed";
 
 export const REWARDS_FACTS_FEED_DEFAULTS = {
@@ -125,6 +132,9 @@ export interface RewardsFactsFeedInit {
 	readonly restBookRefreshMs?: number | undefined;
 	readonly metadataRefreshMs?: number | undefined;
 	readonly now?: (() => number) | undefined;
+	readonly logger?: LoggerPort | undefined;
+	readonly lane?: string | undefined;
+	readonly mode?: string | undefined;
 	readonly setInterval?: typeof globalThis.setInterval | undefined;
 	readonly clearInterval?: typeof globalThis.clearInterval | undefined;
 }
@@ -171,6 +181,55 @@ export function createRewardsFactsFeed(
 		generation: 0,
 	}));
 	const slotByToken = new Map(slots.map((s) => [s.tokenId, s]));
+	const endDateMs =
+		init.endDateMs !== null && Number.isFinite(init.endDateMs)
+			? init.endDateMs
+			: null;
+	const featureEngines = new Map<string, StreamingFeatureEngine>(
+		slots.map((s) => [s.tokenId, createStreamingFeatureEngine({ endDateMs })]),
+	);
+	const featureTelemetry = init.logger
+		? createStreamingFeatureTelemetryEmitter({
+				logger: init.logger.child({
+					component: "rewards-facts-feed",
+					condition_id: init.assignment.conditionId,
+				}),
+				feedKind: "rewards",
+				billingAccountId: init.assignment.billingAccountId,
+				conditionId: init.assignment.conditionId,
+				lane: init.lane,
+				mode: init.mode,
+			})
+		: null;
+	const observeBookUpdateIntoEngine = (update: MarketMakerBookUpdate) => {
+		const engine = featureEngines.get(update.tokenId);
+		if (!engine) return;
+		const validBook =
+			update.book !== null &&
+			update.book.bestBid !== null &&
+			update.book.bestAsk !== null &&
+			Number.isFinite(update.book.bestBid) &&
+			Number.isFinite(update.book.bestAsk) &&
+			Number.isFinite(update.observedAtMs);
+		const snap =
+			validBook && update.book !== null
+				? engine.observeBook(
+						{
+							observedAtMs: update.observedAtMs,
+							bestBid: update.book.bestBid as number,
+							bestBidShares: update.book.bestBidShares ?? 0,
+							bestAsk: update.book.bestAsk as number,
+							bestAskShares: update.book.bestAskShares ?? 0,
+							bidDepthWithin2c: update.bidDepthWithin2c ?? null,
+							askDepthWithin2c: update.askDepthWithin2c ?? null,
+							topBids: update.topBids ?? null,
+							topAsks: update.topAsks ?? null,
+						},
+						update.observedAtMs,
+					)
+				: engine.observeBook(null, update.observedAtMs);
+		featureTelemetry?.observe(update.tokenId, snap, update.observedAtMs);
+	};
 	const listeners = new Set<(observedAtMs: number) => void>();
 	let stopped = false;
 	const eventSlug = init.eventSlug;
@@ -194,6 +253,7 @@ export function createRewardsFactsFeed(
 		slot.generation += 1;
 		slot.book = update.book;
 		slot.unavailableReason = update.book ? null : update.unavailableReason;
+		observeBookUpdateIntoEngine(update);
 		emit(update.observedAtMs);
 	};
 
@@ -218,6 +278,25 @@ export function createRewardsFactsFeed(
 				observedAtMs: atMs,
 			};
 			slot.unavailableReason = null;
+			const engine = featureEngines.get(slot.tokenId);
+			if (engine) {
+				// REST /book fallback carries top-of-book only; fail closed on L2 fields.
+				const snap = engine.observeBook(
+					{
+						observedAtMs: atMs,
+						bestBid: next.bestBid,
+						bestBidShares: next.bestBidShares,
+						bestAsk: next.bestAsk,
+						bestAskShares: next.bestAskShares,
+						bidDepthWithin2c: null,
+						askDepthWithin2c: null,
+						topBids: null,
+						topAsks: null,
+					},
+					atMs,
+				);
+				featureTelemetry?.observe(slot.tokenId, snap, atMs);
+			}
 			changed = true;
 		}
 		if (changed) emit(atMs);
@@ -319,10 +398,29 @@ export function createRewardsFactsFeed(
 				slot.generation += 1;
 				slot.book = snap.book;
 				slot.unavailableReason = snap.book ? null : snap.unavailableReason;
+				observeBookUpdateIntoEngine(snap);
 			}
 		}
 	}
 	const unsubBooks = init.books.subscribe(tokenIds, applyBookUpdate);
+	const unsubTrades = init.books.subscribeTrades
+		? init.books.subscribeTrades(tokenIds, (trade) => {
+				if (stopped) return;
+				const engine = featureEngines.get(trade.tokenId);
+				if (!engine) return;
+				engine.observeTrade({
+					observedAtMs: trade.observedAtMs,
+					price: trade.price,
+					size: trade.size,
+					side: trade.side,
+				});
+				featureTelemetry?.observe(
+					trade.tokenId,
+					engine.snapshot(trade.observedAtMs),
+					trade.observedAtMs,
+				);
+			})
+		: null;
 
 	const weatherSpec =
 		init.weatherFloorPort && init.parseWeatherSpec
@@ -382,7 +480,15 @@ export function createRewardsFactsFeed(
 
 	return {
 		current(): MarketMakerMarketFacts | null {
+			const nowMs = now();
 			const weatherState = weatherSub?.current() ?? null;
+			const streamingFeatures: Record<string, StreamingFeatureSnapshot> = {};
+			for (const slot of slots) {
+				const engine = featureEngines.get(slot.tokenId);
+				if (engine) {
+					streamingFeatures[slot.tokenId] = engine.snapshot(nowMs);
+				}
+			}
 			return {
 				conditionId: init.assignment.conditionId,
 				tokens: slots.map((s) => ({
@@ -411,6 +517,7 @@ export function createRewardsFactsFeed(
 						? { eventSumProbObservedAtMs }
 						: {}),
 				},
+				streamingFeatures,
 			};
 		},
 		subscribe(onChange) {
@@ -433,6 +540,7 @@ export function createRewardsFactsFeed(
 			clearIntervalFn(metaTimer);
 			if (eventSumProbTimer !== null) clearIntervalFn(eventSumProbTimer);
 			unsubBooks();
+			unsubTrades?.();
 			weatherSub?.stop();
 			listeners.clear();
 		},

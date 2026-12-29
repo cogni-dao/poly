@@ -149,6 +149,7 @@ function buildBlockedDecision(args: {
 		orders: [],
 		cancellations,
 		detail: args.detail,
+		plannerDigest: args.plannerDigest,
 		record: {
 			status: "blocked",
 			reason: args.reason,
@@ -372,6 +373,7 @@ export function createRewardsMakerRuntime(
 			cancellations,
 			spreadCents,
 			detail: decision.reason,
+			plannerDigest,
 			record: {
 				status: decision.status,
 				reason: decision.reason,

@@ -234,6 +234,17 @@ describe("POST /api/v1/poly/backtest", () => {
 		);
 		expect(badPatchRes.status).toBe(400);
 		expect((await badPatchRes.json()).error).toBe("patch_outside_allowlist");
+		const badLiveRes = await POST(
+			makePost(
+				JSON.stringify({
+					liveOrdersReplay: {
+						liveOrdersGzipB64: Buffer.from("not-gzip").toString("base64"),
+					},
+				}),
+			),
+		);
+		expect(badLiveRes.status).toBe(400);
+		expect((await badLiveRes.json()).error).toBe("invalid_request");
 		expect(io.startRun).not.toHaveBeenCalled();
 	});
 
@@ -472,6 +483,23 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 		expect(io.getRunStatus).toHaveBeenLastCalledWith(RUN_ID, {
 			includeMarkets: true,
 			includeFills: true,
+		});
+
+		expect(
+			(
+				await GET(
+					new Request(`${postUrl}/${RUN_ID}?include=liveReplay`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+					ctx,
+				)
+			).status,
+		).toBe(200);
+		expect(io.getRunStatus).toHaveBeenLastCalledWith(RUN_ID, {
+			includeMarkets: false,
+			includeFills: false,
+			includeLiveReplay: true,
 		});
 	});
 });

@@ -43,6 +43,7 @@
  * @public
  */
 
+import type { StreamingFeatureSnapshot } from "@/features/market-features";
 import type {
 	MarketExposureRow,
 	QuoteDecision,
@@ -128,6 +129,10 @@ export interface MarketMakerMarketFacts {
 	readonly endDateMs?: number | null | undefined;
 	/** Optional external fair-value anchor for `engineVersion: "v3"` (task.1791071405). */
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+	/** Optional streaming microstructure features keyed by tokenId (story.5071; excluded from plannerTokens/hash). */
+	readonly streamingFeatures?:
+		| Readonly<Record<string, StreamingFeatureSnapshot>>
+		| undefined;
 }
 
 /**
@@ -927,6 +932,7 @@ export function createMarketMakerRuntime(
 				...(deps.assignment.entryConfigHash
 					? { entryConfigHash: deps.assignment.entryConfigHash }
 					: {}),
+				plannerDigest: deps.plannerDigest,
 				record: {
 					planner_digest: deps.plannerDigest,
 					code_version: DEFINITION.codeVersion,
@@ -1078,6 +1084,7 @@ export function createMarketMakerRuntime(
 			...(deps.assignment.entryConfigHash
 				? { entryConfigHash: deps.assignment.entryConfigHash }
 				: {}),
+			plannerDigest: deps.plannerDigest,
 			record: {
 				planner_digest: deps.plannerDigest,
 				code_version: DEFINITION.codeVersion,

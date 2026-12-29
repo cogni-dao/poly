@@ -30,6 +30,7 @@ import {
 	BacktestStartInputSchema,
 	BacktestStartResponseSchema,
 	validateCandidatePatch,
+	validateLiveOrdersGzipB64,
 } from "@/features/backtest/contract";
 
 export const dynamic = "force-dynamic";
@@ -206,6 +207,18 @@ export const POST = wrapRouteHandlerWithLogging(
 			if (!patchCheck.ok) {
 				return NextResponse.json(
 					{ error: patchCheck.error, message: patchCheck.message },
+					{ status: 400, headers: { "cache-control": "no-store" } },
+				);
+			}
+		}
+
+		if (parsed.data.liveOrdersReplay !== undefined) {
+			const liveCheck = validateLiveOrdersGzipB64(
+				parsed.data.liveOrdersReplay.liveOrdersGzipB64,
+			);
+			if (!liveCheck.ok) {
+				return NextResponse.json(
+					{ error: liveCheck.error, message: liveCheck.message },
 					{ status: 400, headers: { "cache-control": "no-store" } },
 				);
 			}

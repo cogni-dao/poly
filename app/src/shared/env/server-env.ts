@@ -377,13 +377,13 @@ export const serverSchema = z.object({
 	// via eth_subscribe). Falls back to deriving wss:// from POLYGON_RPC_URL.
 	POLYGON_RPC_WSS_URL: optionalUrl,
 	POLY_CLOB_GEO_BLOCK_TOKEN: optionalString,
-	// User-boundary IP/country-domain awareness (task.1791071341, bug.5353). Optional; default false keeps
-	// redirects off until operator task.5555 lands poly-us*.cognidao.org DNS. When
+	// User-boundary IP/country-domain awareness (task.1791071341, bug.5353, task.1791071417).
+	// Paired-host GET/HEAD 307 redirects are enabled by default for eligible public pages
+	// (/volatility*) when siteHost maps in CLOSED_GLOBAL_TO_US / CLOSED_US_TO_GLOBAL. When
 	// POLY_TRUST_CLOUDFLARE_HEADERS is "true", visitor-geo.ts trusts CF-* headers ONLY when every
 	// present public peer IP header (x-real-ip and rightmost public x-forwarded-for) matches Cloudflare CIDRs.
 	POLY_US_HOSTS: optionalString,
 	POLY_GLOBAL_HOST: optionalString,
-	POLY_GEO_REDIRECT_ENABLED: z.enum(["true", "false"]).optional(),
 	POLY_TRUST_CLOUDFLARE_HEADERS: z.enum(["true", "false"]).optional(),
 	PAPER_SIDECAR_URL: optionalUrl,
 	// Tri-state ON THE WIRE, binary IN CODE. The deployed secret value is one of
