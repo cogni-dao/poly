@@ -516,6 +516,7 @@ class Recorder:
         self._mem_limit_mb = cgroup_memory_limit_mb()
         self._last_rss_wake = 0.0
         self._account_held: Callable[[str], bool] = lambda _cid: False
+        self._maker_rebate_enabled: Optional[bool] = None
         self._schemas: dict[str, Any] = {}
         self._catalog: Any = None
         self._fs: Any = None
@@ -589,6 +590,7 @@ class Recorder:
         clock: Callable[[], int],
         on_release: Callable[[str, str], None],
         account_held: Optional[Callable[[str], bool]] = None,
+        maker_rebate_enabled: Optional[bool] = None,
     ) -> None:
         """The venue hands over the feed clock (so replay and live share one
         time base), the callback that frees a released market and the test
@@ -597,6 +599,7 @@ class Recorder:
         self._on_release = on_release
         if account_held is not None:
             self._account_held = account_held
+        self._maker_rebate_enabled = maker_rebate_enabled
 
     # ── hooks: raw feed events (loop thread, append only) ───────────────────
 
@@ -1109,7 +1112,10 @@ class Recorder:
             max_workers=max(1, self.config.upload_concurrency if self.config else 1), thread_name_prefix="recorder-io"
         )
         self._last_flush = self._wall()
-        self.marker("boot_start", root=self._root)
+        boot_detail: dict[str, Any] = {"root": self._root}
+        if self._maker_rebate_enabled is not None:
+            boot_detail["maker_rebate_enabled"] = self._maker_rebate_enabled
+        self.marker("boot_start", **boot_detail)
         self._tasks = [
             loop.create_task(self._flush_loop(), name="recorder-flush"),
             loop.create_task(self._maintain_loop(), name="recorder-maintain"),

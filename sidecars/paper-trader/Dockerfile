@@ -32,6 +32,9 @@ RUN pip install --no-cache-dir \
 COPY server.py paper_engine.py live_feed.py instrument_loader.py recorder.py slate.py external_signals.py kalshi_orderbook.py export_tape.py catalog_feed.py replay_tape.py /app/
 
 ENV PAPER_QUEUE_POSITION=true
+ENV PAPER_PLACE_LATENCY_MS=170
+ENV PAPER_CANCEL_LATENCY_MS=40
+ENV PAPER_MAKER_REBATE_ENABLED=false
 ENV PINO_LOG_LEVEL=info
 # Cap glibc per-thread malloc arenas inside the 768 MiB container (bug.5331):
 # default 8 * host_cores retains freed pages across worker/executor/IO threads.

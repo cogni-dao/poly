@@ -40,7 +40,7 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 ## Public Surface
 
 - `server.py` — FastAPI routes, request mapping, receipts, deadlines, bootId.
-- `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel`, `use_message_queue=False`).
+- `paper_engine.py` — `Venue` (accounts, market admission, event fan-out, housekeeping) and `AccountEngine` (one `BacktestEngine` per account: `L2_MBP`, `trade_execution=True`, `queue_position` per `PAPER_QUEUE_POSITION`, `PolymarketFeeModel(maker_rebates_enabled=...)` per `PAPER_MAKER_REBATE_ENABLED`, `use_message_queue=False`).
 - `live_feed.py` — one NT `TradingNode` with NT's `PolymarketDataClient` (public market WS, random placeholder credentials, no authenticated calls, no execution client) and a fan-out actor that hands every book delta, trade print and instrument update to the `Venue`. Uses `AdaptiveInstrumentProvider` (`instrument_loader.py`) + streaming `_flush_pending_loads` (task.1791071257).
 - `instrument_loader.py` — pure 4-layer instrument metadata loader (no NT imports): L1 single-flight coalescing, L2 bounded atomic disk cache (`PAPER_INSTRUMENT_CACHE_DIR`, TTL 900 s, 512 entries / 8 MiB), L3 Gamma `/markets/keyset?condition_ids=...` batch-first (100/call, inline `feeSchedule`), L4 CLOB fallback under AIMD concurrency (`cwnd` starts 2, +1/clean window up to `RLIMIT_NOFILE//64` capped at 16, halves + honors `Retry-After` on 429/5xx).
 - `recorder.py` — market-tape recorder (task.1791071223, hub `hosted-market-tape`); see Recorder below.
@@ -53,11 +53,11 @@ Hosted paper venue for Poly. Each paper account owns one streaming NautilusTrade
 
 - **Snapshot start:** the first time an account touches a token, its engine receives the shared book as a `CLEAR` + snapshot delta batch (`OrderBook.to_deltas_c`), then the same deltas and prints every other engine receives. A feed reconnect or tick change bumps the token epoch and each engine reseeds on next use.
 - **Complement prints:** each print on one token is also fed to its complement token at `1 − p` with the opposite aggressor, same size and timestamp.
-- **Commands at receipt:** a command first drains every earlier feed event, then applies at once on the one event-loop thread that owns the feed, every engine and every handler.
+- **Commands at receipt / live arrival latency:** at zero latency (and always in `PAPER_FEED=catalog`, which fails closed on non-zero latency env vars; Slice 2b owns catalog latency in `catalog-replay-lib.ts`), a command drains earlier feed events and applies at once. In live mode with `PAPER_PLACE_LATENCY_MS=170` / `PAPER_CANCEL_LATENCY_MS=40`, commands check deadline budget before `await asyncio.sleep`, keep pumping WS frames (`cancel_pending_fill`), and re-verify deadline, `account.faulted`, `settle()`, and `book_ready` before mutating the engine.
 - **No book, no admission:** a market whose two token books have not both arrived inside the action deadline is refused `422 paper_book_unavailable`.
 - **Fault isolation:** an engine that raises or sets NT's process-global FORCE_STOP is marked faulted and FORCE_STOP is cleared before the next account runs. The faulted account answers `503 paper_account_faulted`; other accounts keep serving.
 - **Taker FOK:** a NautilusTrader limit BUY with `TimeInForce.FOK`, price = cap, quantity = `size_usdc / cap` shares. The matching engine fills it whole at or under the cap or cancels it (→ `409 fok_no_match`); it never rests.
-- **Fees:** `PolymarketFeeModel` (taker pays `qty × feeSchedule.rate × p(1−p)`; the live instrument provider attaches Gamma's `feeSchedule`). Taker fees surface as `fees_usdc`; maker rebates (NT negative commission) surface as `attributes.maker_rebate_usdc` because `fees_usdc` must be ≥ 0.
+- **Fees:** `PolymarketFeeModel(maker_rebates_enabled=...)` (taker pays `qty × feeSchedule.rate × p(1−p)`; the live instrument provider attaches Gamma's `feeSchedule`). Taker fees surface as `fees_usdc`. `PAPER_MAKER_REBATE_ENABLED=false` (default) passes `maker_rebates_enabled=False` natively to NT `1.231.0` with zero instrument metadata mutation, keeping un-earned rebates out of paper cash; opt-in `true` surfaces NT negative commission as `attributes.maker_rebate_usdc`.
 - Poly code must not add fill, queue or fee logic here. If matching needs to change, change the NT pin or configuration, or stop and report.
 
 ## HTTP contract (consumed by `PaperAdapter` and deploy qualification)
@@ -68,7 +68,7 @@ Every response carries header `X-Paper-Boot-Id`; every receipt carries `bootId`.
 | --- | --- | --- | --- |
 | `GET /healthz` | Liveness | `200 {status}` | — |
 | `GET /readyz` | Feed + memory health | `200 {status, feed, memory}` | `503 feed_not_running`; `503 feed_down` when subscribed and down > `PAPER_FEED_DOWN_READY_SECONDS` (30) |
-| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, takerFok, engine, engineVersion, queueMode}` | — |
+| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, takerFok, engine, engineVersion, queueMode, placeLatencyMs, cancelLatencyMs, makerRebateEnabled}` | — |
 | `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422 paper_maker_admission_refused` (would take), other `422` identity refusals, `504 paper_action_expired` |
 | `POST /place-taker-fok-v1` | Exact-token fill-or-kill BUY capped at `limit_price` (task.1791071183) | `200` filled `OrderReceipt` (`attributes.placement=market_fok`, `taker=true`) | `409 fok_no_match`; `422 paper_taker_admission_refused` (SELL, placement ≠ `market_fok`, orderType ≠ `FOK`, identity, off-tick cap), `422 insufficient_balance`, `422 paper_order_rejected`, `504` |
 | `POST /place-order` | Limit order (maker path when `maker_post_only`) | `200 OrderReceipt` | `422` refusal (`paper_book_unavailable`, `paper_outcome_unmapped`, `paper_price_off_tick`, `paper_order_refused`, …), `504`, `503` |

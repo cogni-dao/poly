@@ -1100,3 +1100,96 @@ def test_compute_live_calibration_metrics_avoids_simpsons_paradox():
     assert metrics["replay_pair_cost_cents"] == pytest.approx(93.5)
     assert metrics["pair_cost_bias_cents"] == pytest.approx(1.0)
 
+
+# ─── Slice 2a per-boot maker_rebate_enabled auto-detect (bug.5351) ──────────
+
+
+def test_boot_maker_rebate_enabled_auto_detect_and_legacy_fallback(monkeypatch: pytest.MonkeyPatch):
+    class FakeRoot:
+        def __init__(self, markers):
+            self.markers = markers
+
+    # Env must never override legacy boot_start auto-detection.
+    monkeypatch.setenv("PAPER_MAKER_REBATE_ENABLED", "false")
+    assert rt._boot_maker_rebate_enabled(FakeRoot([])) is True
+    assert rt._boot_maker_rebate_enabled(FakeRoot([{"kind": "boot_start", "detail": json.dumps({"root": "/x"})}])) is True
+    assert rt._boot_maker_rebate_enabled(FakeRoot([{"kind": "boot_start", "detail": "{bad-json"}])) is True
+    assert (
+        rt._boot_maker_rebate_enabled(
+            FakeRoot(
+                [
+                    {"kind": "boot_start", "detail": None},
+                    {"kind": "boot_start", "detail": json.dumps({"root": "/x", "maker_rebate_enabled": False})},
+                ]
+            )
+        )
+        is False
+    )
+    assert (
+        rt._boot_maker_rebate_enabled(
+            FakeRoot([{"kind": "boot_start", "detail": json.dumps({"root": "/x", "maker_rebate_enabled": True})}])
+        )
+        is True
+    )
+
+
+def test_replay_live_orders_defaults_rebate_false_and_zero_venue_latency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seen_kwargs: list[dict[str, Any]] = []
+    orig_venue = rt.pe.Venue
+
+    class SpyVenue(orig_venue):
+        def __init__(self, *args, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    with Session(tmp_path, "cccccccccccc") as s:
+        s.play(s.feed.frames[-1][0])
+        placed_ms = s.at(90) // 1_000_000
+    markers = table(s.root, "feed_markers")
+    boot_start = next(m for m in markers if m["kind"] == "boot_start")
+    assert json.loads(boot_start["detail"])["maker_rebate_enabled"] is False
+    live_rows = [
+        {
+            "order_id": "live-reb-1",
+            "client_order_id": "c-reb-1",
+            "observed_at": "2026-12-20T01:39:00Z",
+            "condition_id": s.cond,
+            "token_id": s.tokens[1],
+            "side": "BUY",
+            "limit_price": 0.43,
+            "size_shares": 10.0,
+            "placed_ms": placed_ms,
+            "cancel_ms": None,
+            "algorithm_id": "poly.market-maker.two-sided",
+            "planner_digest": "a" * 40,
+            "config_hash": "sha256:entry-1",
+            "tape_gap_free": True,
+            "live_filled_shares": 10.0,
+            "live_fill_count": 1,
+            "live_fee_usdc": 0.0,
+            "live_avg_price": 0.43,
+            "live_fills": [{"ts_ms": placed_ms + 1000, "qty": 10.0, "price": 0.43, "fee_usdc": 0.0}],
+            "live_markout_30s": None,
+            "order_class": "rest",
+            "exclusion_reason": None,
+        },
+    ]
+    live_path = tmp_path / "live-reb.jsonl"
+    live_path.write_text("\n".join(json.dumps(r) for r in live_rows) + "\n")
+    monkeypatch.setattr(rt.pe, "Venue", SpyVenue)
+
+    rep_default = rt.run_live_orders([str(s.root)], live_path, 1000.0, queue_position=True)
+    assert rep_default["maker_rebate_enabled"] is False
+    assert seen_kwargs and all(
+        k.get("place_latency_ms") == 0 and k.get("cancel_latency_ms") == 0 and k.get("maker_rebate_enabled") is False
+        for k in seen_kwargs
+    )
+
+    seen_kwargs.clear()
+    rep_opt_in = rt.run_live_orders([str(s.root)], live_path, 1000.0, queue_position=True, maker_rebate_enabled=True)
+    assert rep_opt_in["maker_rebate_enabled"] is True
+    assert seen_kwargs and all(
+        k.get("place_latency_ms") == 0 and k.get("cancel_latency_ms") == 0 and k.get("maker_rebate_enabled") is True
+        for k in seen_kwargs
+    )
+
