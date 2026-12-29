@@ -62,6 +62,9 @@ jobs:
       - name: Verify game capture coverage and file limits
         run: node scripts/quant/capture-game.test.mjs
 
+      - name: Verify backtest dataset manifests
+        run: pnpm exec tsx scripts/quant/verify-dataset-manifests.ts
+
       # The backtest's tape converter (task.1791071242) ran in no CI lane; its pytest needs only these three libraries.
       - name: Planner replay tape converter tests
         run: |

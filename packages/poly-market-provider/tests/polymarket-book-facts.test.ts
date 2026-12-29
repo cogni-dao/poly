@@ -1306,4 +1306,65 @@ describe("bidDepthWithin2c shadow telemetry (task.1791071296)", () => {
 
     await client.close();
   });
+
+  it("computes askDepthWithin2c and bounded top-5 sorted levels (story.5071)", async () => {
+    const { client, socket, facts, setClock } = harness([TOKEN_A]);
+    socket.message(
+      book(
+        TOKEN_A,
+        [
+          ["0.44", "9"],
+          ["0.49", "20"],
+          ["0.50", "10"],
+          ["0.47", "100"],
+          ["0.48", "30"],
+          ["0.45", "8"],
+          ["0.46", "7"],
+        ],
+        [
+          ["0.57", "40"],
+          ["0.52", "15"],
+          ["0.54", "25"],
+          ["0.51", "5"],
+          ["0.53", "35"],
+          ["0.55", "45"],
+          ["0.56", "55"],
+        ]
+      )
+    );
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        bestBid: 0.5,
+        bestAsk: 0.51,
+        bidDepthWithin2c: 60,
+        askDepthWithin2c: 55, // 0.51 (5) + 0.52 (15) + 0.53 (35); 0.54 excluded
+        topBids: [
+          { price: 0.5, size: 10 },
+          { price: 0.49, size: 20 },
+          { price: 0.48, size: 30 },
+          { price: 0.47, size: 100 },
+          { price: 0.46, size: 7 },
+        ],
+        topAsks: [
+          { price: 0.51, size: 5 },
+          { price: 0.52, size: 15 },
+          { price: 0.53, size: 35 },
+          { price: 0.54, size: 25 },
+          { price: 0.55, size: 45 },
+        ],
+      },
+    });
+
+    setClock(1_100);
+    socket.message(change(TOKEN_A, "0.53", "10", "SELL", "0.50", "0.51"));
+    expect(facts.at(-1)).toMatchObject({
+      status: "available",
+      top: {
+        askDepthWithin2c: 30, // 0.51 (5) + 0.52 (15) + 0.53 (10)
+      },
+    });
+
+    await client.close();
+  });
 });

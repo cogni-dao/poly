@@ -67,6 +67,12 @@ export interface BookTopQuality {
   readonly prunedLevels: number;
 }
 
+/** One resting price level of an outcome token's CLOB book. */
+export interface BookLevel {
+  readonly price: number;
+  readonly size: number;
+}
+
 /** Top of one outcome token's book. Prices are probabilities in (0, 1); sizes are shares. */
 export interface BookTop {
   readonly tokenId: string;
@@ -77,6 +83,12 @@ export interface BookTop {
   readonly bidDepthWithin2c?: number;
   readonly bestAsk: number;
   readonly bestAskSize: number;
+  /** Sum of resting ask sizes where `price <= bestAsk + 0.02 + 1e-9` (story.5071). */
+  readonly askDepthWithin2c?: number;
+  /** Up to 5 best resting bid levels sorted descending by price (story.5071). */
+  readonly topBids?: readonly BookLevel[];
+  /** Up to 5 best resting ask levels sorted ascending by price (story.5071). */
+  readonly topAsks?: readonly BookLevel[];
   /** Venue tick from the snapshot or a later `tick_size_change`; `null` when the stream never stated it (read token metadata instead). */
   readonly tickSize: number | null;
   /** Venue frame timestamp, epoch ms. */

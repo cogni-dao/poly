@@ -3358,6 +3358,9 @@ function createContainer(): Container {
 													providerLog,
 												),
 											readMetadata: marketSources.readMetadata,
+											logger: providerLog,
+											lane: resolvedLane.lane,
+											mode: laneVenue,
 											weatherFloorPort: metarFeed,
 											expectsWeatherFloor: (input) =>
 												metarParserModule.expectsWeatherFloor({

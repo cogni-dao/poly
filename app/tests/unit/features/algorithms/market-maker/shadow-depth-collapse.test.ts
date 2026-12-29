@@ -367,8 +367,12 @@ describe("createMarketMakerFactsFeed shadow depth collapse integration", () => {
 		emit(makeUpdate(TOKEN_A, 1_100, 20, 0.5, 0.52, 0.01));
 		emit(makeUpdate(TOKEN_B, 1_150, 25, 0.48, 0.5, 0.01));
 
-		expect(infoLines).toHaveLength(1);
-		expect(infoLines[0]?.obj).toEqual({
+		const collapseLines = infoLines.filter(
+			(line) =>
+				line.obj.event === EVENT_NAMES.POLY_MARKET_MAKER_SHADOW_DEPTH_COLLAPSE,
+		);
+		expect(collapseLines).toHaveLength(1);
+		expect(collapseLines[0]?.obj).toEqual({
 			event: EVENT_NAMES.POLY_MARKET_MAKER_SHADOW_DEPTH_COLLAPSE,
 			billing_account_id: "acct-test",
 			lane: "candidate-a",
@@ -393,7 +397,7 @@ describe("createMarketMakerFactsFeed shadow depth collapse integration", () => {
 			tick_size_a: 0.01,
 			tick_size_b: 0.01,
 		});
-		expect(infoLines[0]?.msg).toBe(
+		expect(collapseLines[0]?.msg).toBe(
 			"shadow dual-side 2c bid depth collapse detected",
 		);
 
