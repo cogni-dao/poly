@@ -232,16 +232,19 @@ class RecorderConfig:
     env: str
     boot_id: str
     storage_options: dict[str, Any] = field(default_factory=dict)
-    # Sized for the preview 768 MiB container (bug.5331 / bug.5267):
-    # preview measured 1,600-2,400 ev/s (~24-26 B/ev compressed Parquet).
-    # At 900k flush_events (old PR #702 default), 20/20 boots OOM-killed at
-    # 6-10 min right after the first flush (buffer + Arrow pool + 52-197 s
-    # upload overlap). 120k flushes every ~50-75 s (~24 MB raw est), and 240k
-    # max_events leaves a full batch of headroom while uploads complete.
+    # Sized for the preview 768 MiB container (bug.5331 / bug.5267 / bug.5355):
+    # preview measured 1,600-2,400 ev/s steady and up to ~3,400 ev/s peak
+    # (~24-26 B/ev compressed Parquet). At 900k flush_events (old PR #702
+    # default), 20/20 boots OOM-killed at 6-10 min right after the first flush
+    # (buffer + Arrow pool + 52-197 s upload overlap). 120k flush_events yields
+    # ~3,692 ev/s at 1.3 s RTT across ~200 files with 8 sliding I/O workers
+    # (clearing 3,400 ev/s with -33% fewer R2 PUTs than 80k), and 320k
+    # max_events / 64 MB leaves headroom for an in-flight batch plus peak
+    # ingress while concurrent Arrow->Parquet encodes stay capped at 2.
     flush_seconds: float = 120.0
     flush_events: int = 120_000
-    max_events: int = 240_000
-    max_bytes: int = 48_000_000  # max_events x BYTES_DATA_EVENT: aligned with event cap
+    max_events: int = 320_000
+    max_bytes: int = 64_000_000  # max_events x BYTES_DATA_EVENT: aligned with event cap
     daily_cap_bytes: int = 2_000_000_000
     hold_seconds: float = 6 * 3600.0
     close_poll_seconds: float = 300.0
@@ -255,12 +258,14 @@ class RecorderConfig:
     # NautilusTrader's catalog keeps one directory per instrument and records the
     # instrument only in each file's metadata, so a flush is one Parquet per
     # instrument and type. With PyArrow C++ thread pools pinned to 1,
-    # encoding ~1k rows takes ~1 ms CPU while R2 PUTs are
-    # RTT-bound (~1.1-1.5 s), so 4 I/O workers finish ~120 files in ~33-45 s
-    # (well inside flush_seconds=120) while halving concurrent worker arenas and
-    # encoded Parquet buffers compared with 8 workers (bug.5331).
-    upload_concurrency: int = 4
-    # Bounded number of Parquet files encoded/uploaded concurrently per wave.
+    # encoding ~1k rows takes ~1 ms CPU while R2 PUTs are RTT-bound
+    # (~1.1-1.5 s), so a sliding pool of 8 I/O workers finishes ~200 files in
+    # ~32.5 s (no wave barriers, bug.5355) while `encode_concurrency=2` caps
+    # concurrent Parquet encodes and temporary Arrow/buffer spikes.
+    upload_concurrency: int = 8
+    encode_concurrency: int = 2
+    # Deprecated no-op retained for backwards compatibility with caller kwargs;
+    # uploads now use a sliding window bounded by `upload_concurrency`.
     upload_wave_files: int = 8
     # Early flush trigger when cgroup memory limit is known (e.g. 0.75 * 768 =
     # 576 MiB), preferring `cgroup_mb` (falling back to `rss_anon_mb`, then
@@ -400,7 +405,9 @@ class _Job:
     table: Any
     events: int
     rows: Optional[str] = None  # the row table's name; None for catalog data
+    nbytes: int = 0  # charged buffer bytes represented by this job
     done: bool = False
+    released: bool = False  # loop-thread-only: retired from batch and global counters
     size: int = 0
     payload: Optional[bytes] = None  # compressed Parquet bytes kept on retry (10x smaller than Arrow)
     lock: threading.Lock = field(default_factory=threading.Lock)  # one attempt at a time per file
@@ -513,6 +520,7 @@ class Recorder:
         self._hook_logged: set[str] = set()
         self._uploaded = 0  # bytes of every upload that completed, drained at each flush
         self._uploaded_lock = threading.Lock()
+        self._encode_sem = threading.Semaphore(max(1, config.encode_concurrency if config is not None else 1))
         self._mem_limit_mb = cgroup_memory_limit_mb()
         self._last_rss_wake = 0.0
         self._account_held: Callable[[str], bool] = lambda _cid: False
@@ -1142,14 +1150,18 @@ class Recorder:
     async def _flush_loop(self) -> None:
         cfg = self.config
         assert cfg is not None and self._wake is not None
+        drain_now = False
         while True:
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=cfg.flush_seconds)
-            except asyncio.TimeoutError:
-                pass
-            self._wake.clear()
+            if not drain_now:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=cfg.flush_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                self._wake.clear()
+            drain_now = False
             try:
                 await self.flush()
+                drain_now = not self._pending and self._open.events >= cfg.flush_events
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - the recorder must never stop
@@ -1188,6 +1200,11 @@ class Recorder:
                 self._pending.append(self._open)
                 self._open = _Batch()
             flushed_events = 0
+
+            def _on_released(n: int) -> None:
+                nonlocal flushed_events
+                flushed_events += n
+
             while self._pending:
                 batch = self._pending[0]
                 batch.inflight = True
@@ -1222,7 +1239,7 @@ class Recorder:
                                 error=f"{type(exc).__name__}: {exc}"[:200],
                             )
                             continue
-                    await self._upload(batch)
+                    await self._upload(batch, _on_released)
                 except Exception as exc:  # noqa: BLE001 - retry at the next flush
                     self._upload_failures += 1
                     log.warning(
@@ -1239,9 +1256,14 @@ class Recorder:
                     batch.inflight = False
                 if batch in self._pending:
                     self._pending.remove(batch)
-                    self._buffer_events -= batch.events
-                    self._buffer_bytes -= batch.bytes
-                flushed_events += batch.events
+                    residual_events = batch.events
+                    residual_bytes = batch.bytes
+                    if residual_events or residual_bytes:
+                        self._buffer_events = max(0, self._buffer_events - residual_events)
+                        self._buffer_bytes = max(0, self._buffer_bytes - residual_bytes)
+                        flushed_events += residual_events
+                        batch.events = 0
+                        batch.bytes = 0
             # Bytes are counted once, as each file completes, so a timed-out
             # attempt that lands late (or whose batch was dropped) is neither
             # missed nor counted twice.
@@ -1345,18 +1367,20 @@ class Recorder:
         assert cfg is not None
         step = cfg.slice_rows
         jobs: list[_Job] = []
-        groups: dict[tuple[type, str], list[Any]] = {}
+        groups: dict[tuple[bool, type, str], list[Any]] = {}
         for key in ("instruments", "deltas", "trades"):
+            is_instrument = key == "instruments"
             items = batch.data[key]
             batch.data[key] = []  # drop source list as soon as it is consumed (avoid triple-copy)
             for i in range(0, len(items), step):
                 for obj in items[i : i + step]:
-                    ident = obj.id.value if key == "instruments" else obj.instrument_id.value
-                    groups.setdefault((type(obj), ident), []).append(obj)
+                    ident = obj.id.value if is_instrument else obj.instrument_id.value
+                    groups.setdefault((is_instrument, type(obj), ident), []).append(obj)
                 await asyncio.sleep(0)
             del items
         for key in list(groups.keys()):
-            cls, ident = key
+            is_instrument, cls, ident = key
+            unit_bytes = BYTES_INSTRUMENT if is_instrument else BYTES_DATA_EVENT
             raw_objs = groups.pop(key)
             objs = await _by_ts_init(raw_objs, step)
             del raw_objs
@@ -1364,7 +1388,14 @@ class Recorder:
             for chunk in _precision_chunks(objs, step):
                 table = self._catalog._objects_to_table(chunk, data_cls=cls)
                 start, end = self._interval(directory, chunk[0].ts_init, chunk[-1].ts_init)
-                jobs.append(_Job(f"{directory}/{_filename(start, end)}", table, len(chunk)))
+                jobs.append(
+                    _Job(
+                        f"{directory}/{_filename(start, end)}",
+                        table,
+                        len(chunk),
+                        nbytes=len(chunk) * unit_bytes,
+                    )
+                )
                 await asyncio.sleep(0)
             del objs
         for name, rows in batch.rows.items():
@@ -1372,7 +1403,16 @@ class Recorder:
                 continue
             table = _rows_table(rows, self._schemas[name])
             first, last = rows[0]["seq"], rows[-1]["seq"]
-            jobs.append(_Job(f"{self._root}/tables/{name}/{first:012d}-{last:012d}.parquet", table, len(rows), rows=name))
+            row_bytes = sum(_row_nbytes(name, r) for r in rows)
+            jobs.append(
+                _Job(
+                    f"{self._root}/tables/{name}/{first:012d}-{last:012d}.parquet",
+                    table,
+                    len(rows),
+                    rows=name,
+                    nbytes=row_bytes,
+                )
+            )
         batch.data = {"deltas": [], "trades": [], "instruments": []}
         return jobs
 
@@ -1387,54 +1427,134 @@ class Recorder:
         self._last_ends[directory] = end
         return start, end
 
-    async def _upload(self, batch: _Batch) -> None:
-        """Upload every file of the batch from the worker pool in bounded waves.
-        Files that landed stay marked done, so a retry sends only the rest."""
+    def _release_job(self, batch: _Batch, job: _Job) -> int:
+        """Loop-thread-only. Retires a completed job once from batch and global
+        counters so incoming events regain headroom mid-flush. Clearing
+        `batch.rows[job.rows]` ensures `_discard()` never double-subtracts
+        already-released rows."""
+        if not job.done or job.released:
+            return 0
+        job.released = True
+        if job.rows:
+            batch.rows[job.rows].clear()
+        batch.events = max(0, batch.events - job.events)
+        batch.bytes = max(0, batch.bytes - job.nbytes)
+        self._buffer_events = max(0, self._buffer_events - job.events)
+        self._buffer_bytes = max(0, self._buffer_bytes - job.nbytes)
+        return job.events
+
+    async def _upload(self, batch: _Batch, on_released: Optional[Callable[[int], None]] = None) -> None:
+        """Upload every file of the batch from the worker pool using a sliding
+        bounded concurrency window (per-job deadlines, no wave barrier).
+        Files that landed stay marked done and are retired immediately so a
+        retry sends only the rest and incoming events regain headroom."""
         cfg = self.config
         assert cfg is not None and self._executor is not None
         loop = asyncio.get_running_loop()
-        remaining = [job for job in (batch.jobs or []) if not job.done]
-        wave_size = max(1, cfg.upload_wave_files)
-        for start in range(0, len(remaining), wave_size):
-            wave = remaining[start : start + wave_size]
-            futures = [loop.run_in_executor(self._executor, self._put, job) for job in wave]
-            done, pending = await asyncio.wait(futures, timeout=cfg.write_timeout_seconds)
+
+        def _retire(job: _Job) -> None:
+            released = self._release_job(batch, job)
+            if released and on_released is not None:
+                on_released(released)
+
+        # Drain any stragglers that finished after a previous timeout/failure
+        # without taking `job.lock`.
+        remaining_jobs: list[_Job] = []
+        for job in batch.jobs or []:
+            if job.done:
+                _retire(job)
+            else:
+                remaining_jobs.append(job)
+
+        if not remaining_jobs:
+            batch.jobs = []
+            return
+
+        max_in_flight = max(1, cfg.upload_concurrency)
+        remaining = iter(remaining_jobs)
+        pending: dict[asyncio.Future[Any], tuple[_Job, float]] = {}
+        completed_since_release = 0
+        first_error: Optional[BaseException] = None
+        exhausted = False
+
+        def _refill() -> None:
+            nonlocal exhausted
+            while not exhausted and len(pending) < max_in_flight:
+                try:
+                    job = next(remaining)
+                except StopIteration:
+                    exhausted = True
+                    break
+                future = loop.run_in_executor(self._executor, self._put, job)
+                pending[future] = (job, loop.time() + cfg.write_timeout_seconds)
+
+        try:
+            _refill()
+            while pending:
+                now = loop.time()
+                earliest = min(dl for _, dl in pending.values())
+                wait_timeout = max(0.0, earliest - now)
+                done, _ = await asyncio.wait(
+                    pending.keys(),
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                # Process ALL clean completions before raising `first_error` or
+                # checking deadlines so already-landed files are always retired.
+                for future in done:
+                    job, _ = pending.pop(future)
+                    exc = future.exception() if not future.cancelled() else asyncio.CancelledError()
+                    if exc is not None:
+                        if first_error is None:
+                            first_error = exc
+                    else:
+                        _retire(job)
+                        completed_since_release += 1
+                        if completed_since_release >= 16:
+                            release_pyarrow_memory()
+                            completed_since_release = 0
+                if first_error is not None:
+                    raise first_error
+                if not done:
+                    raise asyncio.TimeoutError("recorder upload timed out")
+                now = loop.time()
+                if any(dl <= now for _, dl in pending.values()):
+                    raise asyncio.TimeoutError("recorder upload timed out")
+                _refill()
+        finally:
             for future in pending:
                 future.cancel()
                 # Retrieve any late worker exception so asyncio logs no warning.
                 future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
-            errors = [e for e in (f.exception() for f in done) if e is not None]
             release_pyarrow_memory()
-            if pending:
-                raise asyncio.TimeoutError("recorder upload timed out")
-            if errors:
-                raise errors[0]
         batch.jobs = []
 
     def _put(self, job: _Job) -> None:
         """Worker thread. pyarrow and fsspec only: no NautilusTrader call.
         An object-store PUT is idempotent, so it skips the existence probe
         (two extra round trips per file); a local write keeps it. Encodes the
-        Arrow table to compressed bytes and releases the table before upload so
-        retries keep ~24 B/event instead of full Arrow columns."""
+        Arrow table to compressed bytes (bounded by `_encode_sem`) and releases
+        the table before upload so retries keep ~24 B/event instead of full
+        Arrow columns."""
         with job.lock:
             if job.done:
                 return  # a straggling attempt landed while this one waited
             fs = self._fs
             if self._local and fs.exists(job.path):
-                job.done = True  # an earlier attempt landed; it counted its own bytes
                 job.table = None
                 job.payload = None
+                job.done = True  # an earlier attempt landed; it counted its own bytes
                 return
             if job.payload is None:
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                sink = pa.BufferOutputStream()
-                pq.write_table(job.table, sink, row_group_size=5_000)
-                job.payload = sink.getvalue().to_pybytes()
-                del sink
-                job.table = None
+                with self._encode_sem:
+                    sink = pa.BufferOutputStream()
+                    pq.write_table(job.table, sink, row_group_size=5_000)
+                    job.payload = sink.getvalue().to_pybytes()
+                    del sink
+                    job.table = None
             data = job.payload
             if self._local:
                 fs.mkdirs(job.path.rsplit("/", 1)[0], exist_ok=True)
@@ -1449,11 +1569,12 @@ class Recorder:
                 # An object-store PUT lands whole or not at all.
                 with fs.open(job.path, "wb") as f:
                     f.write(data)
-            job.size = len(data)
-            job.done = True
+            job.table = None
             job.payload = None
+            job.size = len(data)
             with self._uploaded_lock:
                 self._uploaded += job.size
+            job.done = True
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────

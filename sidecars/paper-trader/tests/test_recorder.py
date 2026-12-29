@@ -1061,7 +1061,8 @@ def test_a_rows_only_batch_that_cannot_be_built_is_visible(tmp_path, monkeypatch
 
 def test_a_flush_uploads_its_files_from_a_bounded_pool(tmp_path, monkeypatch):
     """One Parquet per instrument and type (NautilusTrader's layout), uploaded
-    8 at a time: wall time follows files / pool, never more than the pool at once."""
+    from a bounded sliding pool: wall time follows files / pool, never more than
+    the pool at once."""
     recorder = make_recorder(tmp_path, upload_concurrency=4, slice_rows=50)
     feed, venue = make_venue(recorder)
     real_put = recorder._put
@@ -1086,10 +1087,10 @@ def test_a_flush_uploads_its_files_from_a_bounded_pool(tmp_path, monkeypatch):
         real_upload = recorder._upload
         upload_wall = {"s": 0.0}
 
-        async def timed_upload(batch):
+        async def timed_upload(batch, on_released=None):
             u0 = time.perf_counter()
             try:
-                await real_upload(batch)
+                await real_upload(batch, on_released)
             finally:
                 upload_wall["s"] += time.perf_counter() - u0
 
@@ -1171,14 +1172,18 @@ def test_nautilus_catalog_cannot_hold_two_instruments_in_one_file(tmp_path):
 
 
 def test_default_caps_let_the_event_trigger_fire_before_either_buffer_cap():
-    """bug.5331: sized for the 768 MiB Akash container. At 1,600-2,400 ev/s on
-    preview, 120k events flushes every ~50-75 s (~24 MB raw est), and 240k
-    max_events gives a full batch of upload headroom without OOMing."""
+    """bug.5331 / bug.5355: sized for the 768 MiB Akash container. At
+    1,600-2,400 ev/s steady (3,400 ev/s peak), 120k flush_events clears peak
+    with 8 sliding I/O workers (~3,692 ev/s at 1.3s RTT across ~200 files),
+    320k max_events / 64 MB absorbs upload overlap, and encode_concurrency=2
+    bounds concurrent Arrow->Parquet encodes."""
     cfg = rec.RecorderConfig(uri="file:///x", env="e", boot_id="b")
-    assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (120.0, 120_000, 240_000)
+    assert (cfg.flush_seconds, cfg.flush_events, cfg.max_events) == (120.0, 120_000, 320_000)
+    assert cfg.max_bytes == 64_000_000
     assert cfg.max_events * rec.BYTES_DATA_EVENT <= cfg.max_bytes
     assert cfg.flush_events < cfg.max_events
-    assert cfg.upload_concurrency == 4
+    assert cfg.upload_concurrency == 8
+    assert cfg.encode_concurrency == 2
     assert cfg.upload_wave_files == 8
     assert cfg.flush_rss_ratio == 0.75
 
@@ -1539,3 +1544,513 @@ def test_upgrade_hold_and_sweep_hold_seconds_and_probe_cap(tmp_path):
         await recorder.stop()
 
     asyncio.run(scenario())
+
+
+# ── bug.5355: sliding upload pool, encode semaphore, incremental release ────
+
+
+def _make_fake_s3(write_hook=None):
+    import io
+
+    class _Buf(io.BytesIO):
+        def __init__(self, path: str, on_close):
+            super().__init__()
+            self._path = path
+            self._on_close = on_close
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            if exc[0] is None:
+                self._on_close(self._path, self.getvalue())
+            return False
+
+    class FakeS3:
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+            self.lock = threading.Lock()
+
+        def open(self, path, mode):
+            if write_hook is not None:
+                write_hook(path)
+
+            def _commit(p: str, data: bytes) -> None:
+                with self.lock:
+                    self.objects[p] = data
+
+            return _Buf(path, _commit)
+
+    return FakeS3()
+
+
+def test_incremental_mid_flush_release_and_discard_after_row_release(tmp_path):
+    """bug.5355 (a): completed jobs free buffer headroom mid-flush before slow
+    jobs finish; `_prepare()` preserves per-job `nbytes` across instruments vs
+    deltas vs rows; `_discard()` after a row job releases never double-subtracts
+    or suppresses `gap` markers."""
+    import pyarrow as pa
+
+    recorder = make_recorder(tmp_path, upload_concurrency=2, slice_rows=50)
+    feed, venue = make_venue(recorder)
+    slow_gate = threading.Event()
+    fast_lock = threading.Lock()
+    fast_claimed = {"yes": False}
+    real_put = recorder._put
+
+    def gated_put(job):
+        if job.rows is None:
+            is_fast = False
+            with fast_lock:
+                if not fast_claimed["yes"]:
+                    fast_claimed["yes"] = True
+                    is_fast = True
+            if not is_fast:
+                slow_gate.wait(timeout=5.0)
+        real_put(job)
+
+    async def scenario():
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 30))
+        initial_events = recorder._buffer_events
+        initial_bytes = recorder._buffer_bytes
+        assert initial_events > 100 and initial_bytes > 0
+
+        # Verify exact per-job nbytes without cross-job delta shifting.
+        batch = recorder._open
+        recorder._open = rec._Batch()
+        recorder._pending.append(batch)
+        batch.jobs = await recorder._prepare(batch)
+        assert sum(j.events for j in batch.jobs) == initial_events
+        assert sum(j.nbytes for j in batch.jobs) == initial_bytes
+        assert any(j.nbytes == rec.BYTES_INSTRUMENT for j in batch.jobs if j.rows is None)
+        assert any(j.rows == rec.TABLE_MARKERS for j in batch.jobs)
+
+        recorder._put = gated_put  # type: ignore[method-assign]
+        flush_task = asyncio.create_task(recorder.flush())
+        for _ in range(200):
+            if recorder._buffer_events < initial_events:
+                break
+            await asyncio.sleep(0.01)
+        assert not flush_task.done()
+        released_mid = [j for j in batch.jobs if j.released]
+        assert released_mid
+        assert recorder._buffer_events == initial_events - sum(j.events for j in released_mid)
+        assert recorder._buffer_bytes == initial_bytes - sum(j.nbytes for j in released_mid)
+        slow_gate.set()
+        await flush_task
+        recorder._put = real_put  # type: ignore[method-assign]
+        assert recorder._buffer_events == 0 and recorder._buffer_bytes == 0
+        assert recorder._total_events == initial_events
+
+        # `_discard()` after a row job has already released must not double-subtract
+        # or suppress the gap marker for remaining unreleased data.
+        victim = rec._Batch()
+        marker_row = {"seq": 1, "ts_ns": 10, "kind": "subscribe", "condition_id": None, "token_id": None, "instrument_id": None, "epoch": None, "detail": None}
+        cmd_row = {"seq": 2, "received_ns": 11, "applied_ns": 11, "command": "place_maker", "account_hash": "h", "client_order_id": "c1", "order_id": None, "market_id": None, "token_id": None, "outcome": None, "side": None, "size_usdc": None, "limit_price": None, "post_only": True, "fill_or_kill": False, "result": "accepted", "http_status": 200, "code": None, "request": None, "receipt": None}
+        victim.rows[rec.TABLE_MARKERS].append(marker_row)
+        victim.rows[rec.TABLE_COMMANDS].append(cmd_row)
+        victim.iids.add("0xabc-1.POLYMARKET")
+        delta_events = 100
+        delta_bytes = delta_events * rec.BYTES_DATA_EVENT
+        marker_bytes = rec._row_nbytes(rec.TABLE_MARKERS, marker_row)
+        cmd_bytes = rec.BYTES_COMMAND
+        victim.events = delta_events + 2
+        victim.bytes = delta_bytes + marker_bytes + cmd_bytes
+        victim.first_ns, victim.last_ns = 10, 20
+        recorder._buffer_events = victim.events
+        recorder._buffer_bytes = victim.bytes
+        j_markers = rec._Job("bucket/m.parquet", pa.table({"a": [1]}), 1, rows=rec.TABLE_MARKERS, nbytes=marker_bytes, done=True)
+        j_cmds = rec._Job("bucket/c.parquet", pa.table({"a": [1]}), 1, rows=rec.TABLE_COMMANDS, nbytes=cmd_bytes)
+        j_data = rec._Job("bucket/d.parquet", pa.table({"a": [1]}), delta_events, nbytes=delta_bytes)
+        victim.jobs = [j_markers, j_cmds, j_data]
+
+        assert recorder._release_job(victim, j_markers) == 1
+        assert victim.rows[rec.TABLE_MARKERS] == []
+        assert recorder._buffer_events == delta_events + 1
+        assert recorder._buffer_bytes == delta_bytes + cmd_bytes
+
+        dropped_e, dropped_b = recorder._discard(victim)
+        assert dropped_e == delta_events and dropped_b == delta_bytes
+        assert len(recorder._open.rows[rec.TABLE_COMMANDS]) == 1
+        assert recorder._open.rows[rec.TABLE_MARKERS] == []
+        assert recorder._buffer_events == 1 and recorder._buffer_bytes == cmd_bytes
+
+        recorder._lose("recorder_buffer_overflow", dropped_e, dropped_b, [victim])
+        gaps = [m for m in recorder._open.rows[rec.TABLE_MARKERS] if m["kind"] == "gap"]
+        assert len(gaps) == 1 and json.loads(gaps[0]["detail"])["dropped_events"] == delta_events
+        await recorder.stop()
+
+    asyncio.run(scenario())
+
+
+def test_partial_failure_timeout_and_straggler_eviction_conserve_counters(tmp_path):
+    """bug.5355 (b): partial upload failure, timeout, and post-straggler
+    eviction keep exact `_total_events`, `_buffer_events`, `_buffer_bytes`,
+    and `_uploaded` with zero double-decrement or underflow."""
+    import pyarrow as pa
+
+    # Sub-case 1: partial failure + retry (j1 and j3 land deterministically before j2 raises).
+    recorder = make_recorder(tmp_path / "partial", upload_concurrency=3, max_events=10_000, max_bytes=10_000_000)
+    fail_once = {"armed": True}
+    attempt_paths: list[str] = []
+    other_done = {"count": 0}
+    other_lock = threading.Lock()
+    others_finished = threading.Event()
+    real_put1 = recorder._put
+
+    def write_hook(path: str) -> None:
+        attempt_paths.append(path)
+        if path.endswith("j2.parquet") and fail_once["armed"]:
+            fail_once["armed"] = False
+            others_finished.wait(timeout=5.0)
+            time.sleep(0.05)
+            raise OSError("transient 503 on j2")
+
+    def wrapped_put1(job):
+        try:
+            real_put1(job)
+        finally:
+            if not job.path.endswith("j2.parquet"):
+                with other_lock:
+                    other_done["count"] += 1
+                    if other_done["count"] >= 2:
+                        others_finished.set()
+
+    recorder._fs = _make_fake_s3(write_hook)
+    recorder._local = False
+    recorder._put = wrapped_put1  # type: ignore[method-assign]
+
+    async def scenario_partial():
+        recorder._wake = asyncio.Event()
+        recorder._lock = asyncio.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+
+        recorder._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="recorder-io")
+        try:
+            batch = rec._Batch()
+            jobs = [
+                rec._Job("b/e/boot/data/j1.parquet", pa.table({"a": [1, 2]}), 10, nbytes=2_000),
+                rec._Job("b/e/boot/data/j2.parquet", pa.table({"a": [3, 4]}), 20, nbytes=4_000),
+                rec._Job("b/e/boot/data/j3.parquet", pa.table({"a": [5, 6]}), 30, nbytes=6_000),
+            ]
+            batch.jobs = jobs
+            batch.events = 60
+            batch.bytes = 12_000
+            recorder._pending.append(batch)
+            recorder._buffer_events = 60
+            recorder._buffer_bytes = 12_000
+
+            await recorder.flush()
+            assert recorder._upload_failures == 1
+            assert jobs[0].released and not jobs[1].released and jobs[2].released
+            assert recorder._buffer_events == 20 and recorder._buffer_bytes == 4_000
+            assert recorder._total_events == 40
+            assert recorder._total_bytes == jobs[0].size + jobs[2].size
+            assert recorder._uploaded == 0
+
+            attempt_paths.clear()
+            await recorder.flush()
+            assert attempt_paths == ["b/e/boot/data/j2.parquet"]
+            assert recorder._buffer_events == 0 and recorder._buffer_bytes == 0
+            assert recorder._total_events == 60
+            assert recorder._total_bytes == jobs[0].size + jobs[1].size + jobs[2].size
+            assert recorder._uploaded == 0
+        finally:
+            recorder._executor.shutdown(wait=True)
+
+    asyncio.run(scenario_partial())
+
+    # Sub-case 2: timeout + late straggler + remainder eviction.
+    recorder2 = make_recorder(
+        tmp_path / "timeout",
+        upload_concurrency=2,
+        write_timeout_seconds=0.10,
+        max_events=100,
+        max_bytes=100_000,
+    )
+    straggler_done = threading.Event()
+    real_put2 = recorder2._put
+
+    def slow_j2(job):
+        if job.path.endswith("j2.parquet"):
+            time.sleep(0.25)
+            real_put2(job)
+            straggler_done.set()
+            return
+        real_put2(job)
+
+    recorder2._fs = _make_fake_s3()
+    recorder2._local = False
+    recorder2._put = slow_j2  # type: ignore[method-assign]
+
+    async def scenario_timeout_evict():
+        recorder2._wake = asyncio.Event()
+        recorder2._lock = asyncio.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+
+        recorder2._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recorder-io")
+        try:
+            batch = rec._Batch()
+            j1 = rec._Job("b/e/boot/data/j1.parquet", pa.table({"a": [1]}), 40, nbytes=40 * rec.BYTES_DATA_EVENT)
+            j2 = rec._Job("b/e/boot/data/j2.parquet", pa.table({"a": [2]}), 50, nbytes=50 * rec.BYTES_DATA_EVENT)
+            batch.jobs = [j1, j2]
+            batch.events = 90
+            batch.bytes = 90 * rec.BYTES_DATA_EVENT
+            batch.iids.add("0xabc-1.POLYMARKET")
+            recorder2._pending.append(batch)
+            recorder2._buffer_events = 90
+            recorder2._buffer_bytes = 90 * rec.BYTES_DATA_EVENT
+
+            await recorder2.flush()
+            assert recorder2._upload_failures == 1
+            assert j1.released and not j2.released
+            assert recorder2._buffer_events == 50 and recorder2._buffer_bytes == 50 * rec.BYTES_DATA_EVENT
+            assert recorder2._total_events == 40 and recorder2._total_bytes == j1.size
+
+            assert straggler_done.wait(timeout=5.0)
+            assert j2.done and not j2.released
+
+            # Add 60 events -> 50 + 60 > max_events (100), evicting `batch` remainder.
+            # Gap marker adds 1 row to `_open`.
+            recorder2._add_data("deltas", [object()] * 60, 60 * rec.BYTES_DATA_EVENT, 100)
+            assert not recorder2._pending
+            expected_open_events = recorder2._open.events
+            expected_open_bytes = recorder2._open.bytes
+            assert recorder2._buffer_events == expected_open_events
+            assert recorder2._buffer_bytes == expected_open_bytes
+
+            # Flush surviving batch (prepare stubbed to exact job matching open batch).
+            surviving_jobs: list[rec._Job] = []
+
+            async def stub_prepare(b):
+                job = rec._Job(
+                    "b/e/boot/data/s.parquet",
+                    pa.table({"a": [3]}),
+                    b.events,
+                    nbytes=b.bytes,
+                )
+                surviving_jobs.append(job)
+                return [job]
+
+            recorder2._prepare = stub_prepare  # type: ignore[method-assign]
+            await recorder2.flush()
+            assert recorder2._buffer_events == 0 and recorder2._buffer_bytes == 0
+            assert recorder2._uploaded == 0
+            assert recorder2._total_events == 40 + expected_open_events
+            assert recorder2._total_bytes == j1.size + j2.size + surviving_jobs[0].size
+        finally:
+            recorder2._executor.shutdown(wait=True)
+
+    asyncio.run(scenario_timeout_evict())
+
+
+def test_sliding_upload_overlaps_slow_and_fast_and_caps_encode_concurrency(tmp_path, monkeypatch):
+    """bug.5355 (c): sliding bounded concurrency overlaps slow+fast PUTs faster
+    than wave barriers and caps concurrent Parquet encodes at `encode_concurrency`."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Part 1: sliding pool overlaps slow jobs at indices 0 and 4.
+    recorder = make_recorder(tmp_path / "sliding", upload_concurrency=4, upload_wave_files=4)
+    recorder._fs = _make_fake_s3()
+    recorder._local = False
+
+    def staggered_put(job):
+        idx = int(job.path.rsplit("/", 1)[1].split(".")[0])
+        time.sleep(0.20 if idx in (0, 4) else 0.01)
+        job.table = None
+        job.payload = None
+        job.size = 10
+        with recorder._uploaded_lock:
+            recorder._uploaded += 10
+        job.done = True
+
+    recorder._put = staggered_put  # type: ignore[method-assign]
+
+    async def scenario_sliding():
+        recorder._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="recorder-io")
+        try:
+            batch = rec._Batch()
+            batch.jobs = [
+                rec._Job(f"b/e/boot/data/{i}.parquet", None, 1, nbytes=rec.BYTES_DATA_EVENT) for i in range(8)
+            ]
+            batch.events = 8
+            batch.bytes = 8 * rec.BYTES_DATA_EVENT
+            recorder._buffer_events = batch.events
+            recorder._buffer_bytes = batch.bytes
+            t0 = time.perf_counter()
+            released_total = 0
+
+            def _on_released(n: int) -> None:
+                nonlocal released_total
+                released_total += n
+
+            await recorder._upload(batch, _on_released)
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 0.34, f"expected sliding overlap (<0.34s), got {elapsed:.3f}s"
+            assert recorder._buffer_events == 0 and recorder._buffer_bytes == 0
+            assert released_total == 8
+        finally:
+            recorder._executor.shutdown(wait=True)
+
+    asyncio.run(scenario_sliding())
+
+    # Part 2: encode_concurrency=2 caps concurrent pq.write_table while PUT overlaps at >=3.
+    recorder2 = make_recorder(tmp_path / "enc", upload_concurrency=8, encode_concurrency=2)
+    put_stats = {"now": 0, "max": 0}
+    enc_stats = {"now": 0, "max": 0}
+    lock = threading.Lock()
+    real_write_table = pq.write_table
+
+    def tracked_write_table(*args, **kwargs):
+        with lock:
+            enc_stats["now"] += 1
+            enc_stats["max"] = max(enc_stats["max"], enc_stats["now"])
+        try:
+            time.sleep(0.02)
+            return real_write_table(*args, **kwargs)
+        finally:
+            with lock:
+                enc_stats["now"] -= 1
+
+    def tracked_put_write(_path):
+        with lock:
+            put_stats["now"] += 1
+            put_stats["max"] = max(put_stats["max"], put_stats["now"])
+        time.sleep(0.06)
+        with lock:
+            put_stats["now"] -= 1
+
+    monkeypatch.setattr(pq, "write_table", tracked_write_table)
+    recorder2._fs = _make_fake_s3(tracked_put_write)
+    recorder2._local = False
+
+    async def scenario_encode_cap():
+        recorder2._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="recorder-io")
+        try:
+            batch = rec._Batch()
+            batch.jobs = [
+                rec._Job(f"b/e/boot/data/e{i}.parquet", pa.table({"a": [i]}), 1, nbytes=rec.BYTES_DATA_EVENT)
+                for i in range(12)
+            ]
+            batch.events = 12
+            batch.bytes = 12 * rec.BYTES_DATA_EVENT
+            recorder2._buffer_events = 12
+            recorder2._buffer_bytes = batch.bytes
+            await recorder2._upload(batch)
+            assert recorder2._buffer_events == 0 and recorder2._buffer_bytes == 0
+        finally:
+            recorder2._executor.shutdown(wait=True)
+
+    asyncio.run(scenario_encode_cap())
+    assert 1 <= enc_stats["max"] <= 2
+    assert put_stats["max"] >= 3
+
+
+def test_peak_ingress_3400_evs_180_instruments_zero_drops(tmp_path):
+    """bug.5355 (d): peak-ingress simulation using default config values
+    (`flush_events=120k`, `max_events=320k`, `max_bytes=64MB`,
+    `upload_concurrency=8`, `encode_concurrency=2`) across 180 instruments.
+
+    Explicit time scale: `SCALE = 25.0`
+    - Target real ingress: 3,400 ev/s -> simulated 85,000 ev/s
+    - Target real R2 PUT RTT: 1.3 s -> simulated 0.052 s per PUT
+    - Volume: 240,000 delta events (~70.6 s simulated peak, 2 full flushes)
+    """
+    import pyarrow as pa
+
+    scale = 25.0
+    target_rate = 3_400.0
+    scaled_rate = target_rate * scale
+    simulated_put_s = 1.3 / scale
+    n_instruments = 180
+    total_deltas = 240_000
+    chunk_size = 1_000
+
+    cfg = rec.RecorderConfig(
+        uri=f"file://{tmp_path}",
+        env=ENV,
+        boot_id=BOOT,
+        flush_seconds=3600.0,
+        maintain_seconds=3600.0,
+    )
+    recorder = rec.Recorder(cfg)
+    recorder._fs = _make_fake_s3(lambda _path: time.sleep(simulated_put_s))
+    recorder._local = False
+
+    shared_table = pa.table({"a": [1]})
+
+    class _StubDelta:
+        __slots__ = ("iid",)
+
+        def __init__(self, iid: int) -> None:
+            self.iid = iid
+
+    async def stub_prepare(batch):
+        jobs: list[rec._Job] = []
+        items = batch.data["deltas"]
+        batch.data["deltas"] = []
+        if items:
+            buckets: dict[int, int] = {}
+            for d in items:
+                buckets[d.iid] = buckets.get(d.iid, 0) + 1
+            for iid, count in buckets.items():
+                jobs.append(
+                    rec._Job(
+                        f"b/e/boot/data/inst-{iid}/{recorder._next_seq()}.parquet",
+                        shared_table,
+                        count,
+                        nbytes=count * rec.BYTES_DATA_EVENT,
+                    )
+                )
+        for name, rows in batch.rows.items():
+            if not rows:
+                continue
+            row_bytes = sum(rec._row_nbytes(name, r) for r in rows)
+            jobs.append(
+                rec._Job(
+                    f"b/e/boot/tables/{name}/{recorder._next_seq()}.parquet",
+                    shared_table,
+                    len(rows),
+                    rows=name,
+                    nbytes=row_bytes,
+                )
+            )
+        batch.data = {"deltas": [], "trades": [], "instruments": []}
+        return jobs
+
+    recorder._prepare = stub_prepare  # type: ignore[method-assign]
+
+    async def scenario():
+        await recorder.start()
+        peak_events = 0
+        peak_bytes = 0
+        sent = 0
+        t0 = time.monotonic()
+        while sent < total_deltas:
+            n = min(chunk_size, total_deltas - sent)
+            batch_items = [_StubDelta((sent + k) % n_instruments) for k in range(n)]
+            recorder._add_data("deltas", batch_items, n * rec.BYTES_DATA_EVENT, sent + 1)
+            sent += n
+            peak_events = max(peak_events, recorder._buffer_events)
+            peak_bytes = max(peak_bytes, recorder._buffer_bytes)
+            due = t0 + sent / scaled_rate
+            delay = due - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+        await recorder.stop()
+        return peak_events, peak_bytes
+
+    peak_events, peak_bytes = asyncio.run(scenario())
+    status = recorder.status()
+    assert status["dropped_events"] == 0
+    assert status["upload_failures"] == 0
+    assert status["buffer_depth"] == 0
+    assert status["buffer_bytes"] == 0
+    assert peak_events <= cfg.max_events
+    assert peak_bytes <= cfg.max_bytes
+    # Exact event conservation: boot_start + all deltas + boot_end.
+    assert status["total_events"] == total_deltas + 2
