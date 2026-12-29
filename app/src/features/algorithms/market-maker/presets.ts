@@ -30,6 +30,7 @@
 
 import type { MarketMakerEntryConfig } from "./entry-config";
 import type { MarketMakerConfig } from "./planner/plan";
+import type { RegimeBandConfig } from "./regime-band-maker";
 import type { MarketMakerRewardsConfig } from "./rewards-overlay";
 import type { MarketMakerV3Config } from "./v3-intelligent";
 
@@ -319,7 +320,7 @@ export const MARKET_MAKER_PRESETS: readonly MarketMakerPreset[] = Object.freeze(
 	] satisfies readonly MarketMakerPreset[],
 );
 
-/** Combined entry + optional rewards overlay + v3 intelligent config type for `poly-maker` profiles. */
+/** Combined entry + optional rewards overlay + v3 + regime-band config type for `poly-maker` profiles. */
 export type PolyMakerProfileConfig = Omit<
 	MarketMakerEntryConfig,
 	"engineVersion"
@@ -334,7 +335,8 @@ export type PolyMakerProfileConfig = Omit<
 		| "queueCostCents"
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
-	>;
+	> &
+	Omit<RegimeBandConfig, keyof MarketMakerConfig>;
 
 /**
  * Production `engineVersion: "v2"` baseline (`MARKET_MAKER_PLANNER_DIGEST`).
@@ -456,11 +458,66 @@ export const POLY_MAKER_INTELLIGENT_CONFIG: PolyMakerProfileConfig =
 		sellUnwindEnabled: false,
 	});
 
+/**
+ * Standalone opt-in Layer 3 logit-space regime-adaptive controller profile
+ * (`plannerEngine: "regime_band"`, `spike.5039`). Consumes Layer 1 calibrated
+ * `p_hat` (`spike.5025`) or explicit Lane A subsidy, plus Layer 2 causal regime
+ * (`spike.5041`), with Logit-AS quoting, pin-gamma scaling, queue-value hold,
+ * and bounded overshoot stepping.
+ */
+export const POLY_MAKER_REGIME_BAND_CONFIG: PolyMakerProfileConfig =
+	Object.freeze({
+		engineVersion: "v2",
+		plannerEngine: "regime_band",
+		entryPhase: "live",
+		firstEntryWindowMs: 30_000,
+		hedgeCapBasis: "unmatched",
+		inventoryCapShares: 25,
+		levels: 1,
+		lookaheadMs: 3_600_000,
+		marketCapUsd: 60,
+		maxFairPrice: 0.85,
+		maxHedgePairSum: 0.99,
+		maxSpreadCents: 10,
+		maxUnhedgedCostUsd: 30,
+		minFairPrice: 0.15,
+		observationSlots: 20,
+		pairSum: 0.99,
+		realizedLegCap: false,
+		sizeShares: 5,
+		anchorMaxAgeMs: 5_000,
+		minAnchorConfidence: 0.5,
+		minSigmaLogit: 0.08,
+		riskAversionGamma: 0.5,
+		baseHalfSpreadLogit: 0.04,
+		edgeScaleSigma: 0.5,
+		chopLadderEnabled: true,
+		reboundSellEdgeCents: 2,
+		overshootEntryEdgeCents: 3,
+		maxNoiseVelDivCentsPerSec: 0.8,
+		shockVelocityCentsPerSec: 2.0,
+		shockFreezeProb: 0.65,
+		minReversionScore: 0.45,
+		maxSteps: 2,
+		stepSpacingCents: 3,
+		stepSizeMult: 1.5,
+		pinGammaCapScale: 0.4,
+		terminalTauCutoff: 0.33,
+		maxEventProbSum: 1.03,
+		queueHoldMinEdgeCents: 0.5,
+		takeProfitCents: 2,
+		maxMergePairSum: 0.99,
+		maxScratchPairSum: 1.02,
+		maxMarketLossUsd: 12,
+		expectedDurationMin: 135,
+	});
+
 export type PolyMakerProfileId =
 	| "poly-maker-core"
 	| "poly-maker-at-bb"
 	| "poly-maker-rewards"
-	| "poly-maker-intelligent";
+	| "poly-maker-intelligent"
+	| "poly-maker-regime-band";
 
 export type PolyMakerLegacyAlias = "RN1_V2" | "RN1_V2_AT_BB" | "RN1_V2_REWARDS";
 
@@ -523,6 +580,17 @@ export const POLY_MAKER_PROFILES: readonly PolyMakerProfile[] = Object.freeze([
 		description:
 			"Opt-in v3 external-fair logit-AS maker profile with queue-value jump defense (sellUnwindEnabled false).",
 		config: POLY_MAKER_INTELLIGENT_CONFIG,
+	},
+	{
+		id: "poly-maker-regime-band",
+		name: "poly-maker-regime-band",
+		title: "Poly Maker Regime Band",
+		semver: "0.2.0",
+		aliasSuffix: "reg-band",
+		deprecatedAliases: Object.freeze([] as const),
+		description:
+			"Standalone Layer 3 logit-space regime-adaptive controller consuming Layer 1 p_hat and Layer 2 causal regime with queue-value hold and pin-gamma scaling.",
+		config: POLY_MAKER_REGIME_BAND_CONFIG,
 	},
 ] satisfies readonly PolyMakerProfile[]);
 

@@ -425,6 +425,7 @@ export interface ReplayFill {
 	readonly t: number;
 	readonly conditionId: string;
 	readonly tokenId: string;
+	readonly side?: "BUY" | "SELL";
 	readonly price: number;
 	readonly shares: number;
 	readonly queueAheadAtPlacement: number;

@@ -29,6 +29,17 @@ import type {
 	MarketMakerTokenFacts,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
 import {
+	computePinGamma,
+	EMPTY_REGIME_BAND_STATE,
+	type MacroProbabilitySignal,
+	type MarketFeatureVector,
+	type PricingRegime,
+	type PricingRegimeSignal,
+	planRegimeBandMaker,
+	type RegimeBandConfig,
+	type RegimeBandState,
+} from "../../app/src/features/algorithms/market-maker/regime-band-maker";
+import {
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsFacts,
 	planRewardsOverlay,
@@ -109,6 +120,114 @@ export function isV3Arm(config: unknown): boolean {
 		config !== null &&
 		(config as { engineVersion?: unknown }).engineVersion === "v3"
 	);
+}
+
+/** True when a resolved config opts into the standalone `regime_band` planner. */
+export function isRegimeBandArm(config: unknown): boolean {
+	return (
+		typeof config === "object" &&
+		config !== null &&
+		(config as { plannerEngine?: unknown }).plannerEngine === "regime_band"
+	);
+}
+
+const REGIME_BAND_SERIES_WINDOW_MS = 1_800_000;
+
+interface ReplaySeriesPoint {
+	readonly tsMs: number;
+	readonly mid: number;
+	readonly spreadCents?: number;
+}
+
+/** Replay-driver adapter implementing resampled 30s bars with frozen spike.5041 FIT thresholds and min-move floor. */
+function classifyReplayRegime(
+	series: readonly ReplaySeriesPoint[],
+	pAnchorA: number | null,
+	nowMs: number,
+): PricingRegimeSignal {
+	if (series.length < 5) {
+		return {
+			regime: "stationary_chop",
+			trendScore: 0,
+			reversionScore: 0,
+			shockProb: 0,
+			confidence: 0,
+			warmedUp: false,
+			externalFairBasisCents: null,
+			observedAtMs: nowMs,
+		};
+	}
+	const win = series.slice(-30);
+	const mids = win.map((p) => p.mid);
+	const diffs: number[] = [];
+	let maxJump = 0;
+	let recentJump = 0;
+	let signFlips = 0;
+	for (let i = 1; i < mids.length; i++) {
+		const d = (mids[i] as number) - (mids[i - 1] as number);
+		diffs.push(d);
+		const ad = Math.abs(d);
+		if (ad > maxJump) maxJump = ad;
+		if (i >= mids.length - 2 && ad > recentJump) recentJump = ad;
+		if (i > 1 && d * (diffs[i - 2] as number) < 0) signFlips += 1;
+	}
+	const revScore =
+		diffs.length > 1
+			? Math.max(0, Math.min(1, signFlips / (diffs.length - 1)))
+			: 0;
+	const sub = mids.slice(-6);
+	let subPath = 0;
+	for (let i = 1; i < sub.length; i++) {
+		subPath += Math.abs((sub[i] as number) - (sub[i - 1] as number));
+	}
+	const subNet = (sub[sub.length - 1] as number) - (sub[0] as number);
+	const subEr = subPath > 1e-9 ? Math.abs(subNet) / subPath : 0;
+	const subTrend =
+		subPath > 1e-9 ? Math.max(-1, Math.min(1, subNet / subPath)) : 0;
+	const shockProb = Math.max(0, Math.min(1, recentJump / 0.06));
+	const lastMid = mids[mids.length - 1] as number;
+	const basisCents = pAnchorA !== null ? (pAnchorA - lastMid) * 100 : null;
+	// Resampled 30s bars + recent 6-bar blowout/momentum decay + min move floor.
+	let regime: PricingRegime = "stationary_chop";
+	if (Math.abs(subNet) >= 0.04 && Math.abs(subTrend) >= 0.6 && subEr >= 0.55) {
+		regime = "one_way_blowout";
+	} else if (maxJump >= 0.03 && revScore >= 0.55) {
+		regime = "post_shock_overshoot";
+	} else if (
+		Math.abs(subNet) >= 0.025 &&
+		Math.abs(subTrend) >= 0.35 &&
+		subEr >= 0.35
+	) {
+		regime = "momentum_continuation";
+	} else if (
+		mids.length >= 6 &&
+		Math.abs(subNet) >= 0.025 &&
+		(mids[mids.length - 1] as number) - 0.5 !== 0 &&
+		((sub[0] as number) - 0.5) * ((sub[sub.length - 1] as number) - 0.5) < 0
+	) {
+		regime = "lead_flip_inflection";
+	}
+	return {
+		regime,
+		trendScore: subTrend,
+		reversionScore: revScore,
+		shockProb,
+		confidence: Math.min(1, win.length / 30),
+		warmedUp: true,
+		externalFairBasisCents: basisCents,
+		observedAtMs: nowMs,
+	};
+}
+
+function sumBookLevelSize(
+	levels: readonly RewardsBookLevel[] | undefined,
+): number {
+	if (!levels || levels.length === 0) return 0;
+	let total = 0;
+	for (const lv of levels) {
+		if (Number.isFinite(lv.size) && lv.size > 0) total += lv.size;
+	}
+	return total;
 }
 
 /** Exact live Polymarket `fd` taker fee: `round5(shares * r * p * (1 - p))`. */
@@ -1737,6 +1856,7 @@ interface ArmState {
 	scoringMinutes: number;
 	quotedMinutes: number;
 	selectorState: ArmRewardsSelectorState | null;
+	regimeBandStates: Map<string, RegimeBandState>;
 	sellFillsCount: number;
 	sellsRefusedInsufficientInventory: number;
 	sellOverfillAnomalies: number;
@@ -2319,6 +2439,7 @@ export async function runCatalogReplay(
 			scoringMinutes: 0,
 			quotedMinutes: 0,
 			selectorState,
+			regimeBandStates: new Map(),
 			sellFillsCount: 0,
 			sellsRefusedInsufficientInventory: 0,
 			sellOverfillAnomalies: 0,
@@ -2352,6 +2473,7 @@ export async function runCatalogReplay(
 		readonly RewardsPricePoint[]
 	>();
 	const liveMinuteHistoryByCond = new Map<string, RewardsPricePoint[]>();
+	const regimeBandSeriesByCond = new Map<string, ReplaySeriesPoint[]>();
 	for (const tokId of tokenMeta.keys()) {
 		midsByToken.set(tokId, []);
 		historyByToken.set(tokId, []);
@@ -2393,6 +2515,7 @@ export async function runCatalogReplay(
 				arm.ownOrders = [];
 				arm.gapUnknown = false;
 				arm.fillCursor = 0;
+				arm.regimeBandStates.clear();
 			}
 			for (const tokId of tokenMeta.keys()) {
 				const hist = historyByToken.get(tokId);
@@ -2410,6 +2533,7 @@ export async function runCatalogReplay(
 			for (const liveHist of liveMinuteHistoryByCond.values()) {
 				liveHist.length = 0;
 			}
+			regimeBandSeriesByCond.clear();
 		}
 		bootKey = nextBootKey;
 	};
@@ -2995,14 +3119,21 @@ export async function runCatalogReplay(
 	const anyRewardsSelector = arms.some((a) => a.selectorState !== null);
 	const enableRewardsSubstrate = isRewardsMaker || anyRewardsBand;
 	const anyV3Arm = !isRewardsMaker && arms.some((a) => isV3Arm(a.config));
-	const kalshiTimeline = anyV3Arm
-		? createKalshiOrderbookTimeline(meta.externalSignals)
-		: null;
-	const metarTimeline = enableRewardsSubstrate
-		? createMetarWeatherTimeline(meta.externalSignals)
-		: null;
+	const anyRegimeBandArm =
+		!isRewardsMaker && arms.some((a) => isRegimeBandArm(a.config));
+	const kalshiTimeline =
+		anyV3Arm || anyRegimeBandArm
+			? createKalshiOrderbookTimeline(meta.externalSignals)
+			: null;
+	const metarTimeline =
+		enableRewardsSubstrate || anyRegimeBandArm
+			? createMetarWeatherTimeline(meta.externalSignals)
+			: null;
 	const weatherSpecs = new Map<string, WeatherMarketSpec>();
-	if (enableRewardsSubstrate && metarTimeline?.hasEvents) {
+	if (
+		(enableRewardsSubstrate || anyRegimeBandArm) &&
+		metarTimeline?.hasEvents
+	) {
 		for (const m of markets) {
 			const spec = parseWeatherMarketSpec({
 				resolutionSource: m.resolutionSource,
@@ -3158,6 +3289,53 @@ export async function runCatalogReplay(
 					}
 				} else {
 					stripBidDepth(hist);
+				}
+			}
+		}
+
+		if (anyRegimeBandArm) {
+			const cutoffMs = nowMs - REGIME_BAND_SERIES_WINDOW_MS;
+			for (const m of markets) {
+				const b0 = lookupBook(
+					snap.books,
+					booksLower,
+					m.conditionId,
+					m.tokens[0].tokenId,
+				);
+				if (
+					!b0 ||
+					b0.bid === null ||
+					b0.ask === null ||
+					!Number.isFinite(b0.bid) ||
+					!Number.isFinite(b0.ask) ||
+					b0.bid <= 0 ||
+					b0.ask >= 1 ||
+					b0.ask < b0.bid
+				) {
+					continue;
+				}
+				let series = regimeBandSeriesByCond.get(m.conditionId);
+				if (!series) {
+					series = [];
+					regimeBandSeriesByCond.set(m.conditionId, series);
+				}
+				const bucketMs = Math.floor(nowMs / 30_000) * 30_000;
+				const last = series[series.length - 1];
+				if (last && bucketMs < last.tsMs) {
+					series.length = 0;
+				}
+				const mid = (b0.bid + b0.ask) / 2;
+				const spreadCents = (b0.ask - b0.bid) * 100;
+				if (series.length > 0 && series[series.length - 1]?.tsMs === bucketMs) {
+					series[series.length - 1] = { tsMs: bucketMs, mid, spreadCents };
+				} else {
+					series.push({ tsMs: bucketMs, mid, spreadCents });
+				}
+				while (
+					series.length > 0 &&
+					(series[0] as ReplaySeriesPoint).tsMs < cutoffMs
+				) {
+					series.shift();
 				}
 			}
 		}
@@ -3628,7 +3806,9 @@ export async function runCatalogReplay(
 									tokenId: tok.tokenId,
 									shares: h.shares,
 									costUsdc: h.costUsdc,
-									...(mmCfg.hedgeCapBasis !== undefined || isV3Arm(mmCfg)
+									...(mmCfg.hedgeCapBasis !== undefined ||
+									isV3Arm(mmCfg) ||
+									isRegimeBandArm(mmCfg)
 										? { lots: h.lots }
 										: {}),
 								};
@@ -3715,6 +3895,166 @@ export async function runCatalogReplay(
 							fairA = plan.diagnostics.fairA;
 							gameKey = "rewards";
 						}
+					} else if (isRegimeBandArm(mmCfg)) {
+						const game = gameStateAt(
+							m,
+							startByCond.get(m.conditionId) ?? null,
+							nowMs,
+						);
+						const externalFair = toExternalFairWire(
+							kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
+						);
+						const liveSeries = regimeBandSeriesByCond.get(m.conditionId) ?? [];
+						const cutoffMs = nowMs - REGIME_BAND_SERIES_WINDOW_MS;
+						const initHist = initialPriceHistoryByCond.get(m.conditionId);
+						const firstLiveTsMs =
+							liveSeries.length > 0
+								? (liveSeries[0]?.tsMs ?? nowMs)
+								: nowMs + 1;
+						const priceSeries: ReplaySeriesPoint[] =
+							initHist && initHist.length > 0
+								? [
+										...initHist
+											.filter(
+												(pt) =>
+													pt.tsMs >= cutoffMs &&
+													pt.tsMs <= nowMs &&
+													pt.tsMs < firstLiveTsMs,
+											)
+											.map((pt) => ({ tsMs: pt.tsMs, mid: pt.price })),
+										...liveSeries,
+									]
+								: liveSeries;
+						const b0 = lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							m.tokens[0].tokenId,
+						);
+						const bidDepth2c = sumBookLevelSize(b0?.l2_bids);
+						const askDepth2c = sumBookLevelSize(b0?.l2_asks);
+						const totalL2 = bidDepth2c + askDepth2c;
+						const microPrice =
+							b0 &&
+							b0.bid !== null &&
+							b0.ask !== null &&
+							b0.bid_size !== null &&
+							b0.ask_size !== null &&
+							b0.bid_size + b0.ask_size > 0
+								? (b0.ask * b0.bid_size + b0.bid * b0.ask_size) /
+									(b0.bid_size + b0.ask_size)
+								: null;
+						const endDateMs = parseStartMs(m.endDateIso);
+						const startedAtMs = game?.startedAtMs ?? null;
+						const durMs = 135 * 60_000;
+						const hasValidEnd =
+							endDateMs !== null &&
+							(startedAtMs === null || endDateMs > startedAtMs + 5 * 60_000);
+						const tau = hasValidEnd
+							? Math.max(0.01, Math.min(1, (endDateMs - nowMs) / durMs))
+							: startedAtMs !== null
+								? Math.max(
+										0.01,
+										Math.min(1, 1 - Math.max(0, nowMs - startedAtMs) / durMs),
+									)
+								: 1;
+						const pMidForGamma =
+							microPrice ??
+							(priceSeries.length > 0
+								? (priceSeries[priceSeries.length - 1]?.mid ?? 0.5)
+								: 0.5);
+						const prevState =
+							arm.regimeBandStates.get(m.conditionId) ??
+							EMPTY_REGIME_BAND_STATE;
+						let velDiv: number | null = null;
+						if (
+							externalFair &&
+							prevState.lastAnchorPHat !== null &&
+							prevState.lastAnchorAtMs !== null &&
+							externalFair.observedAtMs > prevState.lastAnchorAtMs &&
+							priceSeries.length >= 2
+						) {
+							const dtS = Math.max(
+								2.0,
+								(externalFair.observedAtMs - prevState.lastAnchorAtMs) / 1000,
+							);
+							const vExt =
+								((externalFair.pStar - prevState.lastAnchorPHat) * 100) / dtS;
+							const pNow = priceSeries[
+								priceSeries.length - 1
+							] as ReplaySeriesPoint;
+							const pPrev = priceSeries[
+								priceSeries.length - 2
+							] as ReplaySeriesPoint;
+							const dtP = Math.max(2.0, (pNow.tsMs - pPrev.tsMs) / 1000);
+							const vPoly = ((pNow.mid - pPrev.mid) * 100) / dtP;
+							velDiv = vExt - vPoly;
+						}
+						const probabilityModel: MacroProbabilitySignal | null = externalFair
+							? {
+									pHat: externalFair.pStar,
+									sigmaModel: externalFair.sigmaModel ?? 0.12,
+									confidence: 0.8,
+									observedAtMs: externalFair.observedAtMs,
+									sourceId: externalFair.sourceId,
+									velocityDivergence: velDiv,
+								}
+							: null;
+						const regimeSignal = classifyReplayRegime(
+							priceSeries,
+							externalFair?.pStar ?? null,
+							nowMs,
+						);
+						const pitRewards = rewardsParamsAt(m, nowMs);
+						const subsidyPositiveEv =
+							!m.sport &&
+							pitRewards.dailyRateUsd !== null &&
+							pitRewards.dailyRateUsd > 0 &&
+							pitRewards.maxSpreadCents !== null &&
+							pitRewards.maxSpreadCents > 0;
+						const utcMin = new Date(nowMs).getUTCMinutes();
+						const calendarHazardActive =
+							weatherSpecs.has(m.conditionId) && utcMin >= 49 && utcMin <= 55;
+						const features: MarketFeatureVector = {
+							microPrice,
+							l2Obi: totalL2 > 0 ? (bidDepth2c - askDepth2c) / totalL2 : null,
+							bidDepth2c: (b0?.l2_bids?.length ?? 0) > 0 ? bidDepth2c : null,
+							askDepth2c: (b0?.l2_asks?.length ?? 0) > 0 ? askDepth2c : null,
+							pinGamma: computePinGamma(
+								externalFair?.pStar ?? pMidForGamma,
+								tau,
+							),
+							calendarHazardActive,
+						};
+						const decision = planRegimeBandMaker(
+							{
+								nowMs,
+								conditionId: m.conditionId,
+								tokens,
+								game,
+								account,
+								ownOrders,
+								endDateMs,
+								probabilityModel,
+								regimeSignal,
+								features,
+								subsidyPositiveEv,
+							},
+							mmCfg as unknown as RegimeBandConfig,
+							prevState,
+						);
+						arm.regimeBandStates.set(m.conditionId, decision.nextState);
+						const rbPlan = decision.plan;
+						// Strictly bounded enum key so run-sandbox-backtest.sh MAX_REASON_KEYS=64 never drops catalogArms.
+						arm.refusedByReason[rbPlan.reason] =
+							(arm.refusedByReason[rbPlan.reason] ?? 0) + 1;
+						arm.plans += 1;
+						if (rbPlan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+						if (rbPlan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+						planCancels = rbPlan.cancels;
+						planIntents = [...rbPlan.intents, ...rbPlan.sellIntents];
+						fairA = rbPlan.diagnostics.pAnchorA;
+						gameKey = rbPlan.diagnostics.regime ?? "unwarmed";
 					} else if (isV3Arm(mmCfg)) {
 						const game = gameStateAt(
 							m,
@@ -4006,10 +4346,15 @@ export async function runCatalogReplay(
 					const side: "BUY" | "SELL" = rawSide === "SELL" ? "SELL" : "BUY";
 					if (side === "SELL") {
 						const heldShares = arm.holdings.get(q.tokenId)?.shares ?? 0;
+						const cancelIds = new Set(planCancels.map((c) => c.orderId));
 						let reservedSellShares =
 							pendingSellSharesByToken.get(q.tokenId) ?? 0;
 						for (const o of arm.ownOrders) {
-							if (o.tokenId === q.tokenId && o.side === "SELL") {
+							if (
+								o.tokenId === q.tokenId &&
+								o.side === "SELL" &&
+								!cancelIds.has(o.orderId)
+							) {
 								reservedSellShares += o.shares;
 							}
 						}
@@ -4469,6 +4814,7 @@ export async function runCatalogReplay(
 			t: f.t,
 			conditionId: f.conditionId,
 			tokenId: f.tokenId,
+			side: f.side,
 			price: f.price,
 			shares: f.shares,
 			queueAheadAtPlacement: f.queueAheadAtPlacement,

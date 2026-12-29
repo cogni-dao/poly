@@ -44,9 +44,24 @@ export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
 export const MARKET_MAKER_V3_PLANNER_DIGEST =
 	"5537a0fbb6ddbdea0b141a8ab4db30b1e6b3a80a";
 
+/**
+ * Planner digest when `config.plannerEngine === "regime_band"`:
+ * flat git tree hash over `market-maker/regime-band-maker.ts` and
+ * `selectors/market-ranker/rules/*.ts`.
+ * Verified by `app/tests/meta/algorithm-plugin-contract.test.ts`.
+ */
+export const MARKET_MAKER_REGIME_BAND_PLANNER_DIGEST =
+	"828c6e6b53d24731a7cd0eeb9e25ad8d407aec21";
+
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {
 	if (config !== null && typeof config === "object") {
+		if (
+			"plannerEngine" in config &&
+			(config as { plannerEngine?: unknown }).plannerEngine === "regime_band"
+		) {
+			return MARKET_MAKER_REGIME_BAND_PLANNER_DIGEST;
+		}
 		if (
 			"engineVersion" in config &&
 			(config as { engineVersion?: unknown }).engineVersion === "v3"

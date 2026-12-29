@@ -19,6 +19,10 @@
 import type { AlgorithmReasonClass } from "../contract";
 import type { MarketMakerReason } from "./planner/plan";
 import {
+	REGIME_BAND_REASON_CLASSES,
+	type RegimeBandReason,
+} from "./regime-band-maker";
+import {
 	MARKET_MAKER_REWARDS_REASON_CLASSES,
 	type MarketMakerRewardsReason,
 } from "./rewards-overlay";
@@ -59,7 +63,12 @@ export const MARKET_MAKER_REASON_CLASSES = Object.freeze({
 	...MARKET_MAKER_REWARDS_REASON_CLASSES,
 	// Opt-in v3 intelligent MM reasons (task.1791071405; outside planner/).
 	...MARKET_MAKER_V3_REASON_CLASSES,
+	// Opt-in standalone regime-band maker reasons (outside planner/).
+	...REGIME_BAND_REASON_CLASSES,
 } as const satisfies Record<
-	MarketMakerReason | MarketMakerRewardsReason | MarketMakerV3Reason,
+	| MarketMakerReason
+	| MarketMakerRewardsReason
+	| MarketMakerV3Reason
+	| RegimeBandReason,
 	AlgorithmReasonClass
 >);

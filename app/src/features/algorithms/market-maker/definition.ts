@@ -33,6 +33,14 @@ import {
 } from "./planner/plan";
 import { MARKET_MAKER_REASON_CLASSES } from "./reason-classes";
 import {
+	type MacroProbabilitySignal,
+	type MarketFeatureVector,
+	type PricingRegimeSignal,
+	planRegimeBandMaker,
+	type RegimeBandConfig,
+	type RegimeBandInput,
+} from "./regime-band-maker";
+import {
 	joinMarketMakerRewardsInput,
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsInput,
@@ -53,6 +61,10 @@ import {
 type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+	readonly probabilityModel?: MacroProbabilitySignal | null | undefined;
+	readonly regimeSignal?: PricingRegimeSignal | null | undefined;
+	readonly features?: MarketFeatureVector | null | undefined;
+	readonly subsidyPositiveEv?: boolean | undefined;
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -68,7 +80,8 @@ type MarketMakerCombinedConfig = Omit<
 		| "queueCostCents"
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
-	>;
+	> &
+	Omit<RegimeBandConfig, keyof MarketMakerConfig>;
 
 const MarketMakerRewardsBandSchema = z
 	.object({
@@ -138,9 +151,80 @@ export const MarketMakerConfigSchema = z
 		queueCostCents: z.number().finite().min(0).max(10).optional(),
 		adverseFreezeCents: z.number().finite().min(0).max(50).optional(),
 		sellUnwindEnabled: z.boolean().optional(),
+		// Opt-in Layer 3 logit-regime controller knobs (spike.5039; no Zod defaults; ABSENT_IS_OLD).
+		plannerEngine: z.literal("regime_band").optional(),
+		anchorMaxAgeMs: z.number().int().min(100).max(600_000).optional(),
+		minAnchorConfidence: z.number().finite().min(0).max(1).optional(),
+		minSigmaLogit: z.number().finite().min(0.01).max(2).optional(),
+		riskAversionGamma: z.number().finite().min(0.01).max(5).optional(),
+		baseHalfSpreadLogit: z.number().finite().min(0.005).max(1).optional(),
+		edgeScaleSigma: z.number().finite().min(0).max(5).optional(),
+		overshootEntryEdgeCents: z.number().finite().min(0.5).max(25).optional(),
+		maxNoiseVelDivCentsPerSec: z.number().finite().min(0).max(20).optional(),
+		shockVelocityCentsPerSec: z.number().finite().min(0.1).max(50).optional(),
+		shockFreezeProb: z.number().finite().min(0.05).max(1).optional(),
+		minReversionScore: z.number().finite().min(0).max(1).optional(),
+		maxSteps: z.number().int().min(0).max(3).optional(),
+		stepSpacingCents: z.number().finite().min(0.5).max(20).optional(),
+		stepSizeMult: z.number().finite().min(1).max(2.5).optional(),
+		pinGammaCapScale: z.number().finite().min(0).max(5).optional(),
+		terminalTauCutoff: z.number().finite().min(0.05).max(0.8).optional(),
+		maxEventProbSum: z.number().finite().min(1.0).max(1.2).optional(),
+		queueHoldMinEdgeCents: z.number().finite().min(0).max(10).optional(),
+		takeProfitCents: z.number().finite().min(0.5).max(25).optional(),
+		maxMergePairSum: z.number().finite().min(0.85).max(1.05).optional(),
+		maxScratchPairSum: z.number().finite().min(0.9).max(1.15).optional(),
+		maxMarketLossUsd: z.number().finite().min(0.5).max(500).optional(),
+		expectedDurationMin: z.number().finite().min(5).max(1_440).optional(),
+		chopLadderEnabled: z.boolean().optional(),
+		reboundSellEdgeCents: z.number().finite().min(0.5).max(25).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
+		const regimeBandOnlyKeys = [
+			"anchorMaxAgeMs",
+			"minAnchorConfidence",
+			"minSigmaLogit",
+			"riskAversionGamma",
+			"baseHalfSpreadLogit",
+			"edgeScaleSigma",
+			"overshootEntryEdgeCents",
+			"maxNoiseVelDivCentsPerSec",
+			"shockVelocityCentsPerSec",
+			"shockFreezeProb",
+			"minReversionScore",
+			"maxSteps",
+			"stepSpacingCents",
+			"stepSizeMult",
+			"pinGammaCapScale",
+			"terminalTauCutoff",
+			"maxEventProbSum",
+			"queueHoldMinEdgeCents",
+			"takeProfitCents",
+			"maxMergePairSum",
+			"maxScratchPairSum",
+			"maxMarketLossUsd",
+			"expectedDurationMin",
+			"chopLadderEnabled",
+			"reboundSellEdgeCents",
+		] as const;
+		if (cfg.plannerEngine !== "regime_band") {
+			for (const key of regimeBandOnlyKeys) {
+				if (cfg[key] !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [key],
+						message: `${key} requires plannerEngine "regime_band"`,
+					});
+				}
+			}
+		} else if (cfg.rewardsBand !== undefined) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["rewardsBand"],
+				message: 'rewardsBand cannot combine with plannerEngine "regime_band"',
+			});
+		}
 		const v3OnlyKeys = [
 			"gamma",
 			"skewMaxLogit",
@@ -283,6 +367,54 @@ function marketMakerDecision(
 	config: MarketMakerCombinedConfig,
 ): CanonicalAlgorithmDecision {
 	const marketId = `prediction-market:polymarket:${input.conditionId}`;
+	if (config.plannerEngine === "regime_band") {
+		const { plan } = planRegimeBandMaker(
+			input as RegimeBandInput,
+			config as RegimeBandConfig,
+		);
+		return {
+			status:
+				plan.status === "blocked"
+					? "blocked"
+					: plan.intents.length > 0 ||
+							plan.sellIntents.length > 0 ||
+							plan.cancels.length > 0
+						? "ready"
+						: "skipped",
+			reason: plan.reason,
+			orders: [
+				...plan.intents.map((quote) => ({
+					market_id: marketId,
+					condition_id: input.conditionId,
+					token_id: quote.tokenId,
+					outcome: quote.outcome,
+					side: "BUY" as const,
+					size_usdc: quote.sizeUsdc,
+					shares: quote.shares,
+					limit_price: quote.limitPrice,
+					position_branch: "regime_band_maker",
+				})),
+				...plan.sellIntents.map((sell) => ({
+					market_id: marketId,
+					condition_id: input.conditionId,
+					token_id: sell.tokenId,
+					outcome: sell.outcome,
+					side: "SELL" as const,
+					size_usdc: sell.sizeUsdc,
+					shares: sell.shares,
+					limit_price: sell.limitPrice,
+					position_branch: sell.positionBranch,
+				})),
+			],
+			cancellations: plan.cancels.map((cancel) => ({
+				order_id: cancel.orderId,
+				reason: cancel.reason,
+				condition_id: input.conditionId,
+				token_id: cancel.tokenId,
+			})),
+			diagnostics: { source_plan: plan },
+		};
+	}
 	if (config.engineVersion === "v3") {
 		const v3Plan = planV3Intelligent(input, config);
 		return {

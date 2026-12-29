@@ -203,6 +203,11 @@ describe("maker preset library (task.1791071126)", () => {
 				name: "poly-maker-intelligent",
 				semver: "0.4.0",
 			},
+			{
+				id: "poly-maker-regime-band",
+				name: "poly-maker-regime-band",
+				semver: "0.2.0",
+			},
 		]);
 
 		for (const profile of POLY_MAKER_PROFILES) {

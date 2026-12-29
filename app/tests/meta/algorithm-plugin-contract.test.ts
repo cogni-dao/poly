@@ -991,6 +991,20 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						]),
 					pattern: /^[a-f0-9]{40}$/,
 				},
+				{
+					exportName: "MARKET_MAKER_REGIME_BAND_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"market-maker/runtime/planner-digest.ts",
+					),
+					// 40-char flat git tree SHA-1 over regime-band-maker.ts and market-ranker rules.
+					compute: () =>
+						computeGitTreeSha1Digest([
+							path.join(ALGORITHMS_DIR, "market-maker/regime-band-maker.ts"),
+							path.join(SELECTORS_DIR, "market-ranker/rules"),
+						]),
+					pattern: /^[a-f0-9]{40}$/,
+				},
 			],
 			"rewards-maker": [
 				{
