@@ -1879,6 +1879,104 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIn("ERR_ACCESS_DENIED", h_run.stderr)
             self.assertNotIn("TOPSECRET", h_run.stdout + h_run.stderr)
 
+    def test_sandbox_bundle_candidate_live_repo_and_market_classifier_boundaries(self) -> None:
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node unavailable")
+        try:
+            real_node = subprocess.check_output(
+                [node_bin, "-p", "process.execPath"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if real_node and os.path.isfile(real_node) and os.access(real_node, os.X_OK):
+                node_bin = real_node
+        except Exception:
+            pass
+        bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            node_cache = self._build_node_cache_fixture(tmp)
+
+            def run_bundle(repo: Path, out_name: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        node_bin,
+                        str(bundler),
+                        "--repo", str(repo),
+                        "--node-cache", str(node_cache),
+                        "--entry", "scripts/quant/catalog-replay.ts",
+                        "--out", str(tmp / out_name),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # (a) Live repo bundles cleanly with rewards-ranker/v6 -> ../market-classifier.
+            live_res = run_bundle(repo_root, "live.mjs")
+            self.assertEqual(live_res.returncode, 0, msg=live_res.stderr)
+            live_meta = json.loads(live_res.stdout.strip())
+            self.assertTrue(live_meta["ok"])
+            live_bundle = (tmp / "live.mjs").read_text(encoding="utf-8")
+            self.assertIn("rewards-ranker/v6", live_bundle)
+
+            # (b) Temp fake_repo: valid rewards-ranker -> market-classifier succeeds; escapes fail closed.
+            def make_mc_repo(name: str, helper_code: str) -> Path:
+                fake_repo = tmp / name
+                rr_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "selectors" / "rewards-ranker"
+                mc_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "selectors" / "market-classifier"
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                rr_dir.mkdir(parents=True)
+                mc_dir.mkdir(parents=True)
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "contract.ts").write_text(
+                    "export const CONTRACT_OK = true;\n"
+                )
+                (rr_dir / "other.ts").write_text("export const RR_OTHER = 1;\n")
+                (rr_dir / "v6-check.ts").write_text(
+                    'import { MC_VAL } from "../market-classifier";\n'
+                    "export const CHECK_VAL = MC_VAL;\n"
+                )
+                (mc_dir / "index.ts").write_text('export { MC_VAL } from "./helper";\n')
+                (mc_dir / "helper.ts").write_text(helper_code)
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { CHECK_VAL } from "../../app/src/features/algorithms/selectors/rewards-ranker/v6-check";\n'
+                    "console.log(JSON.stringify({ ok: true, val: CHECK_VAL }));\n"
+                )
+                return fake_repo
+
+            ok_mc = run_bundle(make_mc_repo("mc_valid", "export const MC_VAL = 7;\n"), "mc_valid.mjs")
+            self.assertEqual(ok_mc.returncode, 0, msg=ok_mc.stderr)
+
+            bad_mc_cases = [
+                (
+                    "mc_contract",
+                    'import { CONTRACT_OK } from "../../contract";\nexport const MC_VAL = CONTRACT_OK ? 1 : 0;\n',
+                    "market-classifier import escapes allowlist",
+                ),
+                (
+                    "mc_rewards_ranker",
+                    'import { RR_OTHER } from "../rewards-ranker/other";\nexport const MC_VAL = RR_OTHER;\n',
+                    "market-classifier import escapes allowlist",
+                ),
+                (
+                    "mc_zod",
+                    'import { z } from "zod";\nexport const MC_VAL = z.number().parse(1);\n',
+                    "market-classifier disallowed zod import",
+                ),
+                (
+                    "mc_fs",
+                    'import fs from "node:fs";\nexport const MC_VAL = fs ? 1 : 0;\n',
+                    "market-classifier disallowed builtin import",
+                ),
+            ]
+            for label, code, expected_msg in bad_mc_cases:
+                res = run_bundle(make_mc_repo(label, code), f"{label}.mjs")
+                self.assertEqual(res.returncode, 10, msg=f"{label}: rc={res.returncode} stderr={res.stderr}")
+                err_obj = json.loads(res.stderr.strip())
+                self.assertEqual(err_obj["errorCode"], "patch_outside_allowlist", msg=label)
+                self.assertIn(expected_msg, err_obj["message"], msg=label)
+
     def test_candidate_patch_node_permission_e2e_catalog_and_legacy(self) -> None:
         bash_bin = _find_bash()
         if not _bash_has_mapfile(bash_bin):

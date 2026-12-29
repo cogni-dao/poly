@@ -246,6 +246,15 @@ async function main() {
 		"selectors",
 		"rewards-ranker",
 	);
+	const marketClassifierReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"selectors",
+		"market-classifier",
+	);
 	const contractReal = path.join(
 		repoReal,
 		"app",
@@ -314,6 +323,9 @@ async function main() {
 				const fromRewardsRanker = impReal.startsWith(
 					rewardsRankerReal + path.sep,
 				);
+				const fromMarketClassifier = impReal.startsWith(
+					marketClassifierReal + path.sep,
+				);
 				const fromZod = impReal.startsWith(zodReal + path.sep);
 
 				if (spec === "zod" || spec.startsWith("zod/")) {
@@ -322,6 +334,11 @@ async function main() {
 					}
 					if (fromRewardsRanker) {
 						return policyError(`rewards-ranker disallowed zod import: ${spec}`);
+					}
+					if (fromMarketClassifier) {
+						return policyError(
+							`market-classifier disallowed zod import: ${spec}`,
+						);
 					}
 					const resolvedZod = await build.resolve(spec, {
 						resolveDir: nodeCacheReal,
@@ -365,6 +382,11 @@ async function main() {
 					if (fromRewardsRanker) {
 						return policyError(
 							`rewards-ranker disallowed builtin import: ${spec}`,
+						);
+					}
+					if (fromMarketClassifier) {
+						return policyError(
+							`market-classifier disallowed builtin import: ${spec}`,
 						);
 					}
 					return {
@@ -418,9 +440,18 @@ async function main() {
 						);
 					}
 				} else if (fromRewardsRanker) {
-					if (!targetReal.startsWith(rewardsRankerReal + path.sep)) {
+					if (
+						!targetReal.startsWith(rewardsRankerReal + path.sep) &&
+						!targetReal.startsWith(marketClassifierReal + path.sep)
+					) {
 						return policyError(
 							`rewards-ranker import escapes allowlist: ${spec}`,
+						);
+					}
+				} else if (fromMarketClassifier) {
+					if (!targetReal.startsWith(marketClassifierReal + path.sep)) {
+						return policyError(
+							`market-classifier import escapes allowlist: ${spec}`,
 						);
 					}
 				} else if (fromZod) {

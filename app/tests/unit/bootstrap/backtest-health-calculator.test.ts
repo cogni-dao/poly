@@ -45,6 +45,10 @@ interface AggRow {
 	missing_duration_or_health_runs: string | number | bigint;
 	tape_gap_runs: string | number | bigint;
 	state_or_feed_fault_runs: string | number | bigint;
+	no_tape_roots_runs: string | number | bigint;
+	patch_guard_failed_runs: string | number | bigint;
+	invalid_request_failed_runs: string | number | bigint;
+	other_failed_runs: string | number | bigint;
 	p50_sec_per_100_markets: number | string | null;
 	p50_sec_per_100_market_arms: number | string | null;
 	p50_arm_count: number | string | null;
@@ -59,6 +63,10 @@ const LIVE_10_RUN_FIXTURE: AggRow = {
 	missing_duration_or_health_runs: "0",
 	tape_gap_runs: "8",
 	state_or_feed_fault_runs: "0",
+	no_tape_roots_runs: "0",
+	patch_guard_failed_runs: "0",
+	invalid_request_failed_runs: "0",
+	other_failed_runs: "2",
 	p50_sec_per_100_markets: 2394.0,
 	p50_sec_per_100_market_arms: 598.5,
 	p50_arm_count: 4,
@@ -105,6 +113,7 @@ describe("poly.backtest-health@1", () => {
 				"tape_gaps_excluded_from_clean_gate=true",
 				"counts:completed_runs=8,below_min_markets_done_runs=0,terminal_non_stopped_runs=10,clean_success_runs=8,stopped_runs=0,missing_duration_or_health_runs=0",
 				"health_diag:tape_gap_runs=8,state_or_feed_fault_runs=0",
+				"fail_diag:no_tape_roots=0,patch_guard=0,invalid_request=0,other=2",
 				"p50_arm_count:4",
 				"p50_sec_per_100_market_arms:598.5",
 			]),
@@ -139,6 +148,10 @@ describe("poly.backtest-health@1", () => {
 			missing_duration_or_health_runs: 0,
 			tape_gap_runs: 0,
 			state_or_feed_fault_runs: 0,
+			no_tape_roots_runs: 0,
+			patch_guard_failed_runs: 0,
+			invalid_request_failed_runs: 0,
+			other_failed_runs: 0,
 			p50_sec_per_100_markets: null,
 			p50_sec_per_100_market_arms: null,
 			p50_arm_count: null,
@@ -153,6 +166,7 @@ describe("poly.backtest-health@1", () => {
 		expect(cnt.evidenceRefs).toEqual(
 			expect.arrayContaining([
 				"counts:completed_runs=0,below_min_markets_done_runs=0,terminal_non_stopped_runs=0,clean_success_runs=0,stopped_runs=2,missing_duration_or_health_runs=0",
+				"fail_diag:no_tape_roots=0,patch_guard=0,invalid_request=0,other=0",
 				"p50_arm_count:null",
 				"p50_sec_per_100_market_arms:null",
 			]),
@@ -200,6 +214,10 @@ describe("poly.backtest-health@1", () => {
 			missing_duration_or_health_runs: 0,
 			tape_gap_runs: 0,
 			state_or_feed_fault_runs: 1,
+			no_tape_roots_runs: 0,
+			patch_guard_failed_runs: 0,
+			invalid_request_failed_runs: 0,
+			other_failed_runs: 2,
 			p50_sec_per_100_markets: 150.24,
 			p50_sec_per_100_market_arms: 75.14,
 			p50_arm_count: 2,
@@ -214,6 +232,7 @@ describe("poly.backtest-health@1", () => {
 			expect.arrayContaining([
 				"counts:completed_runs=1,below_min_markets_done_runs=2,terminal_non_stopped_runs=3,clean_success_runs=1,stopped_runs=1,missing_duration_or_health_runs=0",
 				"health_diag:tape_gap_runs=0,state_or_feed_fault_runs=1",
+				"fail_diag:no_tape_roots=0,patch_guard=0,invalid_request=0,other=2",
 				"p50_sec_per_100_market_arms:75.1",
 			]),
 		);
@@ -235,6 +254,10 @@ describe("poly.backtest-health@1", () => {
 			...row,
 			below_min_markets_done_runs: 10,
 			terminal_non_stopped_runs: 1,
+			no_tape_roots_runs: 0,
+			patch_guard_failed_runs: 0,
+			invalid_request_failed_runs: 0,
+			other_failed_runs: 0,
 		};
 		const smokeRate = await calc(makeReader([manySmoke]).read).compute(
 			{ output: "clean_success_rate_pct", hours: 24 },
@@ -313,6 +336,54 @@ describe("poly.backtest-health@1", () => {
 			reason: "incomplete_or_invalid_source",
 		});
 		expect(inconsistent.evidenceRefs).toContain("detail=inconsistent_counts");
+
+		// Partition sum mismatch (under-sum and over-sum) refuses with inconsistent_counts.
+		for (const badBuckets of [
+			{ other_failed_runs: 1 },
+			{ no_tape_roots_runs: 1, other_failed_runs: 2 },
+		]) {
+			const res = await calc(
+				makeReader([{ ...LIVE_10_RUN_FIXTURE, ...badBuckets }]).read,
+			).compute({ output: "clean_success_rate_pct", hours: 24 }, makeCtx());
+			expect(res).toMatchObject({
+				complete: false,
+				reason: "incomplete_or_invalid_source",
+			});
+			expect(res.evidenceRefs).toContain("detail=inconsistent_counts");
+		}
+
+		const badBucketType = await calc(
+			makeReader([{ ...LIVE_10_RUN_FIXTURE, no_tape_roots_runs: -1 }]).read,
+		).compute({ output: "clean_success_rate_pct", hours: 24 }, makeCtx());
+		expect(badBucketType).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		expect(badBucketType.evidenceRefs).toContain("detail=invalid_rows");
+	});
+
+	it("emits exhaustive 4-bucket fail_diag while keeping overloaded error codes in denominator", async () => {
+		const row: AggRow = {
+			...LIVE_10_RUN_FIXTURE,
+			completed_runs: 30,
+			clean_success_runs: 30,
+			terminal_non_stopped_runs: 42, // 30 done + 12 failed
+			no_tape_roots_runs: 4,
+			patch_guard_failed_runs: 4,
+			invalid_request_failed_runs: 1,
+			other_failed_runs: 3,
+		};
+		const rate = await calc(makeReader([row]).read).compute(
+			{ output: "clean_success_rate_pct", hours: 24 },
+			makeCtx(),
+		);
+		expect(rate).toMatchObject({ value: 71.43, unit: "%", complete: true });
+		expect(rate.evidenceRefs).toEqual(
+			expect.arrayContaining([
+				"counts:completed_runs=30,below_min_markets_done_runs=0,terminal_non_stopped_runs=42,clean_success_runs=30,stopped_runs=0,missing_duration_or_health_runs=0",
+				"fail_diag:no_tape_roots=4,patch_guard=4,invalid_request=1,other=3",
+			]),
+		);
 	});
 
 	it("validates strict params schema and propagates driver failures", async () => {
@@ -379,6 +450,11 @@ describe("createBacktestHealthReader (service pool)", () => {
 		expect(BACKTEST_HEALTH_SQL).toContain("below_min_markets_done_runs");
 		expect(BACKTEST_HEALTH_SQL).toContain("tape_gap_runs");
 		expect(BACKTEST_HEALTH_SQL).toContain("state_or_feed_fault_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("no_tape_roots_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("patch_guard_failed_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("invalid_request_failed_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("other_failed_runs");
+		expect(BACKTEST_HEALTH_SQL).toContain("error_code IS NULL");
 		expect(calls[1]?.params).toEqual(["production", START, END, "catalog", 10]);
 	});
 
