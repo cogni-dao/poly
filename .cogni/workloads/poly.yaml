@@ -81,5 +81,6 @@ resources:
     type: route
     params:
       host: poly.cognidao.org
+      aliasHosts: [poly-us.cognidao.org]
       path: /
       port: 80

@@ -6,15 +6,14 @@
  * Purpose: Route unit tests for converged GET /api/v1/cognition (`@cogni/knowledge-store`).
  * Scope: Real GET route over stubbed container + auth/logging wrapper. No DB, no network.
  * Invariants: Uses readCognitionSnapshot, ETag/304, Server-Timing, COGNITION_CACHE_CONTROL,
- *   contractPresent, retryable 503 on cold failure, NO_GOAL_PROGRESS, and retains legacy
- *   `_bundle.ts` toolingInvariants during Slice 1 (subtask.5020 retires them).
+ *   contractPresent, retryable 503 on cold failure, NO_GOAL_PROGRESS, and
+ *   NO_COGNITION_IN_CODE (`toolingInvariants: []`, subtask.5020).
  * Side-effects: none
- * Links: src/app/api/v1/cognition/route.ts, cognition-route-convergence, work/items/task.1791071388
+ * Links: src/app/api/v1/cognition/route.ts, cognition-route-convergence, work/items/subtask.5020
  */
 
 import { COGNITION_CACHE_CONTROL } from "@cogni/knowledge-store";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SESSION_BOOTSTRAP_INVARIANTS } from "@/app/api/v1/cognition/_bundle";
 
 interface MockPort {
 	currentCommit: ReturnType<typeof vi.fn>;
@@ -150,8 +149,10 @@ describe("GET /api/v1/cognition (converged)", () => {
 				title: "Changing session cognition",
 			},
 		]);
-		expect(body.toolingInvariants).toEqual([...SESSION_BOOTSTRAP_INVARIANTS]);
+		expect(body.toolingInvariants).toEqual([]);
 		expect(body.markdown).toContain("<agent-contract>");
+		expect(body.markdown).not.toContain("## Tooling invariants");
+		expect(body.markdown).not.toContain("## Watch an async gate");
 		expect(body.markdown).not.toContain("### Goal statuses");
 		expect(body.markdown).not.toContain("### Top strategy");
 		expect(body.markdown).not.toContain("### Active research priors");

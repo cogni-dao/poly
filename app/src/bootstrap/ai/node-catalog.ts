@@ -116,14 +116,14 @@ export const POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS: readonly string[] = [
 export const POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE = "poly-algorithm-evaluation";
 /** The task each recurring run receives (the program owns it, not the coordinator). */
 export const POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION =
-  "Scheduled autoresearch tick. Read your playbook and follow it: check what is new since the last recorded hypothesis or outcome, then discover, judge, uphold or scan. No human reads this run live.";
+  "Scheduled autoresearch tick. Read your playbook and follow it: check what is new across active build (task/story) and research (spike) items since the last recorded hypothesis or outcome. If nothing new landed in-house, run an outside primary-source quant scan via poly-quant-research before upholding any priority. No human reads this run live.";
 
 /** Poly's own graphs. Factories are cast for the same reason as before: their emitted declaration is a deep inferred `CompiledStateGraph`. */
 const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
   [POLY_ALGORITHM_EVALUATION_GRAPH_NAME]: {
     displayName: "Poly Algorithm Evaluation",
     description:
-      "Algorithm autoresearch: reads maker KPIs, strategy, roadmap and work, delegates wide reading to a fast researcher, and records one falsifiable hypothesis or the outcome of a matured one; never trades or changes an algorithm",
+      "Strategy and algorithm autoresearch: reads KPIs, active task/story/spike work, and external primary sources; delegates wide reading to a fast researcher; records one falsifiable hypothesis or matured outcome; never trades or changes an algorithm",
     // The seeded internal principal (migration 0092): without one every scoped or
     // non-read_only tool is denied, so the EDO learning writes would never land.
     principal: "node-ai",
@@ -135,9 +135,9 @@ const POLY_GRAPHS: Readonly<Record<string, CatalogEntry>> = {
     duty: {
       purpose: POLY_ALGORITHM_EVALUATION_DUTY_PURPOSE,
       serves:
-        "goal-dao-profit: Poly decides which maker improvement to build or test next, measured by maker-net-pnl-7d",
+        "goal-dao-profit: Poly decides which ethical prediction-market improvement or outside research test to pursue next (bound maker-net-pnl-7d KPI plus non-maker gaps)",
       neededWhen:
-        "goal-dao-profit is active and maker-net-pnl-7d reads behind, a recorded hypothesis has reached its evaluation time, or new maker or paper results have landed",
+        "goal-dao-profit is active and KPIs read behind, a recorded hypothesis has reached its evaluation time, new trading/paper results landed, or an outside quant scan is due",
       instruction: POLY_ALGORITHM_EVALUATION_DUTY_INSTRUCTION,
     },
     toolIds: POLY_ALGORITHM_EVALUATION_NODE_TOOL_IDS,

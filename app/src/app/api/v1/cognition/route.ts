@@ -23,9 +23,9 @@
  *   - NO_GOAL_PROGRESS: live goal KPI readings, strategy tables, roadmap phases,
  *     and queue lists are not bootstrap; agents read them live on demand
  *     (GET /api/v1/metrics/goals?history=none, MCP/API).
- *   - ONE_INVARIANT_LIST: legacy `_bundle.ts` rule text stays attached via
- *     `SESSION_BOOTSTRAP_INVARIANTS` until `subtask.5020` retires it per
- *     cognition-rule-text-retirement.
+ *   - NO_COGNITION_IN_CODE: legacy `_bundle.ts` rule text was retired by
+ *     `subtask.5020` per cognition-rule-text-retirement; `toolingInvariants`
+ *     returns `[]` and all behavioral rules render live from `poly-agent-orientation`.
  *   - NO_INTERNAL_BIND_ADDR: origin derived from forwarded headers first.
  * Side-effects: IO (HTTP response, Doltgres reads via container port)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract, cognition-route-convergence, task.1791071388
@@ -56,7 +56,6 @@ import {
 	hasAgentContract,
 	type OrientationEntry,
 	renderBundleMarkdown,
-	SESSION_BOOTSTRAP_INVARIANTS,
 } from "./_bundle";
 
 export const dynamic = "force-dynamic";
@@ -159,9 +158,9 @@ export const GET = wrapRouteHandlerWithLogging(
 			});
 		}
 
-		// Slice 1 keeps legacy `_bundle.ts` rule text per cognition-rule-text-retirement
-		// until subtask.5020 retires it once `poly-agent-orientation` serves all duties.
-		const toolingInvariants = [...SESSION_BOOTSTRAP_INVARIANTS];
+		// NO_COGNITION_IN_CODE (subtask.5020): legacy `_bundle.ts` rule text was
+		// retired after merged `poly-agent-orientation` verified live duty coverage.
+		const toolingInvariants: readonly string[] = [];
 		const recallProtocol =
 			`Merged: GET ${origin}/api/v1/knowledge?domain=<domain>. ` +
 			`Your open contribution branch: GET ${origin}/api/v1/knowledge/contributions/{id}/diff.`;
