@@ -72,11 +72,16 @@ export const GET = wrapRouteHandlerWithLogging<{
 		}
 
 		const status =
-			includeParsed.includeMarkets && !includeParsed.includeFills
+			includeParsed.includeMarkets &&
+			!includeParsed.includeFills &&
+			!includeParsed.includeLiveReplay
 				? await capability.getRunStatus(runIdParsed.data)
 				: await capability.getRunStatus(runIdParsed.data, {
 						includeMarkets: includeParsed.includeMarkets,
 						includeFills: includeParsed.includeFills,
+						...(includeParsed.includeLiveReplay
+							? { includeLiveReplay: true }
+							: {}),
 					});
 		if (!status.ok) {
 			return NextResponse.json(

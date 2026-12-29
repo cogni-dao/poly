@@ -56,6 +56,10 @@ export interface LifecycleOrderInput {
 	readonly decision_config_hash?: string | null;
 	/** Optional resolved entry config hash from `poly_copy_trade_fills.attributes->>'entry_config_hash'`. */
 	readonly entry_config_hash?: string | null;
+	/** Optional planner digest from `poly.account.maker-order-lifecycle.v1` (bug.5351). */
+	readonly planner_digest?: string | null;
+	/** Optional identity-verified venue cancel acknowledgement ISO timestamp. */
+	readonly cancel_ack_at?: string | null;
 }
 
 export interface OwnTradeInput {
@@ -112,6 +116,7 @@ export interface ExportLiveOrderRecord {
 	readonly size_shares: number | null;
 	readonly placed_ms: number | null;
 	readonly cancel_ms: number | null;
+	readonly cancel_source: "book_delta" | "venue_cancel_ack" | null;
 	readonly algorithm_id: string | null;
 	readonly planner_digest: string | null;
 	readonly config_hash: string | null;
@@ -147,7 +152,9 @@ function isFinitePositive(value: number | null | undefined): value is number {
 
 function isFiniteInt(value: number | null | undefined): value is number {
 	return (
-		typeof value === "number" && Number.isFinite(value) && Number.isInteger(value)
+		typeof value === "number" &&
+		Number.isFinite(value) &&
+		Number.isInteger(value)
 	);
 }
 
@@ -163,9 +170,21 @@ function resolveLineage(
 } {
 	const alg = nonEmpty(order.algorithm_id);
 	// Never read `order.decision_config_hash` (bug.5187).
-	const directEntryHash =
-		nonEmpty(order.entry_config_hash) ??
-		nonEmpty(explicitOrderHashes.get(order.order_id));
+	const orderHash = nonEmpty(order.entry_config_hash);
+	const explicitHash = nonEmpty(explicitOrderHashes.get(order.order_id));
+	if (
+		orderHash !== null &&
+		explicitHash !== null &&
+		orderHash !== explicitHash
+	) {
+		return {
+			algorithm_id: null,
+			planner_digest: null,
+			config_hash: null,
+		};
+	}
+	const directEntryHash = orderHash ?? explicitHash;
+	const directPlannerDigest = nonEmpty(order.planner_digest);
 
 	const matched = entryJournal.filter((rec) => {
 		if (rec.scope === "observation") return false;
@@ -193,6 +212,17 @@ function resolveLineage(
 	});
 
 	if (matched.length === 0) {
+		if (
+			alg !== null &&
+			directPlannerDigest !== null &&
+			directEntryHash !== null
+		) {
+			return {
+				algorithm_id: alg,
+				planner_digest: directPlannerDigest,
+				config_hash: directEntryHash,
+			};
+		}
 		return {
 			algorithm_id: null,
 			planner_digest: null,
@@ -223,6 +253,7 @@ function resolveLineage(
 		};
 	}
 	const winnerHash = nonEmpty(winner.entry_config_hash);
+	const winnerDigest = nonEmpty(winner.planner_digest);
 	if (directEntryHash !== null && winnerHash !== directEntryHash) {
 		// Conflicting entry_config_hash between order and journal — fail closed.
 		return {
@@ -231,9 +262,17 @@ function resolveLineage(
 			config_hash: null,
 		};
 	}
+	if (directPlannerDigest !== null && winnerDigest !== directPlannerDigest) {
+		// Conflicting planner_digest between order and journal — fail closed.
+		return {
+			algorithm_id: null,
+			planner_digest: null,
+			config_hash: null,
+		};
+	}
 	return {
 		algorithm_id: nonEmpty(winner.algorithm_id),
-		planner_digest: nonEmpty(winner.planner_digest),
+		planner_digest: winnerDigest,
 		config_hash: winnerHash,
 	};
 }
@@ -339,7 +378,8 @@ function summarizeOwnTrades(
 		filledShares: Math.round(sumShares * 1e8) / 1e8,
 		fillCount: trades.length,
 		feeUsdc: feeUnknown ? null : Math.round(sumFees * 1e6) / 1e6,
-		avgPrice: sumShares > 0 ? Math.round((sumNotional / sumShares) * 1e8) / 1e8 : null,
+		avgPrice:
+			sumShares > 0 ? Math.round((sumNotional / sumShares) * 1e8) / 1e8 : null,
 		fills,
 	};
 }
@@ -349,7 +389,10 @@ function checkTapeWindow(
 	placedMs: number | null,
 	cancelMs: number | null,
 	tapeWindows: Readonly<Record<string, TapeWindowInput>> | undefined,
-): { readonly reason: "no_tape" | "tape_gap" | null; readonly gapFree: boolean } {
+): {
+	readonly reason: "no_tape" | "tape_gap" | null;
+	readonly gapFree: boolean;
+} {
 	if (!tapeWindows) return { reason: null, gapFree: true };
 	if (tokenId === null || placedMs === null) {
 		return { reason: "no_tape", gapFree: false };
@@ -379,7 +422,10 @@ export function exportLiveOrdersForReplay(args: {
 	readonly orderEntryHashes?: Readonly<Record<string, string>>;
 	readonly cancelAnchors?: readonly CancelAnchorInput[];
 	readonly tapeWindows?: Readonly<Record<string, TapeWindowInput>>;
-}): { readonly records: ExportLiveOrderRecord[]; readonly summary: ExportSummary } {
+}): {
+	readonly records: ExportLiveOrderRecord[];
+	readonly summary: ExportSummary;
+} {
 	const seenIds = new Set<string>();
 	const tradesByOrder = new Map<string, OwnTradeInput[]>();
 	for (const t of args.ownTrades) {
@@ -406,16 +452,41 @@ export function exportLiveOrdersForReplay(args: {
 
 		const cond = nonEmpty(order.condition_id);
 		const tok = nonEmpty(order.token_id);
-		const side = order.side === "BUY" || order.side === "SELL" ? order.side : null;
-		const limitPrice = isFinitePositive(order.limit_price) ? order.limit_price : null;
-		const sizeShares = isFinitePositive(order.size_shares) ? order.size_shares : null;
+		const side =
+			order.side === "BUY" || order.side === "SELL" ? order.side : null;
+		const limitPrice = isFinitePositive(order.limit_price)
+			? order.limit_price
+			: null;
+		const sizeShares = isFinitePositive(order.size_shares)
+			? order.size_shares
+			: null;
 		const parsedPlaced = Date.parse(order.observed_at);
-		const placedMs = Number.isFinite(parsedPlaced) ? Math.floor(parsedPlaced) : null;
-		const rawCancel = cancelByOrder.get(oid) ?? null;
-		const cancelMs =
-			rawCancel !== null && placedMs !== null && rawCancel >= placedMs
-				? rawCancel
-				: null;
+		const placedMs = Number.isFinite(parsedPlaced)
+			? Math.floor(parsedPlaced)
+			: null;
+		const rawBookCancel = cancelByOrder.get(oid) ?? null;
+		const rawAckStr = nonEmpty(order.cancel_ack_at);
+		const parsedAck = rawAckStr !== null ? Date.parse(rawAckStr) : Number.NaN;
+		const rawAckCancel = Number.isFinite(parsedAck)
+			? Math.floor(parsedAck)
+			: null;
+		let cancelMs: number | null = null;
+		let cancelSource: "book_delta" | "venue_cancel_ack" | null = null;
+		if (
+			rawBookCancel !== null &&
+			placedMs !== null &&
+			rawBookCancel >= placedMs
+		) {
+			cancelMs = rawBookCancel;
+			cancelSource = "book_delta";
+		} else if (
+			rawAckCancel !== null &&
+			placedMs !== null &&
+			rawAckCancel >= placedMs
+		) {
+			cancelMs = rawAckCancel;
+			cancelSource = "venue_cancel_ack";
+		}
 
 		const lineage = resolveLineage(order, placedMs, explicitHashes, journal);
 		const trades = summarizeOwnTrades(order, tradesByOrder.get(oid) ?? []);
@@ -466,6 +537,7 @@ export function exportLiveOrdersForReplay(args: {
 			size_shares: sizeShares,
 			placed_ms: placedMs,
 			cancel_ms: cancelMs,
+			cancel_source: cancelSource,
 			algorithm_id: lineage.algorithm_id,
 			planner_digest: lineage.planner_digest,
 			config_hash: lineage.config_hash,
@@ -521,16 +593,172 @@ function parseCli(argv: readonly string[]): Record<string, string> {
 	return out;
 }
 
-function main(): void {
-	const args = parseCli(process.argv.slice(2));
-	const lifecyclePath = args["--lifecycle-jsonl"];
-	const ownTradesPath = args["--own-trades-jsonl"];
-	const outPath = args["--out"];
-	if (!lifecyclePath || !ownTradesPath || !outPath) {
+const FETCH_WINDOW_MAX_MS = 7 * 86_400_000;
+const FETCH_USER_AGENT = "curl/8.7.1";
+
+function splitWindows(
+	sinceMs: number,
+	untilMs: number,
+): Array<{ readonly since: string; readonly until: string }> {
+	const windows: Array<{ readonly since: string; readonly until: string }> = [];
+	let cur = sinceMs;
+	while (cur < untilMs) {
+		const next = Math.min(cur + FETCH_WINDOW_MAX_MS, untilMs);
+		windows.push({
+			since: new Date(cur).toISOString(),
+			until: new Date(next).toISOString(),
+		});
+		cur = next;
+	}
+	return windows;
+}
+
+async function fetchPagedEndpoint<T>(args: {
+	readonly origin: string;
+	readonly pathname: string;
+	readonly params: Readonly<Record<string, string>>;
+	readonly apiKey: string;
+	readonly itemsKey: string;
+}): Promise<T[]> {
+	const base = args.origin.replace(/\/+$/, "");
+	const rows: T[] = [];
+	let cursor: string | null = null;
+	for (;;) {
+		const url = new URL(`${base}${args.pathname}`);
+		for (const [k, v] of Object.entries(args.params)) {
+			url.searchParams.set(k, v);
+		}
+		url.searchParams.set("limit", "200");
+		if (cursor !== null) url.searchParams.set("cursor", cursor);
+		const res = await fetch(url, {
+			headers: {
+				Authorization: `Bearer ${args.apiKey}`,
+				"User-Agent": FETCH_USER_AGENT,
+			},
+			signal: AbortSignal.timeout(30_000),
+		});
+		if (!res.ok) {
+			throw new Error(`${args.pathname} returned HTTP ${res.status}`);
+		}
+		const body = (await res.json()) as Record<string, unknown>;
+		const batch = Array.isArray(body[args.itemsKey])
+			? (body[args.itemsKey] as T[])
+			: [];
+		rows.push(...batch);
+		const nextCursor =
+			typeof body.next_cursor === "string" && body.next_cursor.length > 0
+				? body.next_cursor
+				: null;
+		if (nextCursor === null) break;
+		cursor = nextCursor;
+	}
+	return rows;
+}
+
+async function fetchInputsFromOrigin(args: {
+	readonly origin: string;
+	readonly billingAccountId: string;
+	readonly algorithmId: string;
+	readonly since: string;
+	readonly until: string;
+	readonly apiKey: string;
+}): Promise<{
+	readonly lifecycleOrders: LifecycleOrderInput[];
+	readonly ownTrades: OwnTradeInput[];
+}> {
+	const sinceMs = Date.parse(args.since);
+	const untilMs = Date.parse(args.until);
+	if (
+		!Number.isFinite(sinceMs) ||
+		!Number.isFinite(untilMs) ||
+		sinceMs >= untilMs
+	) {
+		throw new Error("--since must be a valid ISO timestamp before --until");
+	}
+	const windows = splitWindows(sinceMs, untilMs);
+	const orderById = new Map<string, LifecycleOrderInput>();
+	const tradeByKey = new Map<string, OwnTradeInput>();
+	for (const w of windows) {
+		const orders = await fetchPagedEndpoint<LifecycleOrderInput>({
+			origin: args.origin,
+			pathname: "/api/v1/poly/account/maker-order-lifecycle",
+			params: {
+				billing_account_id: args.billingAccountId,
+				algorithm_id: args.algorithmId,
+				since: w.since,
+				until: w.until,
+			},
+			apiKey: args.apiKey,
+			itemsKey: "orders",
+		});
+		for (const o of orders) {
+			orderById.set(o.order_id, o);
+		}
+		const trades = await fetchPagedEndpoint<
+			OwnTradeInput & { readonly venue_trade_id?: string }
+		>({
+			origin: args.origin,
+			pathname: "/api/v1/poly/account/own-trades",
+			params: {
+				billing_account_id: args.billingAccountId,
+				since: w.since,
+				until: w.until,
+			},
+			apiKey: args.apiKey,
+			itemsKey: "trades",
+		});
+		for (const t of trades) {
+			const key = `${t.order_id}|${t.venue_trade_id ?? `${t.match_time ?? ""}|${t.price}|${t.shares}`}`;
+			tradeByKey.set(key, t);
+		}
+	}
+	return {
+		lifecycleOrders: [...orderById.values()],
+		ownTrades: [...tradeByKey.values()],
+	};
+}
+
+export function validateExportCliArgs(args: Readonly<Record<string, string>>): {
+	readonly mode: "files" | "fetch";
+} {
+	const hasFetch = args["--fetch-origin"] !== undefined;
+	const hasFiles =
+		args["--lifecycle-jsonl"] !== undefined ||
+		args["--own-trades-jsonl"] !== undefined;
+	if (hasFetch && hasFiles) {
 		throw new Error(
-			"required flags: --lifecycle-jsonl, --own-trades-jsonl, --out",
+			"--fetch-origin cannot be combined with --lifecycle-jsonl or --own-trades-jsonl",
 		);
 	}
+	if (hasFetch) {
+		if (
+			!args["--billing-account-id"] ||
+			!args["--algorithm-id"] ||
+			!args["--since"] ||
+			!args["--out"]
+		) {
+			throw new Error(
+				"--fetch-origin requires --billing-account-id, --algorithm-id, --since, and --out",
+			);
+		}
+		return { mode: "fetch" };
+	}
+	if (
+		!args["--lifecycle-jsonl"] ||
+		!args["--own-trades-jsonl"] ||
+		!args["--out"]
+	) {
+		throw new Error(
+			"required flags: --lifecycle-jsonl, --own-trades-jsonl, --out (or --fetch-origin mode)",
+		);
+	}
+	return { mode: "files" };
+}
+
+async function main(): Promise<void> {
+	const args = parseCli(process.argv.slice(2));
+	const { mode } = validateExportCliArgs(args);
+	const outPath = args["--out"] as string;
 	const entryJournal = args["--entry-journal-jsonl"]
 		? readJsonl<EntryJournalLineageInput>(args["--entry-journal-jsonl"])
 		: [];
@@ -539,9 +767,10 @@ function main(): void {
 		: [];
 	const orderEntryHashes: Record<string, string> = {};
 	if (args["--order-entry-hashes-jsonl"]) {
-		for (const row of readJsonl<{ order_id: string; entry_config_hash: string }>(
-			args["--order-entry-hashes-jsonl"],
-		)) {
+		for (const row of readJsonl<{
+			order_id: string;
+			entry_config_hash: string;
+		}>(args["--order-entry-hashes-jsonl"])) {
 			if (nonEmpty(row.order_id) && nonEmpty(row.entry_config_hash)) {
 				orderEntryHashes[row.order_id] = row.entry_config_hash;
 			}
@@ -552,9 +781,33 @@ function main(): void {
 				fs.readFileSync(path.resolve(args["--tape-windows-json"]), "utf8"),
 			) as Record<string, TapeWindowInput>)
 		: undefined;
+
+	let lifecycleOrders: LifecycleOrderInput[];
+	let ownTrades: OwnTradeInput[];
+	if (mode === "fetch") {
+		const apiKey = process.env.COGNI_NODE_API_KEY?.trim();
+		if (!apiKey) {
+			throw new Error("COGNI_NODE_API_KEY is required for --fetch-origin");
+		}
+		const fetched = await fetchInputsFromOrigin({
+			origin: args["--fetch-origin"] as string,
+			billingAccountId: args["--billing-account-id"] as string,
+			algorithmId: args["--algorithm-id"] as string,
+			since: args["--since"] as string,
+			until: args["--until"] ?? new Date().toISOString(),
+			apiKey,
+		});
+		lifecycleOrders = fetched.lifecycleOrders;
+		ownTrades = fetched.ownTrades;
+	} else {
+		lifecycleOrders = readJsonl<LifecycleOrderInput>(
+			args["--lifecycle-jsonl"] as string,
+		);
+		ownTrades = readJsonl<OwnTradeInput>(args["--own-trades-jsonl"] as string);
+	}
 	const result = exportLiveOrdersForReplay({
-		lifecycleOrders: readJsonl<LifecycleOrderInput>(lifecyclePath),
-		ownTrades: readJsonl<OwnTradeInput>(ownTradesPath),
+		lifecycleOrders,
+		ownTrades,
 		entryJournal,
 		orderEntryHashes,
 		cancelAnchors,
@@ -574,10 +827,8 @@ const isMain =
 	process.argv[1] !== undefined &&
 	pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
-	try {
-		main();
-	} catch (err) {
+	main().catch((err) => {
 		console.error(err instanceof Error ? err.message : String(err));
 		process.exitCode = 1;
-	}
+	});
 }

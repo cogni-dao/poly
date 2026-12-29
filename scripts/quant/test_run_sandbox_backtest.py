@@ -2551,6 +2551,113 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(w7_res.stdout.strip(), "7")
             self.assertIn("catalog shard plan: workers=7 markets=310 estRssMb=4310 limitMb=12288 killMb=13434", w7_res.stderr)
 
+    def test_live_orders_replay_skips_parity_and_catalog_and_writes_summary(self) -> None:
+        import gzip
+
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        run_id = "33333333-4444-4555-8666-777777777777"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "scripts" / "quant").mkdir(parents=True)
+            (fake_repo / "sidecars" / "paper-trader").mkdir(parents=True)
+            runner_copy = fake_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"
+            shutil.copy2(RUNNER, runner_copy)
+            (fake_repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+            (fake_repo / "scripts" / "quant" / "sandbox_tape_sync.py").write_text("# stub\n")
+
+            root = Path(tmp) / "backtest"
+            cache = Path(tmp) / "cache"
+            cur_run = root / "runs" / run_id
+            cur_run.mkdir(parents=True)
+            live_gz = cur_run / "live-orders.jsonl.gz"
+            live_gz.write_bytes(gzip.compress(b'{"order_id":"o1","observed_at":"2026-12-25T10:00:00Z"}\n'))
+            req_file = cur_run / "request.json"
+            req_file.write_text(
+                json.dumps(
+                    {
+                        "runId": run_id,
+                        "replayEngine": "catalog",
+                        "liveOrdersReplay": {
+                            "liveOrdersFile": "live-orders.jsonl.gz",
+                            "liveOrdersSha256": "0" * 64,
+                            "liveOrdersBytes": live_gz.stat().st_size,
+                            "liveOrdersLineCount": 1,
+                            "replayBalanceUsdc": 1000.5,
+                            "dualBounds": True,
+                            "latencyProfiles": [
+                                {"name": "raw_ledger", "place_offset_ms": 0, "cancel_offset_ms": 0},
+                                {"name": "live_clob_rtt", "place_offset_ms": 410, "cancel_offset_ms": -35},
+                            ],
+                        },
+                    }
+                )
+            )
+
+            venv_bin = cache / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+            log_calls = cur_run / "py-calls.log"
+            tape_root = cache / "tape" / "boot1"
+            tape_root.mkdir(parents=True)
+            real_py = shutil.which("python3") or sys.executable
+            fake_py = venv_bin / "python"
+            fake_py.write_text(
+                f"#!{real_py}\n"
+                "import json, sys\n"
+                f"with open({str(log_calls)!r}, 'a') as fh: fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "if any('sandbox_tape_sync.py' in a for a in args):\n"
+                f"    print(json.dumps({{'roots':[{{'path':{str(tape_root)!r},'root':'boot1','objects':1,'bytes':10,'newest':'2026-12-25T10:00:00Z'}}],'selectedBytes':10,'selectedObjects':1}}))\n"
+                "    sys.exit(0)\n"
+                "if any('sandbox_backtest_cache.py' in a for a in args):\n"
+                "    sys.exit(99)\n"
+                "if any('replay_tape.py' in a for a in args):\n"
+                "    j_out = args[args.index('--json') + 1]\n"
+                "    r_out = args[args.index('--records-jsonl') + 1]\n"
+                "    report = {'mode':'live_orders','live_orders_total':1,'dual_bounds':True,'queue_position':True,'matrix':[{'profile':'raw_ledger','place_offset_ms':0,'cancel_offset_ms':0,'queue_position':True,'total_orders':1,'scored_orders':1,'coverage':1.0,'exclusion_breakdown':{},'clamped_cancels':0,'live_filled_orders':1,'live_filled_shares':5.0,'replay_filled_orders':1,'replay_filled_shares':5.0,'fill_capture_ratio_shares':1.0,'fill_capture_ratio_orders':1.0,'fill_error':0.0,'tp_orders':1,'fn_orders':0,'fp_orders':0,'precision':1.0,'recall':1.0,'opening_leg_price_bias_cents':0.0,'hedge_leg_price_bias_cents':None,'overall_price_bias_cents':0.0,'paired_conditions_both':0,'live_pair_cost_cents':None,'replay_pair_cost_cents':None,'pair_cost_bias_cents':None}],'orders':1,'agree':1,'filled_live':1,'filled_live_agree':1,'replay_only_fills':0,'queue_off_summary':{'orders':1,'agree':1,'replay_only_fills':0,'filled_replay':1}}\n"
+                "    open(j_out, 'w').write(json.dumps(report))\n"
+                "    open(r_out, 'w').write(json.dumps({'order_id':'o1'}) + '\\n')\n"
+                "    sys.exit(0)\n"
+                "if '-c' in args:\n"
+                "    exec(args[args.index('-c') + 1])\n"
+                "    sys.exit(0)\n"
+                "if '-I' in args and '-' in args:\n"
+                "    code = sys.stdin.read()\n"
+                "    sys.argv = args[args.index('-'):]\n"
+                "    exec(code, {'__name__': '__main__'})\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n"
+            )
+            fake_py.chmod(0o755)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "BACKTEST_ROOT": str(root),
+                "BACKTEST_CACHE_DIR": str(cache),
+                "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                "POLY_TAPE_S3_BUCKET": "bucket",
+                "POLY_TAPE_S3_READ_KEY_ID": "key",
+                "POLY_TAPE_S3_READ_SECRET": "secret",
+            }
+            res = subprocess.run([bash_bin, str(runner_copy), str(req_file)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            calls_text = log_calls.read_text()
+            self.assertNotIn("sandbox_backtest_cache.py", calls_text)
+            self.assertIn("replay_tape.py", calls_text)
+            self.assertIn("--dual-bounds", calls_text)
+            summary = json.loads((cur_run / "summary.json").read_text())
+            self.assertEqual(summary["parityStatus"], "skipped")
+            self.assertIsNone(summary["parity"])
+            self.assertIsNone(summary["catalogHealth"])
+            self.assertEqual(summary["liveOrderReplay"]["mode"], "live_orders")
+            self.assertEqual(len(summary["liveOrderReplay"]["matrix"]), 1)
+            rec_gz = cur_run / "live-replay-records.jsonl.gz"
+            self.assertTrue(rec_gz.exists())
+            self.assertEqual(json.loads(gzip.decompress(rec_gz.read_bytes()).decode().strip()), {"order_id": "o1"})
+
 
 if __name__ == "__main__":
     unittest.main()

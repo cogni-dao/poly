@@ -36,6 +36,7 @@ import {
 	type BacktestDevelopmentReadingEntry,
 	BacktestHistoryItemSchema,
 	type BacktestHistoryResponse,
+	type BacktestLiveOrdersManifestMeta,
 	type BacktestManifest,
 	BacktestManifestSchema,
 	type BacktestStartInput,
@@ -50,11 +51,15 @@ import {
 	DetailChunkFrameSchema,
 	extractSentinelJson,
 	LaunchFrameSchema,
+	LIVE_ORDERS_MAX_DECOMPRESSED_BYTES,
+	LIVE_ORDERS_MAX_LINES,
+	LIVE_ORDERS_REPLAY_NOTE,
 	ListFrameSchema,
 	StatusFrameSchema,
 	StopFrameSchema,
 	scrubBacktestOutput,
 	validateCandidatePatch,
+	validateLiveOrdersGzipB64,
 } from "@/features/backtest/contract";
 import { evaluateDevelopmentReading } from "@/features/backtest/evaluator";
 import { getNodeName } from "@/shared/config";
@@ -67,13 +72,52 @@ const STATUS_TIMEOUT_MS = 15_000;
 const DETAIL_CHUNK_TIMEOUT_MS = 10_000;
 const DETAIL_FETCH_DEADLINE_MS = 45_000;
 const DETAIL_CHUNK_BYTES = 15_000;
+const LIVE_ORDERS_STAGE_CHUNK_CHARS = 48 * 1024;
+const LIVE_ORDERS_STAGE_TIMEOUT_MS = 10_000;
+const LIVE_ORDERS_STAGE_DEADLINE_MS = 60_000;
 const MAX_DETAIL_COMPRESSED_BYTES = 480 * 1024;
 const MAX_FILLS_COMPRESSED_BYTES = 960 * 1024;
+const MAX_LIVE_REPLAY_COMPRESSED_BYTES = 2 * 1024 * 1024;
 const MAX_DETAIL_DECOMPRESSED_BYTES = 2 * 1024 * 1024;
 const MAX_FILLS_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const LIST_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
+
+export const STAGE_LIVE_ORDERS_CHUNK_COMMAND = `set -euo pipefail
+umask 077
+python3 -I - "$BT_RUN_ID" "$BT_CHUNK_INDEX" "$BT_CHUNK_B64" <<'PY'
+import base64, os, re, stat, sys
+run_id, idx_s, b64 = sys.argv[1:4]
+if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
+    sys.exit(2)
+if not re.fullmatch(r"[0-9]+", idx_s) or len(b64) == 0 or len(b64) > 49152 or len(b64) % 4 != 0:
+    sys.exit(2)
+data = base64.b64decode(b64, validate=True)
+staging_dir = "/workspace/.backtest/staging"
+os.makedirs(staging_dir, mode=0o700, exist_ok=True)
+if os.path.islink(staging_dir):
+    sys.exit(3)
+target = os.path.join(staging_dir, f"{run_id}.live-orders.jsonl.gz.part")
+idx = int(idx_s)
+flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if idx == 0 else os.O_APPEND) | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(target, flags, 0o600)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(3)
+    mv = memoryview(data)
+    written = 0
+    while written < len(mv):
+        written += os.write(fd, mv[written:])
+finally:
+    os.close(fd)
+PY`;
+
+export const CLEANUP_STAGED_LIVE_ORDERS_COMMAND = `set -euo pipefail
+if [[ "$BT_RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  rm -f "/workspace/.backtest/staging/\${BT_RUN_ID}.live-orders.jsonl.gz.part"
+fi`;
 
 /**
  * Fixed shell template: user-validated parameters arrive strictly in `envs`.
@@ -86,6 +130,12 @@ CACHE="/workspace/.backtest-cache"
 REPO="$CACHE/repo"
 RUN_DIR="$ROOT/runs/$BT_RUN_ID"
 SENTINEL="${BACKTEST_LAUNCH_SENTINEL}"
+
+cleanup_staged() {
+  if [ -n "\${BT_LIVE_ORDERS_SHA256:-}" ] && [[ "$BT_RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    rm -f "$ROOT/staging/\${BT_RUN_ID}.live-orders.jsonl.gz.part" 2>/dev/null || true
+  fi
+}
 
 pid_alive() {
   local p="$1"
@@ -103,6 +153,7 @@ for var in POLY_TAPE_S3_ENDPOINT POLY_TAPE_S3_BUCKET POLY_TAPE_S3_READ_KEY_ID PO
   if [ -z "\${!var:-}" ]; then missing+=("$var"); fi
 done
 if [ "\${#missing[@]}" -gt 0 ]; then
+  cleanup_staged
   jq -nc --argjson m "$(printf '%s\n' "\${missing[@]}" | jq -Rc . | jq -sc .)" '{outcome:"tape_credentials_missing",missing:$m}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
@@ -118,6 +169,9 @@ check_idempotency() {
   existing_digest="$(jq -r '.requestDigest // empty' "$idem_file")"
   existing_run="$(jq -r '.runId // empty' "$idem_file")"
   if [ "$existing_digest" != "$BT_REQ_DIGEST" ]; then
+    if [ -n "\${BT_LIVE_ORDERS_SHA256:-}" ] && [[ "\${BT_RUN_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      rm -f "$ROOT/staging/\${BT_RUN_ID}.live-orders.jsonl.gz.part" 2>/dev/null || true
+    fi
     jq -nc --arg r "$existing_run" '{outcome:"idempotency_conflict",existingRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
     exit 0
   fi
@@ -135,6 +189,9 @@ check_idempotency() {
   elif [ -n "$existing_run" ] && [ ! -d "$ROOT/runs/$existing_run" ]; then
     live_status="failed"
     live_phase="evicted"
+  fi
+  if [ -n "\${BT_LIVE_ORDERS_SHA256:-}" ] && [[ "\${BT_RUN_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    rm -f "$ROOT/staging/\${BT_RUN_ID}.live-orders.jsonl.gz.part" 2>/dev/null || true
   fi
   jq -nc \
     --arg runId "$existing_run" \
@@ -156,6 +213,7 @@ if [ -d "$LOCK" ]; then
   holder_run="$(cat "$LOCK/runId" 2>/dev/null || true)"
   if [ -n "$holder_pid" ]; then
     if pid_alive "$holder_pid"; then
+      cleanup_staged
       jq -nc --arg r "$holder_run" '{outcome:"already_running",activeRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
       exit 0
     fi
@@ -165,6 +223,7 @@ if [ -d "$LOCK" ]; then
     now_epoch="$(date +%s)"
     lock_mtime="$(stat -c %Y "$LOCK" 2>/dev/null || echo "$now_epoch")"
     if [ $((now_epoch - lock_mtime)) -lt 30 ]; then
+      cleanup_staged
       jq -nc --arg r "$holder_run" '{outcome:"already_running",activeRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
       exit 0
     fi
@@ -174,6 +233,7 @@ fi
 
 if ! mkdir "$LOCK" 2>/dev/null; then
   holder_run="$(cat "$LOCK/runId" 2>/dev/null || true)"
+  cleanup_staged
   jq -nc --arg r "$holder_run" '{outcome:"already_running",activeRunId:(if $r=="" then null else $r end)}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
@@ -187,6 +247,27 @@ fi
 umask 077
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$RUN_DIR"
+if [ -d "$ROOT/staging" ]; then
+  find "$ROOT/staging" -maxdepth 1 -type f -name '*.live-orders.jsonl.gz.part' -mmin +60 -delete 2>/dev/null || true
+fi
+if [ -n "\${BT_LIVE_ORDERS_SHA256:-}" ]; then
+  staged="$ROOT/staging/\${BT_RUN_ID}.live-orders.jsonl.gz.part"
+  if [ ! -f "$staged" ] || [ -L "$staged" ]; then
+    cleanup_staged
+    rm -rf "$RUN_DIR" "$LOCK"
+    jq -nc '{outcome:"live_orders_sha256_mismatch",message:"staged live-orders file missing or symlink"}' | sed "s/^/$SENTINEL/"
+    exit 0
+  fi
+  actual_sha="$(sha256sum "$staged" | awk '{print $1}')"
+  if [ "$actual_sha" != "$BT_LIVE_ORDERS_SHA256" ]; then
+    cleanup_staged
+    rm -rf "$RUN_DIR" "$LOCK"
+    jq -nc '{outcome:"live_orders_sha256_mismatch",message:"staged live-orders sha256 mismatch"}' | sed "s/^/$SENTINEL/"
+    exit 0
+  fi
+  mv "$staged" "$RUN_DIR/live-orders.jsonl.gz"
+  chmod 600 "$RUN_DIR/live-orders.jsonl.gz"
+fi
 printf '%s' "$BT_REQUEST_B64" | base64 -d > "$RUN_DIR/request.json"
 chmod 600 "$RUN_DIR/request.json"
 if [ -n "\${BT_MANIFEST_B64:-}" ]; then
@@ -215,7 +296,7 @@ if [ -n "\${BT_IDEM_HASH:-}" ]; then
     > "$tmp_idem"
   mv "$tmp_idem" "$ROOT/idempotency/\${BT_IDEM_HASH}.json"
 fi
-unset BT_PATCH_B64 BT_MANIFEST_B64 BT_REQUEST_B64 BT_IDEM_HASH BT_REQ_DIGEST
+unset BT_PATCH_B64 BT_MANIFEST_B64 BT_REQUEST_B64 BT_IDEM_HASH BT_REQ_DIGEST BT_LIVE_ORDERS_SHA256
 printf '%s\n' "$BT_RUN_ID" > "$LOCK/runId"
 printf '%s\n' "$started_at" > "$LOCK/startedAt"
 tmp_status="$(mktemp "$RUN_DIR/status.XXXXXX.tmp")"
@@ -316,6 +397,11 @@ if [ -f "$RUN_DIR/catalog-fills.json.gz" ] && [ ! -L "$RUN_DIR/catalog-fills.jso
   fills_bytes="$(wc -c < "$RUN_DIR/catalog-fills.json.gz" 2>/dev/null | tr -d '[:space:]' || echo 0)"
   [[ "$fills_bytes" =~ ^[0-9]+$ ]] || fills_bytes=0
 fi
+live_replay_bytes=0
+if [ -f "$RUN_DIR/live-replay-records.jsonl.gz" ] && [ ! -L "$RUN_DIR/live-replay-records.jsonl.gz" ]; then
+  live_replay_bytes="$(wc -c < "$RUN_DIR/live-replay-records.jsonl.gz" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  [[ "$live_replay_bytes" =~ ^[0-9]+$ ]] || live_replay_bytes=0
+fi
 log_tail=""
 [ -f "$RUN_DIR/stdout.log" ] && log_tail="$(tail -c 8192 "$RUN_DIR/stdout.log" | LC_ALL=C tr -cd '\\011\\012\\015\\040-\\176' || true)"
 jq -nc \
@@ -325,8 +411,9 @@ jq -nc \
   --slurpfile manifest "$manifest_file" \
   --argjson detailBytes "$detail_bytes" \
   --argjson fillsBytes "$fills_bytes" \
+  --argjson liveReplayBytes "$live_replay_bytes" \
   --arg logTail "$log_tail" \
-  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),detailBytes:$detailBytes,fillsBytes:$fillsBytes,logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
+  '{outcome:"found",alive:$alive,status:($status[0] // null),summary:($summary[0] // null),manifest:($manifest[0] // null),detailBytes:$detailBytes,fillsBytes:$fillsBytes,liveReplayBytes:$liveReplayBytes,logTail:$logTail}' | sed "s/^/$SENTINEL/"`;
 
 /** Fixed shell template for bounded base64 chunk reads of gzipped catalog detail/fills artifacts. */
 export const DETAIL_CHUNK_COMMAND = `set -euo pipefail
@@ -337,7 +424,7 @@ run_id, kind, off_s, len_s = sys.argv[1:5]
 if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
     print(json.dumps({"outcome": "error", "message": "invalid_run_id"}))
     sys.exit(0)
-filename = {"markets": "catalog-detail.json.gz", "fills": "catalog-fills.json.gz"}.get(kind)
+filename = {"markets": "catalog-detail.json.gz", "fills": "catalog-fills.json.gz", "liveReplay": "live-replay-records.jsonl.gz"}.get(kind)
 if filename is None or not re.fullmatch(r"[0-9]+", off_s) or not re.fullmatch(r"[1-9][0-9]*", len_s):
     print(json.dumps({"outcome": "error", "message": "invalid_chunk_args"}))
     sys.exit(0)
@@ -594,6 +681,7 @@ export interface BacktestStartCallerMeta {
 export interface BacktestStatusOptions {
 	readonly includeMarkets?: boolean;
 	readonly includeFills?: boolean;
+	readonly includeLiveReplay?: boolean;
 }
 
 export interface SandboxBacktestCapability {
@@ -780,15 +868,15 @@ function buildCatalogDevelopmentReadings(
 	return entries;
 }
 
-async function fetchGzipJsonArtifact(
+async function fetchGzipBytesArtifact(
 	client: ExecdClientLike,
 	runId: string,
-	kind: "markets" | "fills",
+	kind: "markets" | "fills" | "liveReplay",
 	expectedBytes: number,
 	maxCompressedBytes: number,
 	maxDecompressedBytes: number,
 	deadlineMs: number,
-): Promise<unknown> {
+): Promise<Buffer> {
 	if (
 		!Number.isInteger(expectedBytes) ||
 		expectedBytes <= 0 ||
@@ -843,10 +931,45 @@ async function fetchGzipJsonArtifact(
 		throw new Error(`artifact_${kind}_truncated`);
 	}
 	const compressed = Buffer.concat(parts, expectedBytes);
-	const raw = gunzipSync(compressed, {
+	return gunzipSync(compressed, {
 		maxOutputLength: maxDecompressedBytes,
 	});
+}
+
+async function fetchGzipJsonArtifact(
+	client: ExecdClientLike,
+	runId: string,
+	kind: "markets" | "fills",
+	expectedBytes: number,
+	maxCompressedBytes: number,
+	maxDecompressedBytes: number,
+	deadlineMs: number,
+): Promise<unknown> {
+	const raw = await fetchGzipBytesArtifact(
+		client,
+		runId,
+		kind,
+		expectedBytes,
+		maxCompressedBytes,
+		maxDecompressedBytes,
+		deadlineMs,
+	);
 	return JSON.parse(raw.toString("utf8")) as unknown;
+}
+
+async function cleanupStagedLiveOrders(
+	client: ExecdClientLike,
+	runId: string,
+): Promise<void> {
+	try {
+		await client.runCommand({
+			command: CLEANUP_STAGED_LIVE_ORDERS_COMMAND,
+			timeoutMs: LIVE_ORDERS_STAGE_TIMEOUT_MS,
+			envs: { BT_RUN_ID: runId },
+		});
+	} catch {
+		// Best-effort rollback; stale part files are also swept under active.lock.
+	}
 }
 
 /** Compose the hosted backtest capability, or null when the sandbox token/origin is absent. */
@@ -939,8 +1062,9 @@ export function createSandboxBacktestCapability(
 			}
 			launchInFlight = true;
 			const runId = newRunId();
+			let stagedLiveOrders = false;
 			try {
-				const { candidatePatch, ...requestFields } = input;
+				const { candidatePatch, liveOrdersReplay, ...requestFields } = input;
 				let patchSha256: string | null = null;
 				let patchedFiles: string[] = [];
 				let patchB64 = "";
@@ -958,7 +1082,37 @@ export function createSandboxBacktestCapability(
 					patchedFiles = patchCheck.files;
 					patchB64 = Buffer.from(candidatePatch, "utf8").toString("base64");
 				}
-				const requestDigest = computeRequestDigest(input, patchSha256);
+				let liveOrdersMeta: BacktestLiveOrdersManifestMeta | null = null;
+				let liveOrdersB64ToStage: string | null = null;
+				if (liveOrdersReplay !== undefined) {
+					const check = validateLiveOrdersGzipB64(
+						liveOrdersReplay.liveOrdersGzipB64,
+					);
+					if (!check.ok) {
+						return {
+							ok: false,
+							status: 400,
+							error: check.error,
+							message: check.message,
+						};
+					}
+					liveOrdersMeta = {
+						liveOrdersSha256: check.sha256,
+						liveOrdersBytes: check.compressedBytes,
+						liveOrdersLineCount: check.lineCount,
+						replayBalanceUsdc: liveOrdersReplay.replayBalanceUsdc,
+						dualBounds: liveOrdersReplay.dualBounds,
+						latencyProfiles: liveOrdersReplay.latencyProfiles.map((p) => ({
+							...p,
+						})),
+					};
+					liveOrdersB64ToStage = liveOrdersReplay.liveOrdersGzipB64;
+				}
+				const requestDigest = computeRequestDigest(
+					input,
+					patchSha256,
+					liveOrdersMeta,
+				);
 				const createdAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 				const manifest = buildBacktestManifest({
 					runId,
@@ -967,6 +1121,7 @@ export function createSandboxBacktestCapability(
 					patchSha256,
 					patchedFiles,
 					requestDigest,
+					liveOrdersMeta,
 				});
 				const idempotencyKeyHash = input.trial?.idempotencyKey
 					? computeIdempotencyKeyHash(input.trial.idempotencyKey)
@@ -983,11 +1138,64 @@ export function createSandboxBacktestCapability(
 								hasExplicitBootId: callerMeta?.hasExplicitBootId === true,
 							}
 						: {}),
+					...(liveOrdersMeta !== null
+						? {
+								liveOrdersReplay: {
+									liveOrdersFile: "live-orders.jsonl.gz",
+									...liveOrdersMeta,
+								},
+							}
+						: {}),
 					patchSha256,
 					patchedFiles,
 					requestDigest,
 					manifestSha256: manifest.manifestSha256,
 				};
+				if (liveOrdersB64ToStage !== null) {
+					const stageDeadlineMs = Date.now() + LIVE_ORDERS_STAGE_DEADLINE_MS;
+					const totalLen = liveOrdersB64ToStage.length;
+					let idx = 0;
+					for (
+						let offset = 0;
+						offset < totalLen;
+						offset += LIVE_ORDERS_STAGE_CHUNK_CHARS
+					) {
+						if (Date.now() >= stageDeadlineMs) {
+							await cleanupStagedLiveOrders(client, runId);
+							return {
+								ok: false,
+								status: 502,
+								error: "sandbox_request_failed",
+								message: "live-orders staging exceeded 60s deadline",
+							};
+						}
+						const chunk = liveOrdersB64ToStage.slice(
+							offset,
+							offset + LIVE_ORDERS_STAGE_CHUNK_CHARS,
+						);
+						stagedLiveOrders = true;
+						const stageRes = await client.runCommand({
+							command: STAGE_LIVE_ORDERS_CHUNK_COMMAND,
+							timeoutMs: LIVE_ORDERS_STAGE_TIMEOUT_MS,
+							envs: {
+								BT_RUN_ID: runId,
+								BT_CHUNK_INDEX: String(idx),
+								BT_CHUNK_B64: chunk,
+							},
+						});
+						if (stageRes.exitCode !== 0) {
+							await cleanupStagedLiveOrders(client, runId);
+							stagedLiveOrders = false;
+							return {
+								ok: false,
+								status: 502,
+								error: "sandbox_request_failed",
+								message: `live-orders staging chunk ${idx} failed (exit ${stageRes.exitCode})`,
+							};
+						}
+						idx += 1;
+					}
+				}
 				const requestB64 = Buffer.from(
 					JSON.stringify(requestPayload),
 					"utf8",
@@ -1011,6 +1219,7 @@ export function createSandboxBacktestCapability(
 						BT_COMMIT_SHA: input.commitSha ?? "",
 						BT_ENV_PREFIX: input.envPrefix,
 						BT_SINCE_HOURS: String(input.sinceHours),
+						BT_LIVE_ORDERS_SHA256: liveOrdersMeta?.liveOrdersSha256 ?? "",
 					},
 				});
 				const frameRaw = extractSentinelJson(
@@ -1019,6 +1228,10 @@ export function createSandboxBacktestCapability(
 				);
 				const parsed = LaunchFrameSchema.safeParse(frameRaw);
 				if (!parsed.success) {
+					if (stagedLiveOrders) {
+						await cleanupStagedLiveOrders(client, runId);
+						stagedLiveOrders = false;
+					}
 					logger.warn(
 						{
 							event: EVENT_NAMES.POLY_BACKTEST_FAILED,
@@ -1036,7 +1249,17 @@ export function createSandboxBacktestCapability(
 					};
 				}
 				const frame = parsed.data;
+				if (frame.outcome === "live_orders_sha256_mismatch") {
+					stagedLiveOrders = false;
+					return {
+						ok: false,
+						status: 502,
+						error: "sandbox_request_failed",
+						message: frame.message ?? "staged live-orders sha256 mismatch",
+					};
+				}
 				if (frame.outcome === "idempotency_conflict") {
+					stagedLiveOrders = false;
 					return {
 						ok: false,
 						status: 409,
@@ -1092,6 +1315,10 @@ export function createSandboxBacktestCapability(
 					};
 				}
 				if (frame.outcome === "launch_failed") {
+					if (stagedLiveOrders) {
+						await cleanupStagedLiveOrders(client, runId);
+						stagedLiveOrders = false;
+					}
 					logger.warn(
 						{
 							event: EVENT_NAMES.POLY_BACKTEST_FAILED,
@@ -1139,14 +1366,20 @@ export function createSandboxBacktestCapability(
 					manifestSha256: manifest.manifestSha256,
 					deduplicated: false,
 				};
-				recordSafe(frame.runId, () =>
-					recorder?.onStart?.({ input, response: startResponse }),
-				);
+				stagedLiveOrders = false;
+				if (liveOrdersMeta === null) {
+					recordSafe(frame.runId, () =>
+						recorder?.onStart?.({ input, response: startResponse }),
+					);
+				}
 				return {
 					ok: true,
 					data: startResponse,
 				};
 			} catch (err) {
+				if (stagedLiveOrders) {
+					await cleanupStagedLiveOrders(client, runId);
+				}
 				const code = err instanceof SandboxRequestError ? err.status : null;
 				logger.warn(
 					{
@@ -1177,6 +1410,7 @@ export function createSandboxBacktestCapability(
 		): Promise<BacktestStatusResult> {
 			const includeMarkets = options?.includeMarkets ?? true;
 			const includeFills = options?.includeFills ?? false;
+			const includeLiveReplay = options?.includeLiveReplay ?? false;
 			try {
 				const result = await client.runCommand({
 					command: STATUS_COMMAND,
@@ -1239,6 +1473,64 @@ export function createSandboxBacktestCapability(
 
 				const detailBytes = parsed.data.detailBytes ?? 0;
 				const fillsBytes = parsed.data.fillsBytes ?? 0;
+				const liveReplayBytes = parsed.data.liveReplayBytes ?? 0;
+				const isLiveOrdersReplay =
+					summary?.liveOrderReplay !== undefined ||
+					manifest?.liveOrdersReplay !== undefined;
+				let liveReplayRecordsStatus:
+					| "included"
+					| "omitted"
+					| "unavailable"
+					| undefined;
+				let liveReplayRecords: Record<string, unknown>[] | undefined;
+				if (status === "done" && isLiveOrdersReplay && liveReplayBytes > 0) {
+					if (!includeLiveReplay) {
+						liveReplayRecordsStatus = "omitted";
+					} else {
+						try {
+							const rawBuf = await fetchGzipBytesArtifact(
+								client,
+								runId,
+								"liveReplay",
+								liveReplayBytes,
+								MAX_LIVE_REPLAY_COMPRESSED_BYTES,
+								LIVE_ORDERS_MAX_DECOMPRESSED_BYTES,
+								Date.now() + DETAIL_FETCH_DEADLINE_MS,
+							);
+							const lines = rawBuf.toString("utf8").split(/\r?\n/);
+							const parsedRecords: Record<string, unknown>[] = [];
+							for (const line of lines) {
+								const t = line.trim();
+								if (!t) continue;
+								if (parsedRecords.length >= LIVE_ORDERS_MAX_LINES) {
+									throw new Error("artifact_liveReplay_too_many_lines");
+								}
+								const obj = JSON.parse(t) as unknown;
+								if (
+									typeof obj !== "object" ||
+									obj === null ||
+									Array.isArray(obj)
+								) {
+									throw new Error("artifact_liveReplay_invalid_row");
+								}
+								parsedRecords.push(obj as Record<string, unknown>);
+							}
+							liveReplayRecords = parsedRecords;
+							liveReplayRecordsStatus = "included";
+						} catch (err) {
+							liveReplayRecordsStatus = "unavailable";
+							logger.warn(
+								{
+									runId,
+									artifact: "liveReplay",
+									error_code:
+										err instanceof Error ? err.message.slice(0, 64) : "error",
+								},
+								"failed to load live-replay records artifact; returning summary",
+							);
+						}
+					}
+				}
 				if (
 					status === "done" &&
 					summary?.replayEngine === "catalog" &&
@@ -1420,12 +1712,16 @@ export function createSandboxBacktestCapability(
 					summary,
 					manifest,
 					...(developmentReadings !== undefined ? { developmentReadings } : {}),
+					...(liveReplayRecordsStatus !== undefined
+						? { liveReplayRecordsStatus }
+						: {}),
+					...(liveReplayRecords !== undefined ? { liveReplayRecords } : {}),
 					logTail: parsed.data.logTail
 						? scrubBacktestOutput(parsed.data.logTail)
 						: null,
-					note: BACKTEST_NOTE,
+					note: isLiveOrdersReplay ? LIVE_ORDERS_REPLAY_NOTE : BACKTEST_NOTE,
 				};
-				if (status !== "running") {
+				if (status !== "running" && !isLiveOrdersReplay) {
 					recordSafe(runId, () => recorder?.onStatus?.({ status: statusData }));
 				}
 				return {

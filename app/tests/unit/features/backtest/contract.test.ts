@@ -701,32 +701,51 @@ describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071
 			ok: true,
 			includeMarkets: true,
 			includeFills: false,
+			includeLiveReplay: false,
 		});
 		expect(parseBacktestIncludeParam([])).toEqual({
 			ok: true,
 			includeMarkets: true,
 			includeFills: false,
+			includeLiveReplay: false,
 		});
 		expect(parseBacktestIncludeParam(["summary"])).toEqual({
 			ok: true,
 			includeMarkets: false,
 			includeFills: false,
+			includeLiveReplay: false,
 		});
 		expect(parseBacktestIncludeParam(["markets"])).toEqual({
 			ok: true,
 			includeMarkets: true,
 			includeFills: false,
+			includeLiveReplay: false,
 		});
 		expect(parseBacktestIncludeParam(["fills"])).toEqual({
 			ok: true,
 			includeMarkets: false,
 			includeFills: true,
+			includeLiveReplay: false,
 		});
 		expect(parseBacktestIncludeParam(["markets,fills"])).toEqual({
 			ok: true,
 			includeMarkets: true,
 			includeFills: true,
+			includeLiveReplay: false,
 		});
+		expect(parseBacktestIncludeParam(["liveReplay"])).toEqual({
+			ok: true,
+			includeMarkets: false,
+			includeFills: false,
+			includeLiveReplay: true,
+		});
+		expect(parseBacktestIncludeParam(["markets,liveReplay"])).toEqual({
+			ok: true,
+			includeMarkets: true,
+			includeFills: false,
+			includeLiveReplay: true,
+		});
+		expect(parseBacktestIncludeParam(["summary,liveReplay"]).ok).toBe(false);
 		expect(parseBacktestIncludeParam(["summary,markets"]).ok).toBe(false);
 		expect(parseBacktestIncludeParam(["markets,"]).ok).toBe(false);
 		expect(parseBacktestIncludeParam(["bogus"]).ok).toBe(false);

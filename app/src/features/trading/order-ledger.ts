@@ -3354,6 +3354,20 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				SHA256_TEXT.test(input.intent.attributes.entry_config_hash)
 					? input.intent.attributes.entry_config_hash
 					: undefined,
+			// bug.5351 — forward-stamp planner digest validated per algorithm_id.
+			planner_digest: (() => {
+				const raw = input.intent.attributes?.planner_digest;
+				if (typeof raw !== "string") return undefined;
+				if (lineage?.algorithm_id === "poly.market-maker.two-sided") {
+					return /^[a-f0-9]{40}$/.test(raw) ? raw : undefined;
+				}
+				if (lineage?.algorithm_id === "poly.rewards-maker") {
+					return SHA256_TEXT.test(raw) ? raw : undefined;
+				}
+				return /^(?:[a-f0-9]{40}|sha256:[a-f0-9]{64})$/.test(raw)
+					? raw
+					: undefined;
+			})(),
 			// task.1791071363 — strict allowlist for quote lineage branch tag.
 			position_branch:
 				typeof input.intent.attributes?.position_branch === "string" &&
