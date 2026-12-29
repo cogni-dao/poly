@@ -100,6 +100,7 @@ RSS_POLL_SECONDS="${BACKTEST_RSS_POLL_SECONDS:-5}"
 CATALOG_HEALTH_JSON="null"
 SIDECAR_PEAK_KB="null"
 CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
+CATALOG_EXEC_MODEL_FILE="${WORK_DIR}/catalog-execution-model.json"
 CATALOG_DETAIL_GZ="${RUN_DIR}/catalog-detail.json.gz"
 CATALOG_FILLS_GZ="${RUN_DIR}/catalog-fills.json.gz"
 SKIP_GAMMA_REFRESH="${BACKTEST_SKIP_GAMMA_REFRESH:-0}"
@@ -1867,7 +1868,14 @@ MAX_REASON_KEYS = 64
 MAX_REASON_KEY_LEN = 64
 ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:")
 FORBIDDEN_REASON_KEYS = ("__proto__", "constructor", "prototype")
-path, detail_out, fills_out = sys.argv[1:4]
+path, detail_out, fills_out, exec_model_out = sys.argv[1:5]
+def write_exec_model(val):
+    try:
+        with open(exec_model_out, "w", encoding="utf-8") as fh:
+            json.dump(val, fh)
+            fh.write("\n")
+    except Exception:
+        pass
 def fin(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
@@ -1910,6 +1918,7 @@ def write_gz_atomic(target, obj):
         except OSError:
             pass
         raise
+write_exec_model(None)
 try:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
@@ -1936,6 +1945,22 @@ try:
     if not isinstance(data, dict) or not isinstance(data.get("arms"), list):
         print("null")
         sys.exit(0)
+    exec_model = None
+    raw_em = data.get("executionModel")
+    if isinstance(raw_em, dict):
+        pl = nn_int(raw_em.get("placeLatencyMs"))
+        cl = nn_int(raw_em.get("cancelLatencyMs"))
+        fc = nn_int(raw_em.get("frameCheckMs"))
+        if (
+            pl is not None and 0 <= pl <= 5000
+            and cl is not None and 0 <= cl <= 5000
+            and fc is not None and 0 <= fc <= 60000
+        ):
+            exec_model = {
+                "placeLatencyMs": pl,
+                "cancelLatencyMs": cl,
+                "frameCheckMs": fc,
+            }
     if len(data["arms"]) > MAX_ARMS:
         print("null")
         sys.exit(0)
@@ -1977,7 +2002,7 @@ try:
             "feesUsdc": fin(arm.get("feesUsdc")),
             "makerRebateUsdc": fin(arm.get("makerRebateUsdc")),
         }
-        for opt_k in ("cycles", "postOnlyRejects", "hedgeCapBound", "scoringMinutes", "quotedMinutes"):
+        for opt_k in ("cycles", "postOnlyRejects", "hedgeCapBound", "scoringMinutes", "quotedMinutes", "frameCancelsSent", "frameCancelsRaced"):
             if opt_k in arm and arm[opt_k] is not None:
                 v = nn_int(arm[opt_k])
                 if v is None:
@@ -2163,12 +2188,15 @@ try:
             write_gz_atomic(fills_out, {"schemaVersion": 1, "arms": fills_arms})
         except Exception:
             pass
+    write_exec_model(exec_model)
     print(json.dumps(out))
 except Exception:
+    write_exec_model(None)
     print("null")
-' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" > "$CATALOG_ARMS_FILE"
+' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" "$CATALOG_EXEC_MODEL_FILE" > "$CATALOG_ARMS_FILE"
   else
     printf 'null\n' > "$CATALOG_ARMS_FILE"
+    printf 'null\n' > "$CATALOG_EXEC_MODEL_FILE"
   fi
 
   CATALOG_HEALTH_JSON="$(python3 -I -c '
@@ -2330,6 +2358,9 @@ fi
 if [ ! -f "$CATALOG_ARMS_FILE" ]; then
   printf 'null\n' > "$CATALOG_ARMS_FILE"
 fi
+if [ ! -f "$CATALOG_EXEC_MODEL_FILE" ]; then
+  printf 'null\n' > "$CATALOG_EXEC_MODEL_FILE"
+fi
 tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
 jq -nc \
   --arg runId "$RUN_ID" \
@@ -2346,6 +2377,7 @@ jq -nc \
   --argjson catalogHealth "$CATALOG_HEALTH_JSON" \
   --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
   --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
+  --slurpfile executionModel "$CATALOG_EXEC_MODEL_FILE" \
   --argjson rewardsParamSourceCounts "$REWARDS_PARAM_SOURCE_COUNTS_JSON" \
   --argjson externalSignalCounts "$EXTERNAL_SIGNAL_COUNTS_JSON" \
   --argjson waves "$waves" \
@@ -2413,7 +2445,7 @@ jq -nc \
     replaySeconds: $replaySeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
-  } + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end) + (if $externalSignalCounts != null then {externalSignalCounts: $externalSignalCounts} else {} end)' > "$tmp_summary"
+  } + (if ($executionModel[0] // null) != null then {executionModel: $executionModel[0]} else {} end) + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end) + (if $externalSignalCounts != null then {externalSignalCounts: $externalSignalCounts} else {} end)' > "$tmp_summary"
 mv "$tmp_summary" "$SUMMARY_FILE"
 
 write_status "done" "done"

@@ -760,6 +760,8 @@ export const BacktestCatalogArmSummarySchema = z.object({
 	cycles: z.number().int().nonnegative().optional(),
 	postOnlyRejects: z.number().int().nonnegative().optional(),
 	hedgeCapBound: z.number().int().nonnegative().optional(),
+	frameCancelsSent: z.number().int().nonnegative().optional(),
+	frameCancelsRaced: z.number().int().nonnegative().optional(),
 	modeledRewardsUsdc: z.number().finite().nullable().optional(),
 	modeledGrossRewardsUsdc: z.number().finite().nullable().optional(),
 	scoringMinutes: z.number().int().nonnegative().optional(),
@@ -835,6 +837,13 @@ export const BacktestSummarySchema = z.object({
 	heapMb: z.number().int(),
 	waveMb: z.number().int(),
 	replayEngine: BacktestReplayEngineSchema.optional(),
+	executionModel: z
+		.object({
+			placeLatencyMs: z.number().int().min(0).max(5_000),
+			cancelLatencyMs: z.number().int().min(0).max(5_000),
+			frameCheckMs: z.number().int().min(0).max(60_000),
+		})
+		.optional(),
 	catalogHealth: BacktestCatalogHealthSchema.nullable().optional(),
 	sidecarPeakKb: z.number().int().nonnegative().nullable().optional(),
 	catalogArms: z
