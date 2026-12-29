@@ -151,7 +151,7 @@ describe("createMetarWeatherFeed TGFTP fallback & telemetry (task.1791071426)", 
 					}
 				}
 				if (url.endsWith("/MMMX.TXT")) {
-					return new Response("2026/12/29 19:43\nMMMX 291943Z 23/05 A3010", {
+					return new Response("2026/12/29 19:53\nMMMX 291953Z 23/05 A3010", {
 						status: 200,
 					});
 				}
@@ -199,7 +199,7 @@ describe("createMetarWeatherFeed TGFTP fallback & telemetry (task.1791071426)", 
 		expect(egll.current()).toBeNull();
 
 		// Outage step 1: LTFM off-cadence :37 spike (14C) is blocked by cached {20, 50};
-		// MMMX jittered :43 (23C) advances because cached dominantMinutes was cleared.
+		// MMMX jittered :53 (23C, newer than 19:51Z) advances because cached dominantMinutes was cleared.
 		mode = "outage_offcadence";
 		const dummy1 = feed.register(
 			{
