@@ -1192,7 +1192,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 	/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b/g,
 	/\bcogni_ag_sk_v1_[A-Za-z0-9_-]{12,}\b/g,
 	/\bAKIA[0-9A-Z]{16}\b/g,
-	/["']?(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|X-EXECD-ACCESS-TOKEN)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
+	/["']?(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|X-EXECD-ACCESS-TOKEN)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
 	/Bearer\s+[A-Za-z0-9._-]{16,}/gi,
 ];
 
@@ -1207,6 +1207,31 @@ export function scrubBacktestOutput(
 	}
 	if (text.length <= maxChars) return text;
 	return text.slice(-maxChars);
+}
+
+/** Recursively redact secret shapes in JSON string leaves without breaking JSON structure. */
+export function scrubJsonSecrets(value: unknown): unknown {
+	if (typeof value === "string") {
+		let text = value;
+		for (const pattern of SECRET_PATTERNS) {
+			text = text.replace(pattern, "[REDACTED]");
+		}
+		return text;
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => scrubJsonSecrets(item));
+	}
+	if (value !== null && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [key, val] of Object.entries(value)) {
+			if (key === "__proto__" || key === "constructor" || key === "prototype") {
+				continue;
+			}
+			out[key] = scrubJsonSecrets(val);
+		}
+		return out;
+	}
+	return value;
 }
 
 /** Extract the JSON payload emitted after a fixed sentinel marker line. */
