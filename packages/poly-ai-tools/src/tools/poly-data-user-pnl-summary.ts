@@ -20,218 +20,234 @@
  * @public
  */
 
+import type {
+	BoundTool,
+	KnowledgeCapability,
+	ToolContract,
+	ToolImplementation,
+} from "@cogni/ai-tools";
 import { z } from "zod";
-
 import { summarize } from "../analysis/pnl-curve-metrics";
 import type { PolyDataCapability } from "../capabilities/poly-data";
-import type {
-  BoundTool,
-  KnowledgeCapability,
-  ToolContract,
-  ToolImplementation,
-} from "@cogni/ai-tools";
 
 const PolyAddressSchema = z
-  .string()
-  .regex(/^0x[a-fA-F0-9]{40}$/, "must be 0x-prefixed 40-hex proxy-wallet");
+	.string()
+	.regex(/^0x[a-fA-F0-9]{40}$/, "must be 0x-prefixed 40-hex proxy-wallet");
 
 const KNOWLEDGE_DOMAIN = "poly-wallet-research" as const;
 const CACHE_TTL_SECONDS = 24 * 60 * 60; // 24h
 
 export const PolyDataUserPnlSummaryInputSchema = z.object({
-  user: PolyAddressSchema.describe(
-    "Polymarket proxy-wallet (Safe) address (40-hex). Passing an EOA instead of a Safe-proxy will validate but the upstream user-pnl curve will be empty, yielding `degenerate=true` with `totalPnl=0`."
-  ),
-  forceRefresh: z
-    .boolean()
-    .optional()
-    .describe(
-      "Skip the 24h knowledge-store cache and re-fetch from upstream. Default: false. Use sparingly — every refresh hits the public Polymarket Data API rate budget."
-    ),
+	user: PolyAddressSchema.describe(
+		"Polymarket proxy-wallet (Safe) address (40-hex). Passing an EOA instead of a Safe-proxy will validate but the upstream user-pnl curve will be empty, yielding `degenerate=true` with `totalPnl=0`.",
+	),
+	forceRefresh: z
+		.boolean()
+		.optional()
+		.describe(
+			"Skip the 24h knowledge-store cache and re-fetch from upstream. Default: false. Use sparingly — every refresh hits the public Polymarket Data API rate budget.",
+		),
 });
 export type PolyDataUserPnlSummaryInput = z.infer<
-  typeof PolyDataUserPnlSummaryInputSchema
+	typeof PolyDataUserPnlSummaryInputSchema
 >;
 
 const PnlCurveMetricsSchema = z.object({
-  n: z.number().int().nonnegative(),
-  monthsActive: z.number(),
-  totalPnl: z.number(),
-  peakPnl: z.number(),
-  maxDdUsd: z.number(),
-  maxDdPctOfPeak: z.number(),
-  slope: z.number(),
-  slopeR2: z.number(),
-  slopeSign: z.union([z.literal(1), z.literal(-1), z.literal(0)]),
-  daysSinceLastChange: z.number(),
-  longestUpStreak: z.number().int().nonnegative(),
-  dailyPositiveFraction: z.number(),
-  degenerate: z.boolean(),
+	n: z.number().int().nonnegative(),
+	monthsActive: z.number(),
+	totalPnl: z.number(),
+	peakPnl: z.number(),
+	maxDdUsd: z.number(),
+	maxDdPctOfPeak: z.number(),
+	slope: z.number(),
+	slopeR2: z.number(),
+	slopeSign: z.union([z.literal(1), z.literal(-1), z.literal(0)]),
+	daysSinceLastChange: z.number(),
+	longestUpStreak: z.number().int().nonnegative(),
+	dailyPositiveFraction: z.number(),
+	degenerate: z.boolean(),
+	pnlTier: z.enum(["<$10K", "$10K-$100K", "$100K-$500K", "$500K+"]),
+	h1Pnl: z.number().nullable(),
+	h2Pnl: z.number().nullable(),
+	h2Sharpe: z.number().nullable(),
+	h2PositiveDayFraction: z.number().nullable(),
+	subsidyShare: z.number().nullable(),
+	subsidyFlagged: z.boolean().nullable(),
 });
 
 const CharterVerdictSchema = z.object({
-  passed: z.boolean(),
-  reasons: z.array(z.string()),
-  score: z.number(),
-  confidence: z.number(),
+	passed: z.boolean(),
+	reasons: z.array(z.string()),
+	score: z.number(),
+	confidence: z.number(),
 });
 
 export const PolyDataUserPnlSummaryOutputSchema = z.object({
-  user: z.string(),
-  /** 12-cell Unicode-block sparkline; "" if curve is degenerate. */
-  sparkline12: z.string(),
-  metrics: PnlCurveMetricsSchema,
-  /** Numerical hard filters (H1/H3/H4 + slope sign). H2/H5/H7/H8 still need other data sources. */
-  verdict: CharterVerdictSchema,
-  /** ISO-8601 timestamp when this summary was last computed (cached or fresh). */
-  refreshedAt: z.string(),
-  /** True when this response came from the knowledge-store cache. */
-  fromCache: z.boolean(),
-  /** Charter version used to derive `verdict`. */
-  charterVersion: z.string(),
+	user: z.string(),
+	/** 12-cell Unicode-block sparkline; "" if curve is degenerate. */
+	sparkline12: z.string(),
+	metrics: PnlCurveMetricsSchema,
+	/** Numerical hard filters (monthsActive >= 3, daysSinceLastChange <= 7, totalPnl >= $10K, maxDdPctOfPeak <= 25%, positive slope). Subsidy flags are informational only. */
+	verdict: CharterVerdictSchema,
+	/** ISO-8601 timestamp when this summary was last computed (cached or fresh). */
+	refreshedAt: z.string(),
+	/** True when this response came from the knowledge-store cache. */
+	fromCache: z.boolean(),
+	/** Charter version used to derive `verdict`. */
+	charterVersion: z.string(),
 });
 export type PolyDataUserPnlSummaryOutput = z.infer<
-  typeof PolyDataUserPnlSummaryOutputSchema
+	typeof PolyDataUserPnlSummaryOutputSchema
 >;
 export type PolyDataUserPnlSummaryRedacted = PolyDataUserPnlSummaryOutput;
 
-export const POLY_DATA_USER_PNL_SUMMARY_NAME =
-  "core__poly_data_user_pnl_summary" as const;
+const CachedPolyDataUserPnlSummarySchema =
+	PolyDataUserPnlSummaryOutputSchema.omit({ fromCache: true });
 
-const CHARTER_VERSION = "chr.poly-wallet-research@2026-04-28" as const;
+export const POLY_DATA_USER_PNL_SUMMARY_NAME =
+	"core__poly_data_user_pnl_summary" as const;
+
+const CHARTER_VERSION = "chr.poly-wallet-research@2026-12-29" as const;
 
 export const polyDataUserPnlSummaryContract: ToolContract<
-  typeof POLY_DATA_USER_PNL_SUMMARY_NAME,
-  PolyDataUserPnlSummaryInput,
-  PolyDataUserPnlSummaryOutput,
-  PolyDataUserPnlSummaryRedacted
+	typeof POLY_DATA_USER_PNL_SUMMARY_NAME,
+	PolyDataUserPnlSummaryInput,
+	PolyDataUserPnlSummaryOutput,
+	PolyDataUserPnlSummaryRedacted
 > = {
-  name: POLY_DATA_USER_PNL_SUMMARY_NAME,
-  description:
-    "The canonical at-a-glance wallet snapshot for copy-trade target screening. " +
-    "Returns a 12-cell Unicode sparkline + curve metrics + chr.poly-wallet-research " +
-    "hard-filter verdict + score + confidence for one Polymarket proxy-wallet. " +
-    "Cached 24h in the knowledge store — set `forceRefresh: true` to bypass. " +
-    "IMPORTANT: `verdict.passed` only checks the numerical hard filters (H1/H3/H4 + " +
-    "slope sign); category (H5) and bot-vs-bot (H8) gates still require " +
-    "`core__poly_data_activity` and a separate decision step.",
-  effect: "state_change",
-  inputSchema: PolyDataUserPnlSummaryInputSchema,
-  outputSchema: PolyDataUserPnlSummaryOutputSchema,
-  redact: (out) => out,
-  allowlist: [
-    "user",
-    "sparkline12",
-    "metrics",
-    "verdict",
-    "refreshedAt",
-    "fromCache",
-    "charterVersion",
-  ] as const,
+	name: POLY_DATA_USER_PNL_SUMMARY_NAME,
+	description:
+		"The canonical at-a-glance wallet snapshot for tiered OOS ex-subsidy wallet screening. " +
+		"Returns a 12-cell Unicode sparkline + curve metrics (preferring net-of-fee ex-subsidy " +
+		"`positionPnl` when present, `$10K` floor with `$10K-$100K` / `$100K-$500K` / `$500K+` tiers, " +
+		"chronological 50/50 OOS H1/H2 stats, and informational subsidy share flag >= 50%) + " +
+		"chr.poly-wallet-research@2026-12-29 numerical hard-filter verdict + score + confidence for " +
+		"one Polymarket proxy-wallet. Cached 24h in the knowledge store — set `forceRefresh: true` to " +
+		"bypass. IMPORTANT: `verdict.passed` only checks numerical hard filters (monthsActive >= 3, " +
+		"daysSinceLastChange <= 7, totalPnl >= $10K, maxDdPctOfPeak <= 25%, positive slope); " +
+		"`subsidyFlagged` is informational only, and category/bot-vs-bot gates still require " +
+		"`core__poly_data_activity` and a separate decision step.",
+	effect: "state_change",
+	inputSchema: PolyDataUserPnlSummaryInputSchema,
+	outputSchema: PolyDataUserPnlSummaryOutputSchema,
+	redact: (out) => out,
+	allowlist: [
+		"user",
+		"sparkline12",
+		"metrics",
+		"verdict",
+		"refreshedAt",
+		"fromCache",
+		"charterVersion",
+	] as const,
 };
 
 export interface PolyDataUserPnlSummaryDeps {
-  polyDataCapability: PolyDataCapability;
-  knowledgeCapability: KnowledgeCapability;
-  /** Override clock for replay-determinism in tests. Returns unix seconds. */
-  now?: () => number;
+	polyDataCapability: PolyDataCapability;
+	knowledgeCapability: KnowledgeCapability;
+	/** Override clock for replay-determinism in tests. Returns unix seconds. */
+	now?: () => number;
 }
 
 function cacheId(user: string): string {
-  return `poly-wallet-summary:${user.toLowerCase()}`;
+	return `poly-wallet-summary:${user.toLowerCase()}`;
 }
 
 export function createPolyDataUserPnlSummaryImplementation(
-  deps: PolyDataUserPnlSummaryDeps
+	deps: PolyDataUserPnlSummaryDeps,
 ): ToolImplementation<
-  PolyDataUserPnlSummaryInput,
-  PolyDataUserPnlSummaryOutput
+	PolyDataUserPnlSummaryInput,
+	PolyDataUserPnlSummaryOutput
 > {
-  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+	const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
 
-  return {
-    execute: async (input) => {
-      const user = input.user.toLowerCase();
-      const id = cacheId(user);
-      const nowSec = now();
+	return {
+		execute: async (input) => {
+			const user = input.user.toLowerCase();
+			const id = cacheId(user);
+			const nowSec = now();
 
-      // 1. Cache lookup
-      if (!input.forceRefresh) {
-        const cached = await deps.knowledgeCapability.get(id);
-        if (cached) {
-          try {
-            const parsed = JSON.parse(cached.content) as Omit<
-              PolyDataUserPnlSummaryOutput,
-              "fromCache"
-            >;
-            const cachedAtSec = Math.floor(
-              new Date(parsed.refreshedAt).getTime() / 1000
-            );
-            if (
-              Number.isFinite(cachedAtSec) &&
-              nowSec - cachedAtSec < CACHE_TTL_SECONDS
-            ) {
-              return { ...parsed, fromCache: true };
-            }
-          } catch {
-            // Corrupt cache row — fall through to re-fetch.
-          }
-        }
-      }
+			// 1. Cache lookup
+			if (!input.forceRefresh) {
+				const cached = await deps.knowledgeCapability.get(id);
+				if (cached) {
+					try {
+						const parsed = CachedPolyDataUserPnlSummarySchema.safeParse(
+							JSON.parse(cached.content),
+						);
+						if (
+							parsed.success &&
+							parsed.data.charterVersion === CHARTER_VERSION
+						) {
+							const cachedAtSec = Math.floor(
+								new Date(parsed.data.refreshedAt).getTime() / 1000,
+							);
+							if (
+								Number.isFinite(cachedAtSec) &&
+								nowSec - cachedAtSec < CACHE_TTL_SECONDS
+							) {
+								return { ...parsed.data, fromCache: true };
+							}
+						}
+					} catch {
+						// Corrupt cache row — fall through to re-fetch.
+					}
+				}
+			}
 
-      // 2. Fetch upstream curve
-      const curve = await deps.polyDataCapability.getUserPnl({
-        user,
-        interval: "all",
-        fidelity: "1d",
-      });
+			// 2. Fetch upstream curve
+			const curve = await deps.polyDataCapability.getUserPnl({
+				user,
+				interval: "all",
+				fidelity: "1d",
+			});
 
-      // 3. Compute summary (pure)
-      const summary = summarize(curve.points, nowSec);
+			// 3. Compute summary (pure)
+			const summary = summarize(curve.points, nowSec);
 
-      const output: PolyDataUserPnlSummaryOutput = {
-        user,
-        sparkline12: summary.sparkline12,
-        metrics: summary.metrics,
-        verdict: {
-          passed: summary.verdict.passed,
-          reasons: [...summary.verdict.reasons],
-          score: summary.verdict.score,
-          confidence: summary.verdict.confidence,
-        },
-        refreshedAt: summary.computedAt,
-        fromCache: false,
-        charterVersion: CHARTER_VERSION,
-      };
+			const output: PolyDataUserPnlSummaryOutput = {
+				user,
+				sparkline12: summary.sparkline12,
+				metrics: summary.metrics,
+				verdict: {
+					passed: summary.verdict.passed,
+					reasons: [...summary.verdict.reasons],
+					score: summary.verdict.score,
+					confidence: summary.verdict.confidence,
+				},
+				refreshedAt: summary.computedAt,
+				fromCache: false,
+				charterVersion: CHARTER_VERSION,
+			};
 
-      // 4. Persist to knowledge store. We swallow write failures — the result is
-      // still useful even if caching breaks (e.g. read-only role, store outage).
-      try {
-        const title = summary.verdict.passed
-          ? `Wallet ${user} — PASSED (score ${summary.verdict.score.toFixed(2)})`
-          : `Wallet ${user} — FAILED (${summary.verdict.reasons.join("; ")})`;
-        await deps.knowledgeCapability.write({
-          id,
-          domain: KNOWLEDGE_DOMAIN,
-          title,
-          content: JSON.stringify(output),
-          sourceType: "derived",
-          entityId: user,
-          confidencePct: Math.round(summary.verdict.confidence * 100),
-          sourceRef: "user-pnl-api.polymarket.com/user-pnl",
-          tags: [
-            "poly-wallet-summary",
-            CHARTER_VERSION,
-            summary.verdict.passed ? "verdict-passed" : "verdict-failed",
-          ],
-        });
-      } catch {
-        // intentional swallow
-      }
+			// 4. Persist to knowledge store. We swallow write failures — the result is
+			// still useful even if caching breaks (e.g. read-only role, store outage).
+			try {
+				const title = summary.verdict.passed
+					? `Wallet ${user} — PASSED (score ${summary.verdict.score.toFixed(2)})`
+					: `Wallet ${user} — FAILED (${summary.verdict.reasons.join("; ")})`;
+				await deps.knowledgeCapability.write({
+					id,
+					domain: KNOWLEDGE_DOMAIN,
+					title,
+					content: JSON.stringify(output),
+					sourceType: "derived",
+					entityId: user,
+					confidencePct: Math.round(summary.verdict.confidence * 100),
+					sourceRef: "user-pnl-api.polymarket.com/user-pnl",
+					tags: [
+						"poly-wallet-summary",
+						CHARTER_VERSION,
+						summary.verdict.passed ? "verdict-passed" : "verdict-failed",
+					],
+				});
+			} catch {
+				// intentional swallow
+			}
 
-      return output;
-    },
-  };
+			return output;
+		},
+	};
 }
 
 /**
@@ -240,45 +256,52 @@ export function createPolyDataUserPnlSummaryImplementation(
  * when this tool is bound but unused.
  */
 export const polyDataUserPnlSummaryStubImplementation: ToolImplementation<
-  PolyDataUserPnlSummaryInput,
-  PolyDataUserPnlSummaryOutput
+	PolyDataUserPnlSummaryInput,
+	PolyDataUserPnlSummaryOutput
 > = {
-  execute: async (input) => ({
-    user: input.user.toLowerCase(),
-    sparkline12: "",
-    metrics: {
-      n: 0,
-      monthsActive: 0,
-      totalPnl: 0,
-      peakPnl: 0,
-      maxDdUsd: 0,
-      maxDdPctOfPeak: 0,
-      slope: 0,
-      slopeR2: 0,
-      slopeSign: 0,
-      daysSinceLastChange: 0,
-      longestUpStreak: 0,
-      dailyPositiveFraction: 0,
-      degenerate: true,
-    },
-    verdict: {
-      passed: false,
-      reasons: ["stub-implementation"],
-      score: 0,
-      confidence: 0,
-    },
-    refreshedAt: new Date(0).toISOString(),
-    fromCache: false,
-    charterVersion: CHARTER_VERSION,
-  }),
+	execute: async (input) => ({
+		user: input.user.toLowerCase(),
+		sparkline12: "",
+		metrics: {
+			n: 0,
+			monthsActive: 0,
+			totalPnl: 0,
+			peakPnl: 0,
+			maxDdUsd: 0,
+			maxDdPctOfPeak: 0,
+			slope: 0,
+			slopeR2: 0,
+			slopeSign: 0,
+			daysSinceLastChange: 0,
+			longestUpStreak: 0,
+			dailyPositiveFraction: 0,
+			degenerate: true,
+			pnlTier: "<$10K",
+			h1Pnl: null,
+			h2Pnl: null,
+			h2Sharpe: null,
+			h2PositiveDayFraction: null,
+			subsidyShare: null,
+			subsidyFlagged: null,
+		},
+		verdict: {
+			passed: false,
+			reasons: ["stub-implementation"],
+			score: 0,
+			confidence: 0,
+		},
+		refreshedAt: new Date(0).toISOString(),
+		fromCache: false,
+		charterVersion: CHARTER_VERSION,
+	}),
 };
 
 export const polyDataUserPnlSummaryBoundTool: BoundTool<
-  typeof POLY_DATA_USER_PNL_SUMMARY_NAME,
-  PolyDataUserPnlSummaryInput,
-  PolyDataUserPnlSummaryOutput,
-  PolyDataUserPnlSummaryRedacted
+	typeof POLY_DATA_USER_PNL_SUMMARY_NAME,
+	PolyDataUserPnlSummaryInput,
+	PolyDataUserPnlSummaryOutput,
+	PolyDataUserPnlSummaryRedacted
 > = {
-  contract: polyDataUserPnlSummaryContract,
-  implementation: polyDataUserPnlSummaryStubImplementation,
+	contract: polyDataUserPnlSummaryContract,
+	implementation: polyDataUserPnlSummaryStubImplementation,
 };
