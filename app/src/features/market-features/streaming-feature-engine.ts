@@ -127,13 +127,13 @@ const PROB_MAX = 0.999;
 const TAU_FLOOR_MINUTES = 2.0;
 const BNS_BIPOWER_CONST = Math.PI / 2;
 
-const OFI_CAPACITY = 512;
 const RETURN_CAPACITY = 64;
 
 const FAST_BUCKET_MS = 100;
 const FAST_RING_LEN = 64; // covers 6.4s at 100ms resolution (1s + 5s lookbacks)
 const SLOW_BUCKET_MS = 1_000;
 const SLOW_RING_LEN = 3_660; // covers 61m at 1s resolution (30s..60m lookbacks)
+const OFI_SLOW_RING_LEN = 64; // covers 64s at 1s resolution (30s OFI lookback)
 
 const HORIZON_1S = 1_000;
 const HORIZON_5S = 5_000;
@@ -198,9 +198,106 @@ function sumTopLevels(
 			return null;
 		}
 		sum += level.size;
-		count += 1;
+		if (level.size > 0) count += 1;
 	}
 	return count > 0 ? { sum, count } : null;
+}
+
+interface AdditiveRing {
+	readonly bucketMs: number;
+	readonly length: number;
+	readonly buckets: Float64Array;
+	readonly sums: Float64Array;
+	readonly counts: Uint32Array;
+	initialized: boolean;
+	lastBucket: number;
+}
+
+function createAdditiveRing(bucketMs: number, length: number): AdditiveRing {
+	const buckets = new Float64Array(length);
+	buckets.fill(Number.NaN);
+	return {
+		bucketMs,
+		length,
+		buckets,
+		sums: new Float64Array(length),
+		counts: new Uint32Array(length),
+		initialized: false,
+		lastBucket: 0,
+	};
+}
+
+function resetAdditiveRing(ring: AdditiveRing): void {
+	ring.buckets.fill(Number.NaN);
+	ring.sums.fill(0);
+	ring.counts.fill(0);
+	ring.initialized = false;
+	ring.lastBucket = 0;
+}
+
+function addToAdditiveRing(
+	ring: AdditiveRing,
+	tMs: number,
+	value: number,
+): void {
+	const bucket = Math.floor(tMs / ring.bucketMs);
+	if (!ring.initialized) {
+		const idx = ((bucket % ring.length) + ring.length) % ring.length;
+		ring.buckets[idx] = bucket;
+		ring.sums[idx] = value;
+		ring.counts[idx] = 1;
+		ring.initialized = true;
+		ring.lastBucket = bucket;
+		return;
+	}
+	if (bucket > ring.lastBucket) {
+		const gap = bucket - ring.lastBucket;
+		const start =
+			gap >= ring.length ? bucket - ring.length + 1 : ring.lastBucket + 1;
+		for (let b = start; b <= bucket; b++) {
+			const idx = ((b % ring.length) + ring.length) % ring.length;
+			ring.buckets[idx] = b;
+			ring.sums[idx] = 0;
+			ring.counts[idx] = 0;
+		}
+		ring.lastBucket = bucket;
+	}
+	const idx = ((bucket % ring.length) + ring.length) % ring.length;
+	if (ring.buckets[idx] !== bucket) {
+		ring.buckets[idx] = bucket;
+		ring.sums[idx] = value;
+		ring.counts[idx] = 1;
+	} else {
+		ring.sums[idx] = (ring.sums[idx] as number) + value;
+		ring.counts[idx] = (ring.counts[idx] as number) + 1;
+	}
+}
+
+function sumAdditiveRing(
+	ring: AdditiveRing,
+	nowMs: number,
+	horizonMs: number,
+): number | null {
+	if (!ring.initialized || !Number.isFinite(nowMs)) return null;
+	const endBucket = Math.min(
+		ring.lastBucket,
+		Math.floor(nowMs / ring.bucketMs),
+	);
+	const startBucket = Math.max(
+		ring.lastBucket - ring.length + 1,
+		Math.floor((nowMs - horizonMs) / ring.bucketMs),
+	);
+	if (startBucket > endBucket) return null;
+	let total = 0;
+	let matched = 0;
+	for (let b = startBucket; b <= endBucket; b++) {
+		const idx = ((b % ring.length) + ring.length) % ring.length;
+		if (ring.buckets[idx] === b && (ring.counts[idx] as number) > 0) {
+			total += ring.sums[idx] as number;
+			matched += ring.counts[idx] as number;
+		}
+	}
+	return matched > 0 ? total : null;
 }
 
 interface LogitRing {
@@ -365,11 +462,9 @@ export function createStreamingFeatureEngine(
 	let lastObiL5Levels: number | null = null;
 	let sampleCount = 0;
 
-	// Bounded OFI ring buffer (fixed 512 entries)
-	const ofiTimes = new Float64Array(OFI_CAPACITY);
-	const ofiValues = new Float64Array(OFI_CAPACITY);
-	let ofiHead = 0; // oldest valid slot
-	let ofiCount = 0;
+	// Bounded additive OFI time-bucket rings (zero silent truncation at any update rate)
+	const ofiFastRing = createAdditiveRing(FAST_BUCKET_MS, FAST_RING_LEN);
+	const ofiSlowRing = createAdditiveRing(SLOW_BUCKET_MS, OFI_SLOW_RING_LEN);
 
 	// Multi-horizon logit rings (O(1) write/read, bounded memory)
 	const fastRing = createLogitRing(FAST_BUCKET_MS, FAST_RING_LEN);
@@ -417,8 +512,8 @@ export function createStreamingFeatureEngine(
 		lastObiL5 = null;
 		lastObiL5Levels = null;
 		sampleCount = 0;
-		ofiHead = 0;
-		ofiCount = 0;
+		resetAdditiveRing(ofiFastRing);
+		resetAdditiveRing(ofiSlowRing);
 		resetLogitRing(fastRing);
 		resetLogitRing(slowRing);
 		retHead = 0;
@@ -468,33 +563,8 @@ export function createStreamingFeatureEngine(
 	}
 
 	function pushOfi(tMs: number, ofi: number): void {
-		if (ofiCount < OFI_CAPACITY) {
-			const idx = (ofiHead + ofiCount) % OFI_CAPACITY;
-			ofiTimes[idx] = tMs;
-			ofiValues[idx] = ofi;
-			ofiCount += 1;
-		} else {
-			ofiTimes[ofiHead] = tMs;
-			ofiValues[ofiHead] = ofi;
-			ofiHead = (ofiHead + 1) % OFI_CAPACITY;
-		}
-	}
-
-	function sumOfi(nowMs: number, horizonMs: number): number | null {
-		if (ofiCount === 0 || !Number.isFinite(nowMs)) return null;
-		const cutoff = nowMs - horizonMs;
-		let total = 0;
-		let matched = 0;
-		for (let i = ofiCount - 1; i >= 0; i--) {
-			const idx = (ofiHead + i) % OFI_CAPACITY;
-			const t = ofiTimes[idx] as number;
-			if (t < cutoff) break;
-			if (t <= nowMs) {
-				total += ofiValues[idx] as number;
-				matched += 1;
-			}
-		}
-		return matched > 0 ? total : null;
+		addToAdditiveRing(ofiFastRing, tMs, ofi);
+		addToAdditiveRing(ofiSlowRing, tMs, ofi);
 	}
 
 	function pushReturn(r: number): void {
@@ -604,19 +674,21 @@ export function createStreamingFeatureEngine(
 				? Math.max(0, lastBookMs - firstBookMs)
 				: 0;
 
-		const lastTradeAgeMs =
-			lastTradeObservedAtMs !== null
-				? Math.max(0, validNow - lastTradeObservedAtMs)
-				: null;
+		const tradeVisible =
+			lastTradeObservedAtMs !== null && lastTradeObservedAtMs <= validNow;
+		const lastTradeAgeMs = tradeVisible
+			? Math.max(0, validNow - (lastTradeObservedAtMs as number))
+			: null;
 
+		const extFairVisible =
+			extFairObservedAtMs !== null && extFairObservedAtMs <= validNow;
 		const externalFairBasisCents =
-			hasBook && mid !== null && extFairPStar !== null
+			hasBook && mid !== null && extFairPStar !== null && extFairVisible
 				? (extFairPStar - mid) * 100
 				: null;
-		const externalFairAgeMs =
-			extFairObservedAtMs !== null
-				? Math.max(0, validNow - extFairObservedAtMs)
-				: null;
+		const externalFairAgeMs = extFairVisible
+			? Math.max(0, validNow - (extFairObservedAtMs as number))
+			: null;
 
 		return {
 			observedAtMs: hasBook ? lastBookMs : null,
@@ -626,15 +698,21 @@ export function createStreamingFeatureEngine(
 			obiL1,
 			obiL5: hasBook ? lastObiL5 : null,
 			obiL5Levels: hasBook ? lastObiL5Levels : null,
-			ofi1s: hasBook ? sumOfi(validNow, HORIZON_1S) : null,
-			ofi5s: hasBook ? sumOfi(validNow, HORIZON_5S) : null,
-			ofi30s: hasBook ? sumOfi(validNow, HORIZON_30S) : null,
+			ofi1s: hasBook
+				? sumAdditiveRing(ofiFastRing, validNow, HORIZON_1S)
+				: null,
+			ofi5s: hasBook
+				? sumAdditiveRing(ofiFastRing, validNow, HORIZON_5S)
+				: null,
+			ofi30s: hasBook
+				? sumAdditiveRing(ofiSlowRing, validNow, HORIZON_30S)
+				: null,
 			bidDepthWithin2c: hasBook ? lastBidDepth2c : null,
 			askDepthWithin2c: hasBook ? lastAskDepth2c : null,
 			depthImbalance2c,
-			lastTradePrice,
-			lastTradeSide,
-			lastTradeSize,
+			lastTradePrice: tradeVisible ? lastTradePrice : null,
+			lastTradeSide: tradeVisible ? lastTradeSide : null,
+			lastTradeSize: tradeVisible ? lastTradeSize : null,
 			lastTradeAgeMs,
 			logitReturn1s:
 				hasBook && lastLogit !== null
@@ -688,6 +766,22 @@ export function createStreamingFeatureEngine(
 		}
 		if (lastBookMs !== null && obs.observedAtMs < lastBookMs) {
 			resetBookState();
+			if (
+				lastTradeObservedAtMs !== null &&
+				lastTradeObservedAtMs > obs.observedAtMs
+			) {
+				lastTradePrice = null;
+				lastTradeSide = null;
+				lastTradeSize = null;
+				lastTradeObservedAtMs = null;
+			}
+			if (
+				extFairObservedAtMs !== null &&
+				extFairObservedAtMs > obs.observedAtMs
+			) {
+				extFairPStar = null;
+				extFairObservedAtMs = null;
+			}
 		}
 
 		const mid = (obs.bestBid + obs.bestAsk) / 2;

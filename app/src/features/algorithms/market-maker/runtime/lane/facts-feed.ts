@@ -931,7 +931,10 @@ export function createMarketMakerFactsFeed(
 		}
 	};
 
-	const externalFairSub = deps.externalFair
+	let externalFairSub: ReturnType<
+		NonNullable<typeof deps.externalFair>["port"]["register"]
+	> | null = null;
+	externalFairSub = deps.externalFair
 		? deps.externalFair.port.register(
 				assignment.conditionId,
 				deps.externalFair.market,

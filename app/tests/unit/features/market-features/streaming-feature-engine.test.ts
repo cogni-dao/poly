@@ -425,4 +425,66 @@ describe("StreamingFeatureEngine (story.5071 / task.1791071413)", () => {
 		);
 		feed.stop();
 	});
+
+	it("accumulates >512 high-rate OFI updates inside 30s without silent truncation", () => {
+		const baseMs = 1_700_000_000_000;
+		const engine = createStreamingFeatureEngine({ warmupMinSamples: 2 });
+		// 600 updates spaced 40ms apart (24s total); every update increases bestBidShares by +1 => OFI = +1 per step.
+		engine.observeBook(makeBook(baseMs, 0.49, 10, 0.51, 10));
+		let lastSnap = engine.snapshot(baseMs);
+		for (let i = 1; i <= 600; i++) {
+			lastSnap = engine.observeBook(
+				makeBook(baseMs + i * 40, 0.49, 10 + i, 0.51, 10),
+			);
+		}
+		expect(lastSnap.ofi30s).toBeCloseTo(600, 9);
+		expect(lastSnap.ofi5s).toBeGreaterThanOrEqual(125);
+		expect(lastSnap.ofi5s).toBeLessThanOrEqual(128);
+	});
+
+	it("clears future trade/externalFair on backward book jump and masks future events in snapshot(nowMs)", () => {
+		const baseMs = 1_700_000_000_000;
+		const engine = createStreamingFeatureEngine({ warmupMinSamples: 2 });
+		engine.observeBook(makeBook(baseMs + 1_000, 0.49, 10, 0.51, 10));
+		engine.observeTrade({
+			observedAtMs: baseMs + 2_000,
+			price: 0.51,
+			size: 10,
+			side: "BUY",
+		});
+		engine.observeExternalFair({
+			observedAtMs: baseMs + 2_000,
+			pStar: 0.55,
+		});
+
+		// Causal masking: snapshot at t=1_500 must NOT expose t=2_000 trade or externalFair.
+		const masked = engine.snapshot(baseMs + 1_500);
+		expect(masked.lastTradePrice).toBeNull();
+		expect(masked.lastTradeAgeMs).toBeNull();
+		expect(masked.externalFairBasisCents).toBeNull();
+		expect(masked.externalFairAgeMs).toBeNull();
+
+		// Visible at t=2_000.
+		const visible = engine.snapshot(baseMs + 2_000);
+		expect(visible.lastTradePrice).toBe(0.51);
+		expect(visible.externalFairBasisCents).toBeCloseTo(5, 10);
+
+		// Backward book jump to t=500 clears future trade/externalFair and lets t=600 trade through.
+		const stepped = engine.observeBook(
+			makeBook(baseMs + 500, 0.48, 10, 0.5, 10),
+		);
+		expect(stepped.lastTradePrice).toBeNull();
+		expect(stepped.externalFairBasisCents).toBeNull();
+
+		engine.observeTrade({
+			observedAtMs: baseMs + 600,
+			price: 0.49,
+			size: 4,
+			side: "SELL",
+		});
+		const recovered = engine.snapshot(baseMs + 700);
+		expect(recovered.lastTradePrice).toBe(0.49);
+		expect(recovered.lastTradeSide).toBe("SELL");
+		expect(recovered.lastTradeAgeMs).toBe(100);
+	});
 });
