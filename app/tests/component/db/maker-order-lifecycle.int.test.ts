@@ -476,22 +476,22 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 					input_snapshot_id, assignment_id, correlation_id
 				)
 				SELECT
-					${planAccount}::text,
-					${planOwner}::text,
+					${planBgAccount}::text,
+					${planBgOwner}::text,
 					${planTargetId}::uuid,
-					'plan-mm-' || ${tag}::text || '-' || n,
+					'plan-bg-' || ${tag}::text || '-' || n,
 					'placed',
 					NULL,
 					'{}'::jsonb,
-					${mmBaseIso}::timestamptz + n * INTERVAL '1 second',
+					${bgBaseIso}::timestamptz + n * INTERVAL '1 second',
 					'live',
 					${ALGO}::text,
 					${sha("a")}::text,
 					${sha("b")}::text,
 					${sha("c")}::text,
-					${ASSIGNMENT_ID}::text,
-					'plan-corr-' || ${tag}::text || ':' || n
-				FROM generate_series(1, 8000) AS n
+					'plan-bg',
+					'plan-bg-corr-' || ${tag}::text || ':' || n
+				FROM generate_series(1, 15000) AS n
 				UNION ALL
 				SELECT
 					${planAccount}::text,
@@ -509,25 +509,25 @@ describe("poly maker order lifecycle (real PostgreSQL)", () => {
 					NULL,
 					NULL,
 					NULL
-				FROM generate_series(1, 8000) AS n
+				FROM generate_series(1, 10000) AS n
 				UNION ALL
 				SELECT
-					${planBgAccount}::text,
-					${planBgOwner}::text,
+					${planAccount}::text,
+					${planOwner}::text,
 					${planTargetId}::uuid,
-					'plan-bg-' || ${tag}::text || '-' || n,
+					'plan-mm-' || ${tag}::text || '-' || n,
 					'placed',
 					NULL,
 					'{}'::jsonb,
-					${bgBaseIso}::timestamptz + n * INTERVAL '1 second',
+					${mmBaseIso}::timestamptz + n * INTERVAL '1 second',
 					'live',
 					${ALGO}::text,
 					${sha("a")}::text,
 					${sha("b")}::text,
 					${sha("c")}::text,
-					'plan-bg',
-					'plan-bg-corr-' || ${tag}::text || ':' || n
-				FROM generate_series(1, 2000) AS n
+					${ASSIGNMENT_ID}::text,
+					'plan-corr-' || ${tag}::text || ':' || n
+				FROM generate_series(1, 5000) AS n
 			`);
 			await getAppDb().execute(sql`ANALYZE poly_copy_trade_decisions`);
 
