@@ -27,6 +27,8 @@ import postgres, { type Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	type BacktestRunRowInput,
+	getPersistedBacktestRun,
+	listPersistedBacktestRuns,
 	markBacktestRunStopped,
 	pruneBacktestRuns,
 	upsertBacktestRun,
@@ -410,5 +412,234 @@ describe("poly_backtest_runs & poly.backtest-health@1 (task.1791071317)", () => 
 				"p50_sec_per_100_market_arms:598.5",
 			]),
 		);
+	});
+
+	it("persists max-size Unicode arms_summary, blocks quality downgrade, and serves list/get past 10 runs", async () => {
+		const runId = randomUUID();
+		const hydratedArm = {
+			spec: `poly-maker-core-${"λ".repeat(25)}`,
+			fillsCount: 12,
+			settledMarkets: 4,
+			marketsWithFills: 3,
+			settledMarketsWithFills: 2,
+			settledCostUsdc: 25.5,
+			settledNetUsdc: -1.25,
+			edgePct: -4.9,
+			m60: -0.75,
+			m300: -1.1,
+			feesUsdc: 0,
+			makerRebateUsdc: 0.12,
+		};
+		const arms = Array.from({ length: 16 }, (_, i) => ({
+			...hydratedArm,
+			spec: `${i}-${hydratedArm.spec}`,
+		}));
+		await upsertBacktestRun(
+			sql,
+			row({
+				runId,
+				hypothesis: "unicode 🚀 hypothesis",
+				bootId: "boot-int-1",
+				envPrefix: "preview/",
+				bestSettledNetUsdc: -1.25,
+				bestM60Cents: -0.75,
+				armsSummary: arms,
+			}),
+		);
+
+		// A later unhydrated/fallback write must NOT overwrite the hydrated summary.
+		const downgradeCount = await upsertBacktestRun(
+			sql,
+			row({
+				runId,
+				bestSettledNetUsdc: -99,
+				bestM60Cents: -99,
+				armsSummary: [
+					{
+						spec: "fallback",
+						fillsCount: 1,
+						settledMarkets: 1,
+						marketsWithFills: 1,
+						settledMarketsWithFills: null,
+						settledCostUsdc: null,
+						settledNetUsdc: -99,
+						edgePct: null,
+						m60: -99,
+						m300: null,
+						feesUsdc: null,
+						makerRebateUsdc: null,
+					},
+				],
+			}),
+		);
+		expect(downgradeCount).toBe(0);
+
+		const fetched = await getPersistedBacktestRun(sql, {
+			environment: ENV,
+			runId,
+		});
+		expect(fetched?.bestSettledNetUsdc).toBe(-1.25);
+		expect(fetched?.armsSummary).toHaveLength(16);
+		expect(fetched?.armsSummary?.[0]?.settledCostUsdc).toBe(25.5);
+
+		const listed = await listPersistedBacktestRuns(sql, {
+			environment: ENV,
+			limit: 50,
+		});
+		expect(listed.some((r) => r.runId === runId)).toBe(true);
+	});
+
+	it("never leaks tier-2 best_* onto a tier-3 row with null bestSettledNetUsdc and upgrades tier-2 -> tier-3 cleanly", async () => {
+		const tier3FirstId = randomUUID();
+		const tier3Arm = {
+			spec: "poly-maker-low-settle",
+			fillsCount: 5,
+			settledMarkets: 2,
+			marketsWithFills: 3,
+			settledMarketsWithFills: 0,
+			settledCostUsdc: 0,
+			settledNetUsdc: 0,
+			edgePct: null,
+			m60: -0.5,
+			m300: null,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+		};
+		const tier2Arm = {
+			spec: "poly-maker-low-settle",
+			fillsCount: 5,
+			settledMarkets: 2,
+			marketsWithFills: 3,
+			settledMarketsWithFills: null,
+			settledCostUsdc: null,
+			settledNetUsdc: 0,
+			edgePct: null,
+			m60: -0.5,
+			m300: null,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+		};
+
+		await upsertBacktestRun(
+			sql,
+			row({
+				runId: tier3FirstId,
+				bestSettledNetUsdc: null,
+				bestM60Cents: -0.5,
+				armsSummary: [tier3Arm],
+			}),
+		);
+		const leaked = await upsertBacktestRun(
+			sql,
+			row({
+				runId: tier3FirstId,
+				bestSettledNetUsdc: 0,
+				bestM60Cents: -0.5,
+				armsSummary: [tier2Arm],
+			}),
+		);
+		expect(leaked).toBe(0);
+		const afterTier2 = await getPersistedBacktestRun(sql, {
+			environment: ENV,
+			runId: tier3FirstId,
+		});
+		expect(afterTier2?.bestSettledNetUsdc).toBeNull();
+		expect(afterTier2?.armsSummary?.[0]?.settledMarketsWithFills).toBe(0);
+
+		const tier2FirstId = randomUUID();
+		await upsertBacktestRun(
+			sql,
+			row({
+				runId: tier2FirstId,
+				bestSettledNetUsdc: 0,
+				bestM60Cents: -0.5,
+				armsSummary: [tier2Arm],
+			}),
+		);
+		const upgraded = await upsertBacktestRun(
+			sql,
+			row({
+				runId: tier2FirstId,
+				bestSettledNetUsdc: null,
+				bestM60Cents: -0.5,
+				armsSummary: [tier3Arm],
+			}),
+		);
+		expect(upgraded).toBe(1);
+		const afterTier3 = await getPersistedBacktestRun(sql, {
+			environment: ENV,
+			runId: tier2FirstId,
+		});
+		expect(afterTier3?.bestSettledNetUsdc).toBeNull();
+		expect(afterTier3?.armsSummary?.[0]?.settledMarketsWithFills).toBe(0);
+	});
+
+	it("enforces CHECK constraints for non-finite metrics and malformed or oversized arms_summary", async () => {
+		const invalidCases: {
+			label: string;
+			bestNetSql: string;
+			bestM60Sql: string;
+			armsSql: string;
+		}[] = [
+			{
+				label: "best_settled_net_usdc NaN",
+				bestNetSql: "'NaN'::double precision",
+				bestM60Sql: "NULL",
+				armsSql: "NULL",
+			},
+			{
+				label: "best_settled_net_usdc Infinity",
+				bestNetSql: "'Infinity'::double precision",
+				bestM60Sql: "NULL",
+				armsSql: "NULL",
+			},
+			{
+				label: "best_settled_net_usdc -Infinity",
+				bestNetSql: "'-Infinity'::double precision",
+				bestM60Sql: "NULL",
+				armsSql: "NULL",
+			},
+			{
+				label: "best_m60_cents NaN",
+				bestNetSql: "NULL",
+				bestM60Sql: "'NaN'::double precision",
+				armsSql: "NULL",
+			},
+			{
+				label: "arms_summary non-array",
+				bestNetSql: "NULL",
+				bestM60Sql: "NULL",
+				armsSql: "'{}'::jsonb",
+			},
+			{
+				label: "arms_summary > 16 elements",
+				bestNetSql: "NULL",
+				bestM60Sql: "NULL",
+				armsSql: `'${JSON.stringify(Array.from({ length: 17 }, (_, i) => ({ spec: `a${i}` })))}'::jsonb`,
+			},
+			{
+				label: "arms_summary > 8192 bytes",
+				bestNetSql: "NULL",
+				bestM60Sql: "NULL",
+				armsSql: `'${JSON.stringify([{ spec: "x".repeat(8300) }])}'::jsonb`,
+			},
+		];
+
+		for (const tc of invalidCases) {
+			let pgCode: string | undefined;
+			try {
+				await sql.unsafe(
+					`INSERT INTO poly_backtest_runs (environment, run_id, replay_engine, status, started_at, best_settled_net_usdc, best_m60_cents, arms_summary)
+					 VALUES ($1, $2, 'catalog', 'done', now(), ${tc.bestNetSql}, ${tc.bestM60Sql}, ${tc.armsSql})`,
+					[ENV, randomUUID()],
+				);
+			} catch (err) {
+				pgCode =
+					typeof err === "object" && err !== null && "code" in err
+						? String((err as { code: unknown }).code)
+						: undefined;
+			}
+			expect(pgCode, tc.label).toBe("23514");
+		}
 	});
 });

@@ -22,7 +22,10 @@
 import {
 	buildBacktestRunRowFromStart,
 	buildBacktestRunRowFromStatus,
+	getPersistedBacktestRun,
+	listPersistedBacktestRuns,
 	markBacktestRunStopped,
+	type PersistedBacktestRunRow,
 	upsertBacktestRun,
 } from "@/adapters/server/db/backtest-runs";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
@@ -78,4 +81,26 @@ export function getSharedSandboxBacktestCapability(): SandboxBacktestCapability 
 			),
 		}),
 	);
+}
+
+/** Read up to `limit` newest persisted backtest run summaries for this environment. */
+export async function listPersistedBacktestRunsForEnv(
+	limit: number,
+): Promise<PersistedBacktestRunRow[]> {
+	const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unknown";
+	return listPersistedBacktestRuns(getServiceDb().$client, {
+		environment,
+		limit,
+	});
+}
+
+/** Read one persisted backtest run summary (fallback for evicted sandbox dirs). */
+export async function getPersistedBacktestRunForEnv(
+	runId: string,
+): Promise<PersistedBacktestRunRow | null> {
+	const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unknown";
+	return getPersistedBacktestRun(getServiceDb().$client, {
+		environment,
+		runId,
+	});
 }

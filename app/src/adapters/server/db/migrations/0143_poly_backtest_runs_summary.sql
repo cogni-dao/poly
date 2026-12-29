@@ -1,0 +1,9 @@
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "hypothesis" text;--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "boot_id" text;--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "env_prefix" text;--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "best_settled_net_usdc" double precision;--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "best_m60_cents" double precision;--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD COLUMN "arms_summary" jsonb;--> statement-breakpoint
+CREATE INDEX "poly_backtest_runs_env_started_idx" ON "poly_backtest_runs" USING btree ("environment","started_at" DESC NULLS LAST);--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD CONSTRAINT "poly_backtest_runs_best_metrics_finite_check" CHECK (("poly_backtest_runs"."best_settled_net_usdc" IS NULL OR ("poly_backtest_runs"."best_settled_net_usdc" > '-Infinity'::double precision AND "poly_backtest_runs"."best_settled_net_usdc" < 'Infinity'::double precision)) AND ("poly_backtest_runs"."best_m60_cents" IS NULL OR ("poly_backtest_runs"."best_m60_cents" > '-Infinity'::double precision AND "poly_backtest_runs"."best_m60_cents" < 'Infinity'::double precision)));--> statement-breakpoint
+ALTER TABLE "poly_backtest_runs" ADD CONSTRAINT "poly_backtest_runs_arms_summary_check" CHECK ("poly_backtest_runs"."arms_summary" IS NULL OR (CASE WHEN jsonb_typeof("poly_backtest_runs"."arms_summary") = 'array' THEN jsonb_array_length("poly_backtest_runs"."arms_summary") <= 16 AND octet_length("poly_backtest_runs"."arms_summary"::text) <= 8192 ELSE false END));

@@ -22,9 +22,12 @@ const io = vi.hoisted(() => ({
 	getRunStatus: vi.fn(),
 	listRuns: vi.fn(),
 	stopRun: vi.fn(),
+	listPersisted: vi.fn(),
+	getPersisted: vi.fn(),
 	hasCap: true,
 	info: vi.fn(),
 	warn: vi.fn(),
+	routeWarn: vi.fn(),
 }));
 
 vi.mock("@/app/_lib/auth/session", () => ({
@@ -52,7 +55,7 @@ vi.mock("@/bootstrap/http", () => ({
 		) =>
 		(req: Request, routeContext?: unknown) =>
 			handler(
-				{ log: { error: vi.fn(), info: vi.fn() } },
+				{ log: { error: vi.fn(), info: vi.fn(), warn: io.routeWarn } },
 				req,
 				undefined,
 				routeContext,
@@ -68,6 +71,8 @@ vi.mock("@/bootstrap/backtest-runtime", () => ({
 					stopRun: io.stopRun,
 				}
 			: null,
+	listPersistedBacktestRunsForEnv: (limit: number) => io.listPersisted(limit),
+	getPersistedBacktestRunForEnv: (runId: string) => io.getPersisted(runId),
 }));
 vi.mock("@/shared/env/server-env", () => ({
 	serverEnv: () => ({
@@ -106,6 +111,8 @@ describe("POST /api/v1/poly/backtest", () => {
 			code: "policy_denied",
 			reason: "missing_grant",
 		});
+		io.listPersisted.mockResolvedValue([]);
+		io.getPersisted.mockResolvedValue(null);
 	});
 
 	it("rejects unauthenticated requests with 401, non-admin with 403, and unconfigured sandbox with 503", async () => {
@@ -288,6 +295,8 @@ describe("GET /api/v1/poly/backtest/[runId]", () => {
 			code: "policy_denied",
 			reason: "missing_grant",
 		});
+		io.listPersisted.mockResolvedValue([]);
+		io.getPersisted.mockResolvedValue(null);
 	});
 
 	it("enforces live poly.backtest:run grant lifecycle on GET status route", async () => {
@@ -506,6 +515,8 @@ describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop 
 			code: "policy_denied",
 			reason: "missing_grant",
 		});
+		io.listPersisted.mockResolvedValue([]);
+		io.getPersisted.mockResolvedValue(null);
 	});
 
 	it("returns 200 on deduplicated POST and 409 on idempotency_conflict", async () => {
@@ -537,7 +548,7 @@ describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop 
 		expect((await conflict.json()).error).toBe("idempotency_conflict");
 	});
 
-	it("validates ?limit= on GET list and authorizes via poly.backtest.list", async () => {
+	it("validates ?limit=1..100 on GET list, clamps sandbox listRuns<=50, merges DB history numerically, and falls back on evicted [runId]", async () => {
 		expect(
 			(
 				await LIST(
@@ -551,7 +562,7 @@ describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop 
 		expect(
 			(
 				await LIST(
-					new Request(`${postUrl}?limit=51`, {
+					new Request(`${postUrl}?limit=101`, {
 						method: "GET",
 						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
 					}),
@@ -559,15 +570,226 @@ describe("GET /api/v1/poly/backtest and POST /api/v1/poly/backtest/[runId]/stop 
 			).status,
 		).toBe(400);
 
-		io.listRuns.mockResolvedValueOnce({ ok: true, data: { runs: [] } });
+		const evictedId = "22222222-3333-4444-8555-666666666666";
+		io.listRuns.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runs: [
+					{
+						runId: RUN_ID,
+						status: "done",
+						phase: "done",
+						startedAt: "2026-12-28T20:00:00Z",
+						updatedAt: "2026-12-28T20:05:00Z",
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: null,
+						parentTrialId: null,
+						hypothesis: null,
+						lossTerm: null,
+						changedComponent: null,
+					},
+				],
+			},
+		});
+		io.listPersisted.mockResolvedValueOnce([
+			{
+				runId: RUN_ID,
+				replayEngine: "catalog",
+				status: "done",
+				startedAt: "2026-12-28T20:00:00.000Z",
+				completedAt: "2026-12-28T20:05:00.000Z",
+				updatedAt: "2026-12-28T20:05:00.000Z",
+				durationSeconds: 300,
+				totalMarkets: 50,
+				settledMarkets: 40,
+				armCount: 1,
+				errorCode: null,
+				commitSha: null,
+				manifestSha256: null,
+				patchSha256: null,
+				hypothesis: "enriched hyp",
+				bootId: "boot-live",
+				envPrefix: "preview/",
+				bestSettledNetUsdc: -2.5,
+				bestM60Cents: -1.1,
+				armsSummary: null,
+			},
+			{
+				runId: evictedId,
+				replayEngine: "catalog",
+				status: "done",
+				startedAt: "2026-12-28T20:00:00.500Z",
+				completedAt: "2026-12-28T20:04:00.000Z",
+				updatedAt: "2026-12-28T20:04:00.000Z",
+				durationSeconds: 240,
+				totalMarkets: 40,
+				settledMarkets: 35,
+				armCount: 1,
+				errorCode: null,
+				commitSha: null,
+				manifestSha256: null,
+				patchSha256: null,
+				hypothesis: "evicted hyp",
+				bootId: "boot-old",
+				envPrefix: "preview/",
+				bestSettledNetUsdc: -4.0,
+				bestM60Cents: -1.3,
+				armsSummary: null,
+			},
+		]);
 		const ok = await LIST(
-			new Request(`${postUrl}?limit=10`, {
+			new Request(`${postUrl}?limit=100`, {
 				method: "GET",
 				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
 			}),
 		);
 		expect(ok.status).toBe(200);
-		expect(io.listRuns).toHaveBeenCalledWith(10);
+		expect(io.listRuns).toHaveBeenCalledWith(50);
+		expect(io.listPersisted).toHaveBeenCalledWith(100);
+		const body = await ok.json();
+		expect(body.runs).toHaveLength(2);
+		expect(body.runs[0].runId).toBe(evictedId);
+		expect(body.runs[0].phase).toBe("evicted_persisted");
+		expect(body.runs[0].persistedOnly).toBe(true);
+		expect(body.runs[1].runId).toBe(RUN_ID);
+		expect(body.runs[1].hypothesis).toBe("enriched hyp");
+		expect(body.runs[1].persistedOnly).toBe(false);
+
+		// DB failure fails soft to sandbox list.
+		io.listRuns.mockResolvedValueOnce({ ok: true, data: { runs: [] } });
+		io.listPersisted.mockRejectedValueOnce(new Error("db down"));
+		expect(
+			(
+				await LIST(
+					new Request(`${postUrl}?limit=10`, {
+						method: "GET",
+						headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+					}),
+				)
+			).status,
+		).toBe(200);
+
+		// Evicted run returns persisted 200 on [runId] route.
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "missing",
+		});
+		io.getPersisted.mockResolvedValueOnce({
+			runId: evictedId,
+			replayEngine: "catalog",
+			status: "done",
+			startedAt: "2026-12-28T19:00:00.000Z",
+			completedAt: "2026-12-28T19:05:00.000Z",
+			updatedAt: "2026-12-28T19:05:00.000Z",
+			durationSeconds: 300,
+			totalMarkets: 40,
+			settledMarkets: 35,
+			armCount: 1,
+			errorCode: null,
+			commitSha: null,
+			manifestSha256: null,
+			patchSha256: null,
+			hypothesis: "evicted hyp",
+			bootId: "boot-old",
+			envPrefix: "preview/",
+			bestSettledNetUsdc: -4.0,
+			bestM60Cents: -1.3,
+			armsSummary: null,
+		});
+		const fallbackRes = await GET(
+			new Request(`${postUrl}/${evictedId}`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+			{ params: Promise.resolve({ runId: evictedId }) },
+		);
+		expect(fallbackRes.status).toBe(200);
+		const fallbackBody = await fallbackRes.json();
+		expect(fallbackBody.persistedOnly).toBe(true);
+		expect(fallbackBody.phase).toBe("evicted_persisted");
+		expect(fallbackBody.hypothesis).toBe("evicted hyp");
+		expect(fallbackBody.bestSettledNetUsdc).toBe(-4);
+
+		// Two runs without parseable startedAt sort deterministically by runId desc (no NaN comparator).
+		const runA = "aaaaaaaa-1111-4111-8111-111111111111";
+		const runB = "bbbbbbbb-1111-4111-8111-111111111111";
+		io.listRuns.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runs: [
+					{
+						runId: runA,
+						status: "done",
+						phase: "done",
+						startedAt: null,
+						updatedAt: "2026-12-28T20:05:00Z",
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: null,
+						parentTrialId: null,
+						hypothesis: null,
+						lossTerm: null,
+						changedComponent: null,
+					},
+					{
+						runId: runB,
+						status: "done",
+						phase: "done",
+						startedAt: "not-a-date",
+						updatedAt: "2026-12-28T20:05:00Z",
+						commitSha: null,
+						patchSha256: null,
+						manifestSha256: null,
+						parentTrialId: null,
+						hypothesis: null,
+						lossTerm: null,
+						changedComponent: null,
+					},
+				],
+			},
+		});
+		io.listPersisted.mockResolvedValueOnce([]);
+		const tieRes = await LIST(
+			new Request(`${postUrl}?limit=10`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+		);
+		expect(tieRes.status).toBe(200);
+		const tieBody = await tieRes.json();
+		expect(tieBody.runs.map((r: { runId: string }) => r.runId)).toEqual([
+			runB,
+			runA,
+		]);
+
+		// [runId] DB lookup error fails soft to sandbox 404 and logs a warning.
+		io.routeWarn.mockClear();
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "missing",
+		});
+		io.getPersisted.mockRejectedValueOnce(new Error("db offline"));
+		const failSoftRes = await GET(
+			new Request(`${postUrl}/${evictedId}`, {
+				method: "GET",
+				headers: { authorization: "Bearer cogni_ag_sk_v1_adminkey" },
+			}),
+			{ params: Promise.resolve({ runId: evictedId }) },
+		);
+		expect(failSoftRes.status).toBe(404);
+		expect(io.routeWarn).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "poly.backtest.evicted_db_unavailable",
+				runId: evictedId,
+				error: "db offline",
+			}),
+			expect.any(String),
+		);
 	});
 
 	it("stops a run idempotently and rejects invalid UUIDs / missing runs", async () => {

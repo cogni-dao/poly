@@ -19,9 +19,13 @@
 
 import { NextResponse } from "next/server";
 import { requireBacktestAccess } from "@/app/api/v1/poly/backtest/_auth";
-import { getSharedSandboxBacktestCapability } from "@/bootstrap/backtest-runtime";
+import {
+	getSharedSandboxBacktestCapability,
+	listPersistedBacktestRunsForEnv,
+} from "@/bootstrap/backtest-runtime";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
+	type BacktestHistoryItem,
 	BacktestHistoryResponseSchema,
 	BacktestStartInputSchema,
 	BacktestStartResponseSchema,
@@ -38,7 +42,7 @@ function getBacktestCapability() {
 
 export const GET = wrapRouteHandlerWithLogging(
 	{ routeId: "poly.backtest.list", auth: { mode: "none" } },
-	async (_ctx, request) => {
+	async (ctx, request) => {
 		const access = await requireBacktestAccess(
 			request,
 			"poly.backtest.list",
@@ -51,14 +55,20 @@ export const GET = wrapRouteHandlerWithLogging(
 		if (rawLimit !== null && rawLimit !== "") {
 			if (!/^[0-9]+$/.test(rawLimit)) {
 				return NextResponse.json(
-					{ error: "invalid_limit", message: "limit must be an integer 1..50" },
+					{
+						error: "invalid_limit",
+						message: "limit must be an integer 1..100",
+					},
 					{ status: 400, headers: { "cache-control": "no-store" } },
 				);
 			}
 			limit = Number(rawLimit);
-			if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+			if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
 				return NextResponse.json(
-					{ error: "invalid_limit", message: "limit must be an integer 1..50" },
+					{
+						error: "invalid_limit",
+						message: "limit must be an integer 1..100",
+					},
 					{ status: 400, headers: { "cache-control": "no-store" } },
 				);
 			}
@@ -75,7 +85,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			);
 		}
 
-		const listed = await capability.listRuns(limit);
+		const listed = await capability.listRuns(Math.min(limit, 50));
 		if (!listed.ok) {
 			return NextResponse.json(
 				{ error: listed.error, message: listed.message },
@@ -83,7 +93,78 @@ export const GET = wrapRouteHandlerWithLogging(
 			);
 		}
 
-		return NextResponse.json(BacktestHistoryResponseSchema.parse(listed.data), {
+		let persistedRows: Awaited<
+			ReturnType<typeof listPersistedBacktestRunsForEnv>
+		> = [];
+		try {
+			persistedRows = await listPersistedBacktestRunsForEnv(limit);
+		} catch (err) {
+			ctx.log.warn(
+				{
+					event: "poly.backtest.history_db_unavailable",
+					error: err instanceof Error ? err.message : "unknown_error",
+				},
+				"falling back to sandbox-only backtest run list",
+			);
+		}
+
+		const persistedById = new Map(persistedRows.map((r) => [r.runId, r]));
+		const merged = new Map<string, BacktestHistoryItem>();
+
+		for (const item of listed.data.runs) {
+			const db = persistedById.get(item.runId);
+			merged.set(item.runId, {
+				...item,
+				hypothesis: item.hypothesis ?? db?.hypothesis ?? null,
+				bootId: db?.bootId ?? null,
+				envPrefix: db?.envPrefix ?? null,
+				bestSettledNetUsdc: db?.bestSettledNetUsdc ?? null,
+				bestM60Cents: db?.bestM60Cents ?? null,
+				armsSummary: db?.armsSummary ?? null,
+				persistedOnly: false,
+			});
+		}
+
+		for (const db of persistedRows) {
+			if (merged.has(db.runId)) continue;
+			merged.set(db.runId, {
+				runId: db.runId,
+				status: db.status,
+				phase: db.status === "done" ? "evicted_persisted" : db.status,
+				startedAt: db.startedAt,
+				updatedAt: db.updatedAt,
+				commitSha: db.commitSha,
+				patchSha256: db.patchSha256,
+				manifestSha256: db.manifestSha256,
+				parentTrialId: null,
+				hypothesis: db.hypothesis,
+				lossTerm: null,
+				changedComponent: null,
+				bootId: db.bootId,
+				envPrefix: db.envPrefix,
+				bestSettledNetUsdc: db.bestSettledNetUsdc,
+				bestM60Cents: db.bestM60Cents,
+				armsSummary: db.armsSummary,
+				persistedOnly: true,
+			});
+		}
+
+		const parseEpoch = (iso: string | null): number => {
+			if (!iso) return Number.NEGATIVE_INFINITY;
+			const ms = Date.parse(iso);
+			return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+		};
+		const runs = [...merged.values()]
+			.sort((a, b) => {
+				const epochA = parseEpoch(a.startedAt);
+				const epochB = parseEpoch(b.startedAt);
+				if (epochB !== epochA) return epochB > epochA ? 1 : -1;
+				if (b.runId === a.runId) return 0;
+				return b.runId > a.runId ? 1 : -1;
+			})
+			.slice(0, limit);
+
+		return NextResponse.json(BacktestHistoryResponseSchema.parse({ runs }), {
 			status: 200,
 			headers: { "cache-control": "no-store" },
 		});
