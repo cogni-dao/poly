@@ -23,7 +23,7 @@ const GLITCH_JUMP_TENTHS_C = 50;
  * Verified IANA timezones for Polymarket daily airport-METAR weather stations.
  * Unknown ICAOs never guess a zone and fall back safely to fixed 24h windows.
  */
-const VERIFIED_ICAO_TIMEZONES: Readonly<Record<string, string>> = {
+export const VERIFIED_ICAO_TIMEZONES: Readonly<Record<string, string>> = {
 	CYYZ: "America/Toronto",
 	EDDM: "Europe/Berlin",
 	EFHK: "Europe/Helsinki",
@@ -31,40 +31,67 @@ const VERIFIED_ICAO_TIMEZONES: Readonly<Record<string, string>> = {
 	EGLL: "Europe/London",
 	EHAM: "Europe/Amsterdam",
 	EPWA: "Europe/Warsaw",
+	FACT: "Africa/Johannesburg",
 	KATL: "America/New_York",
 	KAUS: "America/Chicago",
+	KBOS: "America/New_York",
 	KDAL: "America/Chicago",
+	KDEN: "America/Denver",
+	KDFW: "America/Chicago",
+	KDTW: "America/Detroit",
 	KHOU: "America/Chicago",
+	KLAS: "America/Los_Angeles",
 	KLAX: "America/Los_Angeles",
 	KLGA: "America/New_York",
+	KMCO: "America/New_York",
+	KMEM: "America/Chicago",
 	KMIA: "America/New_York",
+	KMSP: "America/Chicago",
+	KNYC: "America/New_York",
 	KORD: "America/Chicago",
+	KPHL: "America/New_York",
+	KPHX: "America/Phoenix",
 	KSEA: "America/Los_Angeles",
 	KSFO: "America/Los_Angeles",
+	KSLC: "America/Denver",
 	LEMD: "Europe/Madrid",
 	LFPB: "Europe/Paris",
 	LIMC: "Europe/Rome",
 	LLBG: "Asia/Jerusalem",
 	LTAC: "Europe/Istanbul",
+	LTFM: "Europe/Istanbul",
 	MMMX: "America/Mexico_City",
+	MPMG: "America/Panama",
 	NZWN: "Pacific/Auckland",
+	OEJN: "Asia/Riyadh",
 	OPKC: "Asia/Karachi",
 	RCSS: "Asia/Taipei",
 	RJTT: "Asia/Tokyo",
 	RKPK: "Asia/Seoul",
 	RKSI: "Asia/Seoul",
+	RPLL: "Asia/Manila",
 	SAEZ: "America/Argentina/Buenos_Aires",
 	SBGR: "America/Sao_Paulo",
 	UUWW: "Europe/Moscow",
+	VHHH: "Asia/Hong_Kong",
 	VILK: "Asia/Kolkata",
+	WMKK: "Asia/Kuala_Lumpur",
 	WSSS: "Asia/Singapore",
 	ZBAA: "Asia/Shanghai",
 	ZGGG: "Asia/Shanghai",
+	ZGSZ: "Asia/Shanghai",
 	ZHHH: "Asia/Shanghai",
 	ZSPD: "Asia/Shanghai",
+	ZSQD: "Asia/Shanghai",
 	ZUCK: "Asia/Shanghai",
 	ZUUU: "Asia/Shanghai",
 };
+
+export function getVerifiedIcaoTimezone(icao: string): string | null {
+	const key = icao.trim().toUpperCase();
+	if (!Object.hasOwn(VERIFIED_ICAO_TIMEZONES, key)) return null;
+	return VERIFIED_ICAO_TIMEZONES[key] ?? null;
+}
 
 interface LocalDateParts {
 	readonly year: number;
@@ -204,6 +231,7 @@ function computeStationDayStartUtcMs(
 }
 
 export type WeatherTempUnit = "C" | "F";
+export type MetarFeedSource = "awc" | "tgftp";
 
 export interface WeatherLocalDayWindow {
 	readonly icao: string;
@@ -229,6 +257,22 @@ export interface WeatherFloorState {
 	readonly bracketMaxInclusive: number;
 	readonly observedHigh: number;
 	readonly observedAtMs: number | null;
+	readonly latestTemp?: number | null;
+	readonly observedHighAtMs?: number | null;
+	readonly latestObsAtMs?: number | null;
+	readonly receiptTimeMs?: number | null;
+	readonly latencyMs?: number | null;
+	readonly source?: MetarFeedSource | null;
+}
+
+export interface RoutineMetarSnapshot {
+	readonly observedHigh: number;
+	readonly observedHighTenthsC: number;
+	readonly observedHighAtMs: number;
+	readonly latestTemp: number;
+	readonly latestObsAtMs: number;
+	readonly routineRecordCount: number;
+	readonly filteredOffCadenceCount: number;
 }
 
 const ICAO_RE = /^[A-Z]{4}$/;
@@ -456,18 +500,190 @@ export function roundTenthsToWhole(
 	return Math.floor((intTenths * 9 + 1600 + 25) / 50);
 }
 
+const MIN_CADENCE_SAMPLE = 10;
+const CADENCE_DOMINANT_SHARE = 0.1;
+const CADENCE_FIXED_COVERAGE = 0.75;
+const CADENCE_MAX_DOMINANT_MINUTES = 3;
+const TGFTP_TIMESTAMP_RE =
+	/^(\d{4})\/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const TGFTP_ICAO_RE = /^(?:(?:METAR|SPECI)\s+)?([A-Z0-9]{4})\b/i;
+
+function isExplicitSpeci(rec: RawMetarRecord): boolean {
+	if (rec.metarType?.trim().toUpperCase() === "SPECI") return true;
+	const rawOb = rec.rawOb ?? "";
+	return rawOb.length > 0 && SPECI_PREFIX_RE.test(rawOb);
+}
+
+function utcMinuteOfObsTime(obsTime: number): number {
+	return Math.floor((((Math.trunc(obsTime) % 3600) + 3600) % 3600) / 60);
+}
+
+function hasAdjacentMinutesMod60(minutes: ReadonlySet<number>): boolean {
+	for (const m of minutes) {
+		if (minutes.has((m + 1) % 60)) return true;
+	}
+	return false;
+}
+
 /**
- * Computes the monotonic daily routine METAR high rounded to `unit` with the
- * unambiguous adjacent >5.0°C single-report glitch filter (`spike.5030`).
+ * Detects fixed-cadence routine UTC minute bins (e.g. `:00/:30`, `:20/:50`, `:51`).
+ * Returns `null` when sample size `< 10` or cadence is jittered/human-observed
+ * (such as `MMMX`, where top 3 bins cover only ~43% of reports).
  */
-export function computeRoutineMetarHigh(args: {
+export function detectFixedCadenceMinutes(
+	records: readonly RawMetarRecord[],
+): ReadonlySet<number> | null {
+	const seenObsTimes = new Set<number>();
+	const minuteCounts = new Map<number, number>();
+	for (const rec of records) {
+		if (isExplicitSpeci(rec)) continue;
+		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
+			continue;
+		}
+		if (rec.obsTime <= 0) continue;
+		const key = Math.trunc(rec.obsTime);
+		if (seenObsTimes.has(key)) continue;
+		seenObsTimes.add(key);
+		const minute = utcMinuteOfObsTime(key);
+		minuteCounts.set(minute, (minuteCounts.get(minute) ?? 0) + 1);
+	}
+	const uniqueCount = seenObsTimes.size;
+	if (uniqueCount < MIN_CADENCE_SAMPLE) return null;
+
+	const dominant = new Set<number>();
+	let keptUnique = 0;
+	for (const [minute, count] of minuteCounts) {
+		if (count / uniqueCount >= CADENCE_DOMINANT_SHARE) {
+			dominant.add(minute);
+			keptUnique += count;
+		}
+	}
+	if (
+		dominant.size < 1 ||
+		dominant.size > CADENCE_MAX_DOMINANT_MINUTES ||
+		hasAdjacentMinutesMod60(dominant) ||
+		keptUnique / uniqueCount < CADENCE_FIXED_COVERAGE
+	) {
+		return null;
+	}
+	return dominant;
+}
+
+/**
+ * Filters explicit `SPECI` reports and — ONLY on stations with an unambiguous
+ * fixed-minute routine schedule — off-cadence untagged `SPECI` reports.
+ */
+export function filterRoutineCadenceRecords<T extends RawMetarRecord>(
+	records: readonly T[],
+): readonly T[] {
+	const nonSpeci = records.filter((rec) => !isExplicitSpeci(rec));
+	const dominant = detectFixedCadenceMinutes(nonSpeci);
+	if (!dominant) return nonSpeci;
+	return nonSpeci.filter((rec) => {
+		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
+			return false;
+		}
+		if (rec.obsTime <= 0) return false;
+		return dominant.has(utcMinuteOfObsTime(rec.obsTime));
+	});
+}
+
+/**
+ * Parses a NOAA `tgftp.nws.noaa.gov` 2-line `.TXT` METAR response
+ * (`YYYY/MM/DD HH:MM\n<rawOb>`). Returns `null` on malformed dates or ICAO mismatch.
+ */
+export function parseTgftpMetar(
+	text: string,
+	expectedIcao: string,
+): RawMetarRecord | null {
+	const target = expectedIcao.trim().toUpperCase();
+	if (!ICAO_RE.test(target)) return null;
+	const lines = text
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter((l) => l.length > 0);
+	if (lines.length < 2) return null;
+	const tsMatch = TGFTP_TIMESTAMP_RE.exec(lines[0] ?? "");
+	if (!tsMatch) return null;
+	const year = Number(tsMatch[1]);
+	const month = Number(tsMatch[2]);
+	const day = Number(tsMatch[3]);
+	const hour = Number(tsMatch[4]);
+	const minute = Number(tsMatch[5]);
+	const second = tsMatch[6] ? Number(tsMatch[6]) : 0;
+	const ms = Date.UTC(year, month - 1, day, hour, minute, second);
+	if (!Number.isFinite(ms)) return null;
+	const check = new Date(ms);
+	if (
+		check.getUTCFullYear() !== year ||
+		check.getUTCMonth() + 1 !== month ||
+		check.getUTCDate() !== day ||
+		check.getUTCHours() !== hour ||
+		check.getUTCMinutes() !== minute ||
+		check.getUTCSeconds() !== second
+	) {
+		return null;
+	}
+	const rawOb = lines.slice(1).join(" ").replace(/\s+/g, " ").trim();
+	const icaoMatch = TGFTP_ICAO_RE.exec(rawOb);
+	if (!icaoMatch?.[1] || icaoMatch[1].toUpperCase() !== target) return null;
+	const metarType = SPECI_PREFIX_RE.test(rawOb) ? "SPECI" : "METAR";
+	return {
+		icaoId: target,
+		obsTime: Math.floor(ms / 1_000),
+		metarType,
+		rawOb,
+	};
+}
+
+/**
+ * Computes the monotonic daily routine METAR high and telemetry snapshot with
+ * exact-minute fixed-cadence filtering and the >5.0°C single-report glitch filter.
+ * `priorAcceptedHighTenthsC` lets single-record TGFTP fallbacks advance a warm
+ * station's high without requiring adjacent confirmation for normal rises.
+ */
+export function computeRoutineMetarSnapshot(args: {
 	readonly records: readonly RawMetarRecord[];
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
 	readonly unit: WeatherTempUnit;
-}): number | null {
+	readonly priorAcceptedHighTenthsC?: number | null | undefined;
+	readonly fixedCadenceMinutes?: ReadonlySet<number> | null | undefined;
+}): RoutineMetarSnapshot | null {
+	const nonSpeci = args.records.filter((rec) => !isExplicitSpeci(rec));
+	const dominant =
+		args.fixedCadenceMinutes !== undefined
+			? args.fixedCadenceMinutes
+			: detectFixedCadenceMinutes(nonSpeci);
+
+	const routineRecords = dominant
+		? nonSpeci.filter(
+				(rec) =>
+					typeof rec.obsTime === "number" &&
+					Number.isFinite(rec.obsTime) &&
+					rec.obsTime > 0 &&
+					dominant.has(utcMinuteOfObsTime(rec.obsTime)),
+			)
+		: nonSpeci;
+
+	let filteredOffCadenceCount = 0;
+	if (dominant) {
+		for (const rec of nonSpeci) {
+			if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
+				continue;
+			}
+			if (rec.obsTime <= 0) continue;
+			const obsMs = rec.obsTime * 1_000;
+			if (obsMs < args.dayStartUtcMs || obsMs >= args.dayEndUtcMs) continue;
+			if (dominant.has(utcMinuteOfObsTime(rec.obsTime))) continue;
+			if (parseRoutineMetarTenthsC(rec) !== null) {
+				filteredOffCadenceCount += 1;
+			}
+		}
+	}
+
 	const byObsTime = new Map<number, number>();
-	for (const rec of args.records) {
+	for (const rec of routineRecords) {
 		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
 			continue;
 		}
@@ -487,8 +703,17 @@ export function computeRoutineMetarHigh(args: {
 		.map(([obsTime, tenthsC]) => ({ obsTime, tenthsC }))
 		.sort((a, b) => a.obsTime - b.obsTime);
 
-	let hasAccepted = false;
-	let acceptedHighTenthsC = 0;
+	const hasPrior =
+		typeof args.priorAcceptedHighTenthsC === "number" &&
+		Number.isFinite(args.priorAcceptedHighTenthsC);
+	let hasAccepted = hasPrior;
+	let acceptedHighTenthsC = hasPrior
+		? (args.priorAcceptedHighTenthsC as number)
+		: 0;
+	let observedHighAtMs: number | null = null;
+	let hasAcceptedInDay = false;
+	let inDayHighTenthsC = 0;
+	let lastAccepted: { obsTime: number; tenthsC: number } | null = null;
 
 	for (let i = 0; i < valid.length; i += 1) {
 		const cur = valid[i];
@@ -504,9 +729,38 @@ export function computeRoutineMetarHigh(args: {
 				acceptedHighTenthsC = cur.tenthsC;
 			}
 			hasAccepted = true;
+			if (!hasAcceptedInDay || cur.tenthsC > inDayHighTenthsC) {
+				inDayHighTenthsC = cur.tenthsC;
+				observedHighAtMs = cur.obsTime * 1_000;
+			}
+			hasAcceptedInDay = true;
+			lastAccepted = cur;
 		}
 	}
 
-	if (!hasAccepted) return null;
-	return roundTenthsToWhole(acceptedHighTenthsC, args.unit);
+	if (!hasAcceptedInDay || lastAccepted === null || observedHighAtMs === null) {
+		return null;
+	}
+	return {
+		observedHigh: roundTenthsToWhole(inDayHighTenthsC, args.unit),
+		observedHighTenthsC: inDayHighTenthsC,
+		observedHighAtMs,
+		latestTemp: roundTenthsToWhole(lastAccepted.tenthsC, args.unit),
+		latestObsAtMs: lastAccepted.obsTime * 1_000,
+		routineRecordCount: valid.length,
+		filteredOffCadenceCount,
+	};
+}
+
+/**
+ * Computes the monotonic daily routine METAR high rounded to `unit` with the
+ * unambiguous adjacent >5.0°C single-report glitch filter (`spike.5030`).
+ */
+export function computeRoutineMetarHigh(args: {
+	readonly records: readonly RawMetarRecord[];
+	readonly dayStartUtcMs: number;
+	readonly dayEndUtcMs: number;
+	readonly unit: WeatherTempUnit;
+}): number | null {
+	return computeRoutineMetarSnapshot(args)?.observedHigh ?? null;
 }

@@ -44,7 +44,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from recorder import release_glibc_memory
 
@@ -88,6 +88,20 @@ DEFAULT_REWARDS_REFRESH_SECONDS = 600.0
 DEFAULT_REWARDS_PARAMS_REFRESH_SECONDS = 1800.0
 DEFAULT_REWARDS_PARAMS_EMIT_SECONDS = 3600.0
 DEFAULT_REWARDS_HOLD_EXPIRED_COOLDOWN_SECONDS = 60.0
+DEFAULT_WEATHER_MAX_MARKETS = 30
+DEFAULT_WEATHER_HOLD_SECONDS = 30 * 3600.0
+DEFAULT_WEATHER_REFRESH_SECONDS = 600.0
+DEFAULT_WEATHER_DISCOVERY_REFRESH_SECONDS = 3600.0
+WEATHER_EVENTS_PAGE_LIMIT = 50
+WEATHER_EVENTS_MAX_PAGES = 4
+WEATHER_WINDOW_LOOKBACK_SECONDS = 30 * 3600.0
+WEATHER_WINDOW_LOOKAHEAD_SECONDS = 30 * 3600.0
+WEATHER_MIN_MID = 0.05
+WEATHER_MAX_MID = 0.97
+WEATHER_MAX_PER_EVENT = 3
+WEATHER_MAX_DISCOVERED_ICAOS = 100
+_AWC_HOSTS = ("aviationweather.gov", "www.aviationweather.gov")
+_ICAO_RE = re.compile(r"^[A-Z]{4}$")
 
 MAX_WEATHER_EVENTS_BYTES = 8 * 1024 * 1024
 MAX_MARKETS_PAGE_BYTES = 4 * 1024 * 1024
@@ -202,6 +216,11 @@ class SlateConfig:
     rewards_hold_expired_cooldown_seconds: float = DEFAULT_REWARDS_HOLD_EXPIRED_COOLDOWN_SECONDS
     rewards_events_max_bytes: int = MAX_WEATHER_EVENTS_BYTES
     rewards_markets_max_bytes: int = MAX_MARKETS_PAGE_BYTES
+    weather_max_markets: int = DEFAULT_WEATHER_MAX_MARKETS
+    weather_hold_seconds: float = DEFAULT_WEATHER_HOLD_SECONDS
+    weather_refresh_seconds: float = DEFAULT_WEATHER_REFRESH_SECONDS
+    weather_discovery_refresh_seconds: float = DEFAULT_WEATHER_DISCOVERY_REFRESH_SECONDS
+    weather_max_pages: int = WEATHER_EVENTS_MAX_PAGES
 
 
 def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Optional[SlateConfig], str]:
@@ -209,8 +228,8 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
 
     On whenever `DEPLOY_ENVIRONMENT` is `preview` (the caller also needs the
     recorder on). `PAPER_RECORD_SLATE=off` is an undeclared local kill switch;
-    `PAPER_RECORD_REWARDS_SLATE_MAX` (`0` disables) is also undeclared; no
-    deploy setting is needed or declared."""
+    `PAPER_RECORD_REWARDS_SLATE_MAX` and `PAPER_RECORD_WEATHER_SLATE_MAX`
+    (`0` disables) are also undeclared; no deploy setting is needed or declared."""
     if env != "preview":
         return None, f"slate_not_preview:{env}"
     if (environ.get("PAPER_RECORD_SLATE") or "").strip().lower() in ("off", "0", "false", "no"):
@@ -229,6 +248,13 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
         return None, "rewards_slate_max_invalid"
     if rewards_cap < 0:
         return None, "rewards_slate_max_invalid"
+    try:
+        weather_raw = (environ.get("PAPER_RECORD_WEATHER_SLATE_MAX") or "").strip()
+        weather_cap = int(weather_raw) if weather_raw != "" else DEFAULT_WEATHER_MAX_MARKETS
+    except ValueError:
+        return None, "weather_slate_max_invalid"
+    if weather_cap < 0:
+        return None, "weather_slate_max_invalid"
     refresh = float((environ.get("PAPER_RECORD_SLATE_REFRESH_SECONDS") or "60").strip() or 60)
     base = (environ.get("POLYMARKET_GAMMA_URL") or "https://gamma-api.polymarket.com").strip().rstrip("/")
     return (
@@ -237,6 +263,7 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
             refresh_seconds=max(5.0, refresh),
             gamma_url=base,
             rewards_max_markets=rewards_cap,
+            weather_max_markets=weather_cap,
         ),
         "",
     )
@@ -616,6 +643,174 @@ def choose_rewards(
     return ranked[:room], max(0, len(ranked) - room)
 
 
+def _extract_awc_icao(resolution_source: Any) -> Optional[str]:
+    if not isinstance(resolution_source, str):
+        return None
+    raw = resolution_source.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _AWC_HOSTS or parsed.path != "/api/data/metar":
+        return None
+    ids = parse_qs(parsed.query).get("ids")
+    if not ids:
+        return None
+    icao = ids[0].strip().upper()
+    return icao if _ICAO_RE.match(icao) else None
+
+
+def _valid_binary_weather_market(market: Mapping[str, Any], event_slug: str = "") -> Optional[Candidate]:
+    if (
+        market.get("closed") is True
+        or market.get("active") is False
+        or market.get("acceptingOrders") is False
+        or market.get("enableOrderBook") is False
+    ):
+        return None
+    icao = _extract_awc_icao(market.get("resolutionSource"))
+    if not icao:
+        return None
+    cid = market.get("conditionId")
+    tokens = _json_list(market.get("clobTokenIds"))
+    outcomes = _json_list(market.get("outcomes"))
+    if (
+        not isinstance(cid, str)
+        or not _CONDITION.match(cid)
+        or not tokens
+        or len(tokens) != 2
+        or not all(isinstance(t, str) and _TOKEN.match(t) for t in tokens)
+        or tokens[0] == tokens[1]
+        or not outcomes
+        or len(outcomes) != 2
+        or not all(isinstance(o, str) for o in outcomes)
+    ):
+        return None
+    ev_slug = _extract_event_slug(market, event_slug)
+    mkt_slug = market.get("slug") if isinstance(market.get("slug"), str) else ""
+    question = market.get("question") if isinstance(market.get("question"), str) else ""
+    if is_sports_market(ev_slug, mkt_slug, question, market.get("sportsMarketType")):
+        return None
+    mid = _parse_mid(market)
+    if mid is None or not (WEATHER_MIN_MID <= mid <= WEATHER_MAX_MID):
+        return None
+    # Rule 5: preserve extract_rewards_meta() verbatim ([] -> 0.0, None/malformed -> null).
+    meta = extract_rewards_meta(market, ev_slug)
+    vol = _to_finite_num(market.get("volumeNum"))
+    if vol is None:
+        vol = _to_finite_num(market.get("volume")) or 0.0
+    end_date = market.get("endDate") if isinstance(market.get("endDate"), str) else None
+    start_s = parse_ts(end_date) or 0.0
+    return Candidate(
+        condition_id=cid.lower(),
+        token_ids=(tokens[0], tokens[1]),
+        outcomes=(outcomes[0], outcomes[1]),
+        start_s=start_s,
+        kind="weather",
+        volume=vol,
+        slug=mkt_slug or ev_slug,
+        hold_seconds=DEFAULT_WEATHER_HOLD_SECONDS,
+        slate_kind="weather",
+        event_slug=ev_slug or mkt_slug or cid.lower(),
+        daily_rate_usd=meta["daily_rate_usd"],
+        mid=mid,
+        rewards_meta=meta,
+        question=question,
+        end_date=end_date,
+    )
+
+
+def weather_candidates_and_stations_from_events(
+    weather_events: list[Any],
+) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
+    """Extract tradable-band AWC weather candidates (`mid in [0.05, 0.97]`, keeping
+    unrewarded markets) AND all active AWC stations regardless of mid."""
+    candidates: dict[str, Candidate] = {}
+    stations: dict[str, dict[str, Any]] = {}
+    for event in weather_events:
+        if not isinstance(event, dict):
+            continue
+        ev_slug = event.get("slug").strip() if isinstance(event.get("slug"), str) else ""
+        ev_end_date = event.get("endDate") if isinstance(event.get("endDate"), str) else None
+        for market in event.get("markets") or []:
+            if not isinstance(market, dict):
+                continue
+            if (
+                market.get("closed") is True
+                or market.get("active") is False
+                or market.get("acceptingOrders") is False
+                or market.get("enableOrderBook") is False
+            ):
+                continue
+            rs = market.get("resolutionSource")
+            icao = _extract_awc_icao(rs)
+            if not icao:
+                continue
+            cid = market.get("conditionId")
+            if isinstance(cid, str) and _CONDITION.match(cid) and icao not in stations:
+                if len(stations) < WEATHER_MAX_DISCOVERED_ICAOS:
+                    stations[icao] = {
+                        "condition_id": cid.lower(),
+                        "meta": {
+                            "resolution_source": rs,
+                            "event_slug": _extract_event_slug(market, ev_slug) or ev_slug,
+                            "category": "weather_daily",
+                        },
+                    }
+            cand_market = dict(market)
+            if not cand_market.get("endDate") and ev_end_date:
+                cand_market["endDate"] = ev_end_date
+            cand = _valid_binary_weather_market(cand_market, ev_slug)
+            if cand is not None:
+                candidates[cand.condition_id] = cand
+    return list(candidates.values()), stations
+
+
+def choose_weather(
+    candidates: list[Candidate],
+    held_weather: set[str],
+    held_rewards: set[str],
+    released: Mapping[str, float],
+    cap: int,
+    *,
+    held_event_counts: Optional[Mapping[str, int]] = None,
+    max_per_event: int = WEATHER_MAX_PER_EVENT,
+) -> tuple[list[Candidate], int]:
+    """Select unheld AWC weather markets, expiring day ASC then round-robin rank-in-event,
+    excluding markets already held by `rewards_markets` or cooling down."""
+    if cap <= 0:
+        return [], 0
+    counts = Counter(held_event_counts or {})
+    by_event: dict[str, list[Candidate]] = {}
+    for c in candidates:
+        if c.condition_id in held_weather or c.condition_id in held_rewards or c.condition_id in released:
+            continue
+        by_event.setdefault(c.event_slug or c.slug, []).append(c)
+    eligible: list[tuple[str, int, Candidate]] = []
+    for ev_slug, group in by_event.items():
+        left = max(0, max_per_event - counts.get(ev_slug, 0))
+        if left == 0:
+            continue
+        group_sorted = sorted(
+            group,
+            key=lambda c: (
+                -c.volume,
+                abs((c.mid if c.mid is not None else 0.5) - 0.65),
+                c.condition_id,
+            ),
+        )
+        for rank_idx, cand in enumerate(group_sorted[:left]):
+            day_bucket = cand.end_date[:10] if isinstance(cand.end_date, str) and len(cand.end_date) >= 10 else "9999-99-99"
+            eligible.append((day_bucket, rank_idx, cand))
+    ranked = sorted(eligible, key=lambda item: (item[0], item[1], -item[2].volume, item[2].condition_id))
+    room = max(0, cap - len(held_weather))
+    picked = [item[2] for item in ranked[:room]]
+    return picked, max(0, len(ranked) - room)
+
+
 def choose(
     candidates: list[Candidate], held: set[str], released: Mapping[str, float], cap: int
 ) -> tuple[list[Candidate], int]:
@@ -635,6 +830,7 @@ def choose(
 Fetch = Callable[[float], Awaitable[tuple[list[Any], dict[str, Any]]]]
 RewardsFetch = Callable[[float], Awaitable[tuple[list[Any], list[Any], dict[str, Any]]]]
 RewardsParamsFetch = Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]]
+WeatherFetch = Callable[[float], Awaitable[tuple[list[Any], dict[str, Any]]]]
 
 
 async def _read_bounded_bytes(client: Any, url: str, max_bytes: int, *, label: str = "gamma") -> bytes:
@@ -735,6 +931,37 @@ def _slim_rewards_markets_page(raw: bytes) -> list[dict[str, Any]]:
         and not m.get("sportsMarketType")
         and m.get("clobRewards")
     ]
+
+
+def _slim_weather_events_page(raw: bytes) -> tuple[list[dict[str, Any]], int]:
+    """Decode one windowed weather `/events` page, keeping active AWC markets
+    including unrewarded (`clobRewards=[]` or `None`)."""
+    body = json.loads(raw)
+    if not isinstance(body, list):
+        raise ValueError("gamma_weather_events_not_list")
+    slim_events: list[dict[str, Any]] = []
+    for ev in body:
+        if not isinstance(ev, dict):
+            continue
+        markets = [
+            _slim_rewards_market(m)
+            for m in (ev.get("markets") or [])
+            if isinstance(m, dict)
+            and m.get("closed") is not True
+            and m.get("active") is not False
+            and m.get("acceptingOrders") is not False
+            and m.get("enableOrderBook") is not False
+            and not m.get("sportsMarketType")
+            and _extract_awc_icao(m.get("resolutionSource")) is not None
+        ]
+        if markets:
+            slug = ev.get("slug") if isinstance(ev.get("slug"), str) else ""
+            end_date = ev.get("endDate") if isinstance(ev.get("endDate"), str) else None
+            slim_ev: dict[str, Any] = {"slug": slug, "markets": markets}
+            if end_date is not None:
+                slim_ev["endDate"] = end_date
+            slim_events.append(slim_ev)
+    return slim_events, len(body)
 
 
 def _decode_rewards_params_chunk(raw: bytes, wanted: set[str]) -> dict[str, dict[str, Any]]:
@@ -890,10 +1117,59 @@ def gamma_rewards_params_fetcher(cfg: SlateConfig) -> RewardsParamsFetch:
     return fetch
 
 
+def gamma_weather_fetcher(cfg: SlateConfig, *, fetch_lock: Optional[asyncio.Lock] = None) -> WeatherFetch:
+    """Windowed Gamma `/events?tag_slug=weather` fetcher covering `now-30h..now+30h`
+    (Polymarket daily weather `endDate` is `12:00:00Z`), ordered deterministically
+    by `volume24hr DESC`. Acquires `fetch_lock` per page so 60s sports refresh never
+    stalls across all pages."""
+
+    async def fetch(now_s: float) -> tuple[list[Any], dict[str, Any]]:
+        import httpx
+
+        def iso(ts: float) -> str:
+            return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        start = iso(now_s - WEATHER_WINDOW_LOOKBACK_SECONDS)
+        end = iso(now_s + WEATHER_WINDOW_LOOKAHEAD_SECONDS)
+        slim_events: list[dict[str, Any]] = []
+        meta = {"pages": 0, "errors": 0, "bytes": 0}
+        async with httpx.AsyncClient(timeout=15.0, headers={"Accept": "application/json"}) as client:
+            for page in range(max(1, cfg.weather_max_pages)):
+                offset = page * WEATHER_EVENTS_PAGE_LIMIT
+                url = (
+                    f"{cfg.gamma_url}/events?active=true&closed=false&tag_slug=weather"
+                    f"&end_date_min={start}&end_date_max={end}"
+                    f"&order=volume24hr&ascending=false&limit={WEATHER_EVENTS_PAGE_LIMIT}&offset={offset}"
+                )
+                try:
+                    if fetch_lock is not None:
+                        async with fetch_lock:
+                            raw = await _read_bounded_bytes(client, url, cfg.rewards_events_max_bytes)
+                    else:
+                        raw = await _read_bounded_bytes(client, url, cfg.rewards_events_max_bytes)
+                    meta["bytes"] += len(raw)
+                    page_events, page_len = await asyncio.to_thread(_slim_weather_events_page, raw)
+                    del raw
+                    slim_events.extend(page_events)
+                    meta["pages"] += 1
+                    gc.collect()
+                    release_glibc_memory()
+                except Exception:  # noqa: BLE001 - isolate bad page; keep already-slimmed pages
+                    meta["errors"] += 1
+                    break
+                if page_len < WEATHER_EVENTS_PAGE_LIMIT:
+                    break
+        if meta["pages"] == 0:
+            raise RuntimeError("gamma_weather_unreachable")
+        return slim_events, meta
+
+    return fetch
+
+
 class Slate:
-    """Owns the sports and rewards/weather slate holds. Holds live in the
-    recorder; the slate decides which markets to add and emits `rewards_params`
-    markers for held rewards pools."""
+    """Owns the sports, rewards, and unrewarded weather slate holds. Holds live in
+    the recorder; the slate decides which markets to add and emits `rewards_params`
+    markers for held rewards/weather pools."""
 
     def __init__(
         self,
@@ -903,35 +1179,44 @@ class Slate:
         fetch: Optional[Fetch] = None,
         rewards_fetch: Optional[RewardsFetch] = None,
         rewards_params_fetch: Optional[RewardsParamsFetch] = None,
+        weather_fetch: Optional[WeatherFetch] = None,
         wall: Callable[[], float] = time.time,
     ) -> None:
         self.venue = venue
         self.config = config
+        self._fetch_lock = asyncio.Lock()
         self._fetch = fetch or gamma_fetcher(config)
         self._rewards_fetch = rewards_fetch or gamma_rewards_fetcher(config)
         self._rewards_params_fetch = rewards_params_fetch or gamma_rewards_params_fetcher(config)
-        self._fetch_lock = asyncio.Lock()
+        self._weather_fetch = weather_fetch or gamma_weather_fetcher(config, fetch_lock=self._fetch_lock)
         self._wall = wall
         self.sports_markets: dict[str, Any] = {}  # condition id -> Market (sports pool)
         self._sports_meta: dict[str, dict[str, Any]] = {}
         self.rewards_markets: dict[str, Any] = {}  # condition id -> Market (rewards/weather pool)
         self._rewards_event_slugs: dict[str, str] = {}
         self._rewards_last_meta: dict[str, tuple[dict[str, Any], float]] = {}
+        self.weather_markets: dict[str, Any] = {}  # condition id -> Market (unrewarded weather pool)
+        self._weather_event_slugs: dict[str, str] = {}
+        self._weather_last_meta: dict[str, dict[str, Any]] = {}
+        self._discovered_weather_stations: dict[str, dict[str, Any]] = {}
+        self._last_weather_discovery_at = 0.0
         self.released: dict[str, float] = {}  # condition id -> release expiry wall timestamp
         self._pending: dict[str, float] = {}  # condition id -> added at, awaiting instruments
         self._released_since = 0
         self._tasks: list[asyncio.Task] = []
         self.last: dict[str, Any] = {}
         self.last_rewards: dict[str, Any] = {}
+        self.last_weather: dict[str, Any] = {}
         self._rewards_backoff_s = 0.0
+        self._weather_backoff_s = 0.0
         self._next_rewards_params_at = 0.0
         self.refreshes = 0
         self.failures = 0
 
     @property
     def markets(self) -> dict[str, Any]:
-        """Read-only union of sports and rewards holds for compatibility."""
-        return {**self.sports_markets, **self.rewards_markets}
+        """Read-only union of sports, rewards, and weather holds for compatibility."""
+        return {**self.sports_markets, **self.rewards_markets, **self.weather_markets}
 
     def _prune_released(self, now: float) -> None:
         self.released = {c: exp for c, exp in self.released.items() if exp > now}
@@ -946,14 +1231,18 @@ class Slate:
         ]
         if self.config.rewards_max_markets > 0:
             self._tasks.append(loop.create_task(self._rewards_loop(), name="slate-rewards-refresh"))
+        if self.config.weather_max_markets > 0:
+            self._tasks.append(loop.create_task(self._weather_loop(), name="slate-weather-refresh"))
         log.info(
             "market slate started",
             extra={
                 "event": EVENT_SLATE_STARTED,
                 "max_markets": self.config.max_markets,
                 "rewards_max_markets": self.config.rewards_max_markets,
+                "weather_max_markets": self.config.weather_max_markets,
                 "refresh_seconds": self.config.refresh_seconds,
                 "rewards_refresh_seconds": self.config.rewards_refresh_seconds,
+                "weather_refresh_seconds": self.config.weather_refresh_seconds,
             },
         )
 
@@ -1008,6 +1297,33 @@ class Slate:
                 )
             await asyncio.sleep(sleep_s)
 
+    async def _weather_loop(self) -> None:
+        while True:
+            sleep_s = self.config.weather_refresh_seconds
+            try:
+                await self.refresh_weather()
+                self._weather_backoff_s = 0.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - discovery must never stop
+                self.failures += 1
+                self._weather_backoff_s = (
+                    min(3600.0, self._weather_backoff_s * 2.0)
+                    if self._weather_backoff_s > 0
+                    else self.config.weather_refresh_seconds
+                )
+                sleep_s = self._weather_backoff_s
+                log.warning(
+                    "weather slate refresh failed",
+                    extra={
+                        "event": EVENT_SLATE_FAILED,
+                        "slate_kind": "weather",
+                        "backoff_seconds": sleep_s,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+            await asyncio.sleep(sleep_s)
+
     async def _instruments_loop(self) -> None:
         while True:
             await asyncio.sleep(2.0)
@@ -1021,6 +1337,7 @@ class Slate:
     def _summary_counts(self) -> dict[str, int]:
         sports_held = len([c for c in self.sports_markets if self.venue.recorder.holds(c)])
         rewards_held = len([c for c in self.rewards_markets if self.venue.recorder.holds(c)])
+        weather_held = len([c for c in self.weather_markets if self.venue.recorder.holds(c)])
         return {
             "sports_held": sports_held,
             "rewards_held": rewards_held,
@@ -1028,6 +1345,11 @@ class Slate:
             "rewards_added": int(self.last_rewards.get("added", 0)),
             "rewards_capped_out": int(self.last_rewards.get("capped_out", 0)),
             "rewards_skipped_full": int(bool(self.last_rewards.get("skipped_full", False))),
+            "weather_held": weather_held,
+            "weather_discovered_icaos": len(self._discovered_weather_stations),
+            "weather_candidates": int(self.last_weather.get("candidates", 0)),
+            "weather_added": int(self.last_weather.get("added", 0)),
+            "weather_capped_out": int(self.last_weather.get("capped_out", 0)),
         }
 
     async def refresh(self) -> dict[str, Any]:
@@ -1180,6 +1502,110 @@ class Slate:
         )
         return self.last_rewards
 
+    async def refresh_weather(self) -> dict[str, Any]:
+        cfg = self.config
+        t0 = time.monotonic()
+        now = self._wall()
+        self._prune_released(now)
+        held_weather = {c for c in self.weather_markets if self.venue.recorder.holds(c)}
+        held_rewards = {c for c in self.rewards_markets if self.venue.recorder.holds(c)}
+        pool_full = cfg.weather_max_markets <= 0 or len(held_weather) >= cfg.weather_max_markets
+        discovery_fresh = (
+            bool(self._discovered_weather_stations)
+            and (now - self._last_weather_discovery_at) < cfg.weather_discovery_refresh_seconds
+        )
+        skipped_full = cfg.weather_max_markets <= 0 or (pool_full and discovery_fresh)
+        if skipped_full:
+            meta: dict[str, Any] = {"pages": 0, "errors": 0, "bytes": 0}
+            fetch_ms = 0.0
+            candidates: list[Candidate] = []
+            to_add: list[Candidate] = []
+            capped = 0
+        else:
+            # Default gamma_weather_fetcher acquires _fetch_lock per page; custom fakes run unlocked.
+            weather_events, meta = await self._weather_fetch(now)
+            fetch_ms = (time.monotonic() - t0) * 1000
+            candidates, stations = await asyncio.to_thread(
+                weather_candidates_and_stations_from_events, weather_events
+            )
+            del weather_events
+            if stations:
+                self._discovered_weather_stations = stations
+                self._last_weather_discovery_at = now
+            held_event_counts = Counter(
+                self._weather_event_slugs[c] for c in held_weather if c in self._weather_event_slugs
+            )
+            if pool_full:
+                to_add, capped = [], 0
+            else:
+                to_add, capped = choose_weather(
+                    candidates,
+                    held_weather,
+                    held_rewards,
+                    self.released,
+                    cfg.weather_max_markets,
+                    held_event_counts=held_event_counts,
+                )
+            if meta.get("pages", 0) > 0:
+                gc.collect()
+                release_glibc_memory()
+        added = refused = skipped = 0
+        pending = self.venue.feed.pending()
+        if to_add and pending > BACKOFF_PENDING:
+            skipped, to_add = len(to_add), []
+            log.warning(
+                "weather slate backed off, feed queue deep",
+                extra={
+                    "event": EVENT_SLATE_BACKOFF,
+                    "slate_kind": "weather",
+                    "pending": pending,
+                    "skipped": skipped,
+                    "threshold": BACKOFF_PENDING,
+                },
+            )
+        for i, cand in enumerate(to_add):
+            if self.add_weather(cand):
+                added += 1
+            else:
+                refused += 1
+            if (i + 1) % cfg.batch == 0:
+                await asyncio.sleep(0)
+        now_after = self._wall()
+        self.last_weather = {
+            "candidates": len(candidates),
+            "held": len([c for c in self.weather_markets if self.venue.recorder.holds(c)]),
+            "discovered_icaos": len(self._discovered_weather_stations),
+            "added": added,
+            "capped_out": capped,
+            "refused": refused,
+            "backoff_skipped": skipped,
+            "skipped_full": skipped_full,
+            "max_markets": cfg.weather_max_markets,
+            "fetch_ms": round(fetch_ms),
+            "pages": meta.get("pages", 0),
+            "page_errors": meta.get("errors", 0),
+            "at": round(now_after),
+        }
+        log.info(
+            "market slate refreshed",
+            extra={
+                "event": EVENT_SLATE_REFRESHED,
+                "slate_kind": "weather",
+                "candidates": len(candidates),
+                "held": len({c for c in self.markets if self.venue.recorder.holds(c)}),
+                "added": added,
+                "released": 0,
+                "capped_out": capped,
+                "max_markets": cfg.max_markets,
+                "rewards_max_markets": cfg.rewards_max_markets,
+                "weather_max_markets": cfg.weather_max_markets,
+                **self._summary_counts(),
+                "weather_fetch_ms": round(fetch_ms),
+                "weather_page_errors": meta.get("errors", 0),
+            },
+        )
+        return self.last_weather
+
     async def refresh_rewards_params(self) -> int:
         now = self._wall()
         self._prune_released(now)
@@ -1242,10 +1668,18 @@ class Slate:
         if self.venue.recorder.holds(cid):
             if not self.venue.recorder.upgrade_hold(cid, hold_seconds=hold_s):
                 return False
-            market = self.sports_markets.get(cid) or self.venue.markets.get(cid)
+            market = (
+                self.sports_markets.get(cid)
+                or self.weather_markets.get(cid)
+                or self.venue.markets.get(cid)
+            )
             if market is None:
                 iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
                 market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
+            # Cleanly promote a held weather market into rewards_markets without double-counting.
+            self.weather_markets.pop(cid, None)
+            self._weather_event_slugs.pop(cid, None)
+            self._weather_last_meta.pop(cid, None)
         else:
             iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
             market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
@@ -1260,6 +1694,36 @@ class Slate:
             self._rewards_last_meta[cid] = (cand.rewards_meta, now)
         return True
 
+    def add_weather(self, cand: Candidate) -> bool:
+        """Hold an unrewarded AWC weather market at 30 h TTL (never overwriting
+        `rewards_markets` or downgrading hold TTL) and emit `rewards_params` once-only."""
+        from paper_engine import Market
+        from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
+
+        cid = cand.condition_id
+        if cid in self.rewards_markets:
+            return False
+        hold_s = cand.hold_seconds if cand.hold_seconds is not None else self.config.weather_hold_seconds
+        if self.venue.recorder.holds(cid):
+            if not self.venue.recorder.upgrade_hold(cid, hold_seconds=hold_s):
+                return False
+            market = self.sports_markets.get(cid) or self.venue.markets.get(cid)
+            if market is None:
+                iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
+                market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
+        else:
+            iids = tuple(get_polymarket_instrument_id(cid, t) for t in cand.token_ids)
+            market = Market(cid, cand.token_ids, cand.outcomes, iids)  # type: ignore[arg-type]
+            if not self.venue.slate_hold(market, hold_seconds=hold_s):
+                return False
+        self.weather_markets[cid] = market
+        self._weather_event_slugs[cid] = cand.event_slug or cand.slug
+        self._pending[cid] = time.monotonic()
+        if cand.rewards_meta is not None:
+            self.venue.recorder.marker("rewards_params", condition_id=cid, **cand.rewards_meta)
+            self._weather_last_meta[cid] = cand.rewards_meta
+        return True
+
     def on_release(self, condition_id: str, reason: str = "") -> Optional[Any]:
         """Called by `Venue.recorder_released`. Returns the slate's Market."""
         self._pending.pop(condition_id, None)
@@ -1268,9 +1732,12 @@ class Slate:
         rewards_market = self.rewards_markets.pop(condition_id, None)
         self._rewards_event_slugs.pop(condition_id, None)
         self._rewards_last_meta.pop(condition_id, None)
-        market = rewards_market or sports_market
+        weather_market = self.weather_markets.pop(condition_id, None)
+        self._weather_event_slugs.pop(condition_id, None)
+        self._weather_last_meta.pop(condition_id, None)
+        market = rewards_market or weather_market or sports_market
         if market is not None:
-            if rewards_market is not None and reason == "hold_expired":
+            if (rewards_market is not None or weather_market is not None) and reason == "hold_expired":
                 cooldown = self.config.rewards_hold_expired_cooldown_seconds
             else:
                 cooldown = self.config.released_ttl_seconds
@@ -1284,7 +1751,11 @@ class Slate:
         feed = self.venue.feed
         now = time.monotonic()
         for cid, since in list(self._pending.items()):
-            market = self.sports_markets.get(cid) or self.rewards_markets.get(cid)
+            market = (
+                self.sports_markets.get(cid)
+                or self.rewards_markets.get(cid)
+                or self.weather_markets.get(cid)
+            )
             if market is None:
                 self._pending.pop(cid, None)
                 continue
@@ -1300,6 +1771,23 @@ class Slate:
             {"condition_id": cid, "meta": dict(entry[0])}
             for cid, entry in self._rewards_last_meta.items()
             if cid in self.rewards_markets and isinstance(entry[0], Mapping)
+        ]
+
+    def held_weather_metadata(self) -> list[dict[str, Any]]:
+        """Read-only snapshot of metadata for currently held unrewarded weather markets."""
+        return [
+            {"condition_id": cid, "meta": dict(meta)}
+            for cid, meta in self._weather_last_meta.items()
+            if cid in self.weather_markets and isinstance(meta, Mapping)
+        ]
+
+    def weather_station_metadata(self) -> list[dict[str, Any]]:
+        """Read-only snapshot of all discovered active AWC stations across the
+        windowed weather discovery pass (even when held brackets are capped)."""
+        return [
+            {"condition_id": str(entry.get("condition_id") or ""), "meta": dict(entry["meta"])}
+            for entry in self._discovered_weather_stations.values()
+            if isinstance(entry, Mapping) and isinstance(entry.get("meta"), Mapping)
         ]
 
     def held_sports_metadata(self) -> list[dict[str, Any]]:
@@ -1322,10 +1810,14 @@ class Slate:
             "tokens": 2 * len(self.markets),
             "sports_held": len(self.sports_markets),
             "rewards_held": len(self.rewards_markets),
+            "weather_held": len(self.weather_markets),
+            "weather_max_markets": self.config.weather_max_markets,
+            "weather_discovered_icaos": len(self._discovered_weather_stations),
             "pending_instruments": len(self._pending),
             "refreshes": self.refreshes,
             "failures": self.failures,
             "recently_released": len(self.released),
             "last": dict(self.last),
             "last_rewards": dict(self.last_rewards),
+            "last_weather": dict(self.last_weather),
         }
