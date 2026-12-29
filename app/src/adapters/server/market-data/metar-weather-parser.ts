@@ -647,8 +647,8 @@ export function computeRoutineMetarSnapshot(args: {
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
 	readonly unit: WeatherTempUnit;
-	readonly priorAcceptedHighTenthsC?: number | null;
-	readonly fixedCadenceMinutes?: ReadonlySet<number> | null;
+	readonly priorAcceptedHighTenthsC?: number | null | undefined;
+	readonly fixedCadenceMinutes?: ReadonlySet<number> | null | undefined;
 }): RoutineMetarSnapshot | null {
 	const nonSpeci = args.records.filter((rec) => !isExplicitSpeci(rec));
 	const dominant =

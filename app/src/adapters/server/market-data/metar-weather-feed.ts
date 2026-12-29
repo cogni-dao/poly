@@ -312,6 +312,7 @@ export function createMetarWeatherFeed(args: {
 			const activeKeys = new Set([...subs].map((s) => s.key));
 			const activeIcaos = new Set([...subs].map((s) => s.spec.icao));
 			const latencies: number[] = [];
+			const sampledKeys = new Set<string>();
 			let filteredOffCadenceCount = 0;
 
 			for (const sub of subs) {
@@ -327,19 +328,31 @@ export function createMetarWeatherFeed(args: {
 					dayStartUtcMs: sub.spec.dayStartUtcMs,
 					dayEndUtcMs: sub.spec.dayEndUtcMs,
 					unit: sub.spec.unit,
-					priorAcceptedHighTenthsC:
-						priorTenths !== undefined ? priorTenths : undefined,
-					fixedCadenceMinutes: cadenceMinutes,
+					...(priorTenths !== undefined
+						? { priorAcceptedHighTenthsC: priorTenths }
+						: {}),
+					...(cadenceMinutes !== undefined
+						? { fixedCadenceMinutes: cadenceMinutes }
+						: {}),
 				});
 				lastObservedAtMs.set(sub.key, atMs);
 				if (snap === null) continue;
-				filteredOffCadenceCount += snap.filteredOffCadenceCount;
 				const latencyMs = Math.max(0, atMs - snap.latestObsAtMs);
-				latencies.push(latencyMs);
-				latestTempMap.set(sub.key, snap.latestTemp);
-				latestObsAtMsMap.set(sub.key, snap.latestObsAtMs);
-				latencyMsMap.set(sub.key, latencyMs);
-				if (src) sourceMap.set(sub.key, src);
+				if (!sampledKeys.has(sub.key)) {
+					sampledKeys.add(sub.key);
+					filteredOffCadenceCount += snap.filteredOffCadenceCount;
+					latencies.push(latencyMs);
+				}
+				const prevLatestObsAtMs = latestObsAtMsMap.get(sub.key);
+				if (
+					prevLatestObsAtMs === undefined ||
+					snap.latestObsAtMs >= prevLatestObsAtMs
+				) {
+					latestTempMap.set(sub.key, snap.latestTemp);
+					latestObsAtMsMap.set(sub.key, snap.latestObsAtMs);
+					latencyMsMap.set(sub.key, latencyMs);
+					if (src) sourceMap.set(sub.key, src);
+				}
 
 				const prev = monotonicHigh.get(sub.key);
 				if (prev === undefined || snap.observedHigh > prev) {
