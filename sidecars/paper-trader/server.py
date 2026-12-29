@@ -62,6 +62,8 @@ from paper_engine import (
     PaperOrder,
     Venue,
     VenueError,
+    parse_latency_ms,
+    parse_maker_rebate_enabled,
     parse_queue_position,
 )
 import external_signals as external_signals_mod
@@ -79,6 +81,9 @@ CLOB_BASE_URL = os.environ.get("POLYMARKET_CLOB_URL", "https://clob.polymarket.c
 # lower bound (`queue_position=True`) until spike.5019/bug.5351 calibration picks one.
 QUEUE_POSITION = parse_queue_position(os.environ)
 QUEUE_MODE = "queue_position" if QUEUE_POSITION else "no_queue_position"
+PLACE_LATENCY_MS = parse_latency_ms(os.environ, "PAPER_PLACE_LATENCY_MS", default=0)
+CANCEL_LATENCY_MS = parse_latency_ms(os.environ, "PAPER_CANCEL_LATENCY_MS", default=0)
+MAKER_REBATE_ENABLED = parse_maker_rebate_enabled(os.environ, default=False)
 FEED_DOWN_READY_SECONDS = float(os.environ.get("PAPER_FEED_DOWN_READY_SECONDS", "30"))
 DEFAULT_ACTION_SECONDS = 8.0
 MAKER_ACTION_SECONDS = 10.0
@@ -576,6 +581,15 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         feed_mode, catalog_roots, catalog_opts = _feed_config_from_environ(os.environ)
         is_catalog = feed_mode == "catalog"
+        queue_position = parse_queue_position(os.environ)
+        place_latency_ms = parse_latency_ms(os.environ, "PAPER_PLACE_LATENCY_MS", default=0)
+        cancel_latency_ms = parse_latency_ms(os.environ, "PAPER_CANCEL_LATENCY_MS", default=0)
+        maker_rebate_enabled = parse_maker_rebate_enabled(os.environ, default=False)
+        if is_catalog and (place_latency_ms > 0 or cancel_latency_ms > 0):
+            raise ValueError(
+                "PAPER_PLACE_LATENCY_MS and PAPER_CANCEL_LATENCY_MS must be 0 when PAPER_FEED=catalog "
+                "(catalog latency lives in catalog-replay-lib.ts, bug.5351 Slice 2b)"
+            )
         catalog_max_accounts = _catalog_max_accounts_from_environ(os.environ) if is_catalog else None
         replay_lock: Optional[asyncio.Lock] = asyncio.Lock() if is_catalog else None
         the_slate = None
@@ -604,11 +618,14 @@ def create_app(
                         the_feed,
                         the_source,
                         boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
-                        queue_position=QUEUE_POSITION,
+                        queue_position=queue_position,
                         recorder=the_recorder,
                         max_accounts=catalog_max_accounts,
                         track_fill_events=True,
                         catalog_lazy_dispatch=True,
+                        place_latency_ms=0,
+                        cancel_latency_ms=0,
+                        maker_rebate_enabled=maker_rebate_enabled,
                     )
                     the_feed.attach(fresh)
                     app.state.venue = fresh
@@ -653,11 +670,14 @@ def create_app(
             the_feed,
             the_source,
             boot_id=venue_boot_id,
-            queue_position=QUEUE_POSITION,
+            queue_position=queue_position,
             recorder=the_recorder,
             max_accounts=catalog_max_accounts,
             track_fill_events=is_catalog,
             catalog_lazy_dispatch=is_catalog,
+            place_latency_ms=0 if is_catalog else place_latency_ms,
+            cancel_latency_ms=0 if is_catalog else cancel_latency_ms,
+            maker_rebate_enabled=maker_rebate_enabled,
         )
         the_feed.attach(venue)
         if hasattr(the_feed, "start"):
@@ -697,6 +717,9 @@ def create_app(
                 "engine": ENGINE_NAME,
                 "engineVersion": ENGINE_VERSION,
                 "queueMode": venue.queue_mode,
+                "placeLatencyMs": venue.place_latency_ms,
+                "cancelLatencyMs": venue.cancel_latency_ms,
+                "makerRebateEnabled": venue.maker_rebate_enabled,
                 "feedMode": feed_mode,
             },
         )
@@ -796,7 +819,8 @@ def create_app(
         return body
 
     @app.get("/version")
-    async def version() -> dict[str, str]:
+    async def version() -> dict[str, Any]:
+        current = app.state.venue
         return {
             "buildSha": BUILD_SHA,
             "bootId": _active_boot_id(),
@@ -804,7 +828,10 @@ def create_app(
             "takerFok": TAKER_FOK,
             "engine": ENGINE_NAME,
             "engineVersion": ENGINE_VERSION,
-            "queueMode": QUEUE_MODE,
+            "queueMode": current.queue_mode if current is not None else QUEUE_MODE,
+            "placeLatencyMs": current.place_latency_ms if current is not None else PLACE_LATENCY_MS,
+            "cancelLatencyMs": current.cancel_latency_ms if current is not None else CANCEL_LATENCY_MS,
+            "makerRebateEnabled": current.maker_rebate_enabled if current is not None else MAKER_REBATE_ENABLED,
         }
 
     @app.post("/replay/advance-v1")
@@ -931,6 +958,15 @@ def create_app(
             return "insufficient_balance" if "FREE_BALANCE" in (exc.reason or "") else "paper_order_rejected"
         return exc.detail
 
+    async def _apply_live_transit_delay(latency_ms: int, deadline: ActionDeadline) -> None:
+        if latency_ms <= 0:
+            return
+        sleep_s = latency_ms / 1000.0
+        if deadline.remaining() <= sleep_s:
+            raise TimeoutError("paper action deadline exceeded")
+        await asyncio.sleep(sleep_s)
+        deadline.remaining()
+
     async def _place_unlocked(req: PlaceOrderRequest, mode: str) -> dict[str, Any]:
         """Execute one order without acquiring `_replay_guard()` so both single
         routes and `POST /replay/commands-v1` share identical semantics."""
@@ -987,8 +1023,18 @@ def create_app(
                 venue.subscribed.add(market.condition_id)
             elif not await venue.wait_ready(market, deadline):
                 raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+            elif venue.place_latency_ms > 0:
+                await _apply_live_transit_delay(venue.place_latency_ms, deadline)
+                if account.faulted is not None:
+                    raise VenueError(503, "paper_account_faulted")
+                await venue.settle(deadline)
+                deadline.remaining()
+                if account.faulted is not None:
+                    raise VenueError(503, "paper_account_faulted")
+                if not all(venue.feed.book_ready(i) for i in market.iids):
+                    raise VenueError(422, "paper_book_unavailable", "book_not_ready")
             # Synchronous from here: no later event can interleave
-            # (COMMANDS_AT_RECEIPT), and expired work never starts.
+            # (COMMANDS_AT_RECEIPT / COMMANDS_AT_ARRIVAL), and expired work never starts.
             deadline.remaining()
             venue.prepare(account, market)
             stamp = rec.stamp()  # ordered before the fills this command causes
@@ -1126,14 +1172,19 @@ def create_app(
             exc = _missing_order(order_id, account, current_boot=_active_boot_id())
             record("refused", exc.status_code, ERROR_SIMULATOR_STATE_LOST if exc.status_code == 410 else ERROR_NOT_FOUND)
             raise exc
+        deadline = _deadline(action_deadline_at_ms, DEFAULT_ACTION_SECONDS)
         try:
-            await settled(venue, action_deadline_at_ms)
-        except HTTPException as exc:
-            record("expired", exc.status_code, ERROR_ACTION_EXPIRED)
-            raise
-        if action_deadline_at_ms is not None and time.time() * 1000 >= action_deadline_at_ms:
+            await venue.settle(deadline)
+            if app.state.feed_mode != "catalog" and venue.cancel_latency_ms > 0:
+                await _apply_live_transit_delay(venue.cancel_latency_ms, deadline)
+                await venue.settle(deadline)
+            deadline.remaining()
+        except TimeoutError:
             record("expired", 504, ERROR_ACTION_EXPIRED)
             raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        if account.faulted is not None:
+            record("refused", 503, "paper_account_faulted")
+            raise HTTPException(status_code=503, detail="paper_account_faulted")
         stamp = rec.stamp()
         canceled = account.cancel(po)
         if account.faulted is not None:

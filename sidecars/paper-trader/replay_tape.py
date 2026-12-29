@@ -73,6 +73,28 @@ def _cid(market_id: Optional[str]) -> str:
     return (market_id or "").rsplit(":", 1)[-1]
 
 
+def _boot_maker_rebate_enabled(root: Any) -> bool:
+    """Per-boot rebate mode from `boot_start.detail.maker_rebate_enabled`.
+
+    Legacy pre-Slice-2a boots lack this key and ran with un-stripped rebates,
+    so absence falls back to True (never reading `PAPER_MAKER_REBATE_ENABLED`
+    from env) to keep historical R2 parity checks green.
+    """
+    for m in getattr(root, "markers", ()):
+        if m.get("kind") != "boot_start":
+            continue
+        raw = m.get("detail")
+        if not raw:
+            continue
+        try:
+            detail = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(detail, dict) and isinstance(detail.get("maker_rebate_enabled"), bool):
+            return detail["maker_rebate_enabled"]
+    return True
+
+
 class Replay:
     def __init__(
         self,
@@ -80,8 +102,10 @@ class Replay:
         storage_options: Optional[dict[str, Any]] = None,
         *,
         queue_position: bool = True,
+        maker_rebate_enabled: Optional[bool] = None,
     ) -> None:
         self.queue_position = bool(queue_position)
+        self.maker_rebate_enabled = maker_rebate_enabled
         self.feed = CatalogFeed(roots, storage_options, on_boot_change=self._boot_changed)
         self.venue: Optional[pe.Venue] = None
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}  # (bootId, live order_id) -> replay record
@@ -96,12 +120,20 @@ class Replay:
 
     # ── boots ───────────────────────────────────────────────────────────────
 
+    def _maker_rebate_for_active_boot(self) -> bool:
+        if self.maker_rebate_enabled is not None:
+            return bool(self.maker_rebate_enabled)
+        return _boot_maker_rebate_enabled(self.feed.roots[self.feed._active])
+
     def _new_venue(self) -> None:
         self.venue = pe.Venue(
             self.feed,
             None,
             boot_id=f"replay-{self.feed.active_boot}"[:24],
             queue_position=self.queue_position,
+            place_latency_ms=0,
+            cancel_latency_ms=0,
+            maker_rebate_enabled=self._maker_rebate_for_active_boot(),
         )  # type: ignore[arg-type]
         self.feed.attach(self.venue)
 
@@ -545,12 +577,18 @@ def run(
     *,
     queue_position: Optional[bool] = None,
     dual_bounds: bool = False,
+    maker_rebate_enabled: Optional[bool] = None,
 ) -> dict[str, Any]:
     qp = _validate_run_flags(
         records_out=records_out, queue_position=queue_position, dual_bounds=dual_bounds
     )
     effective_qp = True if dual_bounds else qp
-    replay = Replay(roots, storage_options, queue_position=effective_qp)
+    replay = Replay(
+        roots,
+        storage_options,
+        queue_position=effective_qp,
+        maker_rebate_enabled=maker_rebate_enabled,
+    )
     feed = replay.feed
     commands: list[dict[str, Any]] = []
     fills_by_order: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
@@ -566,7 +604,12 @@ def run(
     queue_off_qty: Optional[dict[tuple[str, str], float]] = None
     queue_off_summary: Optional[dict[str, Any]] = None
     if dual_bounds:
-        replay_off = Replay(roots, storage_options, queue_position=False)
+        replay_off = Replay(
+            roots,
+            storage_options,
+            queue_position=False,
+            maker_rebate_enabled=maker_rebate_enabled,
+        )
         replay_off.run(commands)
         queue_off_qty = _replay_qty_by_order(replay_off)
         off_report = score(replay_off, fills_by_order)
@@ -590,6 +633,7 @@ def run(
     report["tape"] = _tape_metadata(replay, len(commands), sum(len(v) for v in fills_by_order.values()))
     report["queue_position"] = effective_qp
     report["dual_bounds"] = dual_bounds
+    report["maker_rebate_enabled"] = maker_rebate_enabled if maker_rebate_enabled is not None else "auto"
     if queue_off_summary is not None:
         report["queue_off_summary"] = queue_off_summary
     return report
@@ -1172,6 +1216,7 @@ def run_live_orders(
     queue_position: Optional[bool] = None,
     dual_bounds: bool = False,
     latency_profiles: Optional[list[dict[str, Any]]] = None,
+    maker_rebate_enabled: bool = False,
 ) -> dict[str, Any]:
     """Replay exported live orders against R2 catalog roots across queue_position x latency profiles."""
     qp = _validate_run_flags(
@@ -1205,7 +1250,12 @@ def run_live_orders(
         p_off = prof["place_offset_ms"]
         c_off = prof["cancel_offset_ms"]
         for cur_qp in qp_list:
-            cur_replay = Replay(roots, storage_options, queue_position=cur_qp)
+            cur_replay = Replay(
+                roots,
+                storage_options,
+                queue_position=cur_qp,
+                maker_rebate_enabled=bool(maker_rebate_enabled),
+            )
             cmds, bkey, fexcl, fills, clamped = _build_live_commands(
                 live_rows,
                 cur_replay.feed.roots,
@@ -1257,6 +1307,7 @@ def run_live_orders(
             ),
         )
     report = score(primary_replay, primary_fills)
+    report["maker_rebate_enabled"] = bool(maker_rebate_enabled)
     report["tape"] = _tape_metadata(
         primary_replay,
         len(primary_commands),
@@ -1321,6 +1372,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--md", dest="md_out", default="replay-summary.md")
     ap.add_argument("--records-jsonl", dest="records_out", default="", help="optional opt-in per-order JSONL for poly_twin_replay_orders ingestion")
     ap.add_argument("--queue-position", choices=("true", "false"), default=None, help="override PAPER_QUEUE_POSITION env (true|false)")
+    ap.add_argument("--maker-rebate-enabled", choices=("true", "false"), default=None, help="override maker rebate mode (recorded tapes default to per-boot boot_start auto-detect with legacy fallback true; --live-orders-jsonl defaults to false)")
     ap.add_argument("--dual-bounds", action="store_true", help="run both queue_position=True and False (requires --records-jsonl)")
     ap.add_argument("--live-orders-jsonl", default="", help="optional live-order JSONL from scripts/quant/export-live-orders-for-replay.ts")
     ap.add_argument("--replay-balance-usdc", type=float, default=None, help="starting USDC balance for --live-orders-jsonl replay")
@@ -1369,6 +1421,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("no tape roots found", file=sys.stderr)
         return 2
     records_out = Path(args.records_out) if args.records_out else None
+    rebate_override: Optional[bool] = (
+        None if args.maker_rebate_enabled is None else (args.maker_rebate_enabled == "true")
+    )
     try:
         if args.live_orders_jsonl:
             report = run_live_orders(
@@ -1380,6 +1435,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 queue_position=qp,
                 dual_bounds=args.dual_bounds,
                 latency_profiles=latency_profiles,
+                maker_rebate_enabled=False if rebate_override is None else rebate_override,
             )
         else:
             report = run(
@@ -1388,6 +1444,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 records_out=records_out,
                 queue_position=qp,
                 dual_bounds=args.dual_bounds,
+                maker_rebate_enabled=rebate_override,
             )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)

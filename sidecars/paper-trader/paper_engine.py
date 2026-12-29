@@ -107,6 +107,7 @@ ENGINE_PRICE_PRECISION = 4
 
 _TRUE_QUEUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_QUEUE_VALUES = frozenset({"0", "false", "no", "off"})
+MAX_LATENCY_MS = 5000
 
 
 def parse_queue_position(environ: Optional[Mapping[str, str]] = None) -> bool:
@@ -129,6 +130,41 @@ def parse_queue_position(environ: Optional[Mapping[str, str]] = None) -> bool:
         return False
     raise ValueError(
         f"invalid PAPER_QUEUE_POSITION: {raw!r} (expected one of 1/true/yes/on or 0/false/no/off)"
+    )
+
+
+def parse_latency_ms(environ: Optional[Mapping[str, str]], var: str, default: int = 0) -> int:
+    """Strictly parse a non-negative integer latency env var in `[0, MAX_LATENCY_MS]`."""
+    env = os.environ if environ is None else environ
+    raw = env.get(var)
+    if raw is None:
+        return default
+    norm = raw.strip()
+    if norm == "":
+        return default
+    if not (norm.isascii() and norm.isdigit()):
+        raise ValueError(f"invalid {var}: {raw!r} (expected integer in 0..{MAX_LATENCY_MS})")
+    value = int(norm)
+    if value > MAX_LATENCY_MS:
+        raise ValueError(f"invalid {var}: {raw!r} (expected integer in 0..{MAX_LATENCY_MS})")
+    return value
+
+
+def parse_maker_rebate_enabled(environ: Optional[Mapping[str, str]] = None, default: bool = False) -> bool:
+    """Strictly parse `PAPER_MAKER_REBATE_ENABLED` (default False: no un-earned rebates)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("PAPER_MAKER_REBATE_ENABLED")
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm == "":
+        return default
+    if norm in _TRUE_QUEUE_VALUES:
+        return True
+    if norm in _FALSE_QUEUE_VALUES:
+        return False
+    raise ValueError(
+        f"invalid PAPER_MAKER_REBATE_ENABLED: {raw!r} (expected one of 1/true/yes/on or 0/false/no/off)"
     )
 
 
@@ -380,11 +416,13 @@ class AccountEngine:
         queue_position: bool,
         recorder: Optional[Recorder] = None,
         track_fill_events: bool = False,
+        maker_rebate_enabled: bool = False,
     ) -> None:
         self.key = account_key(account_id)
         self.recorder = recorder or Recorder.disabled()
         self.starting_balance = starting_balance
         self.boot_id = boot_id
+        self.maker_rebate_enabled = bool(maker_rebate_enabled)
         self.faulted: Optional[str] = None
         self.instruments: set[InstrumentId] = set()
         self._book_loaded: set[InstrumentId] = set()
@@ -420,7 +458,7 @@ class AccountEngine:
             starting_balances=[Money(starting_balance, pUSD)],
             book_type=BookType.L2_MBP,
             queue_position=queue_position,
-            fee_model=PolymarketFeeModel(),
+            fee_model=PolymarketFeeModel(maker_rebates_enabled=self.maker_rebate_enabled),
             trade_execution=True,
             use_message_queue=False,
         )
@@ -827,13 +865,23 @@ class Venue:
         max_accounts: Optional[int] = None,
         track_fill_events: bool = False,
         catalog_lazy_dispatch: bool = False,
+        place_latency_ms: int = 0,
+        cancel_latency_ms: int = 0,
+        maker_rebate_enabled: bool = False,
     ) -> None:
+        for var, val in (("place_latency_ms", place_latency_ms), ("cancel_latency_ms", cancel_latency_ms)):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > MAX_LATENCY_MS:
+                raise ValueError(f"invalid {var}: {val!r} (expected integer in 0..{MAX_LATENCY_MS})")
         self.feed = feed
         self.recorder = recorder or Recorder.disabled()
+        self.place_latency_ms = place_latency_ms
+        self.cancel_latency_ms = cancel_latency_ms
+        self.maker_rebate_enabled = bool(maker_rebate_enabled)
         self.recorder.attach(
             clock=feed.now_ns,
             on_release=self.recorder_released,
             account_held=lambda cid: cid in self.subscribed,
+            maker_rebate_enabled=self.maker_rebate_enabled,
         )
         self.market_source = market_source
         self.boot_id = boot_id
@@ -872,6 +920,7 @@ class Venue:
                 queue_position=self.queue_position,
                 recorder=self.recorder,
                 track_fill_events=self._track_fill_events,
+                maker_rebate_enabled=self.maker_rebate_enabled,
             )
             self.accounts[account_id] = account
         elif account.starting_balance != starting_balance:
@@ -970,9 +1019,9 @@ class Venue:
         Call only from a synchronous command section right after wait_ready."""
         if self._batch_queues:
             self.flush_replay_batch()
+        if not all(self.feed.book_ready(i) for i in market.iids):
+            raise VenueError(422, "paper_book_unavailable", "book_not_ready")
         for iid in market.iids:
-            if not self.feed.book_ready(iid):
-                raise VenueError(422, "paper_book_unavailable", "book_not_ready")
             account.ensure_token(self.feed, iid)
             self.token_engines.setdefault(iid, set()).add(account)
             if self._batching and self._catalog_lazy_dispatch:

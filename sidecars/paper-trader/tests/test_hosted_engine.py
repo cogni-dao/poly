@@ -460,3 +460,119 @@ def test_live_late_engine_refuses_post_only_at_best_ask():
     assert results, "no two-sided book on the live market"
     assert all(r == ("ask", 422) for r in results if r[0] == "ask")
     assert all(r == ("bid", "open") for r in results if r[0] == "bid")
+
+
+# ─── Slice 2a parsers, rebate stripping, mirror parity (bug.5351) ───────────
+
+
+def test_parse_latency_ms_and_maker_rebate_enabled_strict():
+    assert pe.parse_latency_ms({}, "PAPER_PLACE_LATENCY_MS", default=0) == 0
+    assert pe.parse_latency_ms({"PAPER_PLACE_LATENCY_MS": " 170 "}, "PAPER_PLACE_LATENCY_MS") == 170
+    assert pe.parse_latency_ms({"PAPER_PLACE_LATENCY_MS": "5000"}, "PAPER_PLACE_LATENCY_MS") == 5000
+    for bad in ("-1", "17.5", "5001", "true", "abc", "²"):
+        with pytest.raises(ValueError, match="PAPER_PLACE_LATENCY_MS"):
+            pe.parse_latency_ms({"PAPER_PLACE_LATENCY_MS": bad}, "PAPER_PLACE_LATENCY_MS")
+    assert pe.parse_maker_rebate_enabled({}) is False
+    assert pe.parse_maker_rebate_enabled({"PAPER_MAKER_REBATE_ENABLED": "true"}) is True
+    assert pe.parse_maker_rebate_enabled({"PAPER_MAKER_REBATE_ENABLED": "0"}) is False
+    with pytest.raises(ValueError, match="PAPER_MAKER_REBATE_ENABLED"):
+        pe.parse_maker_rebate_enabled({"PAPER_MAKER_REBATE_ENABLED": "maybe"})
+
+
+def test_maker_rebate_toggle_controls_nt_fee_model_and_keeps_taker_fee(monkeypatch: pytest.MonkeyPatch):
+    def make_source(feed):
+        async def _src(_cid, _deadline):
+            return feed.market_record
+
+        return _src
+
+    feed_off = TapeFeed()
+    venue_off = pe.Venue(
+        feed_off,
+        make_source(feed_off),
+        boot_id=BOOT,
+        queue_position=True,
+        maker_rebate_enabled=False,
+    )
+    feed_off.attach(venue_off)
+    market_off = asyncio.run(venue_off.market(feed_off.market_record["condition_id"], Budget()))
+    feed_off.subscribe(feed_off.iids)
+    feed_off.play_until(at(feed_off, 90))
+    raw_inst = feed_off.instrument(market_off.iids[1])
+    assert raw_inst.info["feeSchedule"]["rebateRate"] == pytest.approx(0.15)
+    acct_off = venue_off.get_or_create("maker-off", 1000.0)
+    po_off = place(venue_off, market_off, acct_off, 1, 0.43, cid="m-off")
+    # Zero metadata mutation on either feed or engine instrument (RECORD_RAW_ONLY).
+    assert feed_off.instrument(market_off.iids[1]).info["feeSchedule"]["rebateRate"] == pytest.approx(0.15)
+    assert acct_off.engine.cache.instrument(market_off.iids[1]).info["feeSchedule"]["rebateRate"] == pytest.approx(0.15)
+    # Repeated prepare() must not trigger redundant account.run([instrument]) updates.
+    calls = 0
+    orig_run = acct_off.run
+
+    def counting_run(data):
+        nonlocal calls
+        calls += 1
+        return orig_run(data)
+
+    monkeypatch.setattr(acct_off, "run", counting_run)
+    venue_off.prepare(acct_off, market_off)
+    assert calls == 0
+
+    feed_off.play_until(at(feed_off, 105))
+    assert po_off.cogni_status == "filled"
+    assert po_off.maker_rebate == 0.0
+    assert po_off.fees_paid == 0.0
+    assert acct_off.balance()["cash"] == pytest.approx(1000.0 - 4.3)
+
+    # Taker FOK fee stays intact on the same venue config.
+    feed_tk = TapeFeed()
+    venue_tk = pe.Venue(feed_tk, make_source(feed_tk), boot_id=BOOT, queue_position=True, maker_rebate_enabled=False)
+    feed_tk.attach(venue_tk)
+    market_tk = asyncio.run(venue_tk.market(feed_tk.market_record["condition_id"], Budget()))
+    feed_tk.subscribe(feed_tk.iids)
+    feed_tk.play_until(at(feed_tk, 60))
+    taker_acct = venue_tk.get_or_create("taker-off", 1000.0)
+    taker_po = fok(venue_tk, market_tk, taker_acct, 1, 0.46, 10.0)
+    assert taker_po.cogni_status == "filled"
+    assert taker_po.fees_paid == pytest.approx(10 * 0.05 * 0.45 * 0.55, abs=1e-5)
+    assert taker_po.maker_rebate == 0.0
+
+    # Opt-in maker_rebate_enabled=True reproduces NT 1.231.0's default rebate credit.
+    feed_on = TapeFeed()
+    venue_on = pe.Venue(feed_on, make_source(feed_on), boot_id=BOOT, queue_position=True, maker_rebate_enabled=True)
+    feed_on.attach(venue_on)
+    market_on = asyncio.run(venue_on.market(feed_on.market_record["condition_id"], Budget()))
+    feed_on.subscribe(feed_on.iids)
+    feed_on.play_until(at(feed_on, 90))
+    acct_on = venue_on.get_or_create("maker-on", 1000.0)
+    po_on = place(venue_on, market_on, acct_on, 1, 0.43, cid="m-on")
+    feed_on.play_until(at(feed_on, 105))
+    assert po_on.cogni_status == "filled"
+    assert po_on.maker_rebate == pytest.approx(0.03064, abs=1e-5)
+    assert acct_on.balance()["cash"] == pytest.approx(1000.0 - 4.3 + po_on.maker_rebate)
+
+
+def test_nfl_fixture_has_zero_same_ts_multi_asset_prints_mirror_parity():
+    import gzip
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures" / "nfl-chi-buf-2026-12-20.market-ws.json.gz"
+    data = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+    by_receipt: dict[int, set[str]] = {}
+    by_exchange: dict[str, set[str]] = {}
+    total = 0
+    for ts, raw in data["frames"]:
+        msg = json.loads(raw) if isinstance(raw, str) else raw
+        msgs = msg if isinstance(msg, list) else [msg]
+        for m in msgs:
+            if not isinstance(m, dict) or m.get("event_type") != "last_trade_price":
+                continue
+            total += 1
+            asset = str(m.get("asset_id") or "")
+            by_receipt.setdefault(int(ts), set()).add(asset)
+            if m.get("timestamp") is not None:
+                by_exchange.setdefault(str(m["timestamp"]), set()).add(asset)
+    assert total == 56
+    assert sum(1 for s in by_receipt.values() if len(s) > 1) == 0
+    assert sum(1 for s in by_exchange.values() if len(s) > 1) == 0

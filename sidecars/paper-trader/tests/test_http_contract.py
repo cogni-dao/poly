@@ -93,6 +93,9 @@ def test_health_readiness_version_and_boot_header(client):
         "engine": "nautilus_trader",
         "engineVersion": "1.231.0",
         "queueMode": "queue_position",
+        "placeLatencyMs": 0,
+        "cancelLatencyMs": 0,
+        "makerRebateEnabled": False,
     }
     assert client.get("/readyz").json()["feed"]["subscribed"] == 2
 
@@ -350,3 +353,173 @@ def test_taker_fok_over_free_balance_is_422_insufficient_balance(client):
     broke = client.post("/place-taker-fok-v1", json=taker_body(client, 1, 0.46, shares=1000.0))
     assert broke.status_code == 422
     assert broke.json()["detail"] == "insufficient_balance"
+
+
+# ─── Slice 2a live arrival latency & deployment ENV contract (bug.5351) ─────
+
+
+def test_version_reports_configured_latency_and_rebate_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_PLACE_LATENCY_MS", "170")
+    monkeypatch.setenv("PAPER_CANCEL_LATENCY_MS", "40")
+    monkeypatch.setenv("PAPER_MAKER_REBATE_ENABLED", "false")
+    feed = TapeFeed()
+    app = server.create_app(feed=feed, market_source=lambda c, d: feed.market_record)
+    with TestClient(app) as client:
+        v = client.get("/version").json()
+        assert v["placeLatencyMs"] == 170
+        assert v["cancelLatencyMs"] == 40
+        assert v["makerRebateEnabled"] is False
+
+
+def test_dockerfile_sets_calibrated_live_paper_env():
+    from pathlib import Path
+
+    import conftest
+
+    dockerfile_path = Path(__file__).resolve().parent.parent / "Dockerfile"
+    if dockerfile_path.is_file():
+        dockerfile = dockerfile_path.read_text()
+        for expected in (
+            "ENV PAPER_QUEUE_POSITION=true",
+            "ENV PAPER_PLACE_LATENCY_MS=170",
+            "ENV PAPER_CANCEL_LATENCY_MS=40",
+            "ENV PAPER_MAKER_REBATE_ENABLED=false",
+        ):
+            assert expected in dockerfile
+    else:
+        assert conftest.INITIAL_RUNTIME_ENV == {
+            "PAPER_QUEUE_POSITION": "true",
+            "PAPER_PLACE_LATENCY_MS": "170",
+            "PAPER_CANCEL_LATENCY_MS": "40",
+            "PAPER_MAKER_REBATE_ENABLED": "false",
+        }
+
+
+def test_catalog_mode_rejects_nonzero_latency_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", "/tmp/unused")
+    for var in ("PAPER_PLACE_LATENCY_MS", "PAPER_CANCEL_LATENCY_MS"):
+        monkeypatch.setenv("PAPER_PLACE_LATENCY_MS", "0")
+        monkeypatch.setenv("PAPER_CANCEL_LATENCY_MS", "0")
+        monkeypatch.setenv(var, "40")
+        with pytest.raises(ValueError, match="PAPER_FEED=catalog"):
+            with TestClient(server.create_app(feed=TapeFeed())):
+                pass
+
+
+def test_live_place_pre_flight_deadline_expires_without_mutation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_PLACE_LATENCY_MS", "250")
+    feed = TapeFeed()
+
+    async def source(_cid, _deadline):
+        return feed.market_record
+
+    with TestClient(server.create_app(feed=feed, market_source=source)) as client:
+        client.feed = feed
+        client.portal.call(feed.subscribe, feed.iids)
+        client.portal.call(feed.play_until, feed.first_ns("book") + 1)
+        started = time.monotonic()
+        resp = client.post(
+            "/place-maker-order-v1",
+            json=maker_body(client, 0, best(client, 0, "bid"), action_deadline_at_ms=int(time.time() * 1000) + 100),
+        )
+        elapsed = time.monotonic() - started
+        assert resp.status_code == 504 and resp.json()["detail"] == "paper_action_expired"
+        assert elapsed < 0.20
+        assert client.get("/orders", params=ACCOUNT).json() == []
+
+
+def test_live_place_post_transit_gap_returns_422_book_unavailable(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_PLACE_LATENCY_MS", "80")
+    feed = TapeFeed()
+
+    async def source(_cid, _deadline):
+        return feed.market_record
+
+    orig_sleep = server.asyncio.sleep
+    triggered = False
+
+    async def gap_during_sleep(delay: float):
+        nonlocal triggered
+        if 0.05 <= delay < 1.0 and not triggered:
+            triggered = True
+            feed.gap()
+            await orig_sleep(0)
+            return
+        await orig_sleep(delay)
+
+    monkeypatch.setattr(server.asyncio, "sleep", gap_during_sleep)
+    with TestClient(server.create_app(feed=feed, market_source=source)) as client:
+        client.feed = feed
+        client.portal.call(feed.subscribe, feed.iids)
+        client.portal.call(feed.play_until, feed.first_ns("book") + 1)
+        resp = client.post("/place-maker-order-v1", json=maker_body(client, 0, best(client, 0, "bid")))
+        assert triggered
+        assert resp.status_code == 422 and resp.json()["detail"] == "paper_maker_admission_refused"
+        assert client.get("/orders", params=ACCOUNT).json() == []
+
+    # Ordinary /place-order surfaces the raw paper_book_unavailable code after a transit gap.
+    feed2 = TapeFeed()
+    triggered2 = False
+
+    async def source2(_cid, _deadline):
+        return feed2.market_record
+
+    async def gap_during_sleep2(delay: float):
+        nonlocal triggered2
+        if 0.05 <= delay < 1.0 and not triggered2:
+            triggered2 = True
+            feed2.gap()
+            await orig_sleep(0)
+            return
+        await orig_sleep(delay)
+
+    monkeypatch.setattr(server.asyncio, "sleep", gap_during_sleep2)
+    with TestClient(server.create_app(feed=feed2, market_source=source2)) as client2:
+        client2.feed = feed2
+        client2.portal.call(feed2.subscribe, feed2.iids)
+        client2.portal.call(feed2.play_until, feed2.first_ns("book") + 1)
+        ord_body = maker_body(client2, 0, best(client2, 0, "bid"), cid="ord-gap")
+        ord_body["maker_post_only"] = False
+        resp2 = client2.post("/place-order", json=ord_body)
+        assert triggered2
+        assert resp2.status_code == 422 and resp2.json()["detail"] == "paper_book_unavailable"
+        assert client2.get("/orders", params=ACCOUNT).json() == []
+
+
+def test_live_cancel_pending_fill_during_transit_sleep(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PAPER_PLACE_LATENCY_MS", "0")
+    monkeypatch.setenv("PAPER_CANCEL_LATENCY_MS", "80")
+    monkeypatch.setenv("PAPER_MAKER_REBATE_ENABLED", "false")
+    feed = TapeFeed()
+
+    async def source(_cid, _deadline):
+        return feed.market_record
+
+    orig_sleep = server.asyncio.sleep
+    swept = False
+
+    async def sweep_during_cancel_sleep(delay: float):
+        nonlocal swept
+        if 0.05 <= delay < 1.0 and not swept:
+            swept = True
+            feed.play_until(at(feed, 105))
+            await orig_sleep(0)
+            return
+        await orig_sleep(delay)
+
+    monkeypatch.setattr(server.asyncio, "sleep", sweep_during_cancel_sleep)
+    with TestClient(server.create_app(feed=feed, market_source=source)) as client:
+        client.feed = feed
+        client.portal.call(feed.subscribe, feed.iids)
+        client.portal.call(feed.play_until, at(feed, 90))
+        placed = client.post("/place-maker-order-v1", json=maker_body(client, 1, 0.43, cid="cpf-1"))
+        assert placed.status_code == 200, placed.text
+        order_id = placed.json()["order_id"]
+        cancel_resp = client.post(f"/orders/{order_id}/cancel", params=ACCOUNT)
+        assert swept
+        assert cancel_resp.status_code == 404
+        receipt = client.get(f"/orders/{order_id}", params=ACCOUNT).json()
+        assert receipt["status"] == "filled"
+        assert "maker_rebate_usdc" not in receipt["attributes"]
+        assert client.get("/balance", params={"account_id": "acct-1"}).json()["cash"] == pytest.approx(SEED - 4.3)
