@@ -27,6 +27,8 @@ import postgres, { type Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	type BacktestRunRowInput,
+	getPersistedBacktestRun,
+	listPersistedBacktestRuns,
 	markBacktestRunStopped,
 	pruneBacktestRuns,
 	upsertBacktestRun,
@@ -410,5 +412,80 @@ describe("poly_backtest_runs & poly.backtest-health@1 (task.1791071317)", () => 
 				"p50_sec_per_100_market_arms:598.5",
 			]),
 		);
+	});
+
+	it("persists max-size Unicode arms_summary, blocks quality downgrade, and serves list/get past 10 runs", async () => {
+		const runId = randomUUID();
+		const hydratedArm = {
+			spec: `poly-maker-core-${"λ".repeat(25)}`,
+			fillsCount: 12,
+			settledMarkets: 4,
+			marketsWithFills: 3,
+			settledMarketsWithFills: 2,
+			settledCostUsdc: 25.5,
+			settledNetUsdc: -1.25,
+			edgePct: -4.9,
+			m60: -0.75,
+			m300: -1.1,
+			feesUsdc: 0,
+			makerRebateUsdc: 0.12,
+		};
+		const arms = Array.from({ length: 16 }, (_, i) => ({
+			...hydratedArm,
+			spec: `${i}-${hydratedArm.spec}`,
+		}));
+		await upsertBacktestRun(
+			sql,
+			row({
+				runId,
+				hypothesis: "unicode 🚀 hypothesis",
+				bootId: "boot-int-1",
+				envPrefix: "preview/",
+				bestSettledNetUsdc: -1.25,
+				bestM60Cents: -0.75,
+				armsSummary: arms,
+			}),
+		);
+
+		// A later unhydrated/fallback write must NOT overwrite the hydrated summary.
+		const downgradeCount = await upsertBacktestRun(
+			sql,
+			row({
+				runId,
+				bestSettledNetUsdc: -99,
+				bestM60Cents: -99,
+				armsSummary: [
+					{
+						spec: "fallback",
+						fillsCount: 1,
+						settledMarkets: 1,
+						marketsWithFills: 1,
+						settledMarketsWithFills: null,
+						settledCostUsdc: null,
+						settledNetUsdc: -99,
+						edgePct: null,
+						m60: -99,
+						m300: null,
+						feesUsdc: null,
+						makerRebateUsdc: null,
+					},
+				],
+			}),
+		);
+		expect(downgradeCount).toBe(0);
+
+		const fetched = await getPersistedBacktestRun(sql, {
+			environment: ENV,
+			runId,
+		});
+		expect(fetched?.bestSettledNetUsdc).toBe(-1.25);
+		expect(fetched?.armsSummary).toHaveLength(16);
+		expect(fetched?.armsSummary?.[0]?.settledCostUsdc).toBe(25.5);
+
+		const listed = await listPersistedBacktestRuns(sql, {
+			environment: ENV,
+			limit: 50,
+		});
+		expect(listed.some((r) => r.runId === runId)).toBe(true);
 	});
 });

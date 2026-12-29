@@ -644,6 +644,25 @@ export const BacktestSummarySchema = z.object({
 
 export type BacktestSummary = z.infer<typeof BacktestSummarySchema>;
 
+export const BacktestPersistedArmSummarySchema = z.object({
+	spec: z.string(),
+	fillsCount: z.number().int().nonnegative(),
+	settledMarkets: z.number().int().nonnegative().nullable(),
+	marketsWithFills: z.number().int().nonnegative().nullable(),
+	settledMarketsWithFills: z.number().int().nonnegative().nullable(),
+	settledCostUsdc: z.number().finite().nullable(),
+	settledNetUsdc: z.number().finite().nullable(),
+	edgePct: z.number().finite().nullable(),
+	m60: z.number().finite().nullable(),
+	m300: z.number().finite().nullable(),
+	feesUsdc: z.number().finite().nullable(),
+	makerRebateUsdc: z.number().finite().nullable(),
+});
+
+export type BacktestPersistedArmSummary = z.infer<
+	typeof BacktestPersistedArmSummarySchema
+>;
+
 export const BacktestStatusResponseSchema = z.object({
 	runId: BacktestRunIdSchema,
 	status: BacktestRunStateSchema,
@@ -663,6 +682,15 @@ export const BacktestStatusResponseSchema = z.object({
 		.optional(),
 	logTail: z.string().nullable(),
 	note: z.string(),
+	persistedOnly: z.boolean().optional(),
+	hypothesis: z.string().nullable().optional(),
+	bestSettledNetUsdc: z.number().finite().nullable().optional(),
+	bestM60Cents: z.number().finite().nullable().optional(),
+	armsSummary: z
+		.array(BacktestPersistedArmSummarySchema)
+		.max(16)
+		.nullable()
+		.optional(),
 });
 
 export type BacktestStatusResponse = z.infer<
@@ -682,6 +710,16 @@ export const BacktestHistoryItemSchema = z.object({
 	hypothesis: z.string().nullable(),
 	lossTerm: BacktestLossTermSchema.nullable(),
 	changedComponent: BacktestChangedComponentSchema.nullable(),
+	bootId: z.string().nullable().optional(),
+	envPrefix: z.string().nullable().optional(),
+	bestSettledNetUsdc: z.number().finite().nullable().optional(),
+	bestM60Cents: z.number().finite().nullable().optional(),
+	armsSummary: z
+		.array(BacktestPersistedArmSummarySchema)
+		.max(16)
+		.nullable()
+		.optional(),
+	persistedOnly: z.boolean().optional(),
 });
 
 export type BacktestHistoryItem = z.infer<typeof BacktestHistoryItemSchema>;

@@ -11,8 +11,8 @@
  *   `backtest-health-reader.ts` owns the one aggregate read.
  * Data class (poly-database-expert): fact series.
  *   | table              | class       | retention                                       | size                                                |
- *   | poly_backtest_runs | fact series | 90 days from `COALESCE(completed_at, started_at)` | ~0.5 KB/row x ~50 runs/day x 90 days = ~4,500 rows, |
- *   |                    |             | (bounded ctid batch delete, LIMIT 500)          | ~2.25 MB including indexes                          |
+ *   | poly_backtest_runs | fact series | 90 days from `COALESCE(completed_at, started_at)` | ~1.3–2 KB typical (~9.5 KB max) x ~50 runs/day x   |
+ *   |                    |             | (bounded ctid batch delete, LIMIT 500)          | 90 days = ~6–10 MB typical (~43 MB worst-case)     |
  * Invariants:
  *   - SERVICE_ONLY: RLS is enabled and forced with no policy, so the app role is denied.
  *     Only the service role writes and reads this table (`FORCE ROW LEVEL SECURITY` is
@@ -30,8 +30,10 @@
 import { sql } from "drizzle-orm";
 import {
 	check,
+	doublePrecision,
 	index,
 	integer,
+	jsonb,
 	pgTable,
 	primaryKey,
 	text,
@@ -73,6 +75,12 @@ export const polyBacktestRuns = pgTable(
 		commitSha: text("commit_sha"),
 		manifestSha256: text("manifest_sha256"),
 		patchSha256: text("patch_sha256"),
+		hypothesis: text("hypothesis"),
+		bootId: text("boot_id"),
+		envPrefix: text("env_prefix"),
+		bestSettledNetUsdc: doublePrecision("best_settled_net_usdc"),
+		bestM60Cents: doublePrecision("best_m60_cents"),
+		armsSummary: jsonb("arms_summary"),
 	},
 	(t) => [
 		primaryKey({
@@ -85,6 +93,10 @@ export const polyBacktestRuns = pgTable(
 		index("poly_backtest_runs_env_running_idx")
 			.on(t.environment, t.startedAt)
 			.where(sql`${t.status} = 'running'`),
+		index("poly_backtest_runs_env_started_idx").on(
+			t.environment,
+			t.startedAt.desc(),
+		),
 		check(
 			"poly_backtest_runs_replay_engine_check",
 			sql`${t.replayEngine} IN ('legacy','catalog')`,
@@ -96,6 +108,14 @@ export const polyBacktestRuns = pgTable(
 		check(
 			"poly_backtest_runs_nonneg_counts_check",
 			sql`(${t.durationSeconds} IS NULL OR ${t.durationSeconds} >= 0) AND (${t.totalMarkets} IS NULL OR ${t.totalMarkets} >= 0) AND (${t.settledMarkets} IS NULL OR ${t.settledMarkets} >= 0) AND (${t.armCount} IS NULL OR ${t.armCount} >= 0) AND (${t.accountFaults} IS NULL OR ${t.accountFaults} >= 0) AND (${t.readErrors} IS NULL OR ${t.readErrors} >= 0) AND (${t.tapeGaps} IS NULL OR ${t.tapeGaps} >= 0) AND (${t.stateLostEvents} IS NULL OR ${t.stateLostEvents} >= 0) AND (${t.feedGapUnknownEvents} IS NULL OR ${t.feedGapUnknownEvents} >= 0)`,
+		),
+		check(
+			"poly_backtest_runs_best_metrics_finite_check",
+			sql`(${t.bestSettledNetUsdc} IS NULL OR (${t.bestSettledNetUsdc} > '-Infinity'::double precision AND ${t.bestSettledNetUsdc} < 'Infinity'::double precision)) AND (${t.bestM60Cents} IS NULL OR (${t.bestM60Cents} > '-Infinity'::double precision AND ${t.bestM60Cents} < 'Infinity'::double precision))`,
+		),
+		check(
+			"poly_backtest_runs_arms_summary_check",
+			sql`${t.armsSummary} IS NULL OR (CASE WHEN jsonb_typeof(${t.armsSummary}) = 'array' THEN jsonb_array_length(${t.armsSummary}) <= 16 AND octet_length(${t.armsSummary}::text) <= 8192 ELSE false END)`,
 		),
 	],
 ).enableRLS();

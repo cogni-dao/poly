@@ -13,6 +13,12 @@ import {
 	BACKTEST_RUN_RETENTION_BATCH_SIZE,
 	buildBacktestRunRowFromStart,
 	buildBacktestRunRowFromStatus,
+	computeBestMetricsFromArms,
+	extractCompactArmsSummary,
+	GET_PERSISTED_BACKTEST_RUN_SQL,
+	getPersistedBacktestRun,
+	LIST_PERSISTED_BACKTEST_RUNS_SQL,
+	listPersistedBacktestRuns,
 	MARK_BACKTEST_RUN_LOST_SQL,
 	MARK_BACKTEST_RUN_STOPPED_SQL,
 	markBacktestRunLost,
@@ -94,6 +100,347 @@ describe("backtest-runs SQL & row builders", () => {
 			"running",
 		]);
 		expect(calls[1]?.params?.[19]).toBe(true);
+		expect(calls[1]?.params).toHaveLength(26);
+	});
+
+	it("extracts compact armsSummary from hydrated catalogArms, unhydrated catalogArms, and plannerSummary fallback", () => {
+		const hydrated = extractCompactArmsSummary({
+			runId: RUN_ID,
+			status: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "boot1",
+			sinceHours: 0,
+			config: "core",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			catalogDetailStatus: "included",
+			catalogArms: [
+				{
+					spec: "poly-maker-core",
+					hash: "h1",
+					fillsCount: 10,
+					marketsWithFills: 2,
+					settledMarkets: 2,
+					totalMarkets: 4,
+					settledNetUsdc: -5.0,
+					unsettledMarkets: 2,
+					markout60sMeanCents: -1.5,
+					markout300sMeanCents: -2.0,
+					feesUsdc: 0,
+					makerRebateUsdc: 0.25,
+					markets: [
+						{
+							conditionId: "0x1",
+							eventSlug: "e1",
+							slug: "s1",
+							sport: "nba",
+							marketType: "moneyline",
+							negRisk: false,
+							volumeUsd: 1000,
+							liquidityUsd: 100,
+							settled: true,
+							winnerTokenId: "t1",
+							fills: 5,
+							costUsdc: 50,
+							valueUsdc: 45,
+							netUsdc: -5,
+							feesUsdc: 0,
+							makerRebateUsdc: 0.25,
+							held: [],
+							markout60sMeanCents: -1.5,
+							markout300sMeanCents: -2.0,
+						},
+						{
+							conditionId: "0x2",
+							eventSlug: "e2",
+							slug: "s2",
+							sport: "nba",
+							marketType: "moneyline",
+							negRisk: false,
+							volumeUsd: 1000,
+							liquidityUsd: 100,
+							settled: true,
+							winnerTokenId: "t2",
+							fills: 0,
+							costUsdc: 0,
+							valueUsdc: 0,
+							netUsdc: 0,
+							feesUsdc: 0,
+							makerRebateUsdc: 0,
+							held: [],
+							markout60sMeanCents: null,
+							markout300sMeanCents: null,
+						},
+					],
+				},
+			],
+			waves: 1,
+			maxWaveBytes: 10,
+			convertPeakKb: null,
+			replayPeakKb: null,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 10,
+			startedAt: STARTED,
+			finishedAt: FINISHED,
+		});
+		expect(hydrated).toHaveLength(1);
+		expect(hydrated?.[0]).toMatchObject({
+			spec: "poly-maker-core",
+			fillsCount: 10,
+			settledMarketsWithFills: 1,
+			settledCostUsdc: 50,
+			settledNetUsdc: -5,
+			edgePct: -10,
+			m60: -1.5,
+			m300: -2,
+			feesUsdc: 0,
+			makerRebateUsdc: 0.25,
+		});
+
+		const unhydrated = extractCompactArmsSummary({
+			runId: RUN_ID,
+			status: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "boot1",
+			sinceHours: 0,
+			config: "core",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			catalogDetailStatus: "omitted",
+			catalogArms: [
+				{
+					spec: "poly-maker-core",
+					hash: "h1",
+					fillsCount: 4,
+					marketsWithFills: 1,
+					settledMarkets: 1,
+					totalMarkets: 4,
+					settledNetUsdc: 0,
+					unsettledMarkets: 3,
+					markout60sMeanCents: -0.5,
+					markout300sMeanCents: null,
+					feesUsdc: 0,
+					makerRebateUsdc: 0.1,
+				},
+			],
+			waves: 1,
+			maxWaveBytes: 10,
+			convertPeakKb: null,
+			replayPeakKb: null,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 10,
+			startedAt: STARTED,
+			finishedAt: FINISHED,
+		});
+		expect(unhydrated?.[0]?.settledMarketsWithFills).toBeNull();
+		expect(unhydrated?.[0]?.settledCostUsdc).toBeNull();
+		expect(unhydrated?.[0]?.edgePct).toBeNull();
+
+		const fallback = extractCompactArmsSummary({
+			runId: RUN_ID,
+			status: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "boot1",
+			sinceHours: 0,
+			config: "core",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			catalogArms: [],
+			waves: 1,
+			maxWaveBytes: 10,
+			convertPeakKb: null,
+			replayPeakKb: null,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [
+				"summary-pairing poly-maker-core: both-outcomes markets 5 of 10",
+				"summary poly-maker-core: fills 67; markout 60s mean -3.42 c/sh (n 42); 300s mean n/a c/sh (n 0); markets with fills 39; settled 45 net -6.10 USDC; unsettled 54",
+			],
+			durationSeconds: 10,
+			startedAt: STARTED,
+			finishedAt: FINISHED,
+		});
+		expect(fallback).toHaveLength(1);
+		expect(fallback?.[0]).toEqual({
+			spec: "poly-maker-core",
+			fillsCount: 67,
+			settledMarkets: 45,
+			marketsWithFills: 39,
+			settledMarketsWithFills: null,
+			settledCostUsdc: null,
+			settledNetUsdc: -6.1,
+			edgePct: null,
+			m60: -3.42,
+			m300: null,
+			feesUsdc: null,
+			makerRebateUsdc: null,
+		});
+
+		const best = computeBestMetricsFromArms([
+			{
+				spec: "zero-fill",
+				fillsCount: 0,
+				settledMarkets: 1,
+				marketsWithFills: 0,
+				settledMarketsWithFills: 0,
+				settledCostUsdc: 0,
+				settledNetUsdc: 99,
+				edgePct: null,
+				m60: 99,
+				m300: null,
+				feesUsdc: 0,
+				makerRebateUsdc: 0,
+			},
+			{
+				spec: "neg-zero",
+				fillsCount: 3,
+				settledMarkets: 1,
+				marketsWithFills: 1,
+				settledMarketsWithFills: 1,
+				settledCostUsdc: 5,
+				settledNetUsdc: Number.NaN,
+				edgePct: null,
+				m60: -0,
+				m300: null,
+				feesUsdc: 0,
+				makerRebateUsdc: 0,
+			},
+		]);
+		expect(best.bestSettledNetUsdc).toBeNull();
+		expect(Object.is(best.bestM60Cents, 0)).toBe(true);
+	});
+
+	it("caps serialized armsSummary <= 6500 UTF-8 bytes with surrogate-safe Unicode slicing", () => {
+		const emojiSpec = `arm-${"🚀".repeat(150)}`;
+		const arms = Array.from({ length: 20 }, (_, i) => ({
+			spec: `${i}-${emojiSpec}`,
+			hash: `h${i}`,
+			fillsCount: 1,
+			marketsWithFills: 1,
+			settledMarkets: 1,
+			totalMarkets: 1,
+			settledNetUsdc: -1,
+			unsettledMarkets: 0,
+			markout60sMeanCents: -1,
+			markout300sMeanCents: -1,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+		}));
+		const out = extractCompactArmsSummary({
+			runId: RUN_ID,
+			status: "done",
+			commitSha: null,
+			envPrefix: "preview/",
+			bootId: "boot1",
+			sinceHours: 0,
+			config: "core",
+			versus: "",
+			heapMb: 2048,
+			waveMb: 768,
+			catalogArms: arms,
+			waves: 1,
+			maxWaveBytes: 10,
+			convertPeakKb: null,
+			replayPeakKb: null,
+			parityPeakKb: null,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 10,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 10,
+			startedAt: STARTED,
+			finishedAt: FINISHED,
+		});
+		expect(out).not.toBeNull();
+		expect(out?.length).toBeLessThanOrEqual(16);
+		expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(
+			6500,
+		);
+		for (const a of out ?? []) {
+			expect(
+				/[\uD800-\uDFFF]/.test(
+					a.spec.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""),
+				),
+			).toBe(false);
+		}
+	});
+
+	it("listPersistedBacktestRuns and getPersistedBacktestRun clamp limit and set statement_timeout", async () => {
+		const calls: { text: string; params?: unknown[] }[] = [];
+		const sql = {
+			begin: async (fn: (tx: unknown) => Promise<unknown>) =>
+				fn({
+					unsafe: async (text: string, params?: unknown[]) => {
+						calls.push({ text, params });
+						return text === LIST_PERSISTED_BACKTEST_RUNS_SQL ||
+							text === GET_PERSISTED_BACKTEST_RUN_SQL
+							? [
+									{
+										run_id: RUN_ID,
+										replay_engine: "catalog",
+										status: "done",
+										started_at: new Date(STARTED),
+										completed_at: new Date(FINISHED),
+										updated_at: new Date(FINISHED),
+										duration_seconds: 12,
+										total_markets: 10,
+										settled_markets: 5,
+										arm_count: 1,
+										error_code: null,
+										commit_sha: null,
+										manifest_sha256: null,
+										patch_sha256: null,
+										hypothesis: "test hyp",
+										boot_id: "boot1",
+										env_prefix: "preview/",
+										best_settled_net_usdc: -1.5,
+										best_m60_cents: -0.5,
+										arms_summary: null,
+									},
+								]
+							: [];
+					},
+				}),
+		} as never;
+
+		const list = await listPersistedBacktestRuns(sql, {
+			environment: "production",
+			limit: 500,
+		});
+		expect(list).toHaveLength(1);
+		expect(calls[0]?.text).toBe("SET LOCAL statement_timeout = '2s'");
+		expect(calls[1]?.params).toEqual(["production", 100]);
+
+		const one = await getPersistedBacktestRun(sql, {
+			environment: "production",
+			runId: RUN_ID,
+		});
+		expect(one?.hypothesis).toBe("test hyp");
+		expect(calls[3]?.params).toEqual(["production", RUN_ID]);
 	});
 
 	it("marks replayEngineKnown=false when neither summary nor manifest supplies replayEngine", () => {
