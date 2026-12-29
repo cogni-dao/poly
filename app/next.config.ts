@@ -41,6 +41,7 @@ const nextConfig: NextConfig = {
     "pino",
     "pino-pretty",
     "prom-client",
+    "@cogni/geo-perimeter",
     "geoip-country",
     "posthog-node",
     // ONE_MODULE_INSTANCE (bug.5677): the container is a process singleton shared by every bundle graph (bug.5066),

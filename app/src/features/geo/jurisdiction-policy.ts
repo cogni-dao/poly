@@ -3,29 +3,58 @@
 
 /**
  * Module: `@features/geo/jurisdiction-policy`
- * Purpose: Pure, zero-IO Polymarket-aligned user-boundary jurisdiction policy:
- *   ISO-3166-1 alpha-2 country tiers, closed host allow-list, route class
+ * Purpose: Pure, zero-IO Polymarket-aligned user-boundary jurisdiction policy
+ *   backed by `@cogni/geo-perimeter`: ISO-3166-1 alpha-2 country tiers, dynamic
+ *   `APP_BASE_URL` / `APP_ALIAS_HOSTS` closed redirect pairing, route class
  *   precedence, and country/domain alignment decision matrix.
  * Scope: Safe for both server and client bundles. Zero Node or GeoIP imports.
  * Invariants:
  *   - EXACT_SETS: 37 unique restricted codes (4 OFAC + 33 close-only), 5
  *     frontend-only codes, 0 overlap (matches operator story.5055).
- *   - CLOSED_REDIRECT_HOSTS: resolveRedirectHost never echoes untrusted Host
- *     or X-Forwarded-Host values into Location headers.
+ *   - CLOSED_REDIRECT_HOSTS: dynamic pairing derives strictly from operator
+ *     `APP_BASE_URL` and `APP_ALIAS_HOSTS`; never echoes untrusted Host or
+ *     X-Forwarded-Host values into Location headers.
  *   - UNWIND_SAFE: DELETE /wallet/auto-wrap/consent and POST /account/algorithms
  *     with action="disable" remain permitted for US/close-only unwind.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/polymarket-two-geo-boundaries,
- *   work/items/task.1791071341, https://cognidao.org/work/items/story.5055
+ *   https://poly.cognidao.org/knowledge/poly-geo-perimeter-adoption,
+ *   work/items/task.1791071341, work/items/task.1791071421,
+ *   https://cognidao.org/work/items/story.5055
  * @public
  */
 
+import {
+	type AliasHostPairs,
+	buildSanitizedGeoHeaders,
+	createAliasHostPairs,
+	createGeoHeaderNames,
+	type GeoCountryClass,
+	type GeoPolicyConfig,
+	type GeoAction as PackageGeoAction,
+	type GeoDecision as PackageGeoDecision,
+	type GeoRouteClass as PackageGeoRouteClass,
+	parseAppAliasHosts,
+	classifyCountryCode as pkgClassifyCountryCode,
+	evaluateGeoAccess as pkgEvaluateGeoAccess,
+	resolveRequestHostname,
+	sanitizeHostname,
+	stripGeoHeaders,
+} from "@cogni/geo-perimeter";
 import {
 	SITE_JURISDICTIONS,
 	type SiteJurisdiction,
 } from "@/shared/geo/venue-links";
 
-export { SITE_JURISDICTIONS, type SiteJurisdiction };
+export {
+	type AliasHostPairs,
+	parseAppAliasHosts,
+	resolveRequestHostname,
+	SITE_JURISDICTIONS,
+	type SiteJurisdiction,
+	sanitizeHostname,
+	stripGeoHeaders,
+};
 
 export const OFAC_FULL_BLOCK_COUNTRIES: ReadonlySet<string> = new Set([
 	"CU",
@@ -120,13 +149,29 @@ export type GeoRouteClass =
 	| "session_api"
 	| "page_read";
 
-export const GEO_HEADERS = {
-	siteJurisdiction: "x-poly-site-jurisdiction",
-	effectiveJurisdiction: "x-poly-effective-jurisdiction",
-	visitorCountry: "x-poly-visitor-country",
-	countryClass: "x-poly-country-class",
+export const POLY_GEO_HEADER_PREFIX = "x-poly-";
+export const POLY_GEO_HEADER_OVERRIDES = {
 	alignment: "x-poly-geo-alignment",
 } as const;
+
+export const GEO_HEADERS = createGeoHeaderNames(
+	POLY_GEO_HEADER_PREFIX,
+	POLY_GEO_HEADER_OVERRIDES,
+);
+
+export const POLY_GEO_POLICY_CONFIG: GeoPolicyConfig = {
+	fullBlockCountries: OFAC_FULL_BLOCK_COUNTRIES,
+	aliasTargetCountries: new Set(["US"]),
+	closeOnlyCountries: CLOSE_ONLY_COUNTRIES,
+	frontendOnlyCountries: FRONTEND_ONLY_COUNTRIES,
+	aliasLabel: "us",
+	primaryJurisdiction: "global",
+	aliasJurisdiction: "us",
+	headerPrefix: POLY_GEO_HEADER_PREFIX,
+	headerOverrides: POLY_GEO_HEADER_OVERRIDES,
+	trustCloudflareHeaders: true,
+	aliasTargetBlocksOpenWrite: true,
+};
 
 /** Valid `(site_jurisdiction, alignment, action)` label tuples pre-zeroed at boot. */
 export const PREZEROED_GEO_LABEL_TUPLES: readonly {
@@ -178,29 +223,6 @@ export const PREZEROED_GEO_LABEL_TUPLES: readonly {
 	},
 ];
 
-const CLOSED_GLOBAL_TO_US: Readonly<Record<string, string>> = {
-	"poly.cognidao.org": "poly-us.cognidao.org",
-	"poly-test.cognidao.org": "poly-us-test.cognidao.org",
-	"poly-preview.cognidao.org": "poly-us-preview.cognidao.org",
-	"poly-dev.cognidao.org": "poly-us-dev.cognidao.org",
-};
-
-const CLOSED_US_TO_GLOBAL: Readonly<Record<string, string>> = {
-	"poly-us.cognidao.org": "poly.cognidao.org",
-	"poly-us-test.cognidao.org": "poly-test.cognidao.org",
-	"poly-us-preview.cognidao.org": "poly-preview.cognidao.org",
-	"poly-us-dev.cognidao.org": "poly-dev.cognidao.org",
-};
-
-const DEFAULT_GLOBAL_HOST = "poly.cognidao.org";
-const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
-const INTERNAL_BIND_HOSTS = new Set([
-	"localhost",
-	"127.0.0.1",
-	"0.0.0.0",
-	"::1",
-]);
-
 const INFRA_PATHS = new Set(["/livez", "/readyz", "/version", "/api/metrics"]);
 
 const TRADING_OPEN_WRITE_EXACT = new Set([
@@ -225,115 +247,148 @@ const PUBLIC_API_EXACT = new Set([
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-export function sanitizeHostname(
-	raw: string | null | undefined,
-): string | null {
-	if (!raw) return null;
-	const first = raw.split(",")[0]?.trim().toLowerCase() ?? "";
-	if (!first) return null;
-	// Strip IPv6 brackets or port suffix without mangling IPv6 literals.
-	let stripped = first;
-	if (stripped.startsWith("[")) {
-		const closeIdx = stripped.indexOf("]");
-		if (closeIdx === -1) return null;
-		stripped = stripped.slice(1, closeIdx);
-	} else {
-		const colonIdx = stripped.indexOf(":");
-		if (colonIdx !== -1) {
-			stripped = stripped.slice(0, colonIdx);
-		}
-	}
-	if (!stripped) return null;
-	if (INTERNAL_BIND_HOSTS.has(stripped)) return stripped;
-	return HOSTNAME_RE.test(stripped) ? stripped : null;
+/**
+ * Derive closed `primary <-> us alias` redirect pairs strictly from operator
+ * `APP_BASE_URL` and `APP_ALIAS_HOSTS` (no hardcoded host maps).
+ */
+export function createPolyAliasHostPairs(input?: {
+	readonly baseUrl?: string | undefined;
+	readonly aliasHosts?: readonly string[] | string | undefined;
+}): AliasHostPairs {
+	return createAliasHostPairs({
+		baseUrl: input?.baseUrl,
+		aliasHosts: input?.aliasHosts,
+		aliasLabel: "us",
+	});
 }
 
-export function parseUsHostsEnv(csv: string | undefined): ReadonlySet<string> {
-	const set = new Set<string>(Object.keys(CLOSED_US_TO_GLOBAL));
-	if (!csv) return set;
-	for (const part of csv.split(",")) {
-		const host = sanitizeHostname(part);
-		if (host && !INTERNAL_BIND_HOSTS.has(host)) {
-			set.add(host);
-		}
+export function getAllowedGeoHosts(pairs: AliasHostPairs): ReadonlySet<string> {
+	const allowed = new Set<string>();
+	if (pairs.primaryHost) {
+		allowed.add(pairs.primaryHost);
 	}
-	return set;
+	for (const host of pairs.aliasHosts) {
+		allowed.add(host);
+	}
+	return allowed;
 }
 
-export function resolveRequestHostname(
-	hostHeader: string | null,
-	forwardedHostHeader: string | null,
-): string | null {
-	const primary = sanitizeHostname(hostHeader);
-	if (primary && !INTERNAL_BIND_HOSTS.has(primary)) return primary;
-	const forwarded = sanitizeHostname(forwardedHostHeader);
-	if (forwarded && !INTERNAL_BIND_HOSTS.has(forwarded)) return forwarded;
-	return primary;
+let cachedRuntimeAliasPairs: {
+	readonly baseUrl: string | undefined;
+	readonly aliasHosts: string | undefined;
+	readonly pairs: AliasHostPairs;
+} | null = null;
+
+/**
+ * Resolve runtime `primary <-> us alias` host pairs from `process.env.APP_BASE_URL`
+ * and `process.env.APP_ALIAS_HOSTS` directly (never `serverEnv()`). Caches only
+ * the latest `(baseUrl, aliasHosts)` tuple so tests mutating env take effect immediately.
+ */
+export function getRuntimePolyAliasHostPairs(): AliasHostPairs {
+	const baseUrl = process.env.APP_BASE_URL;
+	const aliasHosts = process.env.APP_ALIAS_HOSTS;
+	if (
+		cachedRuntimeAliasPairs &&
+		cachedRuntimeAliasPairs.baseUrl === baseUrl &&
+		cachedRuntimeAliasPairs.aliasHosts === aliasHosts
+	) {
+		return cachedRuntimeAliasPairs.pairs;
+	}
+	const pairs = createPolyAliasHostPairs({ baseUrl, aliasHosts });
+	cachedRuntimeAliasPairs = { baseUrl, aliasHosts, pairs };
+	return pairs;
 }
 
 export function resolveSiteJurisdiction(
 	host: string | null,
-	extraUsHostsCsv?: string,
+	aliasHostPairs?: AliasHostPairs | undefined,
 ): SiteJurisdiction {
 	const clean = sanitizeHostname(host);
-	if (!clean) return "global";
-	return parseUsHostsEnv(extraUsHostsCsv).has(clean) ? "us" : "global";
+	if (!clean || !aliasHostPairs) return "global";
+	return Object.hasOwn(aliasHostPairs.aliasToPrimary, clean) ? "us" : "global";
 }
 
 /**
- * Closed allow-list redirect target lookup.
- * Returns null if `siteHost` is not paired in the allow-list (never echoes untrusted Host).
+ * Closed allow-list redirect target lookup derived from `aliasHostPairs`.
+ * Returns null if `siteHost` is not paired (never echoes untrusted Host).
  */
 export function resolveRedirectHost(input: {
 	readonly siteHost: string | null;
 	readonly targetJurisdiction: SiteJurisdiction;
-	readonly extraUsHostsCsv?: string | undefined;
-	readonly globalHostOverride?: string | undefined;
+	readonly aliasHostPairs?: AliasHostPairs | undefined;
 }): string | null {
 	const clean = sanitizeHostname(input.siteHost);
-	if (!clean || INTERNAL_BIND_HOSTS.has(clean)) return null;
+	if (!clean || !input.aliasHostPairs) return null;
+	const hostMap =
+		input.targetJurisdiction === "us"
+			? input.aliasHostPairs.primaryToAlias
+			: input.aliasHostPairs.aliasToPrimary;
+	if (!Object.hasOwn(hostMap, clean)) return null;
+	return hostMap[clean] ?? null;
+}
 
-	const usHosts = parseUsHostsEnv(input.extraUsHostsCsv);
-	const customGlobal = sanitizeHostname(input.globalHostOverride);
-	const safeGlobal =
-		customGlobal && !INTERNAL_BIND_HOSTS.has(customGlobal)
-			? customGlobal
-			: DEFAULT_GLOBAL_HOST;
+export function toPolyCountryClass(
+	countryClass: GeoCountryClass,
+): CountryClass {
+	return countryClass === "alias_target" ? "us" : countryClass;
+}
 
-	if (input.targetJurisdiction === "us") {
-		if (Object.hasOwn(CLOSED_GLOBAL_TO_US, clean)) {
-			return CLOSED_GLOBAL_TO_US[clean] ?? null;
-		}
-		if (clean === safeGlobal) {
-			for (const candidate of usHosts) {
-				if (!Object.hasOwn(CLOSED_US_TO_GLOBAL, candidate)) {
-					return candidate;
-				}
-			}
-		}
-		return null;
-	}
+function toPackageCountryClass(countryClass: CountryClass): GeoCountryClass {
+	return countryClass === "us" ? "alias_target" : countryClass;
+}
 
-	if (Object.hasOwn(CLOSED_US_TO_GLOBAL, clean)) {
-		return CLOSED_US_TO_GLOBAL[clean] ?? null;
+function toPackageGeoRouteClass(
+	routeClass: GeoRouteClass,
+): PackageGeoRouteClass {
+	switch (routeClass) {
+		case "trading_open_write":
+			return "open_write";
+		case "trading_exit_write":
+			return "exit_write";
+		case "algorithm_apply_route":
+			return "guarded_write";
+		default:
+			return routeClass;
 	}
-	if (usHosts.has(clean)) {
-		return safeGlobal;
+}
+
+function fromPackageGeoAction(action: PackageGeoAction): GeoAction {
+	switch (action) {
+		case "redirect_alias":
+			return "redirect_us";
+		case "redirect_primary":
+			return "redirect_global";
+		case "header_alias_fallback":
+			return "header_us_fallback";
+		case "header_primary_fallback":
+			return "header_global_fallback";
+		default:
+			return action;
 	}
-	return null;
+}
+
+function toPackageGeoAction(action: GeoAction): PackageGeoAction {
+	switch (action) {
+		case "redirect_us":
+			return "redirect_alias";
+		case "redirect_global":
+			return "redirect_primary";
+		case "header_us_fallback":
+			return "header_alias_fallback";
+		case "header_global_fallback":
+			return "header_primary_fallback";
+		default:
+			return action;
+	}
 }
 
 export function classifyCountryCode(
 	country: string | null,
 	availability: "internal" | "lookup_unavailable" = "internal",
 ): CountryClass {
-	if (!country) return availability;
-	const code = country.toUpperCase();
-	if (OFAC_FULL_BLOCK_COUNTRIES.has(code)) return "restricted_full";
-	if (code === "US") return "us";
-	if (CLOSE_ONLY_COUNTRIES.has(code)) return "restricted_close_only";
-	if (FRONTEND_ONLY_COUNTRIES.has(code)) return "frontend_only";
-	return "allowed";
+	return toPolyCountryClass(
+		pkgClassifyCountryCode(country, POLY_GEO_POLICY_CONFIG, availability),
+	);
 }
 
 export function countryTierSeverity(countryClass: CountryClass): number {
@@ -381,6 +436,7 @@ export function isIso2CountryClass(
  * Deterministic route classification order (first match wins):
  * infra -> trading_open_write -> trading_exit_write -> algorithm_apply_route ->
  * public_api -> agent_api -> session_api -> page_read.
+ * Keeps POST /api/v1/deploy/qualification as `public_api` (not `infra`).
  */
 export function classifyGeoRoute(input: {
 	readonly pathname: string;
@@ -447,136 +503,67 @@ export interface GeoDomainDecision {
 	readonly countMetric: boolean;
 }
 
+/**
+ * Evaluate geo-domain access using `siteHost` + `aliasHostPairs` as the single
+ * source of truth for site role/jurisdiction (delegated to `@cogni/geo-perimeter`).
+ */
 export function evaluateGeoDomainAccess(input: {
-	readonly siteJurisdiction: SiteJurisdiction;
 	readonly siteHost: string | null;
+	readonly aliasHostPairs?: AliasHostPairs | undefined;
 	readonly countryClass: CountryClass;
 	readonly routeClass: GeoRouteClass;
 	readonly redirectEnabled: boolean;
-	readonly extraUsHostsCsv?: string | undefined;
-	readonly globalHostOverride?: string | undefined;
 }): GeoDomainDecision {
-	const {
-		siteJurisdiction,
-		siteHost,
-		countryClass,
-		routeClass,
-		redirectEnabled,
-	} = input;
-
-	const base = (overrides: Partial<GeoDomainDecision>): GeoDomainDecision => ({
-		routeClass,
-		siteJurisdiction,
-		effectiveJurisdiction: siteJurisdiction,
-		countryClass,
-		alignment: "aligned",
-		action: "pass",
-		status: 200,
-		redirectHost: null,
-		countMetric: true,
-		...overrides,
+	const decision = pkgEvaluateGeoAccess({
+		siteHost: input.siteHost,
+		aliasHostPairs: input.aliasHostPairs,
+		countryClass: toPackageCountryClass(input.countryClass),
+		policy: POLY_GEO_POLICY_CONFIG,
+		routeClass: toPackageGeoRouteClass(input.routeClass),
+		redirectEnabled: input.redirectEnabled,
 	});
+	return {
+		routeClass: input.routeClass,
+		siteJurisdiction: decision.siteJurisdiction === "us" ? "us" : "global",
+		effectiveJurisdiction:
+			decision.effectiveJurisdiction === "us" ? "us" : "global",
+		countryClass: toPolyCountryClass(decision.countryClass),
+		alignment: decision.alignment,
+		action: fromPackageGeoAction(decision.action),
+		status: decision.status,
+		redirectHost: decision.redirectHost,
+		countMetric: decision.countMetric,
+	};
+}
 
-	if (routeClass === "infra") {
-		return base({ alignment: "internal_or_unknown", countMetric: false });
-	}
-
-	// Rule 2: trading_open_write (451 beats 307).
-	if (routeClass === "trading_open_write") {
-		if (
-			countryClass === "us" ||
-			countryClass === "restricted_full" ||
-			countryClass === "restricted_close_only" ||
-			countryClass === "lookup_unavailable"
-		) {
-			return base({
-				alignment: "misaligned_blocked",
-				action: "block_451",
-				status: 451,
-			});
-		}
-		if (countryClass === "internal") {
-			return base({ alignment: "internal_or_unknown" });
-		}
-		return base({ alignment: "aligned" });
-	}
-
-	// Rule 3: trading_exit_write (OFAC blocked; close-only/US unwind allowed).
-	if (routeClass === "trading_exit_write") {
-		if (countryClass === "restricted_full") {
-			return base({
-				alignment: "misaligned_blocked",
-				action: "block_451",
-				status: 451,
-			});
-		}
-		if (countryClass === "internal" || countryClass === "lookup_unavailable") {
-			return base({ alignment: "internal_or_unknown" });
-		}
-		return base({ alignment: "aligned" });
-	}
-
-	// Rules 4, 6, 7: non-redirected API pass-throughs (algorithm route enforces 451 in-route).
-	if (
-		routeClass === "algorithm_apply_route" ||
-		routeClass === "agent_api" ||
-		routeClass === "session_api"
-	) {
-		const effectiveJurisdiction: SiteJurisdiction =
-			countryClass === "us"
-				? "us"
-				: countryClass === "internal" || countryClass === "lookup_unavailable"
-					? siteJurisdiction
-					: "global";
-		return base({
-			effectiveJurisdiction,
-			alignment: "internal_or_unknown",
-		});
-	}
-
-	// Unknown / internal country on public_api or page_read.
-	if (countryClass === "internal" || countryClass === "lookup_unavailable") {
-		return base({ alignment: "internal_or_unknown" });
-	}
-
-	const isUsVisitor = countryClass === "us";
-	const isMisalignedGlobalUs = siteJurisdiction === "global" && isUsVisitor;
-	const isMisalignedUsNonUs = siteJurisdiction === "us" && !isUsVisitor;
-
-	if (!isMisalignedGlobalUs && !isMisalignedUsNonUs) {
-		return base({ alignment: "aligned" });
-	}
-
-	const targetJurisdiction: SiteJurisdiction = isMisalignedGlobalUs
-		? "us"
-		: "global";
-
-	if (routeClass === "page_read" && redirectEnabled) {
-		const redirectHost = resolveRedirectHost({
-			siteHost,
-			targetJurisdiction,
-			extraUsHostsCsv: input.extraUsHostsCsv,
-			globalHostOverride: input.globalHostOverride,
-		});
-		if (redirectHost) {
-			return base({
-				effectiveJurisdiction: targetJurisdiction,
-				alignment: "misaligned_blocked",
-				action: targetJurisdiction === "us" ? "redirect_us" : "redirect_global",
-				status: 307,
-				redirectHost,
-			});
-		}
-	}
-
-	return base({
-		effectiveJurisdiction: targetJurisdiction,
-		alignment: "misaligned_served",
-		action:
-			targetJurisdiction === "us"
-				? "header_us_fallback"
-				: "header_global_fallback",
+/**
+ * Strip inbound `x-poly-*` headers and write sanitized geo headers using
+ * `@cogni/geo-perimeter`, preserving `x-poly-geo-alignment` and `x-poly-country-class: "us"`.
+ */
+export function buildPolySanitizedGeoHeaders(
+	incoming: Headers,
+	decision: GeoDomainDecision,
+	country: string | null,
+): Headers {
+	const pkgDecision: PackageGeoDecision = {
+		routeClass: toPackageGeoRouteClass(decision.routeClass),
+		siteRole: decision.siteJurisdiction === "us" ? "alias" : "primary",
+		siteJurisdiction: decision.siteJurisdiction,
+		effectiveJurisdiction: decision.effectiveJurisdiction,
+		countryClass: toPackageCountryClass(decision.countryClass),
+		alignment: decision.alignment,
+		action: toPackageGeoAction(decision.action),
+		status: decision.status,
+		redirectHost: decision.redirectHost,
+		countMetric: decision.countMetric,
+	};
+	const sanitized = buildSanitizedGeoHeaders(incoming, pkgDecision, country, {
+		headerPrefix: POLY_GEO_HEADER_PREFIX,
+		headerOverrides: POLY_GEO_HEADER_OVERRIDES,
 	});
+	// Preserve Poly's "us" wire token for downstream route handlers instead of package "alias_target".
+	sanitized.set(GEO_HEADERS.countryClass, decision.countryClass);
+	return sanitized;
 }
 
 /**

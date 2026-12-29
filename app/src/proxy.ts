@@ -21,13 +21,15 @@ import { getToken } from "next-auth/jwt";
 
 import { authOptions, authSecret } from "@/auth";
 import {
+	buildPolySanitizedGeoHeaders,
 	classifyGeoRoute,
 	evaluateGeoDomainAccess,
 	GEO_HEADERS,
 	type GeoDomainDecision,
+	getAllowedGeoHosts,
+	getRuntimePolyAliasHostPairs,
 	isGeoRedirectEligiblePage,
 	resolveRequestHostname,
-	resolveSiteJurisdiction,
 } from "@/features/geo";
 import {
 	resolveVisitorCountry,
@@ -282,30 +284,6 @@ function recordGeoObservability(
 	}
 }
 
-function buildSanitizedRequestHeaders(
-	incoming: Headers,
-	decision: GeoDomainDecision,
-	country: string | null,
-): Headers {
-	const sanitized = new Headers(incoming);
-	for (const name of [...sanitized.keys()]) {
-		if (name.toLowerCase().startsWith("x-poly-")) {
-			sanitized.delete(name);
-		}
-	}
-	sanitized.set(GEO_HEADERS.siteJurisdiction, decision.siteJurisdiction);
-	sanitized.set(
-		GEO_HEADERS.effectiveJurisdiction,
-		decision.effectiveJurisdiction,
-	);
-	sanitized.set(GEO_HEADERS.countryClass, decision.countryClass);
-	sanitized.set(GEO_HEADERS.alignment, decision.alignment);
-	if (country) {
-		sanitized.set(GEO_HEADERS.visitorCountry, country);
-	}
-	return sanitized;
-}
-
 export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const started = performance.now();
 	const { pathname } = req.nextUrl;
@@ -313,15 +291,13 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const isAgentBearerRequest = isAgentApiRoute(pathname) && hasAgentBearer(req);
 
 	// --- User-boundary IP/country-domain awareness (runs before public early return) ---
-	const trustCloudflareHeaders =
-		process.env.POLY_TRUST_CLOUDFLARE_HEADERS === "true";
-	const extraUsHostsCsv = process.env.POLY_US_HOSTS;
-	const globalHostOverride = process.env.POLY_GLOBAL_HOST;
+	const aliasHostPairs = getRuntimePolyAliasHostPairs();
+	const allowedHosts = getAllowedGeoHosts(aliasHostPairs);
 	const siteHost = resolveRequestHostname(
 		req.headers.get("host") ?? req.nextUrl.host,
 		req.headers.get("x-forwarded-host"),
+		{ allowedHosts },
 	);
-	const siteJurisdiction = resolveSiteJurisdiction(siteHost, extraUsHostsCsv);
 	const routeClass = classifyGeoRoute({
 		pathname,
 		method: req.method,
@@ -337,17 +313,15 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 					geoipCountry: null,
 					cfCountry: null,
 				}
-			: resolveVisitorCountry(req.headers, { trustCloudflareHeaders });
+			: resolveVisitorCountry(req.headers);
 	const isSafeRedirectMethod = req.method === "GET" || req.method === "HEAD";
 	const geoDecision = evaluateGeoDomainAccess({
-		siteJurisdiction,
 		siteHost,
+		aliasHostPairs,
 		countryClass: visitorGeo.countryClass,
 		routeClass,
 		redirectEnabled:
 			isSafeRedirectMethod && isGeoRedirectEligiblePage(pathname),
-		extraUsHostsCsv,
-		globalHostOverride,
 	});
 
 	recordGeoObservability(
@@ -409,7 +383,7 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 		return redirectRes;
 	}
 
-	const requestHeaders = buildSanitizedRequestHeaders(
+	const requestHeaders = buildPolySanitizedGeoHeaders(
 		req.headers,
 		geoDecision,
 		visitorGeo.country,

@@ -4,12 +4,16 @@
 import { describe, expect, it } from "vitest";
 import {
 	buildJurisdictionVenueLinks,
+	buildPolySanitizedGeoHeaders,
 	CLOSE_ONLY_COUNTRIES,
 	classifyCountryCode,
 	classifyGeoRoute,
+	createPolyAliasHostPairs,
 	evaluateAlgorithmApplyGeo,
 	evaluateGeoDomainAccess,
 	FRONTEND_ONLY_COUNTRIES,
+	GEO_HEADERS,
+	getAllowedGeoHosts,
 	isGeoRedirectEligiblePage,
 	OFAC_FULL_BLOCK_COUNTRIES,
 	pickStrictestCountry,
@@ -52,36 +56,91 @@ describe("country tier sets (story.5055 parity)", () => {
 	});
 });
 
-describe("host jurisdiction & closed redirect allow-list", () => {
-	it("resolves US vs global hostnames and refuses open redirects", () => {
-		expect(resolveSiteJurisdiction("poly-us.cognidao.org")).toBe("us");
-		expect(resolveSiteJurisdiction("poly-us-test.cognidao.org:443")).toBe("us");
-		expect(resolveSiteJurisdiction("poly.cognidao.org")).toBe("global");
+const PROD_PAIRS = createPolyAliasHostPairs({
+	baseUrl: "https://poly.cognidao.org",
+	aliasHosts: "poly-us.cognidao.org",
+});
+const TEST_PAIRS = createPolyAliasHostPairs({
+	baseUrl: "https://poly-test.cognidao.org",
+	aliasHosts: "poly-us-test.cognidao.org",
+});
+const PREVIEW_PAIRS = createPolyAliasHostPairs({
+	baseUrl: "https://poly-preview.cognidao.org",
+	aliasHosts: "poly-us-preview.cognidao.org",
+});
+const CUSTOM_PAIRS = createPolyAliasHostPairs({
+	baseUrl: "https://app.custom.example",
+	aliasHosts: "us.custom.example",
+});
+const EMPTY_PAIRS = createPolyAliasHostPairs();
+
+describe("host jurisdiction & dynamic APP_ALIAS_HOSTS pairing", () => {
+	it("resolves US vs global hostnames from operator APP_BASE_URL/APP_ALIAS_HOSTS and refuses open redirects", () => {
+		expect(resolveSiteJurisdiction("poly-us.cognidao.org", PROD_PAIRS)).toBe(
+			"us",
+		);
 		expect(
-			resolveSiteJurisdiction("us.custom.example", "us.custom.example"),
+			resolveSiteJurisdiction("poly-us-test.cognidao.org:443", TEST_PAIRS),
 		).toBe("us");
 		expect(
-			resolveRequestHostname("0.0.0.0:3200", "poly-us-test.cognidao.org"),
+			resolveSiteJurisdiction("poly-us-preview.cognidao.org", PREVIEW_PAIRS),
+		).toBe("us");
+		expect(resolveSiteJurisdiction("poly.cognidao.org", PROD_PAIRS)).toBe(
+			"global",
+		);
+		expect(resolveSiteJurisdiction("poly-us.cognidao.org", EMPTY_PAIRS)).toBe(
+			"global",
+		);
+		expect(resolveSiteJurisdiction("us.custom.example", CUSTOM_PAIRS)).toBe(
+			"us",
+		);
+		expect(
+			resolveRequestHostname("0.0.0.0:3200", "poly-us-test.cognidao.org", {
+				allowedHosts: getAllowedGeoHosts(TEST_PAIRS),
+			}),
 		).toBe("poly-us-test.cognidao.org");
 		expect(
-			resolveRequestHostname("poly.cognidao.org", "poly-us-test.cognidao.org"),
+			resolveRequestHostname("0.0.0.0:3200", "evil.example", {
+				allowedHosts: getAllowedGeoHosts(TEST_PAIRS),
+			}),
+		).toBe("0.0.0.0");
+		expect(
+			resolveRequestHostname("0.0.0.0:3200", "poly-us-test.cognidao.org", {
+				allowedHosts: getAllowedGeoHosts(EMPTY_PAIRS),
+			}),
+		).toBe("0.0.0.0");
+		expect(
+			resolveRequestHostname("poly.cognidao.org", "poly-us-test.cognidao.org", {
+				allowedHosts: getAllowedGeoHosts(PROD_PAIRS),
+			}),
 		).toBe("poly.cognidao.org");
 		expect(
-			resolveRequestHostname("poly-test.cognidao.org", "evil.example"),
+			resolveRequestHostname("poly-test.cognidao.org", "evil.example", {
+				allowedHosts: getAllowedGeoHosts(TEST_PAIRS),
+			}),
 		).toBe("poly-test.cognidao.org");
 
 		expect(
 			resolveRedirectHost({
 				siteHost: "poly.cognidao.org",
 				targetJurisdiction: "us",
+				aliasHostPairs: PROD_PAIRS,
 			}),
 		).toBe("poly-us.cognidao.org");
 		expect(
 			resolveRedirectHost({
 				siteHost: "poly-us-test.cognidao.org",
 				targetJurisdiction: "global",
+				aliasHostPairs: TEST_PAIRS,
 			}),
 		).toBe("poly-test.cognidao.org");
+		expect(
+			resolveRedirectHost({
+				siteHost: "poly.cognidao.org",
+				targetJurisdiction: "us",
+				aliasHostPairs: EMPTY_PAIRS,
+			}),
+		).toBeNull();
 		for (const unmapped of [
 			"localhost",
 			"127.0.0.1",
@@ -94,9 +153,44 @@ describe("host jurisdiction & closed redirect allow-list", () => {
 				resolveRedirectHost({
 					siteHost: unmapped,
 					targetJurisdiction: "us",
+					aliasHostPairs: PROD_PAIRS,
 				}),
 			).toBeNull();
 		}
+	});
+
+	it("preserves exact x-poly-* header names (including x-poly-geo-alignment) and restores countryClass 'us'", () => {
+		expect(GEO_HEADERS).toEqual({
+			siteJurisdiction: "x-poly-site-jurisdiction",
+			effectiveJurisdiction: "x-poly-effective-jurisdiction",
+			visitorCountry: "x-poly-visitor-country",
+			countryClass: "x-poly-country-class",
+			alignment: "x-poly-geo-alignment",
+		});
+		const decision = evaluateGeoDomainAccess({
+			siteHost: "poly.cognidao.org",
+			aliasHostPairs: PROD_PAIRS,
+			countryClass: "us",
+			routeClass: "page_read",
+			redirectEnabled: false,
+		});
+		const sanitized = buildPolySanitizedGeoHeaders(
+			new Headers({
+				"x-poly-country-class": "allowed",
+				"x-poly-geo-alignment": "aligned",
+				"x-poly-spoofed": "drop-me",
+				"x-keep": "ok",
+			}),
+			decision,
+			"US",
+		);
+		expect(sanitized.get("x-poly-spoofed")).toBeNull();
+		expect(sanitized.get("x-keep")).toBe("ok");
+		expect(sanitized.get("x-poly-site-jurisdiction")).toBe("global");
+		expect(sanitized.get("x-poly-effective-jurisdiction")).toBe("us");
+		expect(sanitized.get("x-poly-country-class")).toBe("us");
+		expect(sanitized.get("x-poly-geo-alignment")).toBe("misaligned_served");
+		expect(sanitized.get("x-poly-visitor-country")).toBe("US");
 	});
 
 	it("limits default-on geo redirects to /volatility and /volatility/*", () => {
@@ -173,8 +267,8 @@ describe("route classification & decision matrix", () => {
 			"lookup_unavailable",
 		] as const) {
 			const decision = evaluateGeoDomainAccess({
-				siteJurisdiction: "global",
 				siteHost: "poly.cognidao.org",
+				aliasHostPairs: PROD_PAIRS,
 				countryClass: cc,
 				routeClass: "trading_open_write",
 				redirectEnabled: true,
@@ -187,8 +281,8 @@ describe("route classification & decision matrix", () => {
 		// Close-only/US exit writes stay allowed; OFAC exit writes are 451.
 		expect(
 			evaluateGeoDomainAccess({
-				siteJurisdiction: "global",
 				siteHost: "poly.cognidao.org",
+				aliasHostPairs: PROD_PAIRS,
 				countryClass: "us",
 				routeClass: "trading_exit_write",
 				redirectEnabled: true,
@@ -196,8 +290,8 @@ describe("route classification & decision matrix", () => {
 		).toBe(200);
 		expect(
 			evaluateGeoDomainAccess({
-				siteJurisdiction: "global",
 				siteHost: "poly.cognidao.org",
+				aliasHostPairs: PROD_PAIRS,
 				countryClass: "restricted_full",
 				routeClass: "trading_exit_write",
 				redirectEnabled: true,
@@ -207,8 +301,8 @@ describe("route classification & decision matrix", () => {
 
 	it("gates page_read redirects cleanly and records misaligned_served pre-DNS", () => {
 		const preDns = evaluateGeoDomainAccess({
-			siteJurisdiction: "global",
 			siteHost: "poly.cognidao.org",
+			aliasHostPairs: PROD_PAIRS,
 			countryClass: "us",
 			routeClass: "page_read",
 			redirectEnabled: false,
@@ -221,8 +315,8 @@ describe("route classification & decision matrix", () => {
 		});
 
 		const postDns = evaluateGeoDomainAccess({
-			siteJurisdiction: "global",
 			siteHost: "poly.cognidao.org",
+			aliasHostPairs: PROD_PAIRS,
 			countryClass: "us",
 			routeClass: "page_read",
 			redirectEnabled: true,
@@ -235,8 +329,8 @@ describe("route classification & decision matrix", () => {
 		});
 
 		const usNonUs = evaluateGeoDomainAccess({
-			siteJurisdiction: "us",
 			siteHost: "poly-us.cognidao.org",
+			aliasHostPairs: PROD_PAIRS,
 			countryClass: "allowed",
 			routeClass: "page_read",
 			redirectEnabled: true,
@@ -249,8 +343,8 @@ describe("route classification & decision matrix", () => {
 		});
 
 		const publicApiUsOnGlobal = evaluateGeoDomainAccess({
-			siteJurisdiction: "global",
 			siteHost: "poly.cognidao.org",
+			aliasHostPairs: PROD_PAIRS,
 			countryClass: "us",
 			routeClass: "public_api",
 			redirectEnabled: true,
@@ -271,8 +365,8 @@ describe("route classification & decision matrix", () => {
 			expect(rc).toBe("infra");
 			expect(
 				evaluateGeoDomainAccess({
-					siteJurisdiction: "global",
 					siteHost: "poly.cognidao.org",
+					aliasHostPairs: PROD_PAIRS,
 					countryClass: "us",
 					routeClass: rc,
 					redirectEnabled: true,
@@ -291,8 +385,8 @@ describe("route classification & decision matrix", () => {
 		expect(qualRc).toBe("public_api");
 		expect(
 			evaluateGeoDomainAccess({
-				siteJurisdiction: "global",
 				siteHost: "poly.cognidao.org",
+				aliasHostPairs: PROD_PAIRS,
 				countryClass: "us",
 				routeClass: qualRc,
 				redirectEnabled: true,
@@ -400,7 +494,7 @@ describe("IP normalization, header trust, and geoip-country self-test", () => {
 		expect(parseCfCountryHeader("us")).toBe("US");
 	});
 
-	it("matches official Cloudflare IPv4/IPv6 CIDRs with exact ±1 boundaries and fails closed on embedded-IPv4 IPv6", () => {
+	it("matches official Cloudflare IPv4/IPv6 CIDRs with exact ±1 boundaries and RFC 4291 dotted-tail IPv6", () => {
 		expect(isCloudflarePeerIp("172.64.0.0")).toBe(true);
 		expect(isCloudflarePeerIp("172.71.255.255")).toBe(true);
 		expect(isCloudflarePeerIp("172.63.255.255")).toBe(false);
@@ -412,7 +506,9 @@ describe("IP normalization, header trust, and geoip-country self-test", () => {
 		expect(isCloudflarePeerIp("0::ffff:172.64.1.1")).toBe(true);
 		expect(isCloudflarePeerIp("2606:4700::1")).toBe(true);
 		expect(isCloudflarePeerIp("2606:4701::1")).toBe(false);
-		expect(isCloudflarePeerIp("2606:4700::172.64.1.1")).toBe(false);
+		// @cogni/geo-perimeter/server parses RFC 4291 dotted-tail IPv6 literals.
+		expect(isCloudflarePeerIp("2606:4700::172.64.1.1")).toBe(true);
+		expect(isCloudflarePeerIp("2606:4701::172.64.1.1")).toBe(false);
 		expect(isCloudflarePeerIp("8.8.8.8")).toBe(false);
 		expect(isCloudflarePeerIp("187.40.63.53")).toBe(false);
 		expect(isCloudflarePeerIp("10.0.0.1")).toBe(false);
@@ -551,6 +647,17 @@ describe("IP normalization, header trust, and geoip-country self-test", () => {
 		expect(
 			resolveVisitorCountry(cfFallback, {
 				trustCloudflareHeaders: true,
+				lookupFn: () => null,
+			}),
+		).toMatchObject({
+			country: "FI",
+			countryClass: "allowed",
+			source: "cf_header",
+			mismatch: false,
+		});
+		// Default-on CF trust when options are omitted.
+		expect(
+			resolveVisitorCountry(cfFallback, {
 				lookupFn: () => null,
 			}),
 		).toMatchObject({
