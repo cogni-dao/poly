@@ -15,5 +15,6 @@
 
 export * from "./market-classifier";
 export * from "./market-ranker";
+export * from "./metar-weather-ranker";
 export * from "./rewards-ranker";
 export * from "./volatility-ranker";

@@ -665,15 +665,17 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		]);
 	});
 
-	it("pins the algorithm families to market-maker, late-settle, and rewards-maker; copy trading cannot return as a family (task.1791071283)", () => {
+	it("pins the algorithm families to market-maker, late-settle, rewards-maker, and metar-lock; copy trading cannot return as a family (task.1791071283)", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
+			"metar-lock",
 			"rewards-maker",
 		]);
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
 			"poly.market-maker.two-sided",
+			"poly.metar-lock",
 			"poly.rewards-maker",
 		]);
 		expect(
@@ -683,7 +685,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				)
 				.filter((name) => !name.startsWith("__") && name !== SELECTORS_DIR_NAME)
 				.sort(),
-		).toEqual(["late-settle", "market-maker", "rewards-maker"]);
+		).toEqual(["late-settle", "market-maker", "metar-lock", "rewards-maker"]);
 		expect(existsSync(path.join(ALGORITHMS_DIR, "copy-trade"))).toBe(false);
 		expect(existsSync(path.join(APP_ROOT, "src/features/wallet-watch"))).toBe(
 			false,
@@ -720,6 +722,11 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				"poly.account.algorithms-apply.v1",
 			],
 			supportsAccountWrite: true,
+		});
+		expect(getAlgorithmControlDescriptor("poly.metar-lock")).toMatchObject({
+			family: "metar-lock",
+			controlSurface: "planner_only",
+			supportsAccountWrite: false,
 		});
 	});
 
@@ -797,7 +804,9 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				expect(
 					findPureModuleViolations(file, src, {
 						relativeOnly:
-							family === "market-maker" || family === "rewards-maker",
+							family === "market-maker" ||
+							family === "metar-lock" ||
+							family === "rewards-maker",
 					}),
 					file,
 				).toEqual([]);
@@ -888,6 +897,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"planLateSettle",
 			"planTwoSidedQuotes",
 			"planRewardsMakerQuotes",
+			"planMetarLockOrders",
 		];
 		const checkRoots = [
 			...ALGORITHM_FAMILY_IDS.map((f) =>
@@ -1023,6 +1033,23 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 							readFlatDirBuffers([
 								path.join(ALGORITHMS_DIR, "rewards-maker/planner"),
 								path.join(SELECTORS_DIR, "rewards-ranker/rules"),
+							]),
+						),
+					pattern: /^sha256:[a-f0-9]{64}$/,
+				},
+			],
+			"metar-lock": [
+				{
+					exportName: "METAR_LOCK_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"metar-lock/runtime/planner-digest.ts",
+					),
+					compute: () =>
+						computeSha256ContentDigest(
+							readFlatDirBuffers([
+								path.join(ALGORITHMS_DIR, "metar-lock/planner"),
+								path.join(SELECTORS_DIR, "metar-weather-ranker/rules"),
 							]),
 						),
 					pattern: /^sha256:[a-f0-9]{64}$/,

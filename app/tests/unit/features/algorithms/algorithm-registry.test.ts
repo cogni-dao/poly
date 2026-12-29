@@ -24,6 +24,7 @@ import {
 } from "@/features/algorithms/market-maker";
 import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/plan";
 import { marketMakerDecisionDetail } from "@/features/algorithms/market-maker/runtime";
+import { DEFAULT_METAR_LOCK_CONFIG } from "@/features/algorithms/metar-lock";
 import { DEFAULT_REWARDS_MAKER_CONFIG } from "@/features/algorithms/rewards-maker";
 
 const CLIENT_ORDER_ID = `0x${"1".repeat(64)}`;
@@ -79,9 +80,39 @@ function rewardsMakerInput() {
 	};
 }
 
+function metarLockInput() {
+	return {
+		conditionId: "condition-1",
+		eventId: "event-1",
+		eventSlug: "highest-temperature-in-milan-on-december-24-2026",
+		bracketLabel: "4°C",
+		unit: "C" as const,
+		bracketMinInclusive: 4,
+		bracketMaxInclusive: 4,
+		yesTokenId: "yes-1",
+		noTokenId: "no-1",
+		tickSize: 0.01,
+		minOrderShares: 5,
+		acceptingOrders: true,
+		pendingReview: null,
+		dayEndUtcMs: NOW + 12 * 3_600_000,
+		stationIcao: "LIMC",
+		stationUtcOffsetMin: 60,
+		alreadyEntered: false,
+		metarObs: [{ obsAtMs: NOW - 300_000, tempC: 5, isSpeci: false }],
+		nowMs: NOW,
+		bookObservedAtMs: NOW - 1_000,
+		metarReceiptAtMs: NOW - 1_000,
+		yesBook: { bestBid: 0.08, bestAsk: 0.1 },
+		noBook: { bestBid: 0.9, bestAsk: 0.92 },
+		openOrders: [],
+	};
+}
+
 function familyConfig(id: PolyAlgorithmId) {
 	if (id === "poly.market-maker.two-sided") return DEFAULT_MARKET_MAKER_CONFIG;
 	if (id === "poly.rewards-maker") return DEFAULT_REWARDS_MAKER_CONFIG;
+	if (id === "poly.metar-lock") return DEFAULT_METAR_LOCK_CONFIG;
 	return lateSettleConfig();
 }
 
@@ -93,12 +124,14 @@ function evaluate(id: PolyAlgorithmId) {
 				? marketMakerInput()
 				: id === "poly.rewards-maker"
 					? rewardsMakerInput()
-					: {
-							nowMs: NOW,
-							candidates: [],
-							committedCashUsdc: 0,
-							tailHistory: { entered: 0, toZero: 0 },
-						},
+					: id === "poly.metar-lock"
+						? metarLockInput()
+						: {
+								nowMs: NOW,
+								candidates: [],
+								committedCashUsdc: 0,
+								tailHistory: { entered: 0, toZero: 0 },
+							},
 		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
@@ -126,6 +159,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		expect(registry).toContain('from "./market-maker/definition"');
 		expect(registry).toContain('from "./late-settle/definition"');
 		expect(registry).toContain('from "./rewards-maker/definition"');
+		expect(registry).toContain('from "./metar-lock/definition"');
 		expect(registry).not.toContain("copy-trade");
 		expect(registry).not.toMatch(
 			/from ["'](?:@\/)?(?:adapters|bootstrap|app|features\/trading)/,
@@ -135,10 +169,11 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the three current families once", () => {
+	it("registers exactly the four current families once", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
+			"metar-lock",
 			"rewards-maker",
 		]);
 		expect(Object.keys(ALGORITHM_PLUGINS).sort()).toEqual(
@@ -147,6 +182,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
 			"poly.market-maker.two-sided",
+			"poly.metar-lock",
 			"poly.rewards-maker",
 		]);
 		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(

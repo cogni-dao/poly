@@ -139,6 +139,7 @@ export const PolyAlgorithmIdSchema = z.enum([
   "poly.market-maker.two-sided",
   "poly.late-settle",
   "poly.rewards-maker",
+  "poly.metar-lock",
 ]);
 
 const PolyAccountRecentAttemptsQueryFields = {

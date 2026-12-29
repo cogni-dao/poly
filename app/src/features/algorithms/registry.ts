@@ -43,6 +43,7 @@ import type {
 	AlgorithmTraceMarker,
 	AlgorithmTracePricePoint,
 } from "./market-trace-types";
+import { metarLockDefinition, metarLockPlugin } from "./metar-lock/definition";
 import {
 	rewardsMakerDefinition,
 	rewardsMakerPlugin,
@@ -52,6 +53,10 @@ export * from "./contract";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
 export { MarketMakerConfigSchema } from "./market-maker/definition";
 export {
+	MetarLockConfigSchema,
+	MetarLockInputSchema,
+} from "./metar-lock/definition";
+export {
 	RewardsMakerConfigSchema,
 	RewardsMakerInputSchema,
 } from "./rewards-maker/definition";
@@ -60,6 +65,7 @@ export const ALGORITHM_PLUGINS = Object.freeze({
 	"market-maker": marketMakerPlugin,
 	"late-settle": lateSettlePlugin,
 	"rewards-maker": rewardsMakerPlugin,
+	"metar-lock": metarLockPlugin,
 } as const satisfies Record<AlgorithmFamilyId, AlgorithmPlugin>);
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
@@ -67,6 +73,7 @@ export const ALGORITHM_DEFINITIONS = Object.freeze({
 	"poly.market-maker.two-sided":
 		marketMakerDefinition as RegisteredAlgorithmDefinition,
 	"poly.rewards-maker": rewardsMakerDefinition as RegisteredAlgorithmDefinition,
+	"poly.metar-lock": metarLockDefinition as RegisteredAlgorithmDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function getAlgorithmPlugin(
