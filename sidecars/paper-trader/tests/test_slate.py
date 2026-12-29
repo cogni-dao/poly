@@ -670,3 +670,107 @@ def test_rewards_params_fetcher_uses_repeated_condition_ids_and_skips_failed_chu
     assert f"limit={sl.REWARDS_PARAMS_QUERY_LIMIT}" in seen_urls[0]
     assert set(out) == {cid1}
     assert out[cid1]["taker_fee_rate"] is None
+
+
+def test_weather_config_rule5_slim_and_choose(tmp_path):
+    cfg, reason = sl.config_from_environ({}, env="preview")
+    assert cfg is not None and cfg.weather_max_markets == 30 and reason == ""
+    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "0"}, env="preview")
+    assert cfg_zero is not None and cfg_zero.weather_max_markets == 0
+    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "45"}, env="preview")
+    assert cfg_custom is not None and cfg_custom.weather_max_markets == 45
+    assert sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "-1"}, env="preview") == (
+        None,
+        "weather_slate_max_invalid",
+    )
+    assert sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "bad"}, env="preview") == (
+        None,
+        "weather_slate_max_invalid",
+    )
+
+    m_empty = _weather_market(
+        301,
+        event_slug="highest-temperature-in-nyc-on-december-29-2026",
+        clobRewards=[],
+        bestBid=0.88,
+        bestAsk=0.92,
+        endDate="2026-12-29T12:00:00Z",
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=KLGA&date=2026-12-30T08:00:00Z",
+    )
+    m_none = _weather_market(
+        302,
+        event_slug="highest-temperature-in-istanbul-on-december-30-2026",
+        clobRewards=None,
+        bestBid=0.40,
+        bestAsk=0.44,
+        endDate="2026-12-30T12:00:00Z",
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=LTFM&date=2026-12-31T00:00:00Z",
+    )
+    m_oob_station = _weather_market(
+        303,
+        event_slug="highest-temperature-in-cape-town-on-december-29-2026",
+        clobRewards=[],
+        bestBid=0.01,
+        bestAsk=0.02,
+        outcomePrices='["0.015", "0.985"]',
+        endDate="2026-12-29T12:00:00Z",
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=FACT&date=2026-12-30T01:00:00Z",
+    )
+    payload = [
+        {"slug": m_empty["events"][0]["slug"], "endDate": "2026-12-29T12:00:00Z", "markets": [m_empty]},
+        {"slug": m_none["events"][0]["slug"], "endDate": "2026-12-30T12:00:00Z", "markets": [m_none]},
+        {"slug": m_oob_station["events"][0]["slug"], "endDate": "2026-12-29T12:00:00Z", "markets": [m_oob_station]},
+    ]
+    slim, raw_len = sl._slim_weather_events_page(json.dumps(payload).encode())
+    assert raw_len == 3
+    cands, stations = sl.weather_candidates_and_stations_from_events(slim)
+    # Out-of-band FACT is excluded from held candidates but ALWAYS discovered for METAR recording.
+    assert set(stations.keys()) == {"KLGA", "LTFM", "FACT"}
+    by_cid = {c.condition_id: c for c in cands}
+    assert set(by_cid.keys()) == {m_empty["conditionId"].lower(), m_none["conditionId"].lower()}
+    # Rule 5: [] -> 0.0, None -> None (never fabricated 0.0).
+    assert by_cid[m_empty["conditionId"].lower()].rewards_meta["daily_rate_usd"] == 0.0
+    assert by_cid[m_none["conditionId"].lower()].rewards_meta["daily_rate_usd"] is None
+
+    # Today (2026-12-29) sorts before tomorrow (2026-12-30), excluding held rewards.
+    picked, _ = sl.choose_weather(cands, set(), {m_empty["conditionId"].lower()}, {}, 10)
+    assert [c.condition_id for c in picked] == [m_none["conditionId"].lower()]
+
+    # Full Slate lifecycle: refresh_weather, record_pending, accessors, and release cooldown.
+    recorder = make_recorder(tmp_path)
+    _feed, venue = make_venue(recorder)
+    clock = SimpleNamespace(now=START + 200.0)
+
+    async def wfetch(_now: float):
+        return slim, {"pages": 1, "errors": 0, "bytes": 10}
+
+    scfg = sl.SlateConfig(max_markets=5, rewards_max_markets=5, weather_max_markets=5)
+    slate = sl.Slate(venue, scfg, weather_fetch=wfetch, wall=lambda: clock.now)
+    venue.slate = slate
+
+    async def scenario():
+        await recorder.start()
+        out = await slate.refresh_weather()
+        assert out["added"] == 2
+        assert out["held"] == 2
+        assert out["discovered_icaos"] == 3
+        cid1 = m_empty["conditionId"].lower()
+        cid2 = m_none["conditionId"].lower()
+        assert cid1 in slate.weather_markets and cid2 in slate.weather_markets
+        assert cid1 in slate.markets
+        assert len(slate.held_weather_metadata()) == 2
+        assert len(slate.weather_station_metadata()) == 3
+        # Promoting a held weather market to rewards removes it cleanly from weather_markets.
+        promoted = slate.add_rewards(cands[1])
+        assert promoted is True
+        assert cid2 not in slate.weather_markets and cid2 in slate.rewards_markets
+        slate.on_release(cid1, "hold_expired")
+        assert abs(slate.released[cid1] - (clock.now + scfg.rewards_hold_expired_cooldown_seconds)) < 1e-6
+        assert cid1 not in slate.weather_markets
+        assert len(slate.held_weather_metadata()) == 0
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    rp = [m for m in table_rows(recorder._root, rec.TABLE_MARKERS) if m["kind"] == "rewards_params"]
+    assert len(rp) == 3  # 2 initial weather holds + 1 promotion to rewards
+

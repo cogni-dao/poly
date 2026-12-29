@@ -406,3 +406,112 @@ def test_stream_source_lifecycle_control_row_backpressure_and_sports_metadata() 
     assert released is not None
     assert cid not in slate._sports_meta
     assert slate.held_sports_metadata() == []
+
+
+def test_awc_union_priority_canonical_dedupe_and_tgftp_outage_round_robin() -> None:
+    assert ext.AWC_MAX_ICAOS == 100
+    assert ext.DEFAULT_DEDUPE_CAPACITY == 8_192
+
+    # Priority order: held_rewards -> held_weather -> weather_station_metadata.
+    class _RichSlate:
+        def held_rewards_metadata(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "condition_id": "0x" + "1" * 64,
+                    "meta": {"resolution_source": "https://aviationweather.gov/api/data/metar?ids=KLGA"},
+                }
+            ]
+
+        def held_weather_metadata(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "condition_id": "0x" + "2" * 64,
+                    "meta": {"resolution_source": "https://aviationweather.gov/api/data/metar?ids=KLGA"},
+                },
+                {
+                    "condition_id": "0x" + "3" * 64,
+                    "meta": {"resolution_source": "https://aviationweather.gov/api/data/metar?ids=LTFM"},
+                },
+            ]
+
+        def weather_station_metadata(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "condition_id": "0x" + "4" * 64,
+                    "meta": {"resolution_source": "https://aviationweather.gov/api/data/metar?ids=FACT"},
+                }
+            ]
+
+    src = ext.AwcMetarSignalSource(
+        max_tgftp_fallback_per_poll=2,
+        wall_ms=lambda: 1798574100000,
+    )
+    keys = src.active_keys(_RichSlate())
+    assert keys == ["FACT", "KLGA", "LTFM"]
+    assert src._condition_by_icao["KLGA"] == "0x" + "1" * 64
+    assert src._condition_by_icao["LTFM"] == "0x" + "3" * 64
+    assert src._condition_by_icao["FACT"] == "0x" + "4" * 64
+
+    # Canonical dedupe_key matches between AWC ("METAR KLGA ...") and TGFTP ("KLGA ...").
+    ts_s = int(ext.datetime(2026, 12, 29, 19, 51, tzinfo=ext.timezone.utc).timestamp())
+    awc_rec = ext._parse_awc_records(
+        json.dumps(
+            [
+                {
+                    "icaoId": "KLGA",
+                    "obsTime": ts_s,
+                    "temp": 7.8,
+                    "metarType": "METAR",
+                    "rawOb": "METAR KLGA 291951Z 30012KT 08/M01 RMK AO2 T00781006",
+                }
+            ]
+        ).encode("utf-8"),
+        allowed_icaos={"KLGA"},
+        condition_by_icao={"KLGA": "0x1"},
+        receipt_time_ms=ts_s * 1000 + 300_000,
+        poll_hours=2,
+    )[0]
+    tgftp_rec = ext._parse_tgftp_record(
+        b"2026/12/29 19:51\nKLGA 291951Z 30012KT 08/M01 RMK AO2 T00781006",
+        icao="KLGA",
+        condition_id="0x1",
+        receipt_time_ms=ts_s * 1000 + 305_000,
+    )
+    assert tgftp_rec is not None
+    assert awc_rec.dedupe_key == tgftp_rec.dedupe_key
+    assert awc_rec.payload["source"] == "awc"
+    assert awc_rec.payload["latency_ms"] == 300_000
+    assert tgftp_rec.payload["source"] == "tgftp"
+    assert tgftp_rec.payload["temp_c"] == 7.8
+    assert tgftp_rec.payload["latency_ms"] == 305_000
+
+    # Total AWC outage rescued by TGFTP returns records WITHOUT raising or warming cold keys,
+    # and round-robin rotates to the 3rd station on the next poll.
+    tgftp_hits: list[str] = []
+
+    def outage_responder(url: str) -> _FakeResponse:
+        if "aviationweather.gov" in url:
+            return _FakeResponse(b"down", status_code=503)
+        tgftp_hits.append(url)
+        code = url.rsplit("/", 1)[-1].split(".")[0]
+        return _FakeResponse(f"2026/12/29 19:51\n{code} 291951Z 10/04 Q1020".encode(), status_code=200)
+
+    mgr = ext.ExternalSignalManager(
+        sources=[src],
+        slate=_RichSlate(),
+        recorder=_FakeRecorder(),
+        client_factory=lambda: _FakeClient(outage_responder),
+        wall_ms=lambda: ts_s * 1000 + 60_000,
+    )
+    res1 = asyncio.run(mgr.poll_once(src))
+    assert res1["emitted"] == 2
+    assert res1["warmed_keys"] == 0
+    assert "error" not in res1
+    first_pair = {u.rsplit("/", 1)[-1] for u in tgftp_hits}
+    assert first_pair == {"FACT.TXT", "KLGA.TXT"}
+
+    tgftp_hits.clear()
+    res2 = asyncio.run(mgr.poll_once(src))
+    assert res2["warmed_keys"] == 0
+    second_pair = {u.rsplit("/", 1)[-1] for u in tgftp_hits}
+    assert "LTFM.TXT" in second_pair

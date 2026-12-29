@@ -13,7 +13,14 @@
 import { describe, expect, it } from "vitest";
 import {
 	computeRoutineMetarHigh,
+	computeRoutineMetarSnapshot,
+	detectFixedCadenceMinutes,
+	filterRoutineCadenceRecords,
+	getVerifiedIcaoTimezone,
+	parseTgftpMetar,
 	parseWeatherLocalDayWindow,
+	type RawMetarRecord,
+	VERIFIED_ICAO_TIMEZONES,
 } from "@/adapters/server/market-data/metar-weather-parser";
 
 const HOUR_MS = 3_600_000;
@@ -246,5 +253,176 @@ describe("METAR DST-aware station local-day window (bug.5361)", () => {
 			dayStartUtcMs: Date.parse("2026-12-26T15:00:00.000Z"),
 			dayEndUtcMs: Date.parse("2026-12-27T15:00:00.000Z"),
 		});
+	});
+});
+
+describe("METAR 61-ICAO map, MMMX-safe cadence filter, TGFTP & snapshot (task.1791071426)", () => {
+	it("contains all 61 verified ICAOs including PR #966 and live Gamma additions", () => {
+		const icaos = Object.keys(VERIFIED_ICAO_TIMEZONES);
+		expect(icaos).toHaveLength(61);
+		for (const added of [
+			"KBOS",
+			"KDEN",
+			"KDFW",
+			"KDTW",
+			"KLAS",
+			"KMCO",
+			"KMEM",
+			"KMSP",
+			"KNYC",
+			"KPHL",
+			"KPHX",
+			"KSLC",
+			"LTFM",
+			"VHHH",
+			"WMKK",
+			"ZGSZ",
+			"FACT",
+			"MPMG",
+			"OEJN",
+			"RPLL",
+			"ZSQD",
+		]) {
+			const tz = getVerifiedIcaoTimezone(added);
+			expect(tz).toBeTruthy();
+			expect(() =>
+				new Intl.DateTimeFormat("en-US", { timeZone: tz as string }).format(
+					new Date("2026-12-29T12:00:00Z"),
+				),
+			).not.toThrow();
+		}
+		expect(getVerifiedIcaoTimezone("ZZZZ")).toBeNull();
+	});
+
+	it("filters off-cadence untagged SPECIs on fixed-cadence stations (:20/:50) while preserving MMMX & unimodal jitter", () => {
+		const baseSec = Math.floor(Date.parse("2026-12-28T00:00:00Z") / 1_000);
+		// Fixed-cadence station (like LTFM :20/:50) with 1 untagged off-cadence :37 spike.
+		const fixed: RawMetarRecord[] = [];
+		for (let h = 0; h < 6; h += 1) {
+			fixed.push({
+				obsTime: baseSec + h * 3600 + 20 * 60,
+				metarType: "METAR",
+				rawOb: "LTFM 280020Z 10/05 Q1020",
+			});
+			fixed.push({
+				obsTime: baseSec + h * 3600 + 50 * 60,
+				metarType: "METAR",
+				rawOb: "LTFM 280050Z 11/05 Q1020",
+			});
+		}
+		fixed.push({
+			obsTime: baseSec + 2 * 3600 + 37 * 60,
+			metarType: "METAR",
+			rawOb: "LTFM 280237Z 19/05 Q1020",
+		});
+		const detectedFixed = detectFixedCadenceMinutes(fixed);
+		expect(detectedFixed).not.toBeNull();
+		expect([...(detectedFixed ?? [])].sort((a, b) => a - b)).toEqual([20, 50]);
+		const filteredFixed = filterRoutineCadenceRecords(fixed);
+		expect(filteredFixed).toHaveLength(12);
+		expect(
+			computeRoutineMetarSnapshot({
+				records: fixed,
+				dayStartUtcMs: baseSec * 1_000,
+				dayEndUtcMs: (baseSec + 24 * 3600) * 1_000,
+				unit: "C",
+			}),
+		).toMatchObject({
+			observedHigh: 11,
+			filteredOffCadenceCount: 1,
+			routineRecordCount: 12,
+		});
+
+		// MMMX-style jittered human-observed hourly minutes (:40-:53): must NOT drop :48 peak.
+		const mmmxMins = [45, 40, 42, 43, 41, 44, 50, 48, 46, 47, 49, 51];
+		const mmmx: RawMetarRecord[] = mmmxMins.map((m, i) => ({
+			obsTime: baseSec + i * 3600 + m * 60,
+			metarType: "METAR",
+			rawOb: `MMMX 2800${m}Z ${m === 48 ? 24 : 22}/06 A3010`,
+		}));
+		expect(detectFixedCadenceMinutes(mmmx)).toBeNull();
+		expect(filterRoutineCadenceRecords(mmmx)).toHaveLength(mmmx.length);
+		expect(
+			computeRoutineMetarHigh({
+				records: mmmx,
+				dayStartUtcMs: baseSec * 1_000,
+				dayEndUtcMs: (baseSec + 24 * 3600) * 1_000,
+				unit: "C",
+			}),
+		).toBe(24);
+
+		// Hypothetical unimodal jitter (:44,:45,:46 covering 80% + tail peak :53): adjacent-mod-60 guard skips filter.
+		const unimodalMins = [44, 45, 45, 45, 45, 46, 46, 44, 53, 48];
+		const unimodal: RawMetarRecord[] = unimodalMins.map((m, i) => ({
+			obsTime: baseSec + i * 3600 + m * 60,
+			metarType: "METAR",
+			rawOb: `TEST 2800${m}Z ${m === 53 ? 25 : 20}/06 A3010`,
+		}));
+		expect(detectFixedCadenceMinutes(unimodal)).toBeNull();
+		expect(filterRoutineCadenceRecords(unimodal)).toHaveLength(unimodal.length);
+		// Small sample (< 10) is a no-op.
+		expect(detectFixedCadenceMinutes(fixed.slice(0, 8))).toBeNull();
+	});
+
+	it("parses NOAA tgftp.nws.noaa.gov .TXT responses and rejects bad dates or ICAO mismatches", () => {
+		const klga = parseTgftpMetar(
+			"2026/12/29 19:51\nKLGA 291951Z 30012G20KT 10SM 08/M01 A2975 RMK AO2 T00781006",
+			"KLGA",
+		);
+		expect(klga).toEqual({
+			icaoId: "KLGA",
+			obsTime: Math.floor(Date.parse("2026-12-29T19:51:00Z") / 1_000),
+			metarType: "METAR",
+			rawOb: "KLGA 291951Z 30012G20KT 10SM 08/M01 A2975 RMK AO2 T00781006",
+		});
+		expect(
+			parseTgftpMetar("2026/12/29 19:55\nSPECI KLGA 291955Z 08/M01", "KLGA")
+				?.metarType,
+		).toBe("SPECI");
+		expect(
+			parseTgftpMetar("2026/12/29 19:51\nEGLL 291951Z 08/M01", "KLGA"),
+		).toBeNull();
+		expect(
+			parseTgftpMetar("2026/02/30 19:51\nKLGA 301951Z 08/M01", "KLGA"),
+		).toBeNull();
+	});
+
+	it("computes snapshot fields and allows warm single-record rises while rejecting >5C glitches", () => {
+		const startMs = Date.parse("2026-12-29T00:00:00Z");
+		const endMs = startMs + 24 * HOUR_MS;
+		const normal = computeRoutineMetarSnapshot({
+			records: [
+				{
+					obsTime: Math.floor((startMs + 2 * HOUR_MS) / 1_000),
+					metarType: "METAR",
+					rawOb: "KLGA 290251Z 14/05 RMK T01400050",
+				},
+			],
+			dayStartUtcMs: startMs,
+			dayEndUtcMs: endMs,
+			unit: "C",
+			priorAcceptedHighTenthsC: 120,
+		});
+		expect(normal).toMatchObject({
+			observedHigh: 14,
+			observedHighTenthsC: 140,
+			latestTemp: 14,
+			observedHighAtMs: startMs + 2 * HOUR_MS,
+			latestObsAtMs: startMs + 2 * HOUR_MS,
+		});
+		const glitch = computeRoutineMetarSnapshot({
+			records: [
+				{
+					obsTime: Math.floor((startMs + 3 * HOUR_MS) / 1_000),
+					metarType: "METAR",
+					rawOb: "KLGA 290351Z 22/05 RMK T02200050",
+				},
+			],
+			dayStartUtcMs: startMs,
+			dayEndUtcMs: endMs,
+			unit: "C",
+			priorAcceptedHighTenthsC: 140,
+		});
+		expect(glitch).toBeNull();
 	});
 });
