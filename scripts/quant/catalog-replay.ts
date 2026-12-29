@@ -51,11 +51,16 @@ import {
 	type CatalogAlgorithmId,
 	type CatalogArmResult,
 	type CatalogArmRewardsSelectorSummary,
+	type CatalogExecutionModel,
 	type CatalogReplayMeta,
 	type CatalogReplayReport,
 	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
+	DEFAULT_CATALOG_CANCEL_LATENCY_MS,
+	DEFAULT_CATALOG_FRAME_CHECK_MS,
+	DEFAULT_CATALOG_PLACE_LATENCY_MS,
 	DEFAULT_CATALOG_REPLAY_OPTIONS,
+	MAX_CATALOG_LATENCY_MS,
 	mergeCatalogReplayReports,
 	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
@@ -87,6 +92,9 @@ interface Args {
 	config: string | null;
 	versus: string | null;
 	cycleMs: number;
+	placeLatencyMs: number;
+	cancelLatencyMs: number;
+	frameCheckMs: number;
 	startingBalanceUsdc: number | null;
 	sidecarPython: string | null;
 	jsonOut: string | null;
@@ -181,6 +189,9 @@ export function parseArgs(argv: readonly string[]): Args {
 		config: null,
 		versus: null,
 		cycleMs: DEFAULT_CATALOG_REPLAY_OPTIONS.cycleMs,
+		placeLatencyMs: DEFAULT_CATALOG_PLACE_LATENCY_MS,
+		cancelLatencyMs: DEFAULT_CATALOG_CANCEL_LATENCY_MS,
+		frameCheckMs: DEFAULT_CATALOG_FRAME_CHECK_MS,
 		startingBalanceUsdc: null,
 		sidecarPython: null,
 		jsonOut: null,
@@ -219,6 +230,9 @@ export function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--config") a.config = v();
 		else if (k === "--versus") a.versus = v();
 		else if (k === "--cycle-ms") a.cycleMs = Number(v());
+		else if (k === "--place-latency-ms") a.placeLatencyMs = Number(v());
+		else if (k === "--cancel-latency-ms") a.cancelLatencyMs = Number(v());
+		else if (k === "--frame-check-ms") a.frameCheckMs = Number(v());
 		else if (k === "--starting-balance-usdc")
 			a.startingBalanceUsdc = Number(v());
 		else if (k === "--sidecar-python") a.sidecarPython = v();
@@ -233,6 +247,36 @@ export function parseArgs(argv: readonly string[]): Args {
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
 		throw new Error("--json-out must be a non-empty file path");
+	}
+	if (
+		!Number.isFinite(a.placeLatencyMs) ||
+		!Number.isInteger(a.placeLatencyMs) ||
+		a.placeLatencyMs < 0 ||
+		a.placeLatencyMs > MAX_CATALOG_LATENCY_MS
+	) {
+		throw new Error(
+			`--place-latency-ms must be an integer between 0 and ${MAX_CATALOG_LATENCY_MS}`,
+		);
+	}
+	if (
+		!Number.isFinite(a.cancelLatencyMs) ||
+		!Number.isInteger(a.cancelLatencyMs) ||
+		a.cancelLatencyMs < 0 ||
+		a.cancelLatencyMs > MAX_CATALOG_LATENCY_MS
+	) {
+		throw new Error(
+			`--cancel-latency-ms must be an integer between 0 and ${MAX_CATALOG_LATENCY_MS}`,
+		);
+	}
+	if (
+		!Number.isFinite(a.frameCheckMs) ||
+		!Number.isInteger(a.frameCheckMs) ||
+		a.frameCheckMs < 0 ||
+		a.frameCheckMs > a.cycleMs
+	) {
+		throw new Error(
+			`--frame-check-ms must be an integer between 0 and --cycle-ms (${a.cycleMs})`,
+		);
 	}
 	if (a.simMerge) {
 		if (!(a.simMergeMinShares > 0) || !Number.isFinite(a.simMergeMinShares)) {
@@ -277,6 +321,8 @@ export interface CatalogReplayJsonArm {
 	readonly refusedByReason: Readonly<Record<string, number>>;
 	readonly hedgeCapBound: number;
 	readonly hedgeLotsUnknown: number;
+	readonly frameCancelsSent?: number;
+	readonly frameCancelsRaced?: number;
 	readonly feesUsdc: number | null;
 	readonly makerRebateUsdc: number | null;
 	readonly modeledRewardsUsdc?: number | null;
@@ -309,6 +355,7 @@ export interface CatalogReplayJsonOutput {
 	readonly plannerDigest: string | null;
 	readonly queueMode: string;
 	readonly cycleMs: number;
+	readonly executionModel: CatalogExecutionModel;
 	readonly startingBalanceUsdc: number;
 	readonly warnings: readonly string[];
 	readonly health: CatalogReplayReport["health"];
@@ -338,6 +385,7 @@ export function buildCatalogReplayJson(
 		queueMode: string;
 		cycleMs: number;
 		startingBalanceUsdc: number;
+		executionModel?: CatalogExecutionModel;
 		plannerDigest?: string | null;
 		markoutsMs?: readonly number[];
 	},
@@ -346,6 +394,12 @@ export function buildCatalogReplayJson(
 		context.markoutsMs ?? DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs;
 	const idx60 = markoutsMs.indexOf(60_000);
 	const idx300 = markoutsMs.indexOf(300_000);
+	const executionModel: CatalogExecutionModel = report.executionModel ??
+		context.executionModel ?? {
+			placeLatencyMs: 0,
+			cancelLatencyMs: 0,
+			frameCheckMs: 0,
+		};
 	const raw = {
 		schemaVersion: 1 as const,
 		note: REPLAY_CHOOSES_NEVER_JUDGES,
@@ -355,6 +409,7 @@ export function buildCatalogReplayJson(
 				: MARKET_MAKER_PLANNER_DIGEST,
 		queueMode: context.queueMode,
 		cycleMs: context.cycleMs,
+		executionModel,
 		startingBalanceUsdc: context.startingBalanceUsdc,
 		warnings: [...report.warnings],
 		health: report.health,
@@ -388,6 +443,12 @@ export function buildCatalogReplayJson(
 				refusedByReason: r.refusedByReason,
 				hedgeCapBound: r.hedgeCapBound,
 				hedgeLotsUnknown: r.hedgeLotsUnknown,
+				...(arm.frameCancelsSent !== undefined
+					? { frameCancelsSent: arm.frameCancelsSent }
+					: {}),
+				...(arm.frameCancelsRaced !== undefined
+					? { frameCancelsRaced: arm.frameCancelsRaced }
+					: {}),
 				feesUsdc: arm.feesUsdc,
 				makerRebateUsdc: arm.makerRebateUsdc,
 				...(arm.modeledRewardsUsdc !== undefined
@@ -570,7 +631,7 @@ function printArm(
 	const r = arm.result;
 	console.log(`\n=== config ${arm.spec}  ${arm.hash}  (${arm.accountId})`);
 	console.log(
-		`-- cycles ${r.cycles}  post-only/admission rejects ${r.postOnlyRejects}  plan reasons ${JSON.stringify(r.refusedByReason)}`,
+		`-- cycles ${r.cycles}  post-only/admission rejects ${r.postOnlyRejects}${(arm.frameCancelsSent ?? 0) > 0 || (arm.frameCancelsRaced ?? 0) > 0 ? `  frameCancels sent ${arm.frameCancelsSent ?? 0} raced ${arm.frameCancelsRaced ?? 0}` : ""}  plan reasons ${JSON.stringify(r.refusedByReason)}`,
 	);
 	for (const f of r.fills) {
 		const qLabel = Number.isFinite(f.queueAheadAtPlacement)
@@ -1026,6 +1087,9 @@ async function main(): Promise<void> {
 					{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
 					{
 						cycleMs: args.cycleMs,
+						placeLatencyMs: args.placeLatencyMs,
+						cancelLatencyMs: args.cancelLatencyMs,
+						frameCheckMs: args.frameCheckMs,
 						startingBalanceUsdc: shardBal,
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
 						depthSampleMs: isRewardsMaker || allRewardsBand ? null : 500,
@@ -1091,6 +1155,11 @@ async function main(): Promise<void> {
 						}
 					: {}),
 				shardStartingBalanceUsdc: 0,
+				executionModel: {
+					placeLatencyMs: args.placeLatencyMs,
+					cancelLatencyMs: args.cancelLatencyMs,
+					frameCheckMs: args.frameCheckMs,
+				},
 				arms: arms.map((arm, armIdx) => ({
 					accountId: `catalog-arm-${armIdx}`,
 					spec: arm.spec,
@@ -1182,7 +1251,7 @@ async function main(): Promise<void> {
 			);
 		}
 		console.log(
-			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; starting balance ${totalStartingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
+			`driver: NautilusTrader AccountEngine over PAPER_FEED=catalog (queueMode=${queueMode}); single forward pass (${report.arms.length} arm(s)); cycle ${args.cycleMs} ms; latency place=${args.placeLatencyMs}ms cancel=${args.cancelLatencyMs}ms frameCheck=${args.frameCheckMs}ms; starting balance ${totalStartingBalanceUsdc} USDC; fill timestamps attributed to polling cycle`,
 		);
 		console.log(`neutral facts: ${CATALOG_NEUTRAL_FACTS.join("; ")}`);
 		const fbrPart =
@@ -1240,6 +1309,11 @@ async function main(): Promise<void> {
 				queueMode,
 				cycleMs: args.cycleMs,
 				startingBalanceUsdc: totalStartingBalanceUsdc,
+				executionModel: {
+					placeLatencyMs: args.placeLatencyMs,
+					cancelLatencyMs: args.cancelLatencyMs,
+					frameCheckMs: args.frameCheckMs,
+				},
 				plannerDigest: activePlannerDigest,
 			});
 			writeCatalogReplayJsonAtomic(args.jsonOut, jsonPayload);

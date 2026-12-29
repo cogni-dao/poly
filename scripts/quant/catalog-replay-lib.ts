@@ -28,16 +28,19 @@ import type {
 	MarketMakerOwnOrder,
 	MarketMakerTokenFacts,
 } from "../../app/src/features/algorithms/market-maker/planner/plan";
+import { staleOwnedBids } from "../../app/src/features/algorithms/market-maker/planner/stale-bids";
 import {
 	type MarketMakerRewardsConfig,
 	type MarketMakerRewardsFacts,
 	planRewardsOverlay,
+	staleOwnedRewardsBids,
 } from "../../app/src/features/algorithms/market-maker/rewards-overlay";
 import {
 	type MarketMakerExternalFairFact,
 	type MarketMakerV3Config,
 	type MarketMakerV3Input,
 	planV3Intelligent,
+	staleOwnedV3Bids,
 } from "../../app/src/features/algorithms/market-maker/v3-intelligent";
 import {
 	planRewardsMakerQuotes,
@@ -848,6 +851,17 @@ export interface MergeSimOptions {
 	readonly gasUsdPerMerge: number;
 }
 
+export const DEFAULT_CATALOG_PLACE_LATENCY_MS = 170;
+export const DEFAULT_CATALOG_CANCEL_LATENCY_MS = 40;
+export const DEFAULT_CATALOG_FRAME_CHECK_MS = 500;
+export const MAX_CATALOG_LATENCY_MS = 5_000;
+
+export interface CatalogExecutionModel {
+	readonly placeLatencyMs: number;
+	readonly cancelLatencyMs: number;
+	readonly frameCheckMs: number;
+}
+
 export interface CatalogReplayOptions {
 	readonly cycleMs: number;
 	readonly startingBalanceUsdc: number;
@@ -856,6 +870,12 @@ export interface CatalogReplayOptions {
 	readonly depthSampleMs?: number | null;
 	/** Max buffered sub-cycle samples per token per cycle (1..64, default 16). */
 	readonly maxDepthSamplesPerToken?: number;
+	/** Simulated one-way order placement latency in ms (programmatic default 0; CLI/runner default 170). */
+	readonly placeLatencyMs?: number;
+	/** Simulated one-way order cancel latency in ms (programmatic default 0; CLI/runner default 40). */
+	readonly cancelLatencyMs?: number;
+	/** Sub-cycle eager stale-bid frame-cancel interval in ms (0 disables; programmatic default 0; CLI/runner default 500). */
+	readonly frameCheckMs?: number;
 	/** Use batched advance-v1 + commands-v1 IPC when supported by client (default true). */
 	readonly useBatchedIpc?: boolean;
 	/** Target algorithm family (defaults to `poly.market-maker.two-sided`). */
@@ -873,6 +893,9 @@ export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
 		cycleMs: DEFAULT_REPLAY_OPTIONS.cycleMs,
 		startingBalanceUsdc: 1_000,
 		markoutsMs: DEFAULT_REPLAY_OPTIONS.markoutsMs,
+		placeLatencyMs: DEFAULT_CATALOG_PLACE_LATENCY_MS,
+		cancelLatencyMs: DEFAULT_CATALOG_CANCEL_LATENCY_MS,
+		frameCheckMs: DEFAULT_CATALOG_FRAME_CHECK_MS,
 	});
 
 export interface CatalogHealthStats {
@@ -930,6 +953,9 @@ export interface CatalogArmResult {
 	readonly takesSkippedCancelRace?: number;
 	readonly takesNoMatch?: number;
 	readonly takesRefusedByReason?: Readonly<Record<string, number>>;
+	/** Optional sub-cycle eager frame-cancel telemetry (omitted when zero). */
+	readonly frameCancelsSent?: number;
+	readonly frameCancelsRaced?: number;
 }
 
 export interface CatalogHealthDetails {
@@ -948,6 +974,7 @@ export interface CatalogReplayReport {
 	readonly health: CatalogHealthStats;
 	readonly healthDetails?: CatalogHealthDetails;
 	readonly shardStartingBalanceUsdc?: number;
+	readonly executionModel?: CatalogExecutionModel;
 	readonly arms: readonly CatalogArmResult[];
 }
 
@@ -1249,6 +1276,32 @@ export function mergeCatalogReplayReports(
 	}
 	const first = shards[0] as CatalogReplayReport;
 	const armCount = first.arms.length;
+	const hasAnyExecutionModel = shards.some(
+		(s) => s.executionModel !== undefined,
+	);
+	let mergedExecutionModel: CatalogExecutionModel | undefined;
+	if (hasAnyExecutionModel) {
+		const refEm = first.executionModel;
+		if (!refEm) {
+			throw new Error(
+				"shard 0 is missing executionModel while another shard specifies it",
+			);
+		}
+		for (let s = 1; s < shards.length; s++) {
+			const em = (shards[s] as CatalogReplayReport).executionModel;
+			if (
+				!em ||
+				em.placeLatencyMs !== refEm.placeLatencyMs ||
+				em.cancelLatencyMs !== refEm.cancelLatencyMs ||
+				em.frameCheckMs !== refEm.frameCheckMs
+			) {
+				throw new Error(
+					`shard ${s} executionModel (${JSON.stringify(em)}) does not match shard 0 (${JSON.stringify(refEm)})`,
+				);
+			}
+		}
+		mergedExecutionModel = { ...refEm };
+	}
 	for (let s = 1; s < shards.length; s++) {
 		const sh = shards[s] as CatalogReplayReport;
 		if (sh.arms.length !== armCount) {
@@ -1548,6 +1601,14 @@ export function mergeCatalogReplayReports(
 			(acc, a) => acc + (a.takesNoMatch ?? 0),
 			0,
 		);
+		const frameCancelsSent = armShards.reduce(
+			(acc, a) => acc + (a.frameCancelsSent ?? 0),
+			0,
+		);
+		const frameCancelsRaced = armShards.reduce(
+			(acc, a) => acc + (a.frameCancelsRaced ?? 0),
+			0,
+		);
 		const mergedTakesRefused = sumNumberMaps(
 			armShards
 				.map((a) => a.takesRefusedByReason)
@@ -1567,6 +1628,8 @@ export function mergeCatalogReplayReports(
 				| "takesSkippedCancelRace"
 				| "takesNoMatch"
 				| "takesRefusedByReason"
+				| "frameCancelsSent"
+				| "frameCancelsRaced"
 			>
 		> = {
 			...(sellProceedsUsdc > 0 ? { sellProceedsUsdc } : {}),
@@ -1584,6 +1647,8 @@ export function mergeCatalogReplayReports(
 			...(Object.keys(mergedTakesRefused).length > 0
 				? { takesRefusedByReason: mergedTakesRefused }
 				: {}),
+			...(frameCancelsSent > 0 ? { frameCancelsSent } : {}),
+			...(frameCancelsRaced > 0 ? { frameCancelsRaced } : {}),
 		};
 
 		mergedArms.push({
@@ -1711,6 +1776,7 @@ export function mergeCatalogReplayReports(
 		warnings,
 		health,
 		shardStartingBalanceUsdc: totalStartBal,
+		...(mergedExecutionModel ? { executionModel: mergedExecutionModel } : {}),
 		arms: mergedArms,
 	};
 }
@@ -1818,6 +1884,8 @@ interface ArmState {
 	lastTakeNoFillAtMsByMarket: Map<string, number>;
 	patchedTakerFeeByOrder: Map<string, number>;
 	takerOrders: Set<string>;
+	frameCancelsSent: number;
+	frameCancelsRaced: number;
 }
 
 const FORBIDDEN_REASON_KEYS = new Set([
@@ -2253,6 +2321,46 @@ export async function runCatalogReplay(
 	) {
 		throw new Error("startingBalanceUsdc must be a positive finite number");
 	}
+	const placeLatencyMs = options.placeLatencyMs ?? 0;
+	const cancelLatencyMs = options.cancelLatencyMs ?? 0;
+	const frameCheckMs = options.frameCheckMs ?? 0;
+	if (
+		!Number.isFinite(placeLatencyMs) ||
+		!Number.isInteger(placeLatencyMs) ||
+		placeLatencyMs < 0 ||
+		placeLatencyMs > MAX_CATALOG_LATENCY_MS
+	) {
+		throw new Error(
+			`placeLatencyMs must be an integer between 0 and ${MAX_CATALOG_LATENCY_MS}`,
+		);
+	}
+	if (
+		!Number.isFinite(cancelLatencyMs) ||
+		!Number.isInteger(cancelLatencyMs) ||
+		cancelLatencyMs < 0 ||
+		cancelLatencyMs > MAX_CATALOG_LATENCY_MS
+	) {
+		throw new Error(
+			`cancelLatencyMs must be an integer between 0 and ${MAX_CATALOG_LATENCY_MS}`,
+		);
+	}
+	if (
+		!Number.isFinite(frameCheckMs) ||
+		!Number.isInteger(frameCheckMs) ||
+		frameCheckMs < 0 ||
+		frameCheckMs > options.cycleMs
+	) {
+		throw new Error(
+			`frameCheckMs must be an integer between 0 and cycleMs (${options.cycleMs})`,
+		);
+	}
+	const executionModel: CatalogExecutionModel = {
+		placeLatencyMs,
+		cancelLatencyMs,
+		frameCheckMs,
+	};
+	const useLatencyLoop =
+		placeLatencyMs > 0 || cancelLatencyMs > 0 || frameCheckMs > 0;
 	const mergeSim = options.mergeSim?.enabled ? options.mergeSim : null;
 	if (mergeSim) {
 		if (
@@ -2400,6 +2508,8 @@ export async function runCatalogReplay(
 			lastTakeNoFillAtMsByMarket: new Map(),
 			patchedTakerFeeByOrder: new Map(),
 			takerOrders: new Set(),
+			frameCancelsSent: 0,
+			frameCancelsRaced: 0,
 		};
 	});
 
@@ -3081,78 +3191,17 @@ export async function runCatalogReplay(
 			if (spec) weatherSpecs.set(m.conditionId, spec);
 		}
 	}
-	let lastSampledMinuteBucket = -1;
-	let exhausted = false;
-	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
-		const minNextMs = ceilNsToMs(lastNowNsBig);
-		const targetMs = hasExplicitEnd
-			? Math.max(Math.min(stepMs, endMs), minNextMs)
-			: Math.max(stepMs, minNextMs);
-		const wantL2Band =
-			enableRewardsSubstrate &&
-			Math.floor(targetMs / 60_000) > lastSampledMinuteBucket;
-		const interacted = useBatched
-			? arms.filter((a) => a.hasInteracted && !a.faulted)
-			: [];
-		const adv = useBatched
-			? await client.advance(targetMs, {
-					includeState: true,
-					...(wantL2Band ? { includeL2BandCents: 25 } : {}),
-					...(depthSampleMs !== null
-						? {
-								depthSampleMs,
-								maxDepthSamplesPerToken: maxDepthSamples,
-							}
-						: {}),
-					openOrdersAccounts: interacted.map((a) => a.accountId),
-					fillCursors: Object.fromEntries(
-						interacted.map((a) => [a.accountId, a.fillCursor]),
-					),
-				})
-			: await client.advance(targetMs);
-		lastNowNsBig =
-			nowNsToBigInt(adv.now_ns, adv.now_ns_str) > lastNowNsBig
-				? nowNsToBigInt(adv.now_ns, adv.now_ns_str)
-				: lastNowNsBig;
-		const nowMs = floorNsToMs(lastNowNsBig);
-		lastNowMs = Math.max(lastNowMs, nowMs);
-		handleBootTransition(adv.paperBootId || adv.boot_id || null, nowMs);
-		tapeGaps = adv.tape_gap_count;
-		readErrors = adv.read_error_count;
-		instrumentUpdates = adv.instrument_updates;
-		bookResets = adv.book_resets;
-		exhausted = adv.exhausted;
+	const clampSubStep = (at: number, nextCycleMs: number): number =>
+		hasExplicitEnd
+			? Math.min(at, nextCycleMs, endMs)
+			: Math.min(at, nextCycleMs);
 
-		const nowMinuteBucket = Math.floor(nowMs / 60_000);
-		const scoreThisCycle =
-			enableRewardsSubstrate && nowMinuteBucket > lastSampledMinuteBucket;
-		let snap: CatalogStateResponse;
-		if (
-			useBatched &&
-			adv.books !== undefined &&
-			!(scoreThisCycle && !wantL2Band)
-		) {
-			snap = {
-				now_ns: adv.now_ns,
-				...(adv.now_ns_str ? { now_ns_str: adv.now_ns_str } : {}),
-				boot_id: adv.boot_id,
-				exhausted: adv.exhausted,
-				subscribed: adv.subscribed ?? [],
-				books: adv.books,
-				paperBootId: adv.paperBootId,
-			};
-		} else {
-			snap = await client.state(wantL2Band || scoreThisCycle ? 25 : undefined);
-			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
-		}
-		cycles += 1;
-
-		const booksLower = new Map<string, CatalogBookSnapshot>();
-		for (const [k, v] of Object.entries(snap.books)) {
-			booksLower.set(k.toLowerCase(), v);
-		}
-
-		// Record 5 s book history (incl. sub-cycle depth frames when requested) and markout mid series per token.
+	const recordBooksAt = (
+		adv: CatalogAdvanceResponse,
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		nowMs: number,
+	): void => {
 		for (const m of markets) {
 			for (const tok of m.tokens) {
 				const tokKey = `${m.conditionId}-${tok.tokenId}.POLYMARKET`;
@@ -3230,6 +3279,1166 @@ export async function runCatalogReplay(
 				}
 			}
 		}
+	};
+
+	const advanceAndSyncSubStep = async (
+		targetMs: number,
+		opts?: { readonly wantL2Band?: boolean; readonly syncArms?: boolean },
+	): Promise<{
+		readonly adv: CatalogAdvanceResponse;
+		readonly snap: CatalogStateResponse;
+		readonly booksLower: Map<string, CatalogBookSnapshot>;
+		readonly nowMs: number;
+		readonly scoreThisCycle: boolean;
+		readonly bootChanged: boolean;
+	}> => {
+		const prevBootKey = bootKey;
+		const wantL2Band = opts?.wantL2Band === true;
+		const interacted = useBatched
+			? arms.filter((a) => a.hasInteracted && !a.faulted)
+			: [];
+		// Always preserve depthSampleMs/maxDepthSamplesPerToken so server.py never wipes _depth_frames.
+		const adv = useBatched
+			? await client.advance(targetMs, {
+					includeState: true,
+					...(wantL2Band ? { includeL2BandCents: 25 } : {}),
+					...(depthSampleMs !== null
+						? {
+								depthSampleMs,
+								maxDepthSamplesPerToken: maxDepthSamples,
+							}
+						: {}),
+					openOrdersAccounts: interacted.map((a) => a.accountId),
+					fillCursors: Object.fromEntries(
+						interacted.map((a) => [a.accountId, a.fillCursor]),
+					),
+				})
+			: await client.advance(targetMs);
+		lastNowNsBig =
+			nowNsToBigInt(adv.now_ns, adv.now_ns_str) > lastNowNsBig
+				? nowNsToBigInt(adv.now_ns, adv.now_ns_str)
+				: lastNowNsBig;
+		const nowMs = floorNsToMs(lastNowNsBig);
+		lastNowMs = Math.max(lastNowMs, nowMs);
+		const advBootKey = adv.paperBootId || adv.boot_id || null;
+		handleBootTransition(advBootKey, nowMs);
+		tapeGaps = adv.tape_gap_count;
+		readErrors = adv.read_error_count;
+		instrumentUpdates = adv.instrument_updates;
+		bookResets = adv.book_resets;
+		exhausted = adv.exhausted;
+
+		const nowMinuteBucket = Math.floor(nowMs / 60_000);
+		const scoreThisCycle =
+			opts?.wantL2Band !== undefined &&
+			enableRewardsSubstrate &&
+			nowMinuteBucket > lastSampledMinuteBucket;
+		let snap: CatalogStateResponse;
+		if (
+			useBatched &&
+			adv.books !== undefined &&
+			!(scoreThisCycle && !wantL2Band)
+		) {
+			snap = {
+				now_ns: adv.now_ns,
+				...(adv.now_ns_str ? { now_ns_str: adv.now_ns_str } : {}),
+				boot_id: adv.boot_id,
+				exhausted: adv.exhausted,
+				subscribed: adv.subscribed ?? [],
+				books: adv.books,
+				paperBootId: adv.paperBootId,
+			};
+		} else {
+			snap = await client.state(wantL2Band || scoreThisCycle ? 25 : undefined);
+			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
+		}
+		const bootChanged =
+			prevBootKey !== null && bootKey !== null && bootKey !== prevBootKey;
+		const booksLower = new Map<string, CatalogBookSnapshot>();
+		for (const [k, v] of Object.entries(snap.books)) {
+			booksLower.set(k.toLowerCase(), v);
+		}
+		recordBooksAt(adv, snap, booksLower, nowMs);
+		if (opts?.syncArms && !bootChanged) {
+			for (const arm of arms) {
+				if (arm.faulted) continue;
+				if (useBatched && (adv.open_orders || adv.fills)) {
+					await syncArmFromBatch(arm, adv, nowMs);
+				} else {
+					await syncArm(arm, nowMs);
+				}
+			}
+		}
+		return { adv, snap, booksLower, nowMs, scoreThisCycle, bootChanged };
+	};
+
+	const buildPlannerContextForMarket = (
+		arm: ArmState,
+		m: CatalogReplayMarketMeta,
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		nowMs: number,
+		hasRewardsBand: boolean,
+	) => {
+		const mmCfg = arm.config as MarketMakerRewardsConfig;
+		const feeRateBps = m.feeRateBps ?? 0;
+		const tickSize = tickSizeAt(m, nowMs);
+		const pit = hasRewardsBand ? rewardsParamsAt(m, nowMs) : null;
+		const tokenAccepting = hasRewardsBand
+			? !(pit?.closed === true || pit?.acceptingOrders === false)
+			: (m.acceptingOrders ?? true);
+		const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
+			const b = lookupBook(snap.books, booksLower, m.conditionId, tok.tokenId);
+			const hist = historyByToken.get(tok.tokenId) as MarketMakerBookFrame[];
+			return {
+				tokenId: tok.tokenId,
+				outcome: tok.outcome,
+				book: b
+					? {
+							bestBid: b.bid,
+							bestBidShares: b.bid_size,
+							bestAsk: b.ask,
+							bestAskShares: b.ask_size,
+							observedAtMs: nowMs,
+						}
+					: null,
+				...(hist.length > 0 ? { bookHistory: [...hist] } : {}),
+				metadata: {
+					tickSize,
+					minOrderShares: m.minOrderShares,
+					minOrderUsdc: m.minOrderUsdc,
+					feeRateBps,
+					negRisk: m.negRisk ?? false,
+					acceptingOrders: tokenAccepting,
+					observedAtMs: nowMs,
+				},
+			};
+		});
+		// 3-way filter matches mapOpenOrders() which leaves conditionId="" when no prior entry existed.
+		const ownOrders: MarketMakerOwnOrder[] = arm.ownOrders
+			.filter(
+				(o) =>
+					o.conditionId === m.conditionId ||
+					o.tokenId === m.tokens[0].tokenId ||
+					o.tokenId === m.tokens[1].tokenId,
+			)
+			.map((o) => ({
+				orderId: o.orderId,
+				tokenId: o.tokenId,
+				level: o.level,
+				limitPrice: o.limitPrice,
+				shares: o.shares,
+				placedAtMs: o.placedAtMs,
+				...(o.fairAtPlacement !== null
+					? { fairAtPlacement: o.fairAtPlacement }
+					: {}),
+				gameStateKeyAtPlacement: o.gameStateKeyAtPlacement,
+				...(o.side === "SELL" ? { side: "SELL" as const } : {}),
+			}));
+		const lastTakeNoFillAtMs = arm.lastTakeNoFillAtMsByMarket.get(
+			m.conditionId,
+		);
+		const account: MarketMakerAccountFacts = {
+			holdings: m.tokens
+				.filter((tok) => arm.holdings.has(tok.tokenId))
+				.map((tok) => {
+					const h = arm.holdings.get(tok.tokenId) as HoldingState;
+					return {
+						tokenId: tok.tokenId,
+						shares: h.shares,
+						costUsdc: h.costUsdc,
+						...(mmCfg.hedgeCapBasis !== undefined || isV3Arm(mmCfg)
+							? { lots: h.lots }
+							: {}),
+					};
+				}),
+			foreignExposure: [],
+			observedAtMs: nowMs,
+			lastFillAtByToken: Object.fromEntries(
+				m.tokens
+					.filter((tok) => arm.lastFillAt.has(tok.tokenId))
+					.map((tok) => [
+						tok.tokenId,
+						arm.lastFillAt.get(tok.tokenId) as number,
+					]),
+			),
+			...(lastTakeNoFillAtMs !== undefined ? { lastTakeNoFillAtMs } : {}),
+		};
+		const weatherSpec = hasRewardsBand ? weatherSpecs.get(m.conditionId) : null;
+		const weatherEnabled = mmCfg.weatherFloor?.enabled !== false;
+		const weatherState =
+			hasRewardsBand && weatherEnabled && weatherSpec && metarTimeline
+				? metarTimeline.at(weatherSpec, nowMs)
+				: null;
+		const rewardsFacts: MarketMakerRewardsFacts | undefined =
+			hasRewardsBand &&
+			pit?.hasParams &&
+			pit.maxSpreadCents !== null &&
+			pit.maxSpreadCents > 0 &&
+			pit.minSizeShares !== null &&
+			pit.minSizeShares > 0
+				? {
+						maxSpreadCents: pit.maxSpreadCents,
+						minSizeShares: pit.minSizeShares,
+					}
+				: undefined;
+		const externalFair = isV3Arm(mmCfg)
+			? toExternalFairWire(
+					kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
+				)
+			: null;
+		return {
+			mmCfg,
+			tokens,
+			ownOrders,
+			account,
+			rewardsFacts,
+			weatherState,
+			externalFair,
+		};
+	};
+
+	const recordTakerReceiptFeePatch = (
+		arm: ArmState,
+		receipt: PaperOrderReceipt,
+		takerFeeRate: number,
+	): void => {
+		const genPrefix = bootKey ?? `g${bootGen}`;
+		const ok = `${genPrefix}:${receipt.order_id}`;
+		arm.takerOrders.add(ok);
+		placementQueueByOrder.set(ok, Number.NaN);
+		const filledShares = Number(
+			receipt.total_shares ?? receipt.attributes.sizeMatched ?? 0,
+		);
+		const fillPrice = Number(
+			receipt.fill_price ??
+				(filledShares > 0 ? receipt.filled_size_usdc / filledShares : 0),
+		);
+		const rawReceiptFee = Number(receipt.fees_usdc ?? 0);
+		if (
+			filledShares > EPS &&
+			rawReceiptFee <= EPS &&
+			takerFeeRate > 0 &&
+			!arm.patchedTakerFeeByOrder.has(ok)
+		) {
+			const patch = computeTakerFeeUsdc(filledShares, takerFeeRate, fillPrice);
+			if (patch > 0) {
+				arm.patchedTakerFeeByOrder.set(ok, patch);
+				arm.takerFeePatchedCount += 1;
+			}
+		}
+	};
+
+	const resolveValidatedIntentSide = (
+		arm: ArmState,
+		q: ReplayIntentLike,
+		pendingSellSharesByToken: Map<string, number>,
+	): "BUY" | "SELL" | null => {
+		const rawSide = q.side;
+		if (rawSide !== undefined && rawSide !== "BUY" && rawSide !== "SELL") {
+			arm.refusedByReason.invalid_order_side =
+				(arm.refusedByReason.invalid_order_side ?? 0) + 1;
+			return null;
+		}
+		const side: "BUY" | "SELL" = rawSide === "SELL" ? "SELL" : "BUY";
+		if (side === "SELL") {
+			const heldShares = arm.holdings.get(q.tokenId)?.shares ?? 0;
+			let reservedSellShares = pendingSellSharesByToken.get(q.tokenId) ?? 0;
+			for (const o of arm.ownOrders) {
+				if (o.tokenId === q.tokenId && o.side === "SELL") {
+					reservedSellShares += o.shares;
+				}
+			}
+			if (
+				!(heldShares > EPS) ||
+				q.shares > heldShares - reservedSellShares + EPS
+			) {
+				arm.sellsRefusedInsufficientInventory += 1;
+				return null;
+			}
+			pendingSellSharesByToken.set(
+				q.tokenId,
+				(pendingSellSharesByToken.get(q.tokenId) ?? 0) + q.shares,
+			);
+		}
+		return side;
+	};
+
+	const computeQueueAtPlacement = (
+		tokBook: CatalogBookSnapshot | undefined,
+		side: "BUY" | "SELL",
+		limitPrice: number,
+	): number => {
+		if (side === "SELL") {
+			return tokBook &&
+				tokBook.ask !== null &&
+				Math.abs(limitPrice - tokBook.ask) <= EPS &&
+				tokBook.ask_size !== null
+				? tokBook.ask_size
+				: Number.NaN;
+		}
+		return tokBook &&
+			tokBook.bid !== null &&
+			Math.abs(limitPrice - tokBook.bid) <= EPS &&
+			tokBook.bid_size !== null
+			? tokBook.bid_size
+			: Number.NaN;
+	};
+
+	const runMergeSimAndRewardsScore = (
+		arm: ArmState,
+		hasRewardsBand: boolean,
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		nowMs: number,
+		scoreThisCycle: boolean,
+	): void => {
+		// Opt-in Arm 3 TS-only slot-cap recycling simulation (task.1791071372).
+		if (mergeSim) {
+			for (const m of markets) {
+				const yesH = arm.holdings.get(m.tokens[0].tokenId);
+				const noH = arm.holdings.get(m.tokens[1].tokenId);
+				if (!yesH || !noH) continue;
+				if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
+					continue;
+				const matched = Math.min(yesH.shares, noH.shares);
+				const mergeable =
+					Math.floor((matched - mergeSim.safetyBufferShares) * 100) / 100;
+				if (!(mergeable >= mergeSim.minMergeShares)) continue;
+
+				const yesRet = retireMergedLotsFifo(yesH.lots, mergeable);
+				const noRet = retireMergedLotsFifo(noH.lots, mergeable);
+				const applyRet = (h: HoldingState, remaining: typeof yesH.lots) => {
+					h.lots = remaining;
+					const nextShares = remaining.reduce((s, l) => s + l.shares, 0);
+					h.shares = nextShares <= EPS ? 0 : nextShares;
+					h.costUsdc =
+						h.shares === 0 ? 0 : remaining.reduce((s, l) => s + l.costUsdc, 0);
+				};
+				// Keep HoldingState in arm.holdings even when shares hits 0 so h.feesUsdc/h.rebateUsdc settle.
+				applyRet(yesH, yesRet.remaining);
+				applyRet(noH, noRet.remaining);
+
+				const prev = arm.mergesByMarket.get(m.conditionId) ?? {
+					count: 0,
+					mergedPairs: 0,
+					proceedsUsdc: 0,
+					costRetiredUsdc: 0,
+					gasUsdc: 0,
+				};
+				prev.count += 1;
+				prev.mergedPairs += mergeable;
+				prev.proceedsUsdc += mergeable * 1.0;
+				prev.costRetiredUsdc += yesRet.retiredCostUsdc + noRet.retiredCostUsdc;
+				prev.gasUsdc += mergeSim.gasUsdPerMerge;
+				arm.mergesByMarket.set(m.conditionId, prev);
+			}
+		}
+
+		// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
+		if (scoreThisCycle && (isRewardsMaker || hasRewardsBand)) {
+			for (const m of markets) {
+				const yesBook = lookupBook(
+					snap.books,
+					booksLower,
+					m.conditionId,
+					m.tokens[0].tokenId,
+				);
+				const mktOrders = arm.ownOrders
+					.filter(
+						(o) =>
+							o.conditionId === m.conditionId ||
+							o.tokenId === m.tokens[0].tokenId ||
+							o.tokenId === m.tokens[1].tokenId,
+					)
+					.map((o) => ({
+						tokenId: o.tokenId,
+						side: o.side ?? ("BUY" as const),
+						price: o.limitPrice,
+						shares: o.shares,
+					}));
+				const scoreRes = scoreRewardsMinute({
+					market: m,
+					nowMs,
+					yesBook,
+					openOrders: mktOrders,
+					dailyGrossByUtcDay: arm.dailyGrossRewardsByUtcDay,
+				});
+				if (scoreRes.quoted) arm.quotedMinutes += 1;
+				if (scoreRes.scoring) arm.scoringMinutes += 1;
+			}
+		}
+	};
+
+	const planMarketForArm = (
+		arm: ArmState,
+		m: CatalogReplayMarketMeta,
+		hasRewardsBand: boolean,
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		nowMs: number,
+	): {
+		readonly planCancels: readonly { readonly orderId: string }[];
+		readonly planIntents: readonly ReplayIntentLike[];
+		readonly planTakes: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+			readonly limitPrice: number;
+			readonly shares: number;
+			readonly sizeUsdc: number;
+		}[];
+		readonly fairA: number | null;
+		readonly gameKey: string;
+	} => {
+		const tickSize = tickSizeAt(m, nowMs);
+		let planCancels: readonly { readonly orderId: string }[];
+		let planIntents: readonly ReplayIntentLike[];
+		let planTakes: readonly {
+			readonly tokenId: string;
+			readonly outcome: string;
+			readonly limitPrice: number;
+			readonly shares: number;
+			readonly sizeUsdc: number;
+		}[] = [];
+		let fairA: number | null;
+		let gameKey: string;
+
+		if (isRewardsMaker) {
+			const mktOpen = arm.ownOrders.filter(
+				(o) =>
+					o.conditionId === m.conditionId ||
+					o.tokenId === m.tokens[0].tokenId ||
+					o.tokenId === m.tokens[1].tokenId,
+			);
+			const holdsInventory =
+				(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+				(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
+			if (
+				arm.selectorState !== null &&
+				!arm.selectorState.admittedIds.has(m.conditionId) &&
+				!holdsInventory
+			) {
+				fairA = null;
+				gameKey = "rewards";
+				arm.refusedByReason.selector_excluded =
+					(arm.refusedByReason.selector_excluded ?? 0) + 1;
+				arm.plans += 1;
+				planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+				planIntents = [];
+			} else {
+				const pit = rewardsParamsAt(m, nowMs);
+				const yesBookSnap = lookupBook(
+					snap.books,
+					booksLower,
+					m.conditionId,
+					m.tokens[0].tokenId,
+				);
+				const noBookSnap = lookupBook(
+					snap.books,
+					booksLower,
+					m.conditionId,
+					m.tokens[1].tokenId,
+				);
+				fairA = null;
+				gameKey = "rewards";
+				if (
+					pit.closed === true ||
+					!pit.hasParams ||
+					pit.maxSpreadCents === null ||
+					!(pit.maxSpreadCents > 0) ||
+					pit.minSizeShares === null ||
+					!(pit.minSizeShares > 0)
+				) {
+					const reason =
+						pit.closed === true
+							? "market_closed"
+							: "rewards_params_unavailable";
+					arm.refusedByReason[reason] = (arm.refusedByReason[reason] ?? 0) + 1;
+					arm.plans += 1;
+					planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+					planIntents = [];
+				} else {
+					const rmOpen: RewardsMakerOpenOrder[] = mktOpen.map((o) => ({
+						orderId: o.orderId,
+						tokenId: o.tokenId,
+						side: "BUY",
+						price: o.limitPrice,
+						shares: o.shares,
+						placedAtMs: o.placedAtMs,
+					}));
+					const weatherSpec = weatherSpecs.get(m.conditionId);
+					const weatherState =
+						weatherSpec && metarTimeline
+							? metarTimeline.at(weatherSpec, nowMs)
+							: null;
+					const rmPlan = planRewardsMakerQuotes({
+						input: {
+							conditionId: m.conditionId,
+							yesTokenId: m.tokens[0].tokenId,
+							noTokenId: m.tokens[1].tokenId,
+							tickSize,
+							acceptingOrders: pit.acceptingOrders === true,
+							minOrderUsdc: m.minOrderUsdc,
+							rewardsMaxSpreadCents: pit.maxSpreadCents,
+							rewardsMinSizeShares: pit.minSizeShares,
+							weatherFloor: weatherState
+								? {
+										unit: weatherState.unit,
+										bracketMaxInclusive: weatherState.bracketMaxInclusive,
+										observedHigh: weatherState.observedHigh,
+									}
+								: null,
+							yesBook:
+								yesBookSnap &&
+								yesBookSnap.bid !== null &&
+								yesBookSnap.ask !== null
+									? { bestBid: yesBookSnap.bid, bestAsk: yesBookSnap.ask }
+									: null,
+							noBook:
+								noBookSnap && noBookSnap.bid !== null && noBookSnap.ask !== null
+									? { bestBid: noBookSnap.bid, bestAsk: noBookSnap.ask }
+									: null,
+							holdings: m.tokens
+								.filter((tok) => arm.holdings.has(tok.tokenId))
+								.map((tok) => {
+									const h = arm.holdings.get(tok.tokenId) as HoldingState;
+									return {
+										tokenId: tok.tokenId,
+										shares: h.shares,
+										costUsdc: h.costUsdc,
+									};
+								}),
+							openOrders: rmOpen,
+							nowMs,
+							endDateMs: parseStartMs(m.endDateIso),
+							bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
+							metadataObservedAtMs: pit.hasParams ? nowMs : null,
+							accountObservedAtMs: nowMs,
+							weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+						},
+						config: arm.config as RewardsMakerConfig,
+					});
+					arm.refusedByReason[rmPlan.reason] =
+						(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
+					arm.plans += 1;
+					planCancels = rmPlan.cancellations;
+					// Use exact float shares * limitPrice so 0.001-tick markets avoid rounding churn/undersize.
+					planIntents = rmPlan.orders.map((o) => ({
+						tokenId: o.tokenId,
+						outcome: o.outcome,
+						level: 0,
+						limitPrice: o.limitPrice,
+						shares: o.shares,
+						sizeUsdc: o.shares * o.limitPrice,
+					}));
+				}
+			}
+		} else {
+			const ctx = buildPlannerContextForMarket(
+				arm,
+				m,
+				snap,
+				booksLower,
+				nowMs,
+				hasRewardsBand,
+			);
+			const {
+				mmCfg,
+				tokens,
+				ownOrders,
+				account,
+				rewardsFacts,
+				weatherState,
+				externalFair,
+			} = ctx;
+			if (hasRewardsBand) {
+				const holdsInventory =
+					(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+					(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
+				if (
+					arm.selectorState !== null &&
+					!arm.selectorState.admittedIds.has(m.conditionId) &&
+					!holdsInventory
+				) {
+					arm.refusedByReason.selector_excluded =
+						(arm.refusedByReason.selector_excluded ?? 0) + 1;
+					arm.plans += 1;
+					planCancels = ownOrders.map((o) => ({ orderId: o.orderId }));
+					planIntents = [];
+					fairA = null;
+					gameKey = "rewards";
+				} else {
+					const plan = planRewardsOverlay(
+						{
+							nowMs,
+							conditionId: m.conditionId,
+							tokens,
+							game: null,
+							account,
+							ownOrders,
+							...(rewardsFacts ? { rewards: rewardsFacts } : {}),
+							endDateMs: parseStartMs(m.endDateIso),
+							externalSignals: {
+								weatherFloor: weatherState
+									? {
+											unit: weatherState.unit,
+											bracketMaxInclusive: weatherState.bracketMaxInclusive,
+											observedHigh: weatherState.observedHigh,
+										}
+									: null,
+								weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+							},
+						},
+						mmCfg,
+					);
+					const rk = plan.detail
+						? `${plan.reason}:${plan.detail}`
+						: plan.reason;
+					arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+					arm.plans += 1;
+					if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+					if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+					planCancels = plan.cancels;
+					planIntents = plan.intents;
+					fairA = plan.diagnostics.fairA;
+					gameKey = "rewards";
+				}
+			} else if (isV3Arm(mmCfg)) {
+				const game = gameStateAt(
+					m,
+					startByCond.get(m.conditionId) ?? null,
+					nowMs,
+				);
+				const v3Input: MarketMakerV3Input = {
+					nowMs,
+					conditionId: m.conditionId,
+					tokens,
+					game,
+					account,
+					ownOrders,
+					externalFair,
+					endDateMs: parseStartMs(m.endDateIso),
+				};
+				const v3Plan = planV3Intelligent(
+					v3Input,
+					mmCfg as unknown as MarketMakerV3Config,
+				);
+				const rk = v3Plan.detail
+					? `${v3Plan.reason}:${v3Plan.detail}`
+					: v3Plan.reason;
+				arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+				arm.plans += 1;
+				if (v3Plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+				if (v3Plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+				planCancels = v3Plan.cancels;
+				planIntents = [...v3Plan.intents, ...v3Plan.sellIntents];
+				fairA = v3Plan.diagnostics.pStarA;
+				gameKey = planner.gameStateKey(game);
+			} else {
+				const game = gameStateAt(
+					m,
+					startByCond.get(m.conditionId) ?? null,
+					nowMs,
+				);
+				const plan = planner.plan(
+					{
+						nowMs,
+						conditionId: m.conditionId,
+						tokens,
+						game,
+						account,
+						ownOrders,
+					},
+					mmCfg,
+				);
+				const rk = plan.detail ? `${plan.reason}:${plan.detail}` : plan.reason;
+				arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+				arm.plans += 1;
+				if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
+				if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
+				planCancels = plan.cancels;
+				planIntents = plan.intents;
+				planTakes = plan.takes ?? [];
+				fairA = plan.diagnostics.fairA;
+				gameKey = planner.gameStateKey(game);
+			}
+		}
+		return { planCancels, planIntents, planTakes, fairA, gameKey };
+	};
+
+	const executeCancelItems = async (
+		arm: ArmState,
+		items: readonly {
+			readonly orderId: string;
+			readonly marketConditionId?: string;
+			readonly isTakeCancel?: boolean;
+		}[],
+		opts?: {
+			readonly on404?: (item: {
+				readonly orderId: string;
+				readonly marketConditionId?: string;
+				readonly isTakeCancel?: boolean;
+			}) => void;
+			readonly on204?: (item: {
+				readonly orderId: string;
+				readonly marketConditionId?: string;
+				readonly isTakeCancel?: boolean;
+			}) => void;
+		},
+	): Promise<{ readonly sawBootLost: boolean }> => {
+		let sawBootLost = false;
+		if (items.length === 0 || arm.faulted) return { sawBootLost };
+		if (useBatched) {
+			const cancelResults = await sendCommandsChunked(
+				items.map((c) => ({
+					op: "cancel" as const,
+					account_id: arm.accountId,
+					starting_balance_usdc: options.startingBalanceUsdc,
+					order_id: c.orderId,
+				})),
+			);
+			for (const r of cancelResults) {
+				const item = items[r.index] as (typeof items)[number];
+				if (r.status === 204) {
+					arm.ownOrders = arm.ownOrders.filter(
+						(o) => o.orderId !== item.orderId,
+					);
+					opts?.on204?.(item);
+				} else if (r.status === 404) {
+					arm.ownOrders = arm.ownOrders.filter(
+						(o) => o.orderId !== item.orderId,
+					);
+					opts?.on404?.(item);
+				} else if (r.status === 410) {
+					stateLostEvents += 1;
+					sawBootLost = true;
+					arm.ownOrders = [];
+					arm.fillCursor = 0;
+					break;
+				} else if (
+					r.status === 503 &&
+					detailCode(new CatalogHttpError(503, r.detail)) ===
+						"paper_account_faulted"
+				) {
+					arm.faulted = true;
+					accountFaults += 1;
+					arm.ownOrders = [];
+					break;
+				} else {
+					throw new CatalogHttpError(r.status, r.detail);
+				}
+			}
+		} else {
+			for (const item of items) {
+				let canceled = true;
+				try {
+					canceled = await client.cancel(arm.accountId, item.orderId);
+				} catch (err) {
+					if (err instanceof CatalogHttpError && err.status === 410) {
+						stateLostEvents += 1;
+						sawBootLost = true;
+						arm.ownOrders = [];
+						break;
+					}
+					if (
+						err instanceof CatalogHttpError &&
+						err.status === 503 &&
+						detailCode(err) === "paper_account_faulted"
+					) {
+						arm.faulted = true;
+						accountFaults += 1;
+						arm.ownOrders = [];
+						break;
+					}
+					throw err;
+				}
+				arm.ownOrders = arm.ownOrders.filter((o) => o.orderId !== item.orderId);
+				if (canceled) {
+					opts?.on204?.(item);
+				} else {
+					opts?.on404?.(item);
+				}
+			}
+		}
+		return { sawBootLost };
+	};
+
+	const executePlaceItems = async (
+		arm: ArmState,
+		items: readonly {
+			readonly market: CatalogReplayMarketMeta;
+			readonly intent: ReplayIntentLike;
+			readonly fairA: number | null;
+			readonly gameKey: string;
+			readonly validatedSide?: "BUY" | "SELL";
+		}[],
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		arrivalNowMs: number,
+	): Promise<{
+		readonly sawBootLost: boolean;
+		readonly sawBootChange: boolean;
+	}> => {
+		let sawBootLost = false;
+		let sawBootChange = false;
+		if (items.length === 0 || arm.faulted) {
+			return { sawBootLost, sawBootChange };
+		}
+		const pendingSellSharesByToken = new Map<string, number>();
+		const prepared: {
+			market: CatalogReplayMarketMeta;
+			tokenId: string;
+			side: "BUY" | "SELL";
+			level: number;
+			limitPrice: number;
+			shares: number;
+			queueAtPlacement: number;
+			fairAtPlacement: number | null;
+			gameKey: string;
+			req: PlaceMakerRequest;
+		}[] = [];
+		for (const item of items) {
+			const side =
+				item.validatedSide ??
+				resolveValidatedIntentSide(arm, item.intent, pendingSellSharesByToken);
+			if (side === null) continue;
+			arm.seq += 1;
+			arm.hasInteracted = true;
+			const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
+			const tokBook = lookupBook(
+				snap.books,
+				booksLower,
+				item.market.conditionId,
+				item.intent.tokenId,
+			);
+			const queueAtPlacement = computeQueueAtPlacement(
+				tokBook,
+				side,
+				item.intent.limitPrice,
+			);
+			const outcome =
+				tokenMeta.get(item.intent.tokenId)?.tapeOutcome ||
+				item.intent.outcome ||
+				"0";
+			prepared.push({
+				market: item.market,
+				tokenId: item.intent.tokenId,
+				side,
+				level: item.intent.level,
+				limitPrice: item.intent.limitPrice,
+				shares: item.intent.shares,
+				queueAtPlacement,
+				fairAtPlacement:
+					item.fairA === null
+						? null
+						: item.intent.tokenId === item.market.tokens[0].tokenId
+							? item.fairA
+							: Number((1 - item.fairA).toFixed(8)),
+				gameKey: item.gameKey,
+				req: {
+					account_id: arm.accountId,
+					starting_balance_usdc: options.startingBalanceUsdc,
+					client_order_id: clientOrderId,
+					market_id: `prediction-market:polymarket:${item.market.conditionId}`,
+					token_id: item.intent.tokenId,
+					maker_post_only: true,
+					outcome,
+					side,
+					size_usdc: item.intent.sizeUsdc,
+					limit_price: item.intent.limitPrice,
+					attributes: {
+						token_id: item.intent.tokenId,
+						orderType: "GTC",
+						placement: "limit",
+					},
+				},
+			});
+		}
+		if (prepared.length === 0) return { sawBootLost, sawBootChange };
+
+		const applyPlaceReceipt = (
+			metaItem: (typeof prepared)[number],
+			receipt: PaperOrderReceipt,
+		): boolean => {
+			if (receipt.bootId && receipt.bootId !== bootKey) {
+				handleBootTransition(receipt.bootId, arrivalNowMs);
+				sawBootLost = true;
+				sawBootChange = true;
+				return false;
+			}
+			const genPrefix = bootKey ?? `g${bootGen}`;
+			placementQueueByOrder.set(
+				`${genPrefix}:${receipt.order_id}`,
+				metaItem.queueAtPlacement,
+			);
+			if (receipt.status === "open" || receipt.status === "partial") {
+				const orig = Number(receipt.attributes.originalSize ?? metaItem.shares);
+				const matched = Number(receipt.attributes.sizeMatched ?? 0);
+				const remaining = orig - matched;
+				if (remaining > EPS) {
+					arm.ownOrders.push({
+						orderId: receipt.order_id,
+						conditionId: metaItem.market.conditionId,
+						tokenId: metaItem.tokenId,
+						level: metaItem.level,
+						limitPrice: metaItem.limitPrice,
+						shares: remaining,
+						placedAtMs: arrivalNowMs,
+						fairAtPlacement: metaItem.fairAtPlacement,
+						gameStateKeyAtPlacement: metaItem.gameKey,
+						...(metaItem.side === "SELL" ? { side: "SELL" as const } : {}),
+					});
+				}
+			}
+			return true;
+		};
+
+		if (useBatched) {
+			const placeResults = await sendCommandsChunked(
+				prepared.map((x) => ({ op: "place_maker" as const, request: x.req })),
+			);
+			for (const r of placeResults) {
+				const metaItem = prepared[r.index];
+				if (!metaItem) continue;
+				if (r.status === 422) {
+					const code = detailCode(new CatalogHttpError(422, r.detail));
+					placeRefused += 1;
+					placeRefusedByReason[code] = (placeRefusedByReason[code] ?? 0) + 1;
+					arm.postOnlyRejects += 1;
+					continue;
+				}
+				if (r.status === 410) {
+					stateLostEvents += 1;
+					sawBootLost = true;
+					arm.ownOrders = [];
+					arm.fillCursor = 0;
+					break;
+				}
+				if (
+					r.status === 503 &&
+					detailCode(new CatalogHttpError(503, r.detail)) ===
+						"paper_account_faulted"
+				) {
+					arm.faulted = true;
+					accountFaults += 1;
+					arm.ownOrders = [];
+					break;
+				}
+				if (r.status !== 200 || !r.body) {
+					throw new CatalogHttpError(r.status, r.detail);
+				}
+				if (!applyPlaceReceipt(metaItem, r.body)) break;
+			}
+		} else {
+			for (const metaItem of prepared) {
+				let receipt: PaperOrderReceipt;
+				try {
+					receipt = await client.placeMaker(metaItem.req);
+				} catch (err) {
+					if (err instanceof CatalogHttpError && err.status === 422) {
+						const code = detailCode(err);
+						placeRefused += 1;
+						placeRefusedByReason[code] = (placeRefusedByReason[code] ?? 0) + 1;
+						arm.postOnlyRejects += 1;
+						continue;
+					}
+					if (err instanceof CatalogHttpError && err.status === 410) {
+						stateLostEvents += 1;
+						sawBootLost = true;
+						arm.ownOrders = [];
+						break;
+					}
+					if (
+						err instanceof CatalogHttpError &&
+						err.status === 503 &&
+						detailCode(err) === "paper_account_faulted"
+					) {
+						arm.faulted = true;
+						accountFaults += 1;
+						arm.ownOrders = [];
+						break;
+					}
+					throw err;
+				}
+				if (!applyPlaceReceipt(metaItem, receipt)) break;
+			}
+		}
+		return { sawBootLost, sawBootChange };
+	};
+
+	const executeTakeItems = async (
+		arm: ArmState,
+		items: readonly {
+			readonly market: CatalogReplayMarketMeta;
+			readonly take: {
+				readonly tokenId: string;
+				readonly outcome: string;
+				readonly limitPrice: number;
+				readonly shares: number;
+				readonly sizeUsdc: number;
+			};
+		}[],
+		racedTakeMarkets: ReadonlySet<string>,
+		arrivalNowMs: number,
+	): Promise<{
+		readonly sawBootLost: boolean;
+		readonly sawBootChange: boolean;
+	}> => {
+		let sawBootLost = false;
+		let sawBootChange = false;
+		if (items.length === 0 || arm.faulted) {
+			return { sawBootLost, sawBootChange };
+		}
+		for (const item of items) {
+			const m = item.market;
+			const take = item.take;
+			if (racedTakeMarkets.has(m.conditionId)) continue;
+			const takerFeeRate = resolvePitTakerFeeRate(m, arrivalNowMs);
+			if (takerFeeRate === null) {
+				arm.takesRefusedByReason.taker_fee_unknown =
+					(arm.takesRefusedByReason.taker_fee_unknown ?? 0) + 1;
+				continue;
+			}
+			arm.seq += 1;
+			arm.hasInteracted = true;
+			const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
+			const outcome =
+				tokenMeta.get(take.tokenId)?.tapeOutcome || take.outcome || "0";
+			const req: PlaceTakerFokRequest = {
+				account_id: arm.accountId,
+				starting_balance_usdc: options.startingBalanceUsdc,
+				client_order_id: clientOrderId,
+				market_id: `prediction-market:polymarket:${m.conditionId}`,
+				token_id: take.tokenId,
+				maker_post_only: false,
+				outcome,
+				side: "BUY",
+				size_usdc: take.sizeUsdc,
+				limit_price: take.limitPrice,
+				attributes: {
+					token_id: take.tokenId,
+					condition_id: m.conditionId,
+					orderType: "FOK",
+					placement: "market_fok",
+				},
+			};
+			if (useBatched) {
+				const [r0] = await sendCommandsChunked([
+					{ op: "place_taker_fok", request: req },
+				]);
+				if (!r0) continue;
+				if (r0.status === 409) {
+					arm.takesNoMatch += 1;
+					arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, arrivalNowMs);
+					continue;
+				}
+				if (r0.status === 422) {
+					const code = detailCode(new CatalogHttpError(422, r0.detail));
+					arm.takesRefusedByReason[code] =
+						(arm.takesRefusedByReason[code] ?? 0) + 1;
+					arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, arrivalNowMs);
+					continue;
+				}
+				if (r0.status === 410) {
+					stateLostEvents += 1;
+					sawBootLost = true;
+					arm.ownOrders = [];
+					arm.fillCursor = 0;
+					break;
+				}
+				if (
+					r0.status === 503 &&
+					detailCode(new CatalogHttpError(503, r0.detail)) ===
+						"paper_account_faulted"
+				) {
+					arm.faulted = true;
+					accountFaults += 1;
+					arm.ownOrders = [];
+					break;
+				}
+				if (r0.status !== 200 || !r0.body) {
+					throw new CatalogHttpError(r0.status, r0.detail);
+				}
+				if (r0.body.bootId && r0.body.bootId !== bootKey) {
+					handleBootTransition(r0.body.bootId, arrivalNowMs);
+					sawBootLost = true;
+					sawBootChange = true;
+					break;
+				}
+				recordTakerReceiptFeePatch(arm, r0.body, takerFeeRate);
+			} else {
+				if (typeof client.placeTakerFok !== "function") {
+					throw new Error(
+						"catalog client does not implement placeTakerFok (Path B required)",
+					);
+				}
+				let receipt: PaperOrderReceipt;
+				try {
+					receipt = await client.placeTakerFok(req);
+				} catch (err) {
+					if (err instanceof CatalogHttpError && err.status === 409) {
+						arm.takesNoMatch += 1;
+						arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, arrivalNowMs);
+						continue;
+					}
+					if (err instanceof CatalogHttpError && err.status === 422) {
+						const code = detailCode(err);
+						arm.takesRefusedByReason[code] =
+							(arm.takesRefusedByReason[code] ?? 0) + 1;
+						arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, arrivalNowMs);
+						continue;
+					}
+					if (err instanceof CatalogHttpError && err.status === 410) {
+						stateLostEvents += 1;
+						sawBootLost = true;
+						arm.ownOrders = [];
+						break;
+					}
+					if (
+						err instanceof CatalogHttpError &&
+						err.status === 503 &&
+						detailCode(err) === "paper_account_faulted"
+					) {
+						arm.faulted = true;
+						accountFaults += 1;
+						arm.ownOrders = [];
+						break;
+					}
+					throw err;
+				}
+				if (receipt.bootId && receipt.bootId !== bootKey) {
+					handleBootTransition(receipt.bootId, arrivalNowMs);
+					sawBootLost = true;
+					sawBootChange = true;
+					break;
+				}
+				recordTakerReceiptFeePatch(arm, receipt, takerFeeRate);
+			}
+		}
+		return { sawBootLost, sawBootChange };
+	};
+
+	let lastSampledMinuteBucket = -1;
+	let exhausted = false;
+	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
+		const minNextMs = ceilNsToMs(lastNowNsBig);
+		const targetMs = hasExplicitEnd
+			? Math.max(Math.min(stepMs, endMs), minNextMs)
+			: Math.max(stepMs, minNextMs);
+		const wantL2Band =
+			enableRewardsSubstrate &&
+			Math.floor(targetMs / 60_000) > lastSampledMinuteBucket;
+		const step0 = await advanceAndSyncSubStep(targetMs, {
+			wantL2Band,
+			syncArms: useLatencyLoop,
+		});
+		const { adv, nowMs, scoreThisCycle } = step0;
+		let curSnap = step0.snap;
+		let curBooksLower = step0.booksLower;
+		let curNowMs = nowMs;
+		cycles += 1;
+
+		const nowMinuteBucket = Math.floor(nowMs / 60_000);
 
 		if (scoreThisCycle && anyRewardsSelector) {
 			const cutoffMs = nowMs - DAY_MS;
@@ -3237,8 +4446,8 @@ export async function runCatalogReplay(
 			for (const m of markets) {
 				const live = liveMinuteHistoryByCond.get(m.conditionId) ?? [];
 				const yesBookSnap = lookupBook(
-					snap.books,
-					booksLower,
+					curSnap.books,
+					curBooksLower,
 					m.conditionId,
 					m.tokens[0].tokenId,
 				);
@@ -3291,8 +4500,8 @@ export async function runCatalogReplay(
 						selectorVersion: st.resolved,
 						markets,
 						nowMs,
-						books: snap.books,
-						booksLower,
+						books: curSnap.books,
+						booksLower: curBooksLower,
 						priceHistoryByCond: combinedHistoryByCond,
 						scoringSlotCapUsd: st.scoringSlotCapUsd,
 						maxMarkets: st.maxMarkets,
@@ -3332,426 +4541,460 @@ export async function runCatalogReplay(
 			}
 		}
 
-		for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
-			const arm = arms[armIdx] as (typeof arms)[number];
-			const hasRewardsBand = armRewardsFlags[armIdx] === true;
-			if (arm.faulted) continue;
-			if (useBatched && (adv.open_orders || adv.fills)) {
-				await syncArmFromBatch(arm, adv, nowMs);
-			} else {
-				await syncArm(arm, nowMs);
-			}
-			if (arm.faulted || arm.gapUnknown) continue;
-
-			// Opt-in Arm 3 TS-only slot-cap recycling simulation (task.1791071372).
-			if (mergeSim) {
-				for (const m of markets) {
-					const yesH = arm.holdings.get(m.tokens[0].tokenId);
-					const noH = arm.holdings.get(m.tokens[1].tokenId);
-					if (!yesH || !noH) continue;
-					if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
-						continue;
-					const matched = Math.min(yesH.shares, noH.shares);
-					const mergeable =
-						Math.floor((matched - mergeSim.safetyBufferShares) * 100) / 100;
-					if (!(mergeable >= mergeSim.minMergeShares)) continue;
-
-					const yesRet = retireMergedLotsFifo(yesH.lots, mergeable);
-					const noRet = retireMergedLotsFifo(noH.lots, mergeable);
-					const applyRet = (h: HoldingState, remaining: typeof yesH.lots) => {
-						h.lots = remaining;
-						const nextShares = remaining.reduce((s, l) => s + l.shares, 0);
-						h.shares = nextShares <= EPS ? 0 : nextShares;
-						h.costUsdc =
-							h.shares === 0
-								? 0
-								: remaining.reduce((s, l) => s + l.costUsdc, 0);
-					};
-					// Keep HoldingState in arm.holdings even when shares hits 0 so h.feesUsdc/h.rebateUsdc settle.
-					applyRet(yesH, yesRet.remaining);
-					applyRet(noH, noRet.remaining);
-
-					const prev = arm.mergesByMarket.get(m.conditionId) ?? {
-						count: 0,
-						mergedPairs: 0,
-						proceedsUsdc: 0,
-						costRetiredUsdc: 0,
-						gasUsdc: 0,
-					};
-					prev.count += 1;
-					prev.mergedPairs += mergeable;
-					prev.proceedsUsdc += mergeable * 1.0;
-					prev.costRetiredUsdc +=
-						yesRet.retiredCostUsdc + noRet.retiredCostUsdc;
-					prev.gasUsdc += mergeSim.gasUsdPerMerge;
-					arm.mergesByMarket.set(m.conditionId, prev);
+		if (!useLatencyLoop) {
+			for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
+				const arm = arms[armIdx] as (typeof arms)[number];
+				const hasRewardsBand = armRewardsFlags[armIdx] === true;
+				if (arm.faulted) continue;
+				if (useBatched && (adv.open_orders || adv.fills)) {
+					await syncArmFromBatch(arm, adv, nowMs);
+				} else {
+					await syncArm(arm, nowMs);
 				}
-			}
+				if (arm.faulted || arm.gapUnknown) continue;
+				runMergeSimAndRewardsScore(
+					arm,
+					hasRewardsBand,
+					curSnap,
+					curBooksLower,
+					nowMs,
+					scoreThisCycle,
+				);
 
-			// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
-			if (scoreThisCycle && (isRewardsMaker || hasRewardsBand)) {
+				const pendingCancels: {
+					orderId: string;
+				}[] = [];
+				const pendingSellSharesByToken = new Map<string, number>();
+				const pendingIntents: {
+					market: CatalogReplayMarketMeta;
+					intent: ReplayIntentLike;
+					fairA: number | null;
+					gameKey: string;
+					validatedSide: "BUY" | "SELL";
+				}[] = [];
+				let sawBootLost = false;
 				for (const m of markets) {
-					const yesBook = lookupBook(
-						snap.books,
-						booksLower,
-						m.conditionId,
-						m.tokens[0].tokenId,
-					);
-					const mktOrders = arm.ownOrders
-						.filter(
-							(o) =>
-								o.conditionId === m.conditionId ||
-								o.tokenId === m.tokens[0].tokenId ||
-								o.tokenId === m.tokens[1].tokenId,
-						)
-						.map((o) => ({
-							tokenId: o.tokenId,
-							side: o.side ?? ("BUY" as const),
-							price: o.limitPrice,
-							shares: o.shares,
-						}));
-					const scoreRes = scoreRewardsMinute({
-						market: m,
+					const planned = planMarketForArm(
+						arm,
+						m,
+						hasRewardsBand,
+						curSnap,
+						curBooksLower,
 						nowMs,
-						yesBook,
-						openOrders: mktOrders,
-						dailyGrossByUtcDay: arm.dailyGrossRewardsByUtcDay,
-					});
-					if (scoreRes.quoted) arm.quotedMinutes += 1;
-					if (scoreRes.scoring) arm.scoringMinutes += 1;
+					);
+					if (planned.planTakes.length > 0) {
+						let sawCancelRace = false;
+						const cRes = await executeCancelItems(arm, planned.planCancels, {
+							on404: () => {
+								sawCancelRace = true;
+							},
+						});
+						if (cRes.sawBootLost) sawBootLost = true;
+						if (arm.faulted || sawBootLost) break;
+						if (sawCancelRace) {
+							arm.takesSkippedCancelRace += 1;
+							continue;
+						}
+						const tRes = await executeTakeItems(
+							arm,
+							planned.planTakes.map((take) => ({ market: m, take })),
+							new Set(),
+							nowMs,
+						);
+						if (tRes.sawBootLost) sawBootLost = true;
+						if (arm.faulted || sawBootLost) break;
+						continue;
+					}
+					if (useBatched) {
+						for (const c of planned.planCancels) {
+							pendingCancels.push({ orderId: c.orderId });
+						}
+						for (const q of planned.planIntents) {
+							// Keep 0/0/0 batched mode bit-identical: reserve SELL shares pre-cancel.
+							const side = resolveValidatedIntentSide(
+								arm,
+								q,
+								pendingSellSharesByToken,
+							);
+							if (side === null) continue;
+							pendingIntents.push({
+								market: m,
+								intent: q,
+								fairA: planned.fairA,
+								gameKey: planned.gameKey,
+								validatedSide: side,
+							});
+						}
+						continue;
+					}
+					const cRes = await executeCancelItems(arm, planned.planCancels);
+					if (cRes.sawBootLost) sawBootLost = true;
+					if (arm.faulted || sawBootLost) break;
+					const pRes = await executePlaceItems(
+						arm,
+						planned.planIntents.map((intent) => ({
+							market: m,
+							intent,
+							fairA: planned.fairA,
+							gameKey: planned.gameKey,
+						})),
+						curSnap,
+						curBooksLower,
+						nowMs,
+					);
+					if (pRes.sawBootLost) sawBootLost = true;
+					if (arm.faulted || sawBootLost) break;
+				}
+				if (useBatched && !arm.faulted && !sawBootLost) {
+					const cRes = await executeCancelItems(arm, pendingCancels);
+					if (cRes.sawBootLost) sawBootLost = true;
+					if (!arm.faulted && !sawBootLost && pendingIntents.length > 0) {
+						await executePlaceItems(
+							arm,
+							pendingIntents,
+							curSnap,
+							curBooksLower,
+							nowMs,
+						);
+					}
 				}
 			}
-
-			const pendingSellSharesByToken = new Map<string, number>();
-			const pendingCancels: {
-				cmd: CatalogBatchCommand;
-				orderId: string;
+		} else {
+			// Latency + sub-cycle frameCancels execution loop (Slice 2b + Slice 3).
+			const cycleStartMs = nowMs;
+			const nextCycleMs = hasExplicitEnd
+				? Math.min(stepMs + options.cycleMs, endMs)
+				: stepMs + options.cycleMs;
+			const cyclePlans: {
+				readonly arm: ArmState;
+				readonly hasRewardsBand: boolean;
+				aborted: boolean;
+				readonly cancels: {
+					readonly orderId: string;
+					readonly marketConditionId: string;
+					readonly isTakeCancel: boolean;
+				}[];
+				readonly takes: {
+					readonly market: CatalogReplayMarketMeta;
+					readonly take: {
+						readonly tokenId: string;
+						readonly outcome: string;
+						readonly limitPrice: number;
+						readonly shares: number;
+						readonly sizeUsdc: number;
+					};
+				}[];
+				readonly intents: {
+					readonly market: CatalogReplayMarketMeta;
+					readonly intent: ReplayIntentLike;
+					readonly fairA: number | null;
+					readonly gameKey: string;
+				}[];
+				readonly racedTakeMarkets: Set<string>;
+				readonly takeRaceCountedMarkets: Set<string>;
 			}[] = [];
-			const pendingPlaces: {
-				cmd: CatalogBatchCommand;
-				market: CatalogReplayMarketMeta;
-				tokenId: string;
-				side: "BUY" | "SELL";
-				level: number;
-				limitPrice: number;
-				shares: number;
-				queueAtPlacement: number;
-				fairAtPlacement: number | null;
-				gameKey: string;
-			}[] = [];
 
-			const recordTakerReceiptFeePatch = (
-				receipt: PaperOrderReceipt,
-				takerFeeRate: number,
-			): void => {
-				const genPrefix = bootKey ?? `g${bootGen}`;
-				const ok = `${genPrefix}:${receipt.order_id}`;
-				arm.takerOrders.add(ok);
-				placementQueueByOrder.set(ok, Number.NaN);
-				const filledShares = Number(
-					receipt.total_shares ?? receipt.attributes.sizeMatched ?? 0,
+			// Step 1: MergeSim, rewards minute scoring, and market planning at cycleStartMs (T).
+			for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
+				const arm = arms[armIdx] as (typeof arms)[number];
+				const hasRewardsBand = armRewardsFlags[armIdx] === true;
+				if (arm.faulted || arm.gapUnknown) continue;
+				runMergeSimAndRewardsScore(
+					arm,
+					hasRewardsBand,
+					curSnap,
+					curBooksLower,
+					cycleStartMs,
+					scoreThisCycle,
 				);
-				const fillPrice = Number(
-					receipt.fill_price ??
-						(filledShares > 0 ? receipt.filled_size_usdc / filledShares : 0),
-				);
-				const rawReceiptFee = Number(receipt.fees_usdc ?? 0);
-				if (
-					filledShares > EPS &&
-					rawReceiptFee <= EPS &&
-					takerFeeRate > 0 &&
-					!arm.patchedTakerFeeByOrder.has(ok)
-				) {
-					const patch = computeTakerFeeUsdc(
-						filledShares,
-						takerFeeRate,
-						fillPrice,
+				const cp = {
+					arm,
+					hasRewardsBand,
+					aborted: false,
+					cancels: [] as {
+						readonly orderId: string;
+						readonly marketConditionId: string;
+						readonly isTakeCancel: boolean;
+					}[],
+					takes: [] as {
+						readonly market: CatalogReplayMarketMeta;
+						readonly take: {
+							readonly tokenId: string;
+							readonly outcome: string;
+							readonly limitPrice: number;
+							readonly shares: number;
+							readonly sizeUsdc: number;
+						};
+					}[],
+					intents: [] as {
+						readonly market: CatalogReplayMarketMeta;
+						readonly intent: ReplayIntentLike;
+						readonly fairA: number | null;
+						readonly gameKey: string;
+					}[],
+					racedTakeMarkets: new Set<string>(),
+					takeRaceCountedMarkets: new Set<string>(),
+				};
+				for (const m of markets) {
+					const planned = planMarketForArm(
+						arm,
+						m,
+						hasRewardsBand,
+						curSnap,
+						curBooksLower,
+						cycleStartMs,
 					);
-					if (patch > 0) {
-						arm.patchedTakerFeeByOrder.set(ok, patch);
-						arm.takerFeePatchedCount += 1;
+					if (planned.planTakes.length > 0) {
+						for (const c of planned.planCancels) {
+							cp.cancels.push({
+								orderId: c.orderId,
+								marketConditionId: m.conditionId,
+								isTakeCancel: true,
+							});
+						}
+						for (const take of planned.planTakes) {
+							cp.takes.push({ market: m, take });
+						}
+						continue;
+					}
+					for (const c of planned.planCancels) {
+						cp.cancels.push({
+							orderId: c.orderId,
+							marketConditionId: m.conditionId,
+							isTakeCancel: false,
+						});
+					}
+					for (const intent of planned.planIntents) {
+						cp.intents.push({
+							market: m,
+							intent,
+							fairA: planned.fairA,
+							gameKey: planned.gameKey,
+						});
+					}
+				}
+				cyclePlans.push(cp);
+			}
+
+			// Step 2: Advance to cancelAtMs and placeAtMs (preserving strict CANCEL_THEN_TAKE).
+			const cancelAtMs = clampSubStep(
+				cycleStartMs + cancelLatencyMs,
+				nextCycleMs,
+			);
+			const placeAtMs = clampSubStep(
+				cycleStartMs + placeLatencyMs,
+				nextCycleMs,
+			);
+			let cycleBootChanged = false;
+			const maybeAdvanceTo = async (atMs: number): Promise<boolean> => {
+				if (exhausted) {
+					return false;
+				}
+				const minMs = ceilNsToMs(lastNowNsBig);
+				const target = Math.max(atMs, minMs);
+				if (target <= lastNowMs) return true;
+				if (hasExplicitEnd && lastNowMs >= endMs) return true;
+				const sub = await advanceAndSyncSubStep(target, { syncArms: true });
+				curSnap = sub.snap;
+				curBooksLower = sub.booksLower;
+				curNowMs = sub.nowMs;
+				if (sub.bootChanged) {
+					cycleBootChanged = true;
+					return false;
+				}
+				return true;
+			};
+
+			const runAllCancels = async (): Promise<void> => {
+				const active = cyclePlans.filter(
+					(cp) => !cp.arm.faulted && !cp.aborted && cp.cancels.length > 0,
+				);
+				if (active.length === 0) return;
+				if (cancelLatencyMs > 0) {
+					const ok = await maybeAdvanceTo(cancelAtMs);
+					if (!ok) return;
+				}
+				for (const cp of active) {
+					if (cp.arm.faulted || cp.aborted) continue;
+					const cRes = await executeCancelItems(cp.arm, cp.cancels, {
+						on404: (item) => {
+							if (item.isTakeCancel && item.marketConditionId) {
+								cp.racedTakeMarkets.add(item.marketConditionId);
+								if (!cp.takeRaceCountedMarkets.has(item.marketConditionId)) {
+									cp.takeRaceCountedMarkets.add(item.marketConditionId);
+									cp.arm.takesSkippedCancelRace += 1;
+								}
+							}
+						},
+					});
+					if (cRes.sawBootLost) {
+						cp.aborted = true;
+					}
+				}
+			};
+			const runAllPlaces = async (): Promise<void> => {
+				const active = cyclePlans.filter(
+					(cp) => !cp.arm.faulted && !cp.aborted && cp.intents.length > 0,
+				);
+				if (active.length === 0) return;
+				if (placeLatencyMs > 0) {
+					const ok = await maybeAdvanceTo(placeAtMs);
+					if (!ok) return;
+				}
+				for (const cp of active) {
+					if (cp.arm.faulted || cp.aborted) continue;
+					const pRes = await executePlaceItems(
+						cp.arm,
+						cp.intents,
+						curSnap,
+						curBooksLower,
+						curNowMs,
+					);
+					if (pRes.sawBootLost) {
+						cp.aborted = true;
+					}
+					if (pRes.sawBootChange) {
+						cycleBootChanged = true;
+						break;
+					}
+				}
+			};
+			const runAllTakes = async (): Promise<void> => {
+				const active = cyclePlans.filter(
+					(cp) => !cp.arm.faulted && !cp.aborted && cp.takes.length > 0,
+				);
+				if (active.length === 0) return;
+				if (Math.max(placeLatencyMs, cancelLatencyMs) > 0) {
+					const ok = await maybeAdvanceTo(Math.max(placeAtMs, cancelAtMs));
+					if (!ok) return;
+				}
+				for (const cp of active) {
+					if (cp.arm.faulted || cp.aborted) continue;
+					const tRes = await executeTakeItems(
+						cp.arm,
+						cp.takes,
+						cp.racedTakeMarkets,
+						curNowMs,
+					);
+					if (tRes.sawBootLost) {
+						cp.aborted = true;
+					}
+					if (tRes.sawBootChange) {
+						cycleBootChanged = true;
+						break;
 					}
 				}
 			};
 
-			let sawBootLost = false;
-			for (const m of markets) {
-				const tickSize = tickSizeAt(m, nowMs);
-				let planCancels: readonly { readonly orderId: string }[];
-				let planIntents: readonly ReplayIntentLike[];
-				let planTakes: readonly {
-					readonly tokenId: string;
-					readonly outcome: string;
-					readonly limitPrice: number;
-					readonly shares: number;
-					readonly sizeUsdc: number;
-				}[] = [];
-				let fairA: number | null;
-				let gameKey: string;
+			if (placeLatencyMs >= cancelLatencyMs) {
+				await runAllCancels();
+				if (!cycleBootChanged) await runAllTakes();
+				if (!cycleBootChanged) await runAllPlaces();
+			} else {
+				await runAllPlaces();
+				if (!cycleBootChanged) await runAllCancels();
+				if (!cycleBootChanged) await runAllTakes();
+			}
 
-				if (isRewardsMaker) {
-					const mktOpen = arm.ownOrders.filter(
-						(o) =>
-							o.conditionId === m.conditionId ||
-							o.tokenId === m.tokens[0].tokenId ||
-							o.tokenId === m.tokens[1].tokenId,
+			// Step 3: Sub-cycle eager frameCancels matching runtime.ts frameCancels().
+			if (
+				!cycleBootChanged &&
+				frameCheckMs > 0 &&
+				!isRewardsMaker &&
+				!exhausted &&
+				!(hasExplicitEnd && lastNowMs >= endMs)
+			) {
+				for (
+					let fMs = cycleStartMs + frameCheckMs;
+					fMs < nextCycleMs;
+					fMs += frameCheckMs
+				) {
+					if (exhausted || (hasExplicitEnd && lastNowMs >= endMs)) break;
+					if (fMs < lastNowMs) continue;
+					const anyOpen = arms.some(
+						(a) => !a.faulted && !a.gapUnknown && a.ownOrders.length > 0,
 					);
-					const holdsInventory =
-						(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
-						(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
-					if (
-						arm.selectorState !== null &&
-						!arm.selectorState.admittedIds.has(m.conditionId) &&
-						!holdsInventory
-					) {
-						fairA = null;
-						gameKey = "rewards";
-						arm.refusedByReason.selector_excluded =
-							(arm.refusedByReason.selector_excluded ?? 0) + 1;
-						arm.plans += 1;
-						planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
-						planIntents = [];
-					} else {
-						const pit = rewardsParamsAt(m, nowMs);
-						const yesBookSnap = lookupBook(
-							snap.books,
-							booksLower,
-							m.conditionId,
-							m.tokens[0].tokenId,
-						);
-						const noBookSnap = lookupBook(
-							snap.books,
-							booksLower,
-							m.conditionId,
-							m.tokens[1].tokenId,
-						);
-						fairA = null;
-						gameKey = "rewards";
-						if (
-							pit.closed === true ||
-							!pit.hasParams ||
-							pit.maxSpreadCents === null ||
-							!(pit.maxSpreadCents > 0) ||
-							pit.minSizeShares === null ||
-							!(pit.minSizeShares > 0)
-						) {
-							const reason =
-								pit.closed === true
-									? "market_closed"
-									: "rewards_params_unavailable";
-							arm.refusedByReason[reason] =
-								(arm.refusedByReason[reason] ?? 0) + 1;
-							arm.plans += 1;
-							planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
-							planIntents = [];
-						} else {
-							const rmOpen: RewardsMakerOpenOrder[] = mktOpen.map((o) => ({
-								orderId: o.orderId,
-								tokenId: o.tokenId,
-								side: "BUY",
-								price: o.limitPrice,
-								shares: o.shares,
-								placedAtMs: o.placedAtMs,
-							}));
-							const weatherSpec = weatherSpecs.get(m.conditionId);
-							const weatherState =
-								weatherSpec && metarTimeline
-									? metarTimeline.at(weatherSpec, nowMs)
-									: null;
-							const rmPlan = planRewardsMakerQuotes({
-								input: {
-									conditionId: m.conditionId,
-									yesTokenId: m.tokens[0].tokenId,
-									noTokenId: m.tokens[1].tokenId,
-									tickSize,
-									acceptingOrders: pit.acceptingOrders === true,
-									minOrderUsdc: m.minOrderUsdc,
-									rewardsMaxSpreadCents: pit.maxSpreadCents,
-									rewardsMinSizeShares: pit.minSizeShares,
-									weatherFloor: weatherState
-										? {
-												unit: weatherState.unit,
-												bracketMaxInclusive: weatherState.bracketMaxInclusive,
-												observedHigh: weatherState.observedHigh,
-											}
-										: null,
-									yesBook:
-										yesBookSnap &&
-										yesBookSnap.bid !== null &&
-										yesBookSnap.ask !== null
-											? { bestBid: yesBookSnap.bid, bestAsk: yesBookSnap.ask }
-											: null,
-									noBook:
-										noBookSnap &&
-										noBookSnap.bid !== null &&
-										noBookSnap.ask !== null
-											? { bestBid: noBookSnap.bid, bestAsk: noBookSnap.ask }
-											: null,
-									holdings: m.tokens
-										.filter((tok) => arm.holdings.has(tok.tokenId))
-										.map((tok) => {
-											const h = arm.holdings.get(tok.tokenId) as HoldingState;
-											return {
-												tokenId: tok.tokenId,
-												shares: h.shares,
-												costUsdc: h.costUsdc,
-											};
-										}),
-									openOrders: rmOpen,
-									nowMs,
-									endDateMs: parseStartMs(m.endDateIso),
-									bookObservedAtMs: yesBookSnap && noBookSnap ? nowMs : null,
-									metadataObservedAtMs: pit.hasParams ? nowMs : null,
-									accountObservedAtMs: nowMs,
-									weatherObservedAtMs: weatherState?.observedAtMs ?? null,
-								},
-								config: arm.config as RewardsMakerConfig,
-							});
-							arm.refusedByReason[rmPlan.reason] =
-								(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
-							arm.plans += 1;
-							planCancels = rmPlan.cancellations;
-							// Use exact float shares * limitPrice so 0.001-tick markets avoid rounding churn/undersize.
-							planIntents = rmPlan.orders.map((o) => ({
-								tokenId: o.tokenId,
-								outcome: o.outcome,
-								level: 0,
-								limitPrice: o.limitPrice,
-								shares: o.shares,
-								sizeUsdc: o.shares * o.limitPrice,
-							}));
+					if (!anyOpen) continue;
+					const frameTarget = Math.max(
+						clampSubStep(fMs, nextCycleMs),
+						ceilNsToMs(lastNowNsBig),
+					);
+					if (frameTarget > lastNowMs) {
+						const frameSub = await advanceAndSyncSubStep(frameTarget, {
+							syncArms: true,
+						});
+						curSnap = frameSub.snap;
+						curBooksLower = frameSub.booksLower;
+						curNowMs = frameSub.nowMs;
+						if (frameSub.bootChanged) {
+							cycleBootChanged = true;
+							break;
 						}
 					}
-				} else {
-					const mmCfg = arm.config as MarketMakerRewardsConfig;
-					const feeRateBps = m.feeRateBps ?? 0;
-					const pit = hasRewardsBand ? rewardsParamsAt(m, nowMs) : null;
-					const tokenAccepting = hasRewardsBand
-						? !(pit?.closed === true || pit?.acceptingOrders === false)
-						: (m.acceptingOrders ?? true);
-					const tokens: MarketMakerTokenFacts[] = m.tokens.map((tok) => {
-						const b = lookupBook(
-							snap.books,
-							booksLower,
-							m.conditionId,
-							tok.tokenId,
-						);
-						const hist = historyByToken.get(
-							tok.tokenId,
-						) as MarketMakerBookFrame[];
-						return {
-							tokenId: tok.tokenId,
-							outcome: tok.outcome,
-							book: b
-								? {
-										bestBid: b.bid,
-										bestBidShares: b.bid_size,
-										bestAsk: b.ask,
-										bestAskShares: b.ask_size,
-										observedAtMs: nowMs,
-									}
-								: null,
-							...(hist.length > 0 ? { bookHistory: [...hist] } : {}),
-							metadata: {
-								tickSize,
-								minOrderShares: m.minOrderShares,
-								minOrderUsdc: m.minOrderUsdc,
-								feeRateBps,
-								negRisk: m.negRisk ?? false,
-								acceptingOrders: tokenAccepting,
-								observedAtMs: nowMs,
-							},
-						};
-					});
-
-					const ownOrders: MarketMakerOwnOrder[] = arm.ownOrders
-						.filter(
-							(o) =>
-								o.conditionId === m.conditionId ||
-								o.tokenId === m.tokens[0].tokenId ||
-								o.tokenId === m.tokens[1].tokenId,
-						)
-						.map((o) => ({
-							orderId: o.orderId,
-							tokenId: o.tokenId,
-							level: o.level,
-							limitPrice: o.limitPrice,
-							shares: o.shares,
-							placedAtMs: o.placedAtMs,
-							...(o.fairAtPlacement !== null
-								? { fairAtPlacement: o.fairAtPlacement }
-								: {}),
-							gameStateKeyAtPlacement: o.gameStateKeyAtPlacement,
-							...(o.side === "SELL" ? { side: "SELL" as const } : {}),
-						}));
-
-					const lastTakeNoFillAtMs = arm.lastTakeNoFillAtMsByMarket.get(
-						m.conditionId,
-					);
-					const account: MarketMakerAccountFacts = {
-						holdings: m.tokens
-							.filter((tok) => arm.holdings.has(tok.tokenId))
-							.map((tok) => {
-								const h = arm.holdings.get(tok.tokenId) as HoldingState;
-								return {
-									tokenId: tok.tokenId,
-									shares: h.shares,
-									costUsdc: h.costUsdc,
-									...(mmCfg.hedgeCapBasis !== undefined || isV3Arm(mmCfg)
-										? { lots: h.lots }
-										: {}),
+					const staleByArm: { arm: ArmState; orderIds: string[] }[] = [];
+					for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
+						const arm = arms[armIdx] as (typeof arms)[number];
+						const hasRewardsBand = armRewardsFlags[armIdx] === true;
+						if (arm.faulted || arm.gapUnknown || arm.ownOrders.length === 0) {
+							continue;
+						}
+						const staleIds = new Set<string>();
+						for (const m of markets) {
+							const hasMktOpen = arm.ownOrders.some(
+								(o) =>
+									o.conditionId === m.conditionId ||
+									o.tokenId === m.tokens[0].tokenId ||
+									o.tokenId === m.tokens[1].tokenId,
+							);
+							if (!hasMktOpen) continue;
+							const ctx = buildPlannerContextForMarket(
+								arm,
+								m,
+								curSnap,
+								curBooksLower,
+								curNowMs,
+								hasRewardsBand,
+							);
+							const {
+								mmCfg,
+								tokens,
+								ownOrders,
+								account,
+								rewardsFacts,
+								weatherState,
+								externalFair,
+							} = ctx;
+							if (ownOrders.length === 0) continue;
+							if (isV3Arm(mmCfg)) {
+								const game = gameStateAt(
+									m,
+									startByCond.get(m.conditionId) ?? null,
+									curNowMs,
+								);
+								const v3Input: MarketMakerV3Input = {
+									nowMs: curNowMs,
+									conditionId: m.conditionId,
+									tokens,
+									game,
+									account,
+									ownOrders,
+									externalFair,
+									endDateMs: parseStartMs(m.endDateIso),
 								};
-							}),
-						foreignExposure: [],
-						observedAtMs: nowMs,
-						lastFillAtByToken: Object.fromEntries(
-							m.tokens
-								.filter((tok) => arm.lastFillAt.has(tok.tokenId))
-								.map((tok) => [
-									tok.tokenId,
-									arm.lastFillAt.get(tok.tokenId) as number,
-								]),
-						),
-						...(lastTakeNoFillAtMs !== undefined ? { lastTakeNoFillAtMs } : {}),
-					};
-
-					if (hasRewardsBand) {
-						const holdsInventory =
-							(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
-							(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
-						if (
-							arm.selectorState !== null &&
-							!arm.selectorState.admittedIds.has(m.conditionId) &&
-							!holdsInventory
-						) {
-							arm.refusedByReason.selector_excluded =
-								(arm.refusedByReason.selector_excluded ?? 0) + 1;
-							arm.plans += 1;
-							planCancels = ownOrders.map((o) => ({ orderId: o.orderId }));
-							planIntents = [];
-							fairA = null;
-							gameKey = "rewards";
-						} else {
-							const weatherSpec = weatherSpecs.get(m.conditionId);
-							const weatherEnabled = mmCfg.weatherFloor?.enabled !== false;
-							const weatherState =
-								weatherEnabled && weatherSpec && metarTimeline
-									? metarTimeline.at(weatherSpec, nowMs)
-									: null;
-							const rewardsFacts: MarketMakerRewardsFacts | undefined =
-								pit?.hasParams &&
-								pit.maxSpreadCents !== null &&
-								pit.maxSpreadCents > 0 &&
-								pit.minSizeShares !== null &&
-								pit.minSizeShares > 0
-									? {
-											maxSpreadCents: pit.maxSpreadCents,
-											minSizeShares: pit.minSizeShares,
-										}
-									: undefined;
-							const plan = planRewardsOverlay(
-								{
-									nowMs,
+								const v3Cfg = mmCfg as unknown as MarketMakerV3Config;
+								const v3Plan = planV3Intelligent(v3Input, v3Cfg);
+								if (
+									v3Plan.status !== "blocked" &&
+									v3Plan.cancels.length === 0
+								) {
+									continue;
+								}
+								for (const c of staleOwnedV3Bids(v3Input, v3Cfg)) {
+									staleIds.add(c.orderId);
+								}
+							} else if (hasRewardsBand) {
+								const rewardsInput = {
+									nowMs: curNowMs,
 									conditionId: m.conditionId,
 									tokens,
 									game: null,
@@ -3769,653 +5012,76 @@ export async function runCatalogReplay(
 											: null,
 										weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 									},
-								},
-								mmCfg,
-							);
-							const rk = plan.detail
-								? `${plan.reason}:${plan.detail}`
-								: plan.reason;
-							arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-							arm.plans += 1;
-							if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-							if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
-							planCancels = plan.cancels;
-							planIntents = plan.intents;
-							fairA = plan.diagnostics.fairA;
-							gameKey = "rewards";
-						}
-					} else if (isV3Arm(mmCfg)) {
-						const game = gameStateAt(
-							m,
-							startByCond.get(m.conditionId) ?? null,
-							nowMs,
-						);
-						const externalFair = toExternalFairWire(
-							kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
-						);
-						const v3Input: MarketMakerV3Input = {
-							nowMs,
-							conditionId: m.conditionId,
-							tokens,
-							game,
-							account,
-							ownOrders,
-							externalFair,
-							endDateMs: parseStartMs(m.endDateIso),
-						};
-						const v3Plan = planV3Intelligent(
-							v3Input,
-							mmCfg as unknown as MarketMakerV3Config,
-						);
-						const rk = v3Plan.detail
-							? `${v3Plan.reason}:${v3Plan.detail}`
-							: v3Plan.reason;
-						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-						arm.plans += 1;
-						if (v3Plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-						if (v3Plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
-						planCancels = v3Plan.cancels;
-						planIntents = [...v3Plan.intents, ...v3Plan.sellIntents];
-						fairA = v3Plan.diagnostics.pStarA;
-						gameKey = planner.gameStateKey(game);
-					} else {
-						const game = gameStateAt(
-							m,
-							startByCond.get(m.conditionId) ?? null,
-							nowMs,
-						);
-						const plan = planner.plan(
-							{
-								nowMs,
-								conditionId: m.conditionId,
-								tokens,
-								game,
-								account,
-								ownOrders,
-							},
-							mmCfg,
-						);
-						const rk = plan.detail
-							? `${plan.reason}:${plan.detail}`
-							: plan.reason;
-						arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
-						arm.plans += 1;
-						if (plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;
-						if (plan.diagnostics.hedgeLotsUnknown) arm.hedgeLotsUnknown += 1;
-						planCancels = plan.cancels;
-						planIntents = plan.intents;
-						planTakes = plan.takes ?? [];
-						fairA = plan.diagnostics.fairA;
-						gameKey = planner.gameStateKey(game);
-					}
-				}
-
-				// Strict CANCEL_THEN_TAKE for v1 takerHedgeBandShares / planTwoSidedQuotes.
-				if (planTakes.length > 0) {
-					let sawCancelRace = false;
-					if (useBatched) {
-						if (planCancels.length > 0) {
-							const cancelResults = await sendCommandsChunked(
-								planCancels.map((c) => ({
-									op: "cancel" as const,
-									account_id: arm.accountId,
-									starting_balance_usdc: options.startingBalanceUsdc,
-									order_id: c.orderId,
-								})),
-							);
-							for (const r of cancelResults) {
-								const oid = (planCancels[r.index] as { orderId: string })
-									.orderId;
-								if (r.status === 204) {
-									arm.ownOrders = arm.ownOrders.filter(
-										(o) => o.orderId !== oid,
-									);
-								} else if (r.status === 404) {
-									sawCancelRace = true;
-									arm.ownOrders = arm.ownOrders.filter(
-										(o) => o.orderId !== oid,
-									);
-								} else if (r.status === 410) {
-									stateLostEvents += 1;
-									sawBootLost = true;
-									arm.ownOrders = [];
-									arm.fillCursor = 0;
-									break;
-								} else if (
-									r.status === 503 &&
-									detailCode(new CatalogHttpError(503, r.detail)) ===
-										"paper_account_faulted"
-								) {
-									arm.faulted = true;
-									accountFaults += 1;
-									arm.ownOrders = [];
-									break;
-								} else {
-									throw new CatalogHttpError(r.status, r.detail);
-								}
-							}
-						}
-					} else {
-						for (const c of planCancels) {
-							try {
-								const canceled = await client.cancel(arm.accountId, c.orderId);
-								if (!canceled) {
-									sawCancelRace = true;
-								}
-							} catch (err) {
-								if (err instanceof CatalogHttpError && err.status === 410) {
-									stateLostEvents += 1;
-									sawBootLost = true;
-									arm.ownOrders = [];
-									break;
-								}
+								};
+								const rewardsPlan = planRewardsOverlay(rewardsInput, mmCfg);
 								if (
-									err instanceof CatalogHttpError &&
-									err.status === 503 &&
-									detailCode(err) === "paper_account_faulted"
+									rewardsPlan.status !== "blocked" &&
+									rewardsPlan.cancels.length === 0
 								) {
-									arm.faulted = true;
-									accountFaults += 1;
-									arm.ownOrders = [];
-									break;
+									continue;
 								}
-								throw err;
-							}
-							arm.ownOrders = arm.ownOrders.filter(
-								(o) => o.orderId !== c.orderId,
-							);
-						}
-					}
-					if (arm.faulted || sawBootLost) break;
-					if (sawCancelRace) {
-						arm.takesSkippedCancelRace += 1;
-						continue;
-					}
-
-					for (const take of planTakes) {
-						const takerFeeRate = resolvePitTakerFeeRate(m, nowMs);
-						if (takerFeeRate === null) {
-							arm.takesRefusedByReason.taker_fee_unknown =
-								(arm.takesRefusedByReason.taker_fee_unknown ?? 0) + 1;
-							continue;
-						}
-						arm.seq += 1;
-						arm.hasInteracted = true;
-						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
-						const outcome =
-							tokenMeta.get(take.tokenId)?.tapeOutcome || take.outcome || "0";
-						const req: PlaceTakerFokRequest = {
-							account_id: arm.accountId,
-							starting_balance_usdc: options.startingBalanceUsdc,
-							client_order_id: clientOrderId,
-							market_id: `prediction-market:polymarket:${m.conditionId}`,
-							token_id: take.tokenId,
-							maker_post_only: false,
-							outcome,
-							side: "BUY",
-							size_usdc: take.sizeUsdc,
-							limit_price: take.limitPrice,
-							attributes: {
-								token_id: take.tokenId,
-								condition_id: m.conditionId,
-								orderType: "FOK",
-								placement: "market_fok",
-							},
-						};
-						if (useBatched) {
-							const [r0] = await sendCommandsChunked([
-								{ op: "place_taker_fok", request: req },
-							]);
-							if (!r0) continue;
-							if (r0.status === 409) {
-								arm.takesNoMatch += 1;
-								arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
-								continue;
-							}
-							if (r0.status === 422) {
-								const code = detailCode(new CatalogHttpError(422, r0.detail));
-								arm.takesRefusedByReason[code] =
-									(arm.takesRefusedByReason[code] ?? 0) + 1;
-								arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
-								continue;
-							}
-							if (r0.status === 410) {
-								stateLostEvents += 1;
-								sawBootLost = true;
-								arm.ownOrders = [];
-								arm.fillCursor = 0;
-								break;
-							}
-							if (
-								r0.status === 503 &&
-								detailCode(new CatalogHttpError(503, r0.detail)) ===
-									"paper_account_faulted"
-							) {
-								arm.faulted = true;
-								accountFaults += 1;
-								arm.ownOrders = [];
-								break;
-							}
-							if (r0.status !== 200 || !r0.body) {
-								throw new CatalogHttpError(r0.status, r0.detail);
-							}
-							if (r0.body.bootId && r0.body.bootId !== bootKey) {
-								handleBootTransition(r0.body.bootId, nowMs);
-								sawBootLost = true;
-								break;
-							}
-							// Single-home fill accounting: syncArmFromBatch ingests shares/notional; only patch missing fee here.
-							recordTakerReceiptFeePatch(r0.body, takerFeeRate);
-						} else {
-							if (typeof client.placeTakerFok !== "function") {
-								throw new Error(
-									"catalog client does not implement placeTakerFok (Path B required)",
+								for (const c of staleOwnedRewardsBids(rewardsInput, mmCfg)) {
+									staleIds.add(c.orderId);
+								}
+							} else {
+								const game = gameStateAt(
+									m,
+									startByCond.get(m.conditionId) ?? null,
+									curNowMs,
 								);
-							}
-							let receipt: PaperOrderReceipt;
-							try {
-								receipt = await client.placeTakerFok(req);
-							} catch (err) {
-								if (err instanceof CatalogHttpError && err.status === 409) {
-									arm.takesNoMatch += 1;
-									arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
+								const mmInput = {
+									nowMs: curNowMs,
+									conditionId: m.conditionId,
+									tokens,
+									game,
+									account,
+									ownOrders,
+								};
+								const plan = planner.plan(mmInput, mmCfg);
+								if (plan.status !== "blocked" && plan.cancels.length === 0) {
 									continue;
 								}
-								if (err instanceof CatalogHttpError && err.status === 422) {
-									const code = detailCode(err);
-									arm.takesRefusedByReason[code] =
-										(arm.takesRefusedByReason[code] ?? 0) + 1;
-									arm.lastTakeNoFillAtMsByMarket.set(m.conditionId, nowMs);
-									continue;
+								for (const c of staleOwnedBids(mmInput, mmCfg)) {
+									staleIds.add(c.orderId);
 								}
-								if (err instanceof CatalogHttpError && err.status === 410) {
-									stateLostEvents += 1;
-									sawBootLost = true;
-									arm.ownOrders = [];
-									break;
-								}
-								if (
-									err instanceof CatalogHttpError &&
-									err.status === 503 &&
-									detailCode(err) === "paper_account_faulted"
-								) {
-									arm.faulted = true;
-									accountFaults += 1;
-									arm.ownOrders = [];
-									break;
-								}
-								throw err;
-							}
-							if (receipt.bootId && receipt.bootId !== bootKey) {
-								handleBootTransition(receipt.bootId, nowMs);
-								sawBootLost = true;
-								break;
-							}
-							// Single-home fill accounting: syncArm ingests shares/notional; only patch missing fee here.
-							recordTakerReceiptFeePatch(receipt, takerFeeRate);
-						}
-					}
-					if (arm.faulted || sawBootLost) break;
-					continue;
-				}
-
-				const resolveValidatedIntentSide = (
-					q: ReplayIntentLike,
-				): "BUY" | "SELL" | null => {
-					const rawSide = q.side;
-					if (
-						rawSide !== undefined &&
-						rawSide !== "BUY" &&
-						rawSide !== "SELL"
-					) {
-						arm.refusedByReason.invalid_order_side =
-							(arm.refusedByReason.invalid_order_side ?? 0) + 1;
-						return null;
-					}
-					const side: "BUY" | "SELL" = rawSide === "SELL" ? "SELL" : "BUY";
-					if (side === "SELL") {
-						const heldShares = arm.holdings.get(q.tokenId)?.shares ?? 0;
-						let reservedSellShares =
-							pendingSellSharesByToken.get(q.tokenId) ?? 0;
-						for (const o of arm.ownOrders) {
-							if (o.tokenId === q.tokenId && o.side === "SELL") {
-								reservedSellShares += o.shares;
 							}
 						}
-						if (
-							!(heldShares > EPS) ||
-							q.shares > heldShares - reservedSellShares + EPS
-						) {
-							arm.sellsRefusedInsufficientInventory += 1;
-							return null;
+						if (staleIds.size > 0) {
+							staleByArm.push({ arm, orderIds: [...staleIds].sort(cmpStr) });
 						}
-						pendingSellSharesByToken.set(
-							q.tokenId,
-							(pendingSellSharesByToken.get(q.tokenId) ?? 0) + q.shares,
-						);
 					}
-					return side;
-				};
-
-				const computeQueueAtPlacement = (
-					tokBook: CatalogBookSnapshot | undefined,
-					side: "BUY" | "SELL",
-					limitPrice: number,
-				): number => {
-					if (side === "SELL") {
-						return tokBook &&
-							tokBook.ask !== null &&
-							Math.abs(limitPrice - tokBook.ask) <= EPS &&
-							tokBook.ask_size !== null
-							? tokBook.ask_size
-							: Number.NaN;
-					}
-					return tokBook &&
-						tokBook.bid !== null &&
-						Math.abs(limitPrice - tokBook.bid) <= EPS &&
-						tokBook.bid_size !== null
-						? tokBook.bid_size
-						: Number.NaN;
-				};
-
-				if (useBatched) {
-					for (const c of planCancels) {
-						pendingCancels.push({
-							orderId: c.orderId,
-							cmd: {
-								op: "cancel",
-								account_id: arm.accountId,
-								starting_balance_usdc: options.startingBalanceUsdc,
-								order_id: c.orderId,
-							},
-						});
-					}
-					for (const q of planIntents) {
-						const side = resolveValidatedIntentSide(q);
-						if (side === null) continue;
-						arm.seq += 1;
-						arm.hasInteracted = true;
-						const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
-						const tokBook = lookupBook(
-							snap.books,
-							booksLower,
-							m.conditionId,
-							q.tokenId,
+					if (staleByArm.length === 0) continue;
+					const eagerCancelAtMs = clampSubStep(
+						curNowMs + cancelLatencyMs,
+						nextCycleMs,
+					);
+					if (cancelLatencyMs > 0 && eagerCancelAtMs > lastNowMs) {
+						const cancelSub = await advanceAndSyncSubStep(
+							Math.max(eagerCancelAtMs, ceilNsToMs(lastNowNsBig)),
+							{ syncArms: true },
 						);
-						const queueAtPlacement = computeQueueAtPlacement(
-							tokBook,
-							side,
-							q.limitPrice,
-						);
-						const outcome =
-							tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
-						pendingPlaces.push({
-							market: m,
-							tokenId: q.tokenId,
-							side,
-							level: q.level,
-							limitPrice: q.limitPrice,
-							shares: q.shares,
-							queueAtPlacement,
-							fairAtPlacement:
-								fairA === null
-									? null
-									: q.tokenId === m.tokens[0].tokenId
-										? fairA
-										: Number((1 - fairA).toFixed(8)),
-							gameKey,
-							cmd: {
-								op: "place_maker",
-								request: {
-									account_id: arm.accountId,
-									starting_balance_usdc: options.startingBalanceUsdc,
-									client_order_id: clientOrderId,
-									market_id: `prediction-market:polymarket:${m.conditionId}`,
-									token_id: q.tokenId,
-									maker_post_only: true,
-									outcome,
-									side,
-									size_usdc: q.sizeUsdc,
-									limit_price: q.limitPrice,
-									attributes: {
-										token_id: q.tokenId,
-										orderType: "GTC",
-										placement: "limit",
-									},
+						curSnap = cancelSub.snap;
+						curBooksLower = cancelSub.booksLower;
+						curNowMs = cancelSub.nowMs;
+						if (cancelSub.bootChanged) {
+							cycleBootChanged = true;
+							break;
+						}
+					}
+					for (const entry of staleByArm) {
+						if (entry.arm.faulted) continue;
+						await executeCancelItems(
+							entry.arm,
+							entry.orderIds.map((orderId) => ({ orderId })),
+							{
+								on204: () => {
+									entry.arm.frameCancelsSent += 1;
+								},
+								on404: () => {
+									entry.arm.frameCancelsRaced += 1;
 								},
 							},
-						});
-					}
-					continue;
-				}
-
-				for (const c of planCancels) {
-					try {
-						await client.cancel(arm.accountId, c.orderId);
-					} catch (err) {
-						if (err instanceof CatalogHttpError && err.status === 410) {
-							stateLostEvents += 1;
-							sawBootLost = true;
-							arm.ownOrders = [];
-							break;
-						}
-						if (err instanceof CatalogHttpError && err.status === 503) {
-							if (detailCode(err) === "paper_account_faulted") {
-								arm.faulted = true;
-								accountFaults += 1;
-								arm.ownOrders = [];
-								break;
-							}
-						}
-						throw err;
-					}
-					arm.ownOrders = arm.ownOrders.filter((o) => o.orderId !== c.orderId);
-				}
-				if (arm.faulted || sawBootLost) break;
-
-				for (const q of planIntents) {
-					const side = resolveValidatedIntentSide(q);
-					if (side === null) continue;
-					arm.seq += 1;
-					arm.hasInteracted = true;
-					const clientOrderId = `${arm.accountId}-b${bootGen}-${arm.seq}`;
-					const tokBook = lookupBook(
-						snap.books,
-						booksLower,
-						m.conditionId,
-						q.tokenId,
-					);
-					const queueAtPlacement = computeQueueAtPlacement(
-						tokBook,
-						side,
-						q.limitPrice,
-					);
-					const outcome =
-						tokenMeta.get(q.tokenId)?.tapeOutcome || q.outcome || "0";
-					let receipt: PaperOrderReceipt;
-					try {
-						receipt = await client.placeMaker({
-							account_id: arm.accountId,
-							starting_balance_usdc: options.startingBalanceUsdc,
-							client_order_id: clientOrderId,
-							market_id: `prediction-market:polymarket:${m.conditionId}`,
-							token_id: q.tokenId,
-							maker_post_only: true,
-							outcome,
-							side,
-							size_usdc: q.sizeUsdc,
-							limit_price: q.limitPrice,
-							attributes: {
-								token_id: q.tokenId,
-								orderType: "GTC",
-								placement: "limit",
-							},
-						});
-					} catch (err) {
-						if (err instanceof CatalogHttpError && err.status === 422) {
-							const code = detailCode(err);
-							placeRefused += 1;
-							placeRefusedByReason[code] =
-								(placeRefusedByReason[code] ?? 0) + 1;
-							arm.postOnlyRejects += 1;
-							continue;
-						}
-						if (err instanceof CatalogHttpError && err.status === 410) {
-							stateLostEvents += 1;
-							sawBootLost = true;
-							arm.ownOrders = [];
-							break;
-						}
-						if (err instanceof CatalogHttpError && err.status === 503) {
-							if (detailCode(err) === "paper_account_faulted") {
-								arm.faulted = true;
-								accountFaults += 1;
-								arm.ownOrders = [];
-								break;
-							}
-						}
-						throw err;
-					}
-					if (receipt.bootId && receipt.bootId !== bootKey) {
-						handleBootTransition(receipt.bootId, nowMs);
-						sawBootLost = true;
-						break;
-					}
-					const genPrefix = bootKey ?? `g${bootGen}`;
-					placementQueueByOrder.set(
-						`${genPrefix}:${receipt.order_id}`,
-						queueAtPlacement,
-					);
-					if (receipt.status === "open" || receipt.status === "partial") {
-						const orig = Number(receipt.attributes.originalSize ?? q.shares);
-						const matched = Number(receipt.attributes.sizeMatched ?? 0);
-						const remaining = orig - matched;
-						if (remaining > EPS) {
-							arm.ownOrders.push({
-								orderId: receipt.order_id,
-								conditionId: m.conditionId,
-								tokenId: q.tokenId,
-								level: q.level,
-								limitPrice: q.limitPrice,
-								shares: remaining,
-								placedAtMs: nowMs,
-								fairAtPlacement:
-									fairA === null
-										? null
-										: q.tokenId === m.tokens[0].tokenId
-											? fairA
-											: Number((1 - fairA).toFixed(8)),
-								gameStateKeyAtPlacement: gameKey,
-								...(side === "SELL" ? { side: "SELL" as const } : {}),
-							});
-						}
-					}
-				}
-				if (arm.faulted || sawBootLost) break;
-			}
-
-			if (useBatched && !arm.faulted && !sawBootLost) {
-				if (pendingCancels.length > 0) {
-					const cancelResults = await sendCommandsChunked(
-						pendingCancels.map((x) => x.cmd),
-					);
-					for (const r of cancelResults) {
-						const item = pendingCancels[r.index] as {
-							orderId: string;
-						};
-						if (r.status === 204 || r.status === 404) {
-							arm.ownOrders = arm.ownOrders.filter(
-								(o) => o.orderId !== item.orderId,
-							);
-						} else if (r.status === 410) {
-							stateLostEvents += 1;
-							sawBootLost = true;
-							arm.ownOrders = [];
-							arm.fillCursor = 0;
-							break;
-						} else if (
-							r.status === 503 &&
-							detailCode(new CatalogHttpError(503, r.detail)) ===
-								"paper_account_faulted"
-						) {
-							arm.faulted = true;
-							accountFaults += 1;
-							arm.ownOrders = [];
-							break;
-						} else {
-							throw new CatalogHttpError(r.status, r.detail);
-						}
-					}
-				}
-				if (!arm.faulted && !sawBootLost && pendingPlaces.length > 0) {
-					const placeResults = await sendCommandsChunked(
-						pendingPlaces.map((x) => x.cmd),
-					);
-					for (const r of placeResults) {
-						const metaItem = pendingPlaces[r.index];
-						if (!metaItem) continue;
-						if (r.status === 422) {
-							const code = detailCode(new CatalogHttpError(422, r.detail));
-							placeRefused += 1;
-							placeRefusedByReason[code] =
-								(placeRefusedByReason[code] ?? 0) + 1;
-							arm.postOnlyRejects += 1;
-							continue;
-						}
-						if (r.status === 410) {
-							stateLostEvents += 1;
-							sawBootLost = true;
-							arm.ownOrders = [];
-							arm.fillCursor = 0;
-							break;
-						}
-						if (
-							r.status === 503 &&
-							detailCode(new CatalogHttpError(503, r.detail)) ===
-								"paper_account_faulted"
-						) {
-							arm.faulted = true;
-							accountFaults += 1;
-							arm.ownOrders = [];
-							break;
-						}
-						if (r.status !== 200 || !r.body) {
-							throw new CatalogHttpError(r.status, r.detail);
-						}
-						const receipt = r.body;
-						if (receipt.bootId && receipt.bootId !== bootKey) {
-							handleBootTransition(receipt.bootId, nowMs);
-							sawBootLost = true;
-							break;
-						}
-						const genPrefix = bootKey ?? `g${bootGen}`;
-						placementQueueByOrder.set(
-							`${genPrefix}:${receipt.order_id}`,
-							metaItem.queueAtPlacement,
 						);
-						if (receipt.status === "open" || receipt.status === "partial") {
-							const orig = Number(
-								receipt.attributes.originalSize ?? metaItem.shares,
-							);
-							const matched = Number(receipt.attributes.sizeMatched ?? 0);
-							const remaining = orig - matched;
-							if (remaining > EPS) {
-								arm.ownOrders.push({
-									orderId: receipt.order_id,
-									conditionId: metaItem.market.conditionId,
-									tokenId: metaItem.tokenId,
-									level: metaItem.level,
-									limitPrice: metaItem.limitPrice,
-									shares: remaining,
-									placedAtMs: nowMs,
-									fairAtPlacement: metaItem.fairAtPlacement,
-									gameStateKeyAtPlacement: metaItem.gameKey,
-									...(metaItem.side === "SELL"
-										? { side: "SELL" as const }
-										: {}),
-								});
-							}
-						}
 					}
 				}
 			}
@@ -4810,6 +5476,8 @@ export async function runCatalogReplay(
 				| "takesSkippedCancelRace"
 				| "takesNoMatch"
 				| "takesRefusedByReason"
+				| "frameCancelsSent"
+				| "frameCancelsRaced"
 			>
 		> = {
 			...(armSellProceedsUsdc > 0
@@ -4841,6 +5509,12 @@ export async function runCatalogReplay(
 			...(arm.takesNoMatch > 0 ? { takesNoMatch: arm.takesNoMatch } : {}),
 			...(Object.keys(arm.takesRefusedByReason).length > 0
 				? { takesRefusedByReason: { ...arm.takesRefusedByReason } }
+				: {}),
+			...(arm.frameCancelsSent > 0
+				? { frameCancelsSent: arm.frameCancelsSent }
+				: {}),
+			...(arm.frameCancelsRaced > 0
+				? { frameCancelsRaced: arm.frameCancelsRaced }
 				: {}),
 		};
 
@@ -4922,6 +5596,7 @@ export async function runCatalogReplay(
 		},
 		...(healthDetails ? { healthDetails } : {}),
 		shardStartingBalanceUsdc: options.startingBalanceUsdc,
+		executionModel,
 		arms: armResults,
 	};
 }

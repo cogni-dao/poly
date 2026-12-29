@@ -6109,4 +6109,1272 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		expect(rewardsSellReport.arms[0]?.quotedMinutes ?? 0).toBe(0);
 		expect(rewardsSellReport.arms[0]?.scoringMinutes ?? 0).toBe(0);
 	});
+
+	it("drives 170ms place / 40ms cancel sub-step ordering, cancel_pending_fill (404), and arrival-time 422", async () => {
+		const events: string[] = [];
+		let nowMs = BASE_MS;
+		const orderSeq = { n: 0 };
+		const open = new Map<string, PaperOrderReceipt>();
+		let cancelReturns404 = false;
+		let placeReturns422 = false;
+		const client: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				nowMs = untilMs;
+				events.push(
+					opts?.untilNsStr
+						? `final:${untilMs - BASE_MS}`
+						: `adv:${untilMs - BASE_MS}:ds=${opts?.depthSampleMs ?? "none"}`,
+				);
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.45,
+							ask: 0.47,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.53,
+							ask: 0.55,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+					},
+					open_orders: {
+						"arm-0": { status: 200, orders: [...open.values()] },
+					},
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state() {
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async placeMaker(req) {
+				throw new Error(
+					`unexpected non-batched placeMaker ${req.client_order_id}`,
+				);
+			},
+			async cancel() {
+				throw new Error("unexpected non-batched cancel");
+			},
+			async orders() {
+				return [...open.values()];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+			async commandsBatch(commands) {
+				return {
+					results: commands.map((cmd, index) => {
+						if (cmd.op === "cancel") {
+							events.push(`cancel:${nowMs - BASE_MS}:${cmd.order_id}`);
+							if (cancelReturns404) {
+								open.delete(cmd.order_id);
+								return {
+									index,
+									op: "cancel" as const,
+									status: 404,
+									detail: "not_found",
+								};
+							}
+							open.delete(cmd.order_id);
+							return { index, op: "cancel" as const, status: 204 };
+						}
+						if (cmd.op === "place_maker") {
+							events.push(`place:${nowMs - BASE_MS}:${cmd.request.token_id}`);
+							if (placeReturns422) {
+								return {
+									index,
+									op: "place_maker" as const,
+									status: 422,
+									detail: "insufficient_balance",
+								};
+							}
+							orderSeq.n += 1;
+							const oid = `ord-${orderSeq.n}`;
+							const rec: PaperOrderReceipt = {
+								order_id: oid,
+								client_order_id: cmd.request.client_order_id,
+								status: "open",
+								filled_size_usdc: 0,
+								submitted_at: new Date(nowMs).toISOString(),
+								bootId: "boot-1",
+								attributes: {
+									tokenId: cmd.request.token_id,
+									price: cmd.request.limit_price,
+									originalSize: cmd.request.size_usdc / cmd.request.limit_price,
+									sizeMatched: 0,
+									side: cmd.request.side,
+								},
+							};
+							open.set(oid, rec);
+							return {
+								index,
+								op: "place_maker" as const,
+								status: 200,
+								body: rec,
+							};
+						}
+						return { index, op: cmd.op, status: 422, detail: "unsupported" };
+					}),
+				};
+			},
+		};
+		let cycleCount = 0;
+		const testPlanner = {
+			gameStateKey: () => "live",
+			plan(input: MarketMakerInput): MarketMakerPlan {
+				if (input.nowMs === BASE_MS) {
+					cycleCount += 1;
+					return {
+						status: "quoted",
+						reason: "quoted",
+						cancels: [],
+						intents: [
+							{
+								tokenId: TOK_A,
+								outcome: "Bears",
+								level: 0,
+								limitPrice: 0.45,
+								shares: 10,
+								sizeUsdc: 4.5,
+							},
+						],
+						diagnostics: {
+							fairA: 0.46,
+							fairB: 0.54,
+							midA: 0.46,
+							midB: 0.54,
+							spreadA: 0.02,
+							spreadB: 0.02,
+							unmatchedShares: 0,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				}
+				cycleCount += 1;
+				cancelReturns404 = true;
+				placeReturns422 = true;
+				return {
+					status: "quoted",
+					reason: "requote",
+					cancels: input.ownOrders.map((o) => ({
+						orderId: o.orderId,
+						tokenId: o.tokenId,
+						level: o.level,
+						reason: "stale_bid",
+					})),
+					intents: [
+						{
+							tokenId: TOK_A,
+							outcome: "Bears",
+							level: 0,
+							limitPrice: 0.44,
+							shares: 10,
+							sizeUsdc: 4.4,
+						},
+					],
+					diagnostics: {
+						fairA: 0.45,
+						fairB: 0.55,
+						midA: 0.45,
+						midB: 0.55,
+						spreadA: 0.02,
+						spreadB: 0.02,
+						unmatchedShares: 0,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				} as unknown as MarketMakerPlan;
+			},
+		};
+		const report = await runCatalogReplay(
+			client,
+			{ ...mkMeta(), endMs: BASE_MS + 5_000 },
+			[{ spec: "R", hash: "h0", config: CFG }],
+			testPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: 500,
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 0,
+			},
+		);
+		expect(report.executionModel).toEqual({
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 0,
+		});
+		expect(report.cycles).toBe(2);
+		expect(cycleCount).toBe(2);
+		expect(report.health.freeBalanceRejects).toBe(1);
+		expect(report.arms[0]?.result.postOnlyRejects).toBe(1);
+		expect(events).toContain("adv:0:ds=500");
+		expect(events).toContain("adv:170:ds=500");
+		expect(events).toContain("place:170:1001");
+		expect(events).toContain("adv:5000:ds=500");
+		expect(events.filter((e) => e.startsWith("adv:5000")).length).toBe(1);
+	});
+
+	it("fires sub-cycle frameCancels (v1/v3/rewards), skips idle & rewards-maker, preserves depthSampleMs, and handles meta.endMs===null", async () => {
+		const seenDepthSamples: (number | null | undefined)[] = [];
+		const advTargets: number[] = [];
+		let nowMs = BASE_MS;
+		const open = new Map<string, PaperOrderReceipt>();
+		let placedOnce = false;
+		const client: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				nowMs = untilMs;
+				advTargets.push(untilMs - BASE_MS);
+				if (!opts?.untilNsStr) {
+					seenDepthSamples.push(opts?.depthSampleMs);
+				}
+				const sharpMove = untilMs - BASE_MS >= 500;
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: untilMs - BASE_MS >= 1_500,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: sharpMove ? 0.35 : 0.48,
+							ask: sharpMove ? 0.37 : 0.5,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: sharpMove ? 0.63 : 0.5,
+							ask: sharpMove ? 0.65 : 0.52,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+					},
+					open_orders: {
+						"arm-0": { status: 200, orders: [...open.values()] },
+					},
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state() {
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async placeMaker() {
+				throw new Error("unexpected non-batched placeMaker");
+			},
+			async cancel() {
+				throw new Error("unexpected non-batched cancel");
+			},
+			async orders() {
+				return [...open.values()];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+			async commandsBatch(commands) {
+				return {
+					results: commands.map((cmd, index) => {
+						if (cmd.op === "place_maker") {
+							const rec: PaperOrderReceipt = {
+								order_id: "fc-1",
+								client_order_id: cmd.request.client_order_id,
+								status: "open",
+								filled_size_usdc: 0,
+								submitted_at: new Date(nowMs).toISOString(),
+								bootId: "boot-1",
+								attributes: {
+									tokenId: cmd.request.token_id,
+									price: cmd.request.limit_price,
+									originalSize: cmd.request.size_usdc / cmd.request.limit_price,
+									sizeMatched: 0,
+									side: cmd.request.side,
+								},
+							};
+							open.set("fc-1", rec);
+							return {
+								index,
+								op: "place_maker" as const,
+								status: 200,
+								body: rec,
+							};
+						}
+						if (cmd.op === "cancel") {
+							open.delete(cmd.order_id);
+							return { index, op: "cancel" as const, status: 204 };
+						}
+						return { index, op: cmd.op, status: 422, detail: "unsupported" };
+					}),
+				};
+			},
+		};
+		const framePlanner = {
+			gameStateKey: () => "live",
+			plan(input: MarketMakerInput): MarketMakerPlan {
+				if (!placedOnce) {
+					placedOnce = true;
+					return {
+						status: "quoted",
+						reason: "quoted",
+						cancels: [],
+						intents: [
+							{
+								tokenId: TOK_A,
+								outcome: "Bears",
+								level: 0,
+								limitPrice: 0.48,
+								shares: 10,
+								sizeUsdc: 4.8,
+							},
+						],
+						diagnostics: {
+							fairA: 0.49,
+							fairB: 0.51,
+							midA: 0.49,
+							midB: 0.51,
+							spreadA: 0.02,
+							spreadB: 0.02,
+							unmatchedShares: 0,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				}
+				return {
+					status: "blocked",
+					reason: "stale",
+					cancels: input.ownOrders.map((o) => ({
+						orderId: o.orderId,
+						tokenId: o.tokenId,
+						level: o.level,
+						reason: "stale_bid",
+					})),
+					intents: [],
+					diagnostics: {
+						fairA: 0.36,
+						fairB: 0.64,
+						midA: 0.36,
+						midB: 0.64,
+						spreadA: 0.02,
+						spreadB: 0.02,
+						unmatchedShares: 0,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				} as unknown as MarketMakerPlan;
+			},
+		};
+		const report = await runCatalogReplay(
+			client,
+			{ ...mkMeta(), endMs: null },
+			[{ spec: "R", hash: "h0", config: { ...CFG, engineVersion: "v1" } }],
+			framePlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: 500,
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(advTargets).toEqual([0, 170, 500, 540, 5000, 5000]);
+		expect(seenDepthSamples.every((d) => d === 500)).toBe(true);
+		expect(report.cycles).toBe(2);
+		expect(report.arms[0]?.frameCancelsSent).toBe(1);
+		expect(report.arms[0]?.frameCancelsRaced ?? 0).toBe(0);
+		expect(report.arms[0]?.result.plans).toBe(2);
+		expect(report.executionModel).toEqual({
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 500,
+		});
+	});
+
+	it("tracks frameCancelsRaced, fires staleOwnedV3Bids & staleOwnedRewardsBids, skips rewards-maker, and isolates per-arm 410", async () => {
+		const mkSimpleClient = (opts: {
+			onCancel?: (oid: string) => { status: number; detail?: string };
+			onPlace?: (
+				accountId: string,
+				tokenId: string,
+				limitPrice: number,
+				sizeUsdc: number,
+				clientOrderId: string,
+			) => { status: number; detail?: string; body?: PaperOrderReceipt };
+			sharpMoveAt500?: boolean;
+			advLog?: number[];
+			onArm0Place410?: boolean;
+		}): CatalogReplayClient => {
+			let cur = BASE_MS;
+			let seq = 0;
+			const openByAcct = new Map<string, Map<string, PaperOrderReceipt>>();
+			const ensure = (acct: string) => {
+				let m = openByAcct.get(acct);
+				if (!m) {
+					m = new Map();
+					openByAcct.set(acct, m);
+				}
+				return m;
+			};
+			return {
+				async advance(untilMs) {
+					cur = untilMs;
+					opts.advLog?.push(untilMs - BASE_MS);
+					const moved =
+						opts.sharpMoveAt500 !== false && untilMs - BASE_MS >= 500;
+					const open_orders: Record<
+						string,
+						{ status: number; orders: PaperOrderReceipt[] }
+					> = {};
+					const fills: Record<
+						string,
+						{ status: number; cursor: number; events: [] }
+					> = {};
+					for (const acct of ["arm-0", "arm-1"]) {
+						open_orders[acct] = {
+							status: 200,
+							orders: [...ensure(acct).values()],
+						};
+						fills[acct] = { status: 200, cursor: 0, events: [] };
+					}
+					return {
+						now_ns: cur * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "boot-1",
+						exhausted: false,
+						instrument_updates: 2,
+						book_resets: 0,
+						tape_gap_count: 0,
+						read_error_count: 0,
+						books: {
+							[`${COND}-${TOK_A}.POLYMARKET`]: {
+								bid: moved ? 0.3 : 0.48,
+								ask: moved ? 0.32 : 0.5,
+								bid_size: 20,
+								ask_size: 20,
+								epoch: 1,
+							},
+							[`${COND}-${TOK_B}.POLYMARKET`]: {
+								bid: moved ? 0.68 : 0.5,
+								ask: moved ? 0.7 : 0.52,
+								bid_size: 20,
+								ask_size: 20,
+								epoch: 1,
+							},
+						},
+						open_orders,
+						fills,
+					};
+				},
+				async state() {
+					return {
+						now_ns: cur * 1_000_000,
+						boot_id: "root-a",
+						paperBootId: "boot-1",
+						exhausted: false,
+						subscribed: [],
+						books: {},
+					};
+				},
+				async placeMaker() {
+					throw new Error("unused");
+				},
+				async cancel() {
+					throw new Error("unused");
+				},
+				async orders() {
+					return [];
+				},
+				async history() {
+					return [];
+				},
+				async balance() {
+					return {
+						cash: 1_000,
+						free: 1_000,
+						locked: 0,
+						starting_balance: 1_000,
+					};
+				},
+				async commandsBatch(cmds) {
+					return {
+						results: cmds.map((c, index) => {
+							if (c.op === "cancel") {
+								ensure(c.account_id).delete(c.order_id);
+								const custom = opts.onCancel?.(c.order_id);
+								return custom
+									? { index, op: "cancel" as const, ...custom }
+									: { index, op: "cancel" as const, status: 204 };
+							}
+							if (c.op === "place_maker") {
+								if (opts.onArm0Place410 && c.request.account_id === "arm-0") {
+									return {
+										index,
+										op: "place_maker" as const,
+										status: 410,
+										detail: "state_lost",
+									};
+								}
+								seq += 1;
+								const oid = `${c.request.account_id}-o${seq}`;
+								const rec: PaperOrderReceipt = {
+									order_id: oid,
+									client_order_id: c.request.client_order_id,
+									status: "open",
+									filled_size_usdc: 0,
+									submitted_at: new Date(cur).toISOString(),
+									bootId: "boot-1",
+									attributes: {
+										tokenId: c.request.token_id,
+										price: c.request.limit_price,
+										originalSize: c.request.size_usdc / c.request.limit_price,
+										sizeMatched: 0,
+										side: c.request.side,
+									},
+								};
+								const custom = opts.onPlace?.(
+									c.request.account_id,
+									c.request.token_id,
+									c.request.limit_price,
+									c.request.size_usdc,
+									c.request.client_order_id,
+								);
+								if (custom) {
+									return { index, op: "place_maker" as const, ...custom };
+								}
+								ensure(c.request.account_id).set(oid, rec);
+								return {
+									index,
+									op: "place_maker" as const,
+									status: 200,
+									body: rec,
+								};
+							}
+							return { index, op: c.op, status: 422, detail: "unsupported" };
+						}),
+					};
+				},
+			};
+		};
+
+		// 1) frameCancelsRaced on 404.
+		let placedOnce = false;
+		const racedRep = await runCatalogReplay(
+			mkSimpleClient({ onCancel: () => ({ status: 404, detail: "gone" }) }),
+			{ ...mkMeta(), endMs: BASE_MS + 4_999 },
+			[{ spec: "R", hash: "h0", config: { ...CFG, engineVersion: "v1" } }],
+			{
+				gameStateKey: () => "live",
+				plan: (input) => {
+					if (!placedOnce) {
+						placedOnce = true;
+						return {
+							status: "quoted",
+							reason: "quoted",
+							cancels: [],
+							intents: [
+								{
+									tokenId: TOK_A,
+									outcome: "Bears",
+									level: 0,
+									limitPrice: 0.48,
+									shares: 10,
+									sizeUsdc: 4.8,
+								},
+							],
+							diagnostics: {
+								fairA: 0.49,
+								fairB: 0.51,
+								midA: 0.49,
+								midB: 0.51,
+								spreadA: 0.02,
+								spreadB: 0.02,
+								unmatchedShares: 0,
+								hedgeCapBound: false,
+								hedgeLotsUnknown: false,
+							},
+						} as unknown as MarketMakerPlan;
+					}
+					return {
+						status: "blocked",
+						reason: "stale",
+						cancels: input.ownOrders.map((o) => ({
+							orderId: o.orderId,
+							tokenId: o.tokenId,
+							level: o.level,
+							reason: "stale_bid",
+						})),
+						intents: [],
+						diagnostics: {
+							fairA: 0.31,
+							fairB: 0.69,
+							midA: 0.31,
+							midB: 0.69,
+							spreadA: 0.02,
+							spreadB: 0.02,
+							unmatchedShares: 0,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				},
+			},
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(racedRep.arms[0]?.frameCancelsRaced).toBe(1);
+		expect(racedRep.arms[0]?.frameCancelsSent ?? 0).toBe(0);
+
+		// 2) v3 arm (with Kalshi externalSignals) fires staleOwnedV3Bids in Step 3.
+		const v3Cfg = resolveReplayConfig("poly-maker-intelligent").config;
+		const v3Meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 4_999,
+			externalSignals: {
+				[KALSHI_ORDERBOOK_STREAM_KEY]: {
+					[COND]: [
+						{
+							atMs: BASE_MS,
+							obsTimeMs: BASE_MS,
+							payload: {
+								micro_price: 0.49,
+								best_bid: 0.48,
+								best_ask: 0.5,
+								inverted: false,
+							},
+						},
+						{
+							atMs: BASE_MS + 500,
+							obsTimeMs: BASE_MS + 500,
+							payload: {
+								micro_price: 0.25,
+								best_bid: 0.24,
+								best_ask: 0.26,
+								inverted: false,
+							},
+						},
+					],
+				},
+			},
+		};
+		const v3Rep = await runCatalogReplay(
+			mkSimpleClient({}),
+			v3Meta,
+			[{ spec: "poly-maker-intelligent", hash: "hv3", config: v3Cfg }],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(v3Rep.arms[0]?.frameCancelsSent ?? 0).toBeGreaterThan(0);
+
+		// 3) rewardsBand arm fires staleOwnedRewardsBids in Step 3.
+		const rewBandCfg = resolveReplayConfig("poly-maker-rewards").config;
+		const rewMeta: CatalogReplayMeta = {
+			...mkMeta({
+				winnerTokenId: null,
+				closed: false,
+				rewardsParamSource: "marker",
+				rewardsDailyRateUsd: 25,
+				rewardsMaxSpreadCents: 4,
+				rewardsMinSizeShares: 5,
+				rewardsParamChanges: [
+					{
+						atMs: BASE_MS,
+						dailyRateUsd: 25,
+						maxSpreadCents: 4,
+						minSizeShares: 5,
+						acceptingOrders: true,
+						closed: false,
+						takerFeeRate: null,
+					},
+				],
+			}),
+			endMs: BASE_MS + 4_999,
+		};
+		const rewBandRep = await runCatalogReplay(
+			mkSimpleClient({}),
+			rewMeta,
+			[{ spec: "poly-maker-rewards", hash: "hrb", config: rewBandCfg }],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(rewBandRep.arms[0]?.frameCancelsSent ?? 0).toBeGreaterThan(0);
+
+		// 4) poly.rewards-maker skips Step 3 frameCancels even with open orders.
+		const rmAdvLog: number[] = [];
+		const rmCfg = resolveRewardsMakerReplayConfig("DEFAULT");
+		const rmRep = await runCatalogReplay(
+			mkSimpleClient({ advLog: rmAdvLog }),
+			rewMeta,
+			[{ spec: "DEFAULT", hash: rmCfg.hash, config: rmCfg.config }],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				algorithmId: "poly.rewards-maker",
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(rmAdvLog.some((t) => t === 500)).toBe(false);
+		expect(rmRep.arms[0]?.frameCancelsSent ?? 0).toBe(0);
+
+		// 5) Per-arm 410 on place does NOT abort sibling arm-1.
+		let arm1Placed = 0;
+		const isoRep = await runCatalogReplay(
+			mkSimpleClient({
+				onArm0Place410: true,
+				onPlace: (acct) => {
+					if (acct === "arm-1") arm1Placed += 1;
+					return undefined as never;
+				},
+			}),
+			{ ...mkMeta(), endMs: BASE_MS },
+			[
+				{ spec: "A", hash: "h0", config: CFG },
+				{ spec: "B", hash: "h1", config: CFG },
+			],
+			{
+				gameStateKey: () => "live",
+				plan: () =>
+					({
+						status: "quoted",
+						reason: "quoted",
+						cancels: [],
+						intents: [
+							{
+								tokenId: TOK_A,
+								outcome: "Bears",
+								level: 0,
+								limitPrice: 0.48,
+								shares: 10,
+								sizeUsdc: 4.8,
+							},
+						],
+						diagnostics: {
+							fairA: 0.49,
+							fairB: 0.51,
+							midA: 0.49,
+							midB: 0.51,
+							spreadA: 0.02,
+							spreadB: 0.02,
+							unmatchedShares: 0,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					}) as unknown as MarketMakerPlan,
+			},
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 0,
+			},
+		);
+		expect(isoRep.health.stateLostEvents).toBe(1);
+		expect(arm1Placed).toBe(1);
+	});
+
+	it("aborts queued sub-step commands on boot transition and validates place < cancel CANCEL_THEN_TAKE order", async () => {
+		const ops: string[] = [];
+		let nowMs = BASE_MS;
+		let boot = "boot-1";
+		const client: CatalogReplayClient = {
+			async advance(untilMs) {
+				nowMs = untilMs;
+				ops.push(`adv:${untilMs - BASE_MS}`);
+				if (untilMs - BASE_MS === 170) boot = "boot-2";
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: boot,
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.45,
+							ask: 0.47,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.53,
+							ask: 0.55,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+					},
+					open_orders: { "arm-0": { status: 200, orders: [] } },
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state() {
+				return {
+					now_ns: nowMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: boot,
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async placeMaker() {
+				ops.push("place");
+				throw new Error("must not place after boot change");
+			},
+			async cancel() {
+				ops.push("cancel");
+				return true;
+			},
+			async orders() {
+				return [];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+			async commandsBatch() {
+				ops.push("batch");
+				throw new Error("must not send commands after boot change");
+			},
+		};
+		const rep = await runCatalogReplay(
+			client,
+			{ ...mkMeta(), endMs: BASE_MS + 5_000 },
+			[{ spec: "R", hash: "h0", config: CFG }],
+			{
+				gameStateKey: () => "live",
+				plan: (input) =>
+					(input.nowMs === BASE_MS
+						? {
+								status: "quoted",
+								reason: "quoted",
+								cancels: [],
+								intents: [
+									{
+										tokenId: TOK_A,
+										outcome: "Bears",
+										level: 0,
+										limitPrice: 0.45,
+										shares: 10,
+										sizeUsdc: 4.5,
+									},
+								],
+								diagnostics: {
+									fairA: 0.46,
+									fairB: 0.54,
+									midA: 0.46,
+									midB: 0.54,
+									spreadA: 0.02,
+									spreadB: 0.02,
+									unmatchedShares: 0,
+									hedgeCapBound: false,
+									hedgeLotsUnknown: false,
+								},
+							}
+						: {
+								status: "idle",
+								reason: "idle",
+								cancels: [],
+								intents: [],
+								diagnostics: {
+									fairA: 0.46,
+									fairB: 0.54,
+									midA: 0.46,
+									midB: 0.54,
+									spreadA: 0.02,
+									spreadB: 0.02,
+									unmatchedShares: 0,
+									hedgeCapBound: false,
+									hedgeLotsUnknown: false,
+								},
+							}) as unknown as MarketMakerPlan,
+			},
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+			},
+		);
+		expect(ops).toEqual(["adv:0", "adv:170", "adv:5000"]);
+		expect(rep.health.bootChanges).toBe(1);
+
+		const seqOps: string[] = [];
+		let sNow = BASE_MS;
+		let placed = false;
+		const pBelowOpen = new Map<string, PaperOrderReceipt>();
+		const clientPBelowC: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				sNow = untilMs;
+				seqOps.push(
+					opts?.untilNsStr
+						? `final:${untilMs - BASE_MS}`
+						: `adv:${untilMs - BASE_MS}`,
+				);
+				return {
+					now_ns: sNow * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: sNow >= BASE_MS + 5_120,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.45,
+							ask: 0.47,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.53,
+							ask: 0.55,
+							bid_size: 20,
+							ask_size: 20,
+							epoch: 1,
+						},
+					},
+					open_orders: {
+						"arm-0": { status: 200, orders: [...pBelowOpen.values()] },
+					},
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state() {
+				return {
+					now_ns: sNow * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async placeMaker() {
+				throw new Error("unused");
+			},
+			async cancel() {
+				throw new Error("unused");
+			},
+			async orders() {
+				return [];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+			async commandsBatch(cmds) {
+				for (const c of cmds) seqOps.push(`${c.op}:${sNow - BASE_MS}`);
+				return {
+					results: cmds.map((c, idx) => {
+						if (c.op === "cancel") {
+							pBelowOpen.delete(c.order_id);
+							return {
+								index: idx,
+								op: "cancel" as const,
+								status: 404,
+								detail: "gone",
+							};
+						}
+						if (c.op === "place_maker") {
+							const body: PaperOrderReceipt = {
+								order_id: "o1",
+								client_order_id: c.request.client_order_id,
+								status: "open",
+								filled_size_usdc: 0,
+								submitted_at: new Date(sNow).toISOString(),
+								bootId: "boot-1",
+								attributes: {
+									tokenId: c.request.token_id,
+									price: c.request.limit_price,
+									originalSize: 10,
+									sizeMatched: 0,
+									side: "BUY",
+								},
+							};
+							pBelowOpen.set("o1", body);
+							return {
+								index: idx,
+								op: "place_maker" as const,
+								status: 200,
+								body,
+							};
+						}
+						return { index: idx, op: c.op, status: 409, detail: "no_match" };
+					}),
+				};
+			},
+		};
+		const rep2 = await runCatalogReplay(
+			clientPBelowC,
+			{ ...mkMeta({ takerFeeRate: 0.05 }), endMs: BASE_MS + 5_120 },
+			[{ spec: "R", hash: "h0", config: CFG }],
+			{
+				gameStateKey: () => "live",
+				plan: (input) => {
+					if (!placed) {
+						placed = true;
+						return {
+							status: "quoted",
+							reason: "quoted",
+							cancels: [],
+							intents: [
+								{
+									tokenId: TOK_A,
+									outcome: "Bears",
+									level: 0,
+									limitPrice: 0.45,
+									shares: 10,
+									sizeUsdc: 4.5,
+								},
+							],
+							diagnostics: {
+								fairA: 0.46,
+								fairB: 0.54,
+								midA: 0.46,
+								midB: 0.54,
+								spreadA: 0.02,
+								spreadB: 0.02,
+								unmatchedShares: 0,
+								hedgeCapBound: false,
+								hedgeLotsUnknown: false,
+							},
+						} as unknown as MarketMakerPlan;
+					}
+					return {
+						status: "quoted",
+						reason: "take",
+						cancels: input.ownOrders.map((o) => ({
+							orderId: o.orderId,
+							tokenId: o.tokenId,
+							level: o.level,
+							reason: "take_cancel",
+						})),
+						intents: [],
+						takes: [
+							{
+								tokenId: TOK_B,
+								outcome: "Bills",
+								limitPrice: 0.55,
+								shares: 5,
+								sizeUsdc: 2.75,
+							},
+						],
+						diagnostics: {
+							fairA: 0.46,
+							fairB: 0.54,
+							midA: 0.46,
+							midB: 0.54,
+							spreadA: 0.02,
+							spreadB: 0.02,
+							unmatchedShares: 0,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				},
+			},
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 50,
+				cancelLatencyMs: 120,
+				frameCheckMs: 0,
+			},
+		);
+		expect(seqOps).toEqual([
+			"adv:0",
+			"adv:50",
+			"place_maker:50",
+			"adv:5000",
+			"adv:5120",
+			"cancel:5120",
+			"final:5120",
+		]);
+		expect(rep2.arms[0]?.takesSkippedCancelRace).toBe(1);
+	});
+
+	it("validates mergeCatalogReplayReports executionModel equality, sums frameCancels*, and validates parseArgs latency flags", () => {
+		expect(parseArgs(["--config", "R"]).placeLatencyMs).toBe(170);
+		expect(parseArgs(["--config", "R"]).cancelLatencyMs).toBe(40);
+		expect(parseArgs(["--config", "R"]).frameCheckMs).toBe(500);
+		expect(() =>
+			parseArgs(["--config", "R", "--place-latency-ms", "5001"]),
+		).toThrow(/--place-latency-ms/);
+		expect(() =>
+			parseArgs(["--config", "R", "--cancel-latency-ms", "-1"]),
+		).toThrow(/--cancel-latency-ms/);
+		expect(() =>
+			parseArgs([
+				"--config",
+				"R",
+				"--frame-check-ms",
+				"600",
+				"--cycle-ms",
+				"500",
+			]),
+		).toThrow(/--frame-check-ms/);
+
+		const mkShard = (
+			em: {
+				placeLatencyMs: number;
+				cancelLatencyMs: number;
+				frameCheckMs: number;
+			},
+			sent: number,
+			raced: number,
+		): CatalogReplayReport => ({
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 5_000,
+			cycles: 1,
+			warnings: [],
+			executionModel: em,
+			health: {
+				bootChanges: 0,
+				tapeGaps: 0,
+				feedGapUnknownEvents: 0,
+				readErrors: 0,
+				instrumentUpdates: 0,
+				bookResets: 0,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 0,
+				placeRefusedByReason: {},
+				historyTruncated: false,
+			},
+			shardStartingBalanceUsdc: 500,
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "h0",
+					result: {
+						fills: [],
+						markets: [],
+						cycles: 1,
+						refusedByReason: {},
+						postOnlyRejects: 0,
+						endMs: BASE_MS + 5_000,
+						plans: 0,
+						hedgeCapBound: 0,
+						hedgeLotsUnknown: 0,
+					},
+					feesUsdc: 0,
+					makerRebateUsdc: 0,
+					finalBalance: {
+						cash: 500,
+						free: 500,
+						locked: 0,
+						starting_balance: 500,
+					},
+					unpricedMarkets: [],
+					eventNets: [],
+					...(sent > 0 ? { frameCancelsSent: sent } : {}),
+					...(raced > 0 ? { frameCancelsRaced: raced } : {}),
+				},
+			],
+		});
+
+		const em = { placeLatencyMs: 170, cancelLatencyMs: 40, frameCheckMs: 500 };
+		const merged = mergeCatalogReplayReports(
+			[mkShard(em, 3, 1), mkShard(em, 2, 4)],
+			{ startingBalanceUsdc: 1_000 },
+		);
+		expect(merged.executionModel).toEqual(em);
+		expect(merged.arms[0]?.frameCancelsSent).toBe(5);
+		expect(merged.arms[0]?.frameCancelsRaced).toBe(5);
+		expect(() =>
+			mergeCatalogReplayReports(
+				[mkShard(em, 1, 0), mkShard({ ...em, cancelLatencyMs: 0 }, 0, 0)],
+				{ startingBalanceUsdc: 1_000 },
+			),
+		).toThrow(/executionModel/);
+
+		const wire = buildCatalogReplayJson(merged, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+		});
+		expect(wire.executionModel).toEqual(em);
+		expect(wire.arms[0]?.frameCancelsSent).toBe(5);
+		expect(wire.arms[0]?.frameCancelsRaced).toBe(5);
+	});
 });
