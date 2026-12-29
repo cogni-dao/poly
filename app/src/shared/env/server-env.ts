@@ -89,6 +89,9 @@ export const serverSchema = z.object({
 	// Application environment (controls adapter wiring)
 	APP_ENV: z.enum(["test", "production"]),
 	APP_BASE_URL: z.string().url().optional(),
+	// Operator-injected comma-separated live alias hosts (e.g. poly-us.cognidao.org on production,
+	// poly-us-test.cognidao.org on candidate-a). Consumed with APP_BASE_URL by @cogni/geo-perimeter.
+	APP_ALIAS_HOSTS: optionalString,
 	// Optional (bug.5078): one or more comma-separated owner/repo; when set, only a pull request of those repositories is a
 	// code deliverable for the work-item gates. Unset, the gate accepts a PR of any github.com repository and the container
 	// logs `adapter.work_items.pr_repo_unpinned` once at boot. No default; runtime env, not a secret.
@@ -377,14 +380,6 @@ export const serverSchema = z.object({
 	// via eth_subscribe). Falls back to deriving wss:// from POLYGON_RPC_URL.
 	POLYGON_RPC_WSS_URL: optionalUrl,
 	POLY_CLOB_GEO_BLOCK_TOKEN: optionalString,
-	// User-boundary IP/country-domain awareness (task.1791071341, bug.5353, task.1791071417).
-	// Paired-host GET/HEAD 307 redirects are enabled by default for eligible public pages
-	// (/volatility*) when siteHost maps in CLOSED_GLOBAL_TO_US / CLOSED_US_TO_GLOBAL. When
-	// POLY_TRUST_CLOUDFLARE_HEADERS is "true", visitor-geo.ts trusts CF-* headers ONLY when every
-	// present public peer IP header (x-real-ip and rightmost public x-forwarded-for) matches Cloudflare CIDRs.
-	POLY_US_HOSTS: optionalString,
-	POLY_GLOBAL_HOST: optionalString,
-	POLY_TRUST_CLOUDFLARE_HEADERS: z.enum(["true", "false"]).optional(),
 	PAPER_SIDECAR_URL: optionalUrl,
 	// Tri-state ON THE WIRE, binary IN CODE. The deployed secret value is one of
 	// unset | "live" | "paper" — `.cogni/repo-spec.yaml` documents production as

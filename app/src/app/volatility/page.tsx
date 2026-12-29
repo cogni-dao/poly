@@ -18,6 +18,8 @@ import { headers } from "next/headers";
 import { getVolatilityService } from "@/bootstrap/volatility";
 import {
 	GEO_HEADERS,
+	getAllowedGeoHosts,
+	getRuntimePolyAliasHostPairs,
 	resolveRequestHostname,
 	resolveSiteJurisdiction,
 	type SiteJurisdiction,
@@ -53,14 +55,16 @@ export default async function VolatilityPage({
 		rawVenue === "kalshi" ? "kalshi" : "polymarket";
 	const siteHeader = reqHeaders.get(GEO_HEADERS.siteJurisdiction);
 	const effectiveHeader = reqHeaders.get(GEO_HEADERS.effectiveJurisdiction);
+	const aliasHostPairs = getRuntimePolyAliasHostPairs();
 	const fallbackHost = resolveRequestHostname(
 		reqHeaders.get("host"),
 		reqHeaders.get("x-forwarded-host"),
+		{ allowedHosts: getAllowedGeoHosts(aliasHostPairs) },
 	);
 	const siteJurisdiction: SiteJurisdiction =
 		siteHeader === "us" || siteHeader === "global"
 			? siteHeader
-			: resolveSiteJurisdiction(fallbackHost, process.env.POLY_US_HOSTS);
+			: resolveSiteJurisdiction(fallbackHost, aliasHostPairs);
 	const effectiveJurisdiction: SiteJurisdiction =
 		effectiveHeader === "us" || effectiveHeader === "global"
 			? effectiveHeader

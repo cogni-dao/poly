@@ -12,7 +12,7 @@
  */
 
 import { NextRequest } from "next/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // --- Mocks ---
 
@@ -568,12 +568,25 @@ describe("qualification route body admission", () => {
 	});
 });
 
-describe("proxy — user-boundary geo/domain awareness (task.1791071341, task.1791071417)", () => {
+describe("proxy — user-boundary geo/domain awareness (task.1791071341, task.1791071417, task.1791071421)", () => {
+	let prevBaseUrl: string | undefined;
+	let prevAliasHosts: string | undefined;
+
 	beforeEach(() => {
+		prevBaseUrl = process.env.APP_BASE_URL;
+		prevAliasHosts = process.env.APP_ALIAS_HOSTS;
+		process.env.APP_BASE_URL = "https://poly.cognidao.org";
+		process.env.APP_ALIAS_HOSTS = "poly-us.cognidao.org";
 		mockGetToken.mockReset();
 		mockLoggerInfo.mockReset();
 		mockGeoInc.mockReset();
-		delete process.env.POLY_TRUST_CLOUDFLARE_HEADERS;
+	});
+
+	afterEach(() => {
+		if (prevBaseUrl === undefined) delete process.env.APP_BASE_URL;
+		else process.env.APP_BASE_URL = prevBaseUrl;
+		if (prevAliasHosts === undefined) delete process.env.APP_ALIAS_HOSTS;
+		else process.env.APP_ALIAS_HOSTS = prevAliasHosts;
 	});
 
 	it("keeps aligned /volatility public, strips spoofed x-poly-* headers, and logs zero raw IPs", async () => {
@@ -658,6 +671,8 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341, task.17
 	});
 
 	it("ignores forged X-Forwarded-Host on both non-internal and internal Host headers", async () => {
+		process.env.APP_BASE_URL = "https://poly-test.cognidao.org";
+		process.env.APP_ALIAS_HOSTS = "poly-us-test.cognidao.org";
 		const nonInternal = await proxy(
 			new NextRequest(
 				new URL("/volatility", "https://poly-test.cognidao.org"),
@@ -684,6 +699,62 @@ describe("proxy — user-boundary geo/domain awareness (task.1791071341, task.17
 		);
 		expect(internal.status).toBe(200);
 		expect(internal.headers.get("location")).toBeNull();
+
+		const internalAllowedAlias = await proxy(
+			new NextRequest(new URL("/volatility", "http://0.0.0.0:3200"), {
+				headers: {
+					"x-real-ip": "187.40.63.53",
+					"x-forwarded-host": "poly-us-test.cognidao.org",
+				},
+			}),
+		);
+		expect(internalAllowedAlias.status).toBe(307);
+		expect(internalAllowedAlias.headers.get("location")).toBe(
+			"https://poly-test.cognidao.org/volatility",
+		);
+	});
+
+	it("fails closed to header fallback when APP_ALIAS_HOSTS is unset (no hardcoded host map)", async () => {
+		delete process.env.APP_ALIAS_HOSTS;
+		const res = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				headers: { "x-real-ip": "8.8.8.8" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("location")).toBeNull();
+		expect(mockGeoInc).toHaveBeenCalledWith({
+			site_jurisdiction: "global",
+			alignment: "misaligned_served",
+			action: "header_us_fallback",
+		});
+	});
+
+	it("trusts Cloudflare headers by default only for verified Cloudflare peer CIDRs", async () => {
+		const verifiedCf = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				headers: {
+					"x-real-ip": "172.64.1.1",
+					"cf-connecting-ip": "8.8.8.8",
+				},
+			}),
+		);
+		expect(verifiedCf.status).toBe(307);
+		expect(verifiedCf.headers.get("location")).toBe(
+			"https://poly-us.cognidao.org/volatility",
+		);
+
+		const spoofedNonCf = await proxy(
+			new NextRequest(new URL("/volatility", "https://poly.cognidao.org"), {
+				headers: {
+					"x-real-ip": "187.40.63.53",
+					"cf-ipcountry": "US",
+					"cf-connecting-ip": "8.8.8.8",
+				},
+			}),
+		);
+		expect(spoofedNonCf.status).toBe(200);
+		expect(spoofedNonCf.headers.get("location")).toBeNull();
 	});
 
 	it.each([
