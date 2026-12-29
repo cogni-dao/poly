@@ -53,6 +53,11 @@ import {
 	type MarketStatusTag,
 	type RawDatasetConditionInput,
 } from "../../app/src/features/backtest/dataset-manifest";
+import {
+	auditDatasetManifest,
+	auditDatasetManifestDirectory,
+} from "../../app/src/features/backtest/dataset-overlap-audit";
+import { scanDatasetManifestsDir } from "./verify-dataset-manifests";
 
 const DATA_API_ACTIVITY_URL = "https://data-api.polymarket.com/v2/activity";
 const MAX_RN1_RPM = 60;
@@ -580,6 +585,43 @@ async function main(): Promise<void> {
 		},
 		items,
 	});
+
+	const singleAudit = auditDatasetManifest(manifest);
+	if (!singleAudit.ok) {
+		const summary = singleAudit.findings
+			.filter((f) => f.severity === "error")
+			.map((f) => `${f.code}: ${f.message}`)
+			.join("; ");
+		throw new Error(`Refusing to write leaky manifest: ${summary}`);
+	}
+
+	const existingScan = scanDatasetManifestsDir(outDir, {
+		allowMissingDir: true,
+	});
+	if (!existingScan.ok) {
+		const summary = [
+			...existingScan.scanErrors,
+			...existingScan.audit.findings.filter((f) => f.severity === "error"),
+		]
+			.map((f) => `${f.code}: ${f.message}`)
+			.join("; ");
+		throw new Error(
+			`Refusing to write manifest while existing dir fails verification: ${summary}`,
+		);
+	}
+	const dirAudit = auditDatasetManifestDirectory([
+		...existingScan.manifests,
+		manifest,
+	]);
+	if (!dirAudit.ok) {
+		const summary = dirAudit.findings
+			.filter((f) => f.severity === "error")
+			.map((f) => `${f.code}: ${f.message}`)
+			.join("; ");
+		throw new Error(
+			`Refusing to write manifest due to cross-manifest audit failure: ${summary}`,
+		);
+	}
 
 	writeJsonAtomic(targetPath, manifest);
 	console.log(

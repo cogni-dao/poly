@@ -74,6 +74,9 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 			unavailableReason: null,
 			tickSize: top.tickSize,
 			bidDepthWithin2c: top.bidDepthWithin2c ?? null,
+			askDepthWithin2c: top.askDepthWithin2c ?? null,
+			topBids: top.topBids ?? null,
+			topAsks: top.topAsks ?? null,
 			observedAtMs: top.receivedAtWallMs,
 			sourceTsMs: top.sourceTimestampMs,
 		};
@@ -84,6 +87,9 @@ export function bookUpdateFromRead(read: BookTopRead): MarketMakerBookUpdate {
 		unavailableReason: read.reason,
 		tickSize: null,
 		bidDepthWithin2c: null,
+		askDepthWithin2c: null,
+		topBids: null,
+		topAsks: null,
 		observedAtMs: read.receivedAtWallMs,
 		sourceTsMs: read.sourceTimestampMs,
 	};
@@ -165,10 +171,13 @@ export function bookSourceFromStream(
 		"subscribeAsset" | "unsubscribeAsset" | "onBook"
 	> & {
 		readonly getBookTop?: PolymarketWsClientHandle["getBookTop"];
+		readonly onTrade?: PolymarketWsClientHandle["onTrade"];
 	},
 	onSkew?: (update: MarketMakerBookUpdate) => void,
+	wallNow: () => number = Date.now,
 ): MarketMakerBookSource {
 	const getBookTop = stream.getBookTop?.bind(stream);
+	const onTrade = stream.onTrade?.bind(stream);
 	return {
 		subscribe(tokenIds, onUpdate) {
 			const off = stream.onBook((read) => {
@@ -182,6 +191,26 @@ export function bookSourceFromStream(
 				for (const tokenId of tokenIds) stream.unsubscribeAsset(tokenId);
 			};
 		},
+		...(onTrade
+			? {
+					subscribeTrades(tokenIds, listener) {
+						const tokenSet = new Set(tokenIds);
+						return onTrade((event) => {
+							if (!tokenSet.has(event.asset_id)) return;
+							listener({
+								tokenId: event.asset_id,
+								price: event.price,
+								size: event.size,
+								side: event.side,
+								observedAtMs: wallNow(),
+								sourceTsMs: Number.isFinite(event.timestamp)
+									? event.timestamp
+									: null,
+							});
+						});
+					},
+				}
+			: {}),
 		...(getBookTop
 			? {
 					current(tokenId) {

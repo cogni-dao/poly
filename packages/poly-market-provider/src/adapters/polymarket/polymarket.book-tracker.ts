@@ -22,6 +22,7 @@
 import { z } from "zod";
 
 import type {
+  BookLevel,
   BookTop,
   BookTopRead,
   BookTopTrigger,
@@ -206,6 +207,16 @@ function bestOf(levels: Map<number, number>, pick: "max" | "min") {
   return { price, size: levels.get(price) ?? 0 };
 }
 
+function topLevelsOf(
+  levels: Map<number, number>,
+  order: "desc" | "asc",
+  limit = 5
+): BookLevel[] {
+  const entries = [...levels.entries()].filter(([, size]) => size > 0);
+  entries.sort((a, b) => (order === "desc" ? b[0] - a[0] : a[0] - b[0]));
+  return entries.slice(0, limit).map(([price, size]) => ({ price, size }));
+}
+
 function freshState(conditionId: string | null): TokenState {
   return {
     conditionId,
@@ -336,6 +347,13 @@ export function createPolymarketBookTracker(
     for (const [price, size] of state.bids) {
       if (price >= bidDepthCutoff) bidDepthWithin2c += size;
     }
+    const askDepthCutoff = ask.price + 0.02 + 1e-9;
+    let askDepthWithin2c = 0;
+    for (const [price, size] of state.asks) {
+      if (price <= askDepthCutoff) askDepthWithin2c += size;
+    }
+    const topBids = topLevelsOf(state.bids, "desc", 5);
+    const topAsks = topLevelsOf(state.asks, "asc", 5);
     const top: BookTop = {
       tokenId,
       conditionId,
@@ -344,6 +362,9 @@ export function createPolymarketBookTracker(
       bidDepthWithin2c,
       bestAsk: ask.price,
       bestAskSize: ask.size,
+      askDepthWithin2c,
+      topBids,
+      topAsks,
       tickSize: state.tickSize,
       sourceTimestampMs,
       receivedAtMonoMs: ctx.receivedAtMonoMs,

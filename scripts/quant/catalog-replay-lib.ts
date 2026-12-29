@@ -58,6 +58,15 @@ import {
 	selectRewardsSeedsAtVersion,
 } from "../../app/src/features/algorithms/selectors";
 import {
+	createStreamingFeatureEngine,
+	type StreamingBookObservation,
+	type StreamingExternalFairObservation,
+	type StreamingFeatureEngine,
+	type StreamingFeatureEngineConfig,
+	type StreamingFeatureSnapshot,
+	type StreamingTradeObservation,
+} from "../../app/src/features/market-features";
+import {
 	HEDGE_LOT_SUM_TOLERANCE,
 	retireMergedLotsFifo,
 } from "../../app/src/features/trading/merge-lot-reduction";
@@ -89,6 +98,66 @@ import {
 
 export const REPLAY_CHOOSES_NEVER_JUDGES =
 	"REPLAY: CHOOSES AN EXPERIMENT, NEVER JUDGES A PRESET";
+
+export interface CatalogStreamingFeatureTracker {
+	observeBook(
+		tokenId: string,
+		book: StreamingBookObservation | null,
+		nowMs?: number,
+	): StreamingFeatureSnapshot;
+	observeTrade(tokenId: string, trade: StreamingTradeObservation): void;
+	observeExternalFair(
+		tokenId: string,
+		fair: StreamingExternalFairObservation | null,
+	): void;
+	setEndDateMs(tokenId: string, endDateMs: number | null): void;
+	snapshot(tokenId: string, nowMs: number): StreamingFeatureSnapshot;
+	reset(tokenId?: string): void;
+}
+
+/**
+ * Shared replay wrapper over `createStreamingFeatureEngine()` (story.5071 / task.1791071413).
+ * Uses the exact same pure engine as live `facts-feed.ts`; fields absent from
+ * `/replay/advance-v1` (`askDepthWithin2c`, `topBids`/`topAsks` -> `obiL5`,
+ * `depthImbalance2c`, `lastTrade*`) emit fail-closed `null`.
+ */
+export function createCatalogStreamingFeatureTracker(
+	config: StreamingFeatureEngineConfig = {},
+): CatalogStreamingFeatureTracker {
+	const engines = new Map<string, StreamingFeatureEngine>();
+	const getOrCreate = (tokenId: string): StreamingFeatureEngine => {
+		let engine = engines.get(tokenId);
+		if (!engine) {
+			engine = createStreamingFeatureEngine(config);
+			engines.set(tokenId, engine);
+		}
+		return engine;
+	};
+	return {
+		observeBook(tokenId, book, nowMs) {
+			return getOrCreate(tokenId).observeBook(book, nowMs);
+		},
+		observeTrade(tokenId, trade) {
+			getOrCreate(tokenId).observeTrade(trade);
+		},
+		observeExternalFair(tokenId, fair) {
+			getOrCreate(tokenId).observeExternalFair(fair);
+		},
+		setEndDateMs(tokenId, endDateMs) {
+			getOrCreate(tokenId).setEndDateMs(endDateMs);
+		},
+		snapshot(tokenId, nowMs) {
+			return getOrCreate(tokenId).snapshot(nowMs);
+		},
+		reset(tokenId) {
+			if (tokenId !== undefined) {
+				engines.get(tokenId)?.reset();
+				return;
+			}
+			for (const engine of engines.values()) engine.reset();
+		},
+	};
+}
 
 /** True when a resolved config opts into converged `market-maker` `rewardsBand`. */
 export function armHasRewardsBand(
