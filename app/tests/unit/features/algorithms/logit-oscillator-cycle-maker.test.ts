@@ -1007,4 +1007,176 @@ describe("logit-oscillator-cycle-maker", () => {
 		// At tok-b price 0.14, venue minOrderUsdc ($1) requires minClip=8 > unmatched[tok-a]=5.
 		expect(plan.intents.filter((q) => q.tokenId === "tok-b")).toEqual([]);
 	});
+
+	it("preserveLockedPairs keeps matched pairs intact while allowing unmatched excess SELL", () => {
+		const cfg = { ...BASE_CFG, preserveLockedPairs: true, biasHoldCore: false };
+		const locked = planLogitOscillatorCycle(
+			makeInput({
+				account: {
+					holdings: [
+						{
+							tokenId: "tok-a",
+							shares: 5,
+							costUsdc: 2.4,
+							lots: [{ shares: 5, costUsdc: 2.4 }],
+						},
+						{
+							tokenId: "tok-b",
+							shares: 5,
+							costUsdc: 2.4,
+							lots: [{ shares: 5, costUsdc: 2.4 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW,
+					lastFillAtByToken: {},
+				},
+			}),
+			cfg,
+		);
+		expect(locked.sellIntents).toEqual([]);
+
+		const excess = planLogitOscillatorCycle(
+			makeInput({
+				account: {
+					holdings: [
+						{
+							tokenId: "tok-a",
+							shares: 10,
+							costUsdc: 4.8,
+							lots: [{ shares: 10, costUsdc: 4.8 }],
+						},
+						{
+							tokenId: "tok-b",
+							shares: 5,
+							costUsdc: 2.4,
+							lots: [{ shares: 5, costUsdc: 2.4 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW,
+					lastFillAtByToken: {},
+				},
+			}),
+			cfg,
+		);
+		const sellA = excess.sellIntents.find((s) => s.tokenId === "tok-a");
+		expect(sellA).toBeDefined();
+		expect(sellA?.shares).toBe(5);
+		expect(excess.sellIntents.filter((s) => s.tokenId === "tok-b")).toEqual([]);
+	});
+
+	it("staleUnwindAfterMs relaxes resting SELL to top.ask only after elapsed delay while underwater", () => {
+		const cfg = {
+			...BASE_CFG,
+			sellCycleMode: "tp_anchored" as const,
+			takeProfitCents: 2,
+			staleUnwindAfterMs: 45_000,
+			staleUnwindLossCents: 3,
+			biasHoldCore: true,
+			biasMaxFrac: 0.5,
+			lateReduceRho: 0.99,
+		};
+		const mk = (lastFillMs: number, costUsdc: number) =>
+			makeInput(
+				{
+					account: {
+						holdings: [
+							{
+								tokenId: "tok-a",
+								shares: 5,
+								costUsdc,
+								lots: [{ shares: 5, costUsdc }],
+							},
+						],
+						foreignExposure: [],
+						observedAtMs: NOW,
+						lastFillAtByToken: { "tok-a": lastFillMs },
+					},
+				},
+				0.01,
+				0.55,
+				0.57,
+				0.43,
+				0.45,
+			);
+		// Before elapsed delay: holds tp_anchored at 0.62 (cost 0.60 + 2c).
+		const early = planLogitOscillatorCycle(mk(NOW - 30_000, 3.0), cfg);
+		expect(
+			early.sellIntents.find((s) => s.tokenId === "tok-a")?.limitPrice,
+		).toBe(0.62);
+		// Elapsed but profitable (cost 0.50 < 0.56 mid): stays tp_anchored at 0.57.
+		const profit = planLogitOscillatorCycle(mk(NOW - 60_000, 2.5), cfg);
+		expect(
+			profit.sellIntents.find((s) => s.tokenId === "tok-a")?.limitPrice,
+		).toBe(0.57);
+		// Elapsed AND underwater >= 3c (0.56 vs 0.60 basis): relaxes resting post-only SELL to top.ask (0.57).
+		const stale = planLogitOscillatorCycle(mk(NOW - 60_000, 3.0), cfg);
+		const s = stale.sellIntents.find((q) => q.tokenId === "tok-a");
+		expect(s).toBeDefined();
+		expect(s?.limitPrice).toBe(0.57);
+		expect(s?.shares).toBe(5);
+	});
+
+	it("maxOpenPrice blocks fresh high-price opening BUY while allowing light-leg hedge BUY", () => {
+		const cfg = {
+			...BASE_CFG,
+			minOpenPrice: 0.45,
+			maxOpenPrice: 0.78,
+			biasHoldCore: false,
+		};
+		const highOpen = planLogitOscillatorCycle(
+			makeInput({}, 0.01, 0.83, 0.85, 0.15, 0.17),
+			cfg,
+		);
+		expect(highOpen.intents.filter((q) => q.tokenId === "tok-a")).toEqual([]);
+		expect(highOpen.intents.filter((q) => q.tokenId === "tok-b")).toEqual([]);
+
+		// Holding tok-b (heavy) allows light-leg hedge BUY on tok-a even above maxOpenPrice.
+		const hedge = planLogitOscillatorCycle(
+			makeInput(
+				{
+					account: {
+						holdings: [
+							{
+								tokenId: "tok-b",
+								shares: 5,
+								costUsdc: 0.85,
+								lots: [{ shares: 5, costUsdc: 0.85 }],
+							},
+						],
+						foreignExposure: [],
+						observedAtMs: NOW,
+						lastFillAtByToken: {},
+					},
+				},
+				0.01,
+				0.83,
+				0.85,
+				0.15,
+				0.17,
+			),
+			cfg,
+		);
+		expect(hedge.intents.some((q) => q.tokenId === "tok-a")).toBe(true);
+	});
+
+	it("rewardsBandCents=0 allows baseHalfSpreadCents=3.0 to quote below top.bid without clamping", () => {
+		const noRew = planLogitOscillatorCycle(makeInput(), {
+			...BASE_CFG,
+			rewardsBandCents: 0,
+			baseHalfSpreadCents: 3.0,
+		});
+		const withRew = planLogitOscillatorCycle(makeInput(), {
+			...BASE_CFG,
+			rewardsBandCents: 3,
+			baseHalfSpreadCents: 3.0,
+		});
+		const bidNo =
+			noRew.intents.find((q) => q.tokenId === "tok-a")?.limitPrice ?? 0;
+		const bidRew =
+			withRew.intents.find((q) => q.tokenId === "tok-a")?.limitPrice ?? 0;
+		expect(bidNo).toBeLessThan(0.47);
+		expect(bidNo).toBeLessThan(bidRew);
+	});
 });

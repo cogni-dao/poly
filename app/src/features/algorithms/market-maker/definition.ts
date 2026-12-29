@@ -179,6 +179,10 @@ export const MarketMakerConfigSchema = z
 		sellReleaseClips: z.number().finite().min(0).max(20).optional(),
 		biasHoldCore: z.boolean().optional(),
 		minOpenPrice: z.number().finite().min(0.05).max(0.9).optional(),
+		maxOpenPrice: z.number().finite().min(0.5).max(0.99).optional(),
+		preserveLockedPairs: z.boolean().optional(),
+		staleUnwindAfterMs: z.number().int().min(0).max(600_000).optional(),
+		staleUnwindLossCents: z.number().finite().min(1).max(30).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -213,6 +217,10 @@ export const MarketMakerConfigSchema = z
 			"sellReleaseClips",
 			"biasHoldCore",
 			"minOpenPrice",
+			"maxOpenPrice",
+			"preserveLockedPairs",
+			"staleUnwindAfterMs",
+			"staleUnwindLossCents",
 		] as const;
 		if (cfg.cycleMode !== undefined && cfg.engineVersion !== "v3") {
 			ctx.addIssue({

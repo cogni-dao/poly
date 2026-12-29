@@ -116,6 +116,10 @@ export interface LogitOscillatorCycleConfig {
 	readonly sellReleaseClips?: number | undefined;
 	readonly biasHoldCore?: boolean | undefined;
 	readonly minOpenPrice?: number | undefined;
+	readonly maxOpenPrice?: number | undefined;
+	readonly preserveLockedPairs?: boolean | undefined;
+	readonly staleUnwindAfterMs?: number | undefined;
+	readonly staleUnwindLossCents?: number | undefined;
 }
 
 export type LogitOscillatorCycleInput = MarketMakerV3Input & {
@@ -798,6 +802,8 @@ export function planLogitOscillatorCycle(
 		? [Math.max(0, qTarget), Math.max(0, -qTarget)]
 		: [0, 0];
 	const releaseClips = cfg.sellReleaseClips ?? 2;
+	const staleAfterMs = Math.max(0, Math.trunc(cfg.staleUnwindAfterMs ?? 0));
+	const staleLossCents = cfg.staleUnwindLossCents ?? 3;
 	if (sellOn) {
 		for (const i of [0, 1] as const) {
 			if (held[i].shares <= EPS) continue;
@@ -807,17 +813,27 @@ export function planLogitOscillatorCycle(
 				held[i].shares,
 				Math.max(0, cfg.inventoryCapShares + held[i].shares - otherHeld),
 			);
-			const rawSellable =
-				cfg.biasHoldCore && coreTarget[i] > CAP_DUST
-					? excessSh
-					: held[i].shares;
-			const sellable = Math.min(rawSellable, maxSellByUnm);
-			if (sellable < metas[i].minOrderShares - EPS) continue;
-			const top = tops[i] as Top;
 			const basis =
 				unmatchedHeavyBasis(held[i], held[i].shares) ??
 				(held[i].costUsdc / held[i].shares || pFairs[i]);
 			const convexFloorOk = pFairs[i] >= 0.18 - EPS;
+			const lfSell = input.account?.lastFillAtByToken?.[toks[i].tokenId];
+			const staleUnwind =
+				staleAfterMs > 0 &&
+				unmatched[i] > CAP_DUST &&
+				convexFloorOk &&
+				typeof lfSell === "number" &&
+				Number.isFinite(lfSell) &&
+				now - lfSell >= staleAfterMs &&
+				pFairs[i] <= basis - staleLossCents / 100 + EPS;
+			const rawSellable =
+				cfg.biasHoldCore && coreTarget[i] > CAP_DUST && !staleUnwind
+					? excessSh
+					: held[i].shares;
+			const pairCap = cfg.preserveLockedPairs ? unmatched[i] : held[i].shares;
+			const sellable = Math.min(rawSellable, maxSellByUnm, pairCap);
+			if (sellable < metas[i].minOrderShares - EPS) continue;
+			const top = tops[i] as Top;
 			const lateUnfav = isLate && i === unfavIdx && convexFloorOk;
 			const advDrift = (tox.isUp && i === 1) || (tox.isDn && i === 0);
 			const favDrift = (tox.isUp && i === 0) || (tox.isDn && i === 1);
@@ -828,7 +844,10 @@ export function planLogitOscillatorCycle(
 			const heavyRelease =
 				releaseClips > 0 && excessSh > releaseClips * cfg.sizeShares + EPS;
 			const relaxToTop =
-				lateUnfav || stopTriggered || (sellMode === "mark_as" && advDrift);
+				lateUnfav ||
+				stopTriggered ||
+				staleUnwind ||
+				(sellMode === "mark_as" && advDrift);
 			urgentSell[i] = relaxToTop;
 			const asAsk =
 				Math.max(top.ask, Math.ceil(sig(xRes[i] + dSell) * scale - TICK_EPS)) +
@@ -944,6 +963,7 @@ export function planLogitOscillatorCycle(
 		withhold[unfavIdx] = "osc_late_reduce_unwind";
 	const isOpen = (i: 0 | 1) => heavyIdx === -1 || i === heavyIdx;
 	const minOpen = cfg.minOpenPrice ?? 0;
+	const maxOpen = cfg.maxOpenPrice;
 	const extreme =
 		(cfg.minFairPrice !== undefined && pFairA < cfg.minFairPrice - EPS) ||
 		(cfg.maxFairPrice !== undefined && pFairA > cfg.maxFairPrice + EPS);
@@ -956,7 +976,9 @@ export function planLogitOscillatorCycle(
 			withhold[i] = "spread_too_wide";
 		else if (
 			isOpen(i) &&
-			(extreme || (minOpen > 0 && pFairs[i] < minOpen - EPS))
+			(extreme ||
+				(minOpen > 0 && pFairs[i] < minOpen - EPS) ||
+				(maxOpen !== undefined && pFairs[i] > maxOpen + EPS))
 		)
 			withhold[i] = "extreme_odds";
 	}
