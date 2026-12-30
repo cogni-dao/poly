@@ -774,7 +774,8 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 					resultBytes: 11,
 				})}`;
 
-			// 7a. pruned -> 404
+			// 7a. pruned -> 404 result_pruned
+			execdMock.runCommand.mockReset();
 			execdMock.runCommand
 				.mockResolvedValueOnce({
 					exitCode: 0,
@@ -788,10 +789,10 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 			expect(prunedRes).toMatchObject({
 				ok: false,
 				status: 404,
-				error: "not_found",
+				error: "result_pruned",
 			});
 
-			// 7b. persistent checksum mismatch (both passes) -> 503
+			// 7b. persistent checksum mismatch (both passes = 1 status + 2 chunk reads) -> 503 result_checksum_mismatch
 			execdMock.runCommand.mockReset();
 			execdMock.runCommand
 				.mockResolvedValueOnce({
@@ -808,7 +809,12 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 					})}`,
 				});
 			const mismatchRes = await cap.getRunStatus(runChunk);
-			expect(mismatchRes).toMatchObject({ ok: false, status: 503 });
+			expect(mismatchRes).toMatchObject({
+				ok: false,
+				status: 503,
+				error: "result_checksum_mismatch",
+			});
+			expect(execdMock.runCommand).toHaveBeenCalledTimes(3);
 
 			// 7c. corrupt inline gzip -> 200 with resultTruncated=true
 			const badGz = Buffer.from("not-a-gzip-stream", "utf8");
@@ -840,7 +846,62 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 			expect(corruptRes.data.resultTruncated).toBe(true);
 			expect(corruptRes.data.message).toContain("invalid gzip");
 
-			// 7d. transient chunk timeout -> 503
+			// 7d. invalid UTF-8 inside valid gzip + failed exit still appends truncation reason
+			const badUtf8Gz = gzipSync(Buffer.from([0xff, 0xfe]), { level: 6 });
+			const badUtf8Sha = createHash("sha256").update(badUtf8Gz).digest("hex");
+			execdMock.runCommand.mockReset();
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: `${RESEARCH_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: {
+						runId: runInline,
+						status: "failed",
+						phase: "failed",
+						exitCode: 1,
+						resultBytes: 280_000,
+						resultTruncated: true,
+						message: "research script exited with code 1",
+					},
+					summary: null,
+					resultEncoding: "none",
+					resultBytes: 0,
+				})}`,
+			});
+			const failedTruncRes = await cap.getRunStatus(runInline);
+			expect(failedTruncRes.ok).toBe(true);
+			if (!failedTruncRes.ok) return;
+			expect(failedTruncRes.data.resultTruncated).toBe(true);
+			expect(failedTruncRes.data.message).toContain("exceeds 262144-byte cap");
+
+			execdMock.runCommand.mockReset();
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: `${RESEARCH_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: {
+						runId: runInline,
+						status: "done",
+						phase: "done",
+						exitCode: 0,
+					},
+					summary: null,
+					resultEncoding: "inline_gzip",
+					resultGzipB64: badUtf8Gz.toString("base64"),
+					resultGzipBytes: badUtf8Gz.length,
+					resultGzipSha256: badUtf8Sha,
+					resultBytes: 2,
+				})}`,
+			});
+			const badUtf8Res = await cap.getRunStatus(runInline);
+			expect(badUtf8Res.ok).toBe(true);
+			if (!badUtf8Res.ok) return;
+			expect(badUtf8Res.data.resultTruncated).toBe(true);
+			expect(badUtf8Res.data.message).toContain("invalid UTF-8");
+
+			// 7e. transient chunk timeout -> 503 sandbox_request_failed
 			execdMock.runCommand.mockReset();
 			execdMock.runCommand
 				.mockResolvedValueOnce({
@@ -849,7 +910,11 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 				})
 				.mockRejectedValue(new Error("timeout"));
 			const xportRes = await cap.getRunStatus(runChunk);
-			expect(xportRes).toMatchObject({ ok: false, status: 503 });
+			expect(xportRes).toMatchObject({
+				ok: false,
+				status: 503,
+				error: "sandbox_request_failed",
+			});
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
 		}

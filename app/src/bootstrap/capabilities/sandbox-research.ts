@@ -356,7 +356,7 @@ jq -nc --arg runId "$RS_RUN_ID" --argjson pid "$pid" --argjson slot "$chosen_slo
 export const RESEARCH_STATUS_COMMAND = `set -euo pipefail
 SENTINEL="${RESEARCH_STATUS_SENTINEL}"
 python3 -I - "$RS_RUN_ID" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
-import base64, gzip, hashlib, json, os, re, stat, sys
+import base64, gzip, hashlib, json, math, os, re, stat, sys
 from pathlib import Path
 
 SENTINEL_LEN = len("${RESEARCH_STATUS_SENTINEL}")
@@ -421,9 +421,9 @@ def project_meta(raw, include_args: bool):
         "startedAt": bound_str(raw.get("startedAt"), 64),
         "updatedAt": bound_str(raw.get("updatedAt"), 64),
         "finishedAt": bound_str(raw.get("finishedAt"), 64),
-        "durationSeconds": raw.get("durationSeconds") if isinstance(raw.get("durationSeconds"), (int, float)) and not isinstance(raw.get("durationSeconds"), bool) else None,
+        "durationSeconds": raw.get("durationSeconds") if isinstance(raw.get("durationSeconds"), (int, float)) and not isinstance(raw.get("durationSeconds"), bool) and math.isfinite(raw.get("durationSeconds")) and raw.get("durationSeconds") >= 0 else None,
         "exitCode": raw.get("exitCode") if isinstance(raw.get("exitCode"), int) and not isinstance(raw.get("exitCode"), bool) else None,
-        "peakRssMb": raw.get("peakRssMb") if isinstance(raw.get("peakRssMb"), (int, float)) and not isinstance(raw.get("peakRssMb"), bool) else None,
+        "peakRssMb": raw.get("peakRssMb") if isinstance(raw.get("peakRssMb"), (int, float)) and not isinstance(raw.get("peakRssMb"), bool) and math.isfinite(raw.get("peakRssMb")) and raw.get("peakRssMb") >= 0 else None,
         "resultBytes": raw.get("resultBytes") if isinstance(raw.get("resultBytes"), int) and not isinstance(raw.get("resultBytes"), bool) and raw.get("resultBytes") >= 0 else None,
         "resultTruncated": raw.get("resultTruncated") if isinstance(raw.get("resultTruncated"), bool) else None,
         "errorCode": bound_str(raw.get("errorCode"), 64),
@@ -750,7 +750,7 @@ PY`;
 export const RESEARCH_LIST_COMMAND = `set -euo pipefail
 SENTINEL="${RESEARCH_LIST_SENTINEL}"
 python3 -I - "$RS_LIMIT" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
-import json, os, re, stat, sys
+import json, math, os, re, stat, sys
 from pathlib import Path
 
 SENTINEL_LEN = len("${RESEARCH_LIST_SENTINEL}")
@@ -760,6 +760,12 @@ FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 
 def dumps(obj) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+
+def bound_list_str(val, max_chars: int):
+    if not isinstance(val, str) or not val:
+        return None
+    clipped = val[:max_chars]
+    return clipped if len(dumps(clipped)) <= max_chars * 2 else clipped[: max(1, max_chars // 4)]
 
 def read_status_obj(path: Path):
     try:
@@ -831,16 +837,16 @@ for _mtime, name, d in entries[:limit]:
         "status": status,
         "phase": phase[:128],
         "mode": mode,
-        "scriptPath": st_obj.get("scriptPath") if isinstance(st_obj.get("scriptPath"), str) else None,
-        "scriptSha256": st_obj.get("scriptSha256") if isinstance(st_obj.get("scriptSha256"), str) else None,
-        "commitSha": st_obj.get("commitSha") if isinstance(st_obj.get("commitSha"), str) else None,
-        "label": st_obj.get("label") if isinstance(st_obj.get("label"), str) else None,
+        "scriptPath": bound_list_str(st_obj.get("scriptPath"), 320),
+        "scriptSha256": bound_list_str(st_obj.get("scriptSha256"), 128),
+        "commitSha": bound_list_str(st_obj.get("commitSha"), 80),
+        "label": bound_list_str(st_obj.get("label"), 256),
         "slot": slot,
-        "startedAt": st_obj.get("startedAt") if isinstance(st_obj.get("startedAt"), str) else None,
-        "updatedAt": st_obj.get("updatedAt") if isinstance(st_obj.get("updatedAt"), str) else None,
-        "durationSeconds": st_obj.get("durationSeconds") if isinstance(st_obj.get("durationSeconds"), (int, float)) and not isinstance(st_obj.get("durationSeconds"), bool) else None,
+        "startedAt": bound_list_str(st_obj.get("startedAt"), 64),
+        "updatedAt": bound_list_str(st_obj.get("updatedAt"), 64),
+        "durationSeconds": st_obj.get("durationSeconds") if isinstance(st_obj.get("durationSeconds"), (int, float)) and not isinstance(st_obj.get("durationSeconds"), bool) and math.isfinite(st_obj.get("durationSeconds")) and st_obj.get("durationSeconds") >= 0 else None,
         "exitCode": st_obj.get("exitCode") if isinstance(st_obj.get("exitCode"), int) and not isinstance(st_obj.get("exitCode"), bool) else None,
-        "errorCode": st_obj.get("errorCode") if isinstance(st_obj.get("errorCode"), str) else None,
+        "errorCode": bound_list_str(st_obj.get("errorCode"), 64),
     })
 
 # Sort newest-first by startedAt, then trim AFTER sort so sentinel+frame <= 27,000 ASCII chars.
@@ -850,7 +856,7 @@ for item in runs:
     acc.append(item)
     if SENTINEL_LEN + len(dumps({"outcome": "ok", "runs": acc})) > LIST_FRAME_LIMIT:
         acc.pop()
-        break
+        continue
 print(dumps({"outcome": "ok", "runs": acc}))
 PY`;
 
@@ -1186,6 +1192,13 @@ async function fetchResultChunkOnce(
 						`result.json exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`,
 					);
 				}
+				if (parsed.data.message === "offset_past_eof") {
+					throw new ResultTransferError(
+						"checksum",
+						"result_checksum_mismatch",
+						"result.json shrank during chunked retrieval",
+					);
+				}
 				throw new ResultTransferError(
 					"data",
 					"result_invalid_gzip",
@@ -1248,8 +1261,17 @@ async function fetchResultGzipChunked(
 	) {
 		throw new ResultTransferError(
 			"data",
-			"result_oversize",
-			`compressed result.json (${expectedGzipBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_GZIP_BYTES}-byte cap`,
+			expectedGzipBytes <= 0 ? "result_invalid_gzip" : "result_oversize",
+			expectedGzipBytes <= 0
+				? `invalid compressed result.json size (${expectedGzipBytes} bytes)`
+				: `compressed result.json (${expectedGzipBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_GZIP_BYTES}-byte cap`,
+		);
+	}
+	if (!expectedSha256) {
+		throw new ResultTransferError(
+			"data",
+			"result_invalid_gzip",
+			"chunked result.json missing required sha256 checksum",
 		);
 	}
 	const tasks = planChunks(expectedGzipBytes, RESULT_CHUNK_BYTES);
@@ -1699,7 +1721,7 @@ export function createSandboxResearchCapability(
 							return {
 								ok: false,
 								status: 404,
-								error: "not_found",
+								error: xfer.code,
 								message: xfer.message,
 							};
 						}
@@ -1707,7 +1729,10 @@ export function createSandboxResearchCapability(
 							return {
 								ok: false,
 								status: 503,
-								error: "sandbox_request_failed",
+								error:
+									xfer.kind === "checksum"
+										? xfer.code
+										: "sandbox_request_failed",
 								message: xfer.message,
 							};
 						}
@@ -1740,7 +1765,7 @@ export function createSandboxResearchCapability(
 					(message?.includes("result.json ignored") ?? false)
 				) {
 					resultTruncated = true;
-					if (!message) {
+					if (!(message?.includes("result.json") ?? false)) {
 						appendMessage(
 							effectiveResultBytes > MAX_RESEARCH_RESULT_JSON_BYTES
 								? `result.json (${effectiveResultBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`

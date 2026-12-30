@@ -570,12 +570,14 @@ try:
     json.loads(raw.decode("utf-8"))
     tmp_dst = f"{dst}.tmp.{os.getpid()}"
     out_fd = None
+    created = False
     try:
         out_fd = os.open(
             tmp_dst,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
+        created = True
         mv = memoryview(raw)
         w = 0
         while w < len(mv):
@@ -583,16 +585,18 @@ try:
         os.close(out_fd)
         out_fd = None
         os.replace(tmp_dst, dst)
+        created = False
     except Exception:
         if out_fd is not None:
             try:
                 os.close(out_fd)
             except OSError:
                 pass
-        try:
-            os.unlink(tmp_dst)
-        except OSError:
-            pass
+        if created:
+            try:
+                os.unlink(tmp_dst)
+            except OSError:
+                pass
         raise
 finally:
     os.close(fd)
