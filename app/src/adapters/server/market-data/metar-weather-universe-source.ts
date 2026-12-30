@@ -44,8 +44,8 @@ const GammaWeatherMarketSchema = z.object({
 	acceptingOrders: z.boolean().optional(),
 	umaResolutionStatus: z.string().optional(),
 	umaResolutionStatuses: z.union([z.string(), z.array(z.string())]).optional(),
-	bestBid: z.union([z.number(), z.string()]).optional(),
-	bestAsk: z.union([z.number(), z.string()]).optional(),
+	bestBid: z.union([z.number(), z.string()]).nullish(),
+	bestAsk: z.union([z.number(), z.string()]).nullish(),
 	liquidityNum: z.union([z.number(), z.string()]).optional(),
 	liquidity: z.union([z.number(), z.string()]).optional(),
 });
@@ -404,10 +404,18 @@ export function createMetarWeatherUniverseSource(args?: {
 
 						const bestBid = toFiniteNumber(m.bestBid);
 						const bestAsk = toFiniteNumber(m.bestAsk);
-						const spreadCents =
-							bestBid !== null && bestAsk !== null && bestAsk >= bestBid
-								? Math.round((bestAsk - bestBid) * 10_000) / 100
-								: null;
+						if (
+							bestBid === null ||
+							bestAsk === null ||
+							bestBid <= 0 ||
+							bestBid >= 1 ||
+							bestAsk <= 0 ||
+							bestAsk >= 1 ||
+							bestAsk <= bestBid + 1e-9
+						) {
+							continue;
+						}
+						const spreadCents = Math.round((bestAsk - bestBid) * 10_000) / 100;
 						const umaMany = parseUmaStatuses(m.umaResolutionStatuses);
 						const disputed = isDisputedStatus(m.umaResolutionStatus, umaMany);
 						const pendingReview = isPendingReviewStatus(

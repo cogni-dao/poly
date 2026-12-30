@@ -28,6 +28,7 @@ import {
 } from "@/features/algorithms/metar-lock";
 import {
 	createMetarLockRuntime,
+	METAR_LOCK_PLANNER_DIGEST,
 	type MetarLockFactsFeed,
 	type MetarLockMarketFacts,
 	type MetarLockSlotCandidate,
@@ -336,6 +337,133 @@ describe("createMetarLockRuntime", () => {
 		expect(cancelFrame?.cancellations).toEqual([
 			{ orderId: "ord-1", tokenId: "yes-token-a", reason: "rewarm_cancel" },
 		]);
+	});
+
+	it("exposes specific diagnostic detail on decision and record without swallowing invalid_input causes", async () => {
+		const { feed, set } = makeFactsFeed(
+			makeFacts({
+				bookObservedAtMs: null,
+				bookUnavailableReason: "no_snapshot",
+				yesBook: null,
+				noBook: null,
+			}),
+		);
+		const runtime = createMetarLockRuntime({
+			assignment: {
+				assignmentId: "metar-lock:preview",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: COND_A,
+				yesTokenId: "yes-token-a",
+				noTokenId: "no-token-a",
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			},
+			targetId: metarLockTargetId(COND_A),
+			implementationRevision: IMPL_REV,
+			facts: feed,
+			readMarketExposure: async () => [],
+			now: () => BASE_NOW_MS,
+		});
+		await runtime.refreshAccount();
+
+		const noSnapshot = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-no-snap",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(noSnapshot.status).toBe("blocked");
+		expect(noSnapshot.reason).toBe("invalid_input");
+		expect(noSnapshot.detail).toBe("missing_book_timestamp:no_snapshot");
+		expect(noSnapshot.record.detail).toBe("missing_book_timestamp:no_snapshot");
+
+		set(
+			makeFacts({
+				bookObservedAtMs: null,
+				bookUnavailableReason: "one_sided",
+				yesBook: null,
+				noBook: null,
+			}),
+		);
+		const oneSided = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-one-sided",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(oneSided.status).toBe("blocked");
+		expect(oneSided.reason).toBe("invalid_input");
+		expect(oneSided.detail).toBe("missing_book_timestamp:one_sided");
+		expect(oneSided.record.detail).toBe("missing_book_timestamp:one_sided");
+		expect(oneSided.signature).not.toBe(noSnapshot.signature);
+
+		set(makeFacts({ metarObs: [] }));
+		const emptyObs = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-empty-obs",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(emptyObs.status).toBe("blocked");
+		expect(emptyObs.reason).toBe("invalid_input");
+		expect(emptyObs.detail).toBe("invalid_metar_obs:empty_metar_obs");
+		expect(emptyObs.record.detail).toBe("invalid_metar_obs:empty_metar_obs");
+
+		set(
+			makeFacts({
+				metarObs: [
+					{ obsAtMs: BASE_NOW_MS - 3 * 3_600_000, tempC: 7, isSpeci: false },
+					{ obsAtMs: BASE_NOW_MS - 2 * 60_000, tempC: 4, isSpeci: false },
+				],
+				yesBook: null,
+			}),
+		);
+		const invalidTargetBook = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-target-book",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(invalidTargetBook.status).toBe("blocked");
+		expect(invalidTargetBook.reason).toBe("invalid_input");
+		expect(invalidTargetBook.detail).toBe("invalid_target_book");
+		expect(invalidTargetBook.record.detail).toBe("invalid_target_book");
+
+		set(makeFacts({ stationIcao: "BAD" }));
+		const badSchema = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-bad-schema",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(badSchema.status).toBe("blocked");
+		expect(badSchema.reason).toBe("invalid_input");
+		expect(badSchema.detail).toMatch(/^input_validation_failed:stationIcao:/);
+		expect(badSchema.record.detail).toBe(badSchema.detail);
+
+		set(
+			makeFacts({
+				metarObs: [
+					{ obsAtMs: BASE_NOW_MS - 3 * 3_600_000, tempC: 7, isSpeci: false },
+					{ obsAtMs: BASE_NOW_MS - 120_000, tempC: 4, isSpeci: false },
+					{ obsAtMs: BASE_NOW_MS - 60_000, tempC: 4, isSpeci: true },
+				],
+			}),
+		);
+		const speci = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-speci",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(speci.status).toBe("skipped");
+		expect(speci.reason).toBe("no_lock_signal");
+		expect(speci.detail).toBe("speci_ignored");
+		expect(speci.record.detail).toBe("speci_ignored");
+
+		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
+			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
+		);
 	});
 });
 

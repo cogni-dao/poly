@@ -104,6 +104,8 @@ export function createMetarLockSources(args: {
 			let noBookAtMs: number | null = null;
 			let yesBookGen = 0;
 			let noBookGen = 0;
+			let yesBookUnavailableReason: string | null = null;
+			let noBookUnavailableReason: string | null = null;
 
 			let tickSize: number | null = init.initialTickSize ?? null;
 			let minOrderShares: number | null = init.initialMinOrderShares ?? null;
@@ -129,10 +131,12 @@ export function createMetarLockSources(args: {
 						yesBookGen += 1;
 						yesBook = book;
 						yesBookAtMs = read.top.receivedAtWallMs;
+						yesBookUnavailableReason = null;
 					} else {
 						noBookGen += 1;
 						noBook = book;
 						noBookAtMs = read.top.receivedAtWallMs;
+						noBookUnavailableReason = null;
 					}
 					notify(read.top.receivedAtWallMs);
 					return;
@@ -146,12 +150,18 @@ export function createMetarLockSources(args: {
 						yesBookGen += 1;
 						yesBook = null;
 						yesBookAtMs = null;
+						yesBookUnavailableReason = read.reason;
 					} else {
 						noBookGen += 1;
 						noBook = null;
 						noBookAtMs = null;
+						noBookUnavailableReason = read.reason;
 					}
 					notify(read.receivedAtWallMs);
+				} else if (isYes && yesBook === null) {
+					yesBookUnavailableReason = read.reason;
+				} else if (!isYes && noBook === null) {
+					noBookUnavailableReason = read.reason;
 				}
 			};
 
@@ -169,11 +179,13 @@ export function createMetarLockSources(args: {
 				if (nextYes !== null && yesBookGen === startYesGen) {
 					yesBook = { bestBid: nextYes.bestBid, bestAsk: nextYes.bestAsk };
 					yesBookAtMs = atMs;
+					yesBookUnavailableReason = null;
 					changed = true;
 				}
 				if (nextNo !== null && noBookGen === startNoGen) {
 					noBook = { bestBid: nextNo.bestBid, bestAsk: nextNo.bestAsk };
 					noBookAtMs = atMs;
+					noBookUnavailableReason = null;
 					changed = true;
 				}
 				if (changed) notify(atMs);
@@ -241,6 +253,25 @@ export function createMetarLockSources(args: {
 			return {
 				current(): MetarLockMarketFacts {
 					const obsSnap = metarSub.current();
+					const bookObservedAtMs =
+						yesBookAtMs !== null && noBookAtMs !== null
+							? Math.min(yesBookAtMs, noBookAtMs)
+							: null;
+					const bookUnavailableReason =
+						bookObservedAtMs !== null
+							? null
+							: yesBookUnavailableReason === "crossed" ||
+									noBookUnavailableReason === "crossed"
+								? "crossed"
+								: yesBookUnavailableReason === "malformed" ||
+										noBookUnavailableReason === "malformed"
+									? "malformed"
+									: yesBookUnavailableReason === "one_sided" ||
+											noBookUnavailableReason === "one_sided"
+										? "one_sided"
+										: (yesBookUnavailableReason ??
+											noBookUnavailableReason ??
+											"no_snapshot");
 					return {
 						conditionId: init.conditionId,
 						eventId: init.eventId,
@@ -259,10 +290,8 @@ export function createMetarLockSources(args: {
 						stationIcao: init.stationIcao,
 						stationUtcOffsetMin: init.stationUtcOffsetMin,
 						metarObs: obsSnap?.metarObs ?? [],
-						bookObservedAtMs:
-							yesBookAtMs !== null && noBookAtMs !== null
-								? Math.min(yesBookAtMs, noBookAtMs)
-								: null,
+						bookObservedAtMs,
+						bookUnavailableReason,
 						metarReceiptAtMs: obsSnap?.receiptAtMs ?? null,
 						yesBook,
 						noBook,
