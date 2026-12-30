@@ -23,9 +23,11 @@ import type {
 	QuoteDecisionInput,
 	QuoteFrameInput,
 	QuoteOrderIntent,
-	QuoteTakeIntent,
 } from "@/features/trading";
-import { withSessionFills } from "@/features/trading/quote-session";
+import {
+	type QuoteTakeIntent,
+	withSessionFills,
+} from "@/features/trading/quote-session";
 import {
 	ALGORITHM_DEFINITIONS,
 	buildLineage,
@@ -301,8 +303,8 @@ export function createMetarLockRuntime(
 			});
 		}
 
-		const isDiagnosticCross =
-			ids.parsedConfig.data.executionMode === "diagnostic_cross";
+		const parsedConfig = ids.parsedConfig.data as MetarLockConfig;
+		const isDiagnosticCross = parsedConfig.executionMode === "diagnostic_cross";
 		if (isDiagnosticCross && !allowDiagnosticCross) {
 			return buildBlockedDecision({
 				ids,
