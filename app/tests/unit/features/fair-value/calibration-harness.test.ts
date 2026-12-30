@@ -28,6 +28,7 @@ import {
 	type PairedEnsembleObservation,
 } from "@/features/fair-value";
 import {
+	listDeribitQuarterlyFutures,
 	MAX_RESULT_BYTES,
 	parseArgs,
 	parseCryptoAboveTitle,
@@ -596,6 +597,97 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 					status: 200,
 				});
 			}
+			if (url.includes("fapi.binance.com/fapi/v1/fundingRate")) {
+				return new Response(
+					JSON.stringify([
+						{
+							fundingTime: asOfMs - 16 * 3_600_000,
+							fundingRate: "0.0001",
+							markPrice: "94500",
+						},
+						{
+							fundingTime: asOfMs - 8 * 3_600_000,
+							fundingRate: "0.00012",
+							markPrice: "94700",
+						},
+						{
+							fundingTime: asOfMs,
+							fundingRate: "0.00011",
+							markPrice: "94850",
+						},
+						// Future leak row strictly after asOfMs must be ignored.
+						{
+							fundingTime: asOfMs + 3_600_000,
+							fundingRate: "0.05",
+							markPrice: "150000",
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("fapi.binance.com/fapi/v1/premiumIndexKlines")) {
+				const rows = [
+					[
+						asOfMs - 2 * 3_600_000,
+						"0.0004",
+						"0.0006",
+						"0.0002",
+						"0.0005",
+						"0",
+						asOfMs - 3_600_000,
+					],
+					[
+						asOfMs - 3_600_000,
+						"0.0005",
+						"0.0007",
+						"0.0003",
+						"0.0006",
+						"0",
+						asOfMs,
+					],
+					// Future leak bar strictly after asOfMs must be ignored.
+					[asOfMs, "0.04", "0.04", "0.04", "0.04", "0", asOfMs + 3_600_000],
+				];
+				return new Response(JSON.stringify(rows), { status: 200 });
+			}
+			if (url.includes("deribit.com/api/v2/public/get_funding_rate_history")) {
+				const rows = [];
+				for (let h = 24; h >= 0; h -= 1) {
+					rows.push({
+						timestamp: asOfMs - h * 3_600_000,
+						index_price: 94_800,
+						interest_1h: 0.00001,
+						interest_8h: 0.00009,
+					});
+				}
+				// Future leak row strictly after asOfMs must be ignored.
+				rows.push({
+					timestamp: asOfMs + 3_600_000,
+					index_price: 180_000,
+					interest_1h: 0.01,
+					interest_8h: 0.09,
+				});
+				return new Response(JSON.stringify({ result: rows }), { status: 200 });
+			}
+			if (
+				url.includes("deribit.com/api/v2/public/get_tradingview_chart_data")
+			) {
+				const isPerp = url.includes("PERPETUAL");
+				const ticks: number[] = [];
+				const closes: number[] = [];
+				// openMs = asOfMs - 2h => closeMs = asOfMs - 1h; openMs = asOfMs - 1h => closeMs = asOfMs.
+				for (let h = 3; h >= 1; h -= 1) {
+					ticks.push(asOfMs - h * 3_600_000);
+					closes.push(isPerp ? 94_840 : 95_600);
+				}
+				// Bar opening at asOfMs closes at asOfMs + 1h -> MUST be excluded as future leak.
+				ticks.push(asOfMs);
+				closes.push(isPerp ? 199_000 : 250_000);
+				return new Response(
+					JSON.stringify({ result: { status: "ok", ticks, close: closes } }),
+					{ status: 200 },
+				);
+			}
 			if (
 				url.includes(
 					"history.deribit.com/api/v2/public/get_last_trades_by_currency_and_time",
@@ -631,6 +723,22 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 			return new Response("not found", { status: 404 });
 		};
 
+		const qList = listDeribitQuarterlyFutures(
+			"BTC",
+			Date.UTC(2025, 8, 1),
+			Date.UTC(2026, 11, 30),
+		);
+		expect(qList.map((q) => q.instrumentName)).toEqual([
+			"BTC-26SEP25",
+			"BTC-26DEC25",
+			"BTC-27MAR26",
+			"BTC-26JUN26",
+			"BTC-25SEP26",
+			"BTC-25DEC26",
+			"BTC-26MAR27",
+			"BTC-25JUN27",
+		]);
+
 		const res = await runCryptoLiveOos(10, {
 			fetchImpl: fakeFetch,
 			nowMs: endMs + 7_200_000,
@@ -639,19 +747,185 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		expect(res.httpErrors).toBe(0);
 		expect(res.priceTiers.nobucket24h).toBe(1);
 		expect(res.pitSviCoverage.bracketedInterp).toBe(1);
+		expect(res.carryCoverage).toEqual({
+			dated: 1,
+			dbFund: 1,
+			bnFund: 1,
+			dbBasis: 1,
+			bnBasis: 1,
+			fwdSvi: 1,
+			bnFapi: "ok",
+		});
+		expect(res.forwardDiagnostics.medDatedBps).not.toBeNull();
+		// Nearest quarterly >=7d out from 2026-12-15T05:00Z is BTC-25DEC26 (10.125d); ln(95600/94800)/(10.125/365) = 3029.4 bps.
+		expect(res.forwardDiagnostics.medDatedBps as number).toBeCloseTo(
+			3_029.4,
+			0,
+		);
+		expect(res.forwardDiagnostics.medBnFundBps as number).toBeCloseTo(
+			1_204.5,
+			0,
+		);
 		expect(calls.some((u) => u.includes("clob.polymarket.com"))).toBe(false);
-		expect(res.summaries).toHaveLength(5);
+		expect(res.summaries).toHaveLength(8);
 		expect(res.summaries[0]?.variant).toBe("binance_rv_5m_diurnal_bs_t3");
 		expect(res.summaries[1]?.variant).toBe("deribit_dvol_diurnal_svi_bl");
 		expect(res.summaries[2]?.variant).toBe("deribit_pit_svi_interp_bl");
 		expect(res.summaries[3]?.variant).toBe("rv_svi_log_odds_ensemble");
 		expect(res.summaries[4]?.variant).toBe("rv_svi_total_var_ensemble");
+		expect(res.summaries[5]?.variant).toBe("pit_svi_forward_carry_bl");
+		expect(res.summaries[6]?.variant).toBe("rv_svi_forward_vrp_ensemble");
+		expect(res.summaries[7]?.variant).toBe(
+			"rv_svi_forward_funding_drift_vrp_ensemble",
+		);
 		expect(res.summaries[3]?.devFit).toBeDefined();
 		expect(res.summaries[4]?.devFit).toBeDefined();
 		expect(res.summaries[0]?.val).toBeDefined();
-		expect(res.trialAccounting.cumulativeTrials).toBe(8);
-		expect(res.trialAccounting.ifRerunsCounted).toBe(11);
+		expect(res.trialAccounting.cumulativeTrials).toBe(11);
+		expect(res.trialAccounting.ifRerunsCounted).toBe(19);
 		expect(res.summaries[0]?.marketBrier).toBeCloseTo((0.42 - 1) ** 2, 3);
+		expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThanOrEqual(
+			MAX_RESULT_BYTES,
+		);
+	});
+
+	it("falls back cleanly to Deribit funding/futures when Binance fapi returns HTTP 451 geo-block", async () => {
+		const endMs = Date.UTC(2026, 11, 15, 17, 0, 0);
+		const asOfMs = endMs - 12 * 3_600_000;
+		const asOfSec = Math.floor(asOfMs / 1000);
+		const fakeFetch: typeof fetch = async (input) => {
+			const url = String(input);
+			if (url.includes("fapi.binance.com")) {
+				return new Response(JSON.stringify({ msg: "restricted location" }), {
+					status: 451,
+				});
+			}
+			if (
+				url.includes("gamma-api.polymarket.com/events") &&
+				url.includes("series_id=45")
+			) {
+				return new Response(
+					JSON.stringify([
+						{
+							id: "ev-geo-1",
+							endDate: new Date(endMs).toISOString(),
+							markets: [
+								{
+									conditionId: "cid-geo",
+									question:
+										"Will the price of Bitcoin be above $95,000 on Dec 15?",
+									endDate: new Date(endMs).toISOString(),
+									outcomes: '["Yes","No"]',
+									clobTokenIds: '["tok-geo-y","tok-geo-n"]',
+									outcomePrices: '["1","0"]',
+									feeSchedule: { rate: 0.01, exponent: 1, takerOnly: true },
+								},
+							],
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("gamma-api.polymarket.com/events")) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			if (url.includes("data-api.polymarket.com/v2/prices-history")) {
+				return new Response(
+					JSON.stringify({
+						data: [{ timestamp: asOfSec - 300, price: 0.45 }],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("data-api.binance.vision/api/v3/klines")) {
+				const parsed = new URL(url);
+				const winStart = Number(parsed.searchParams.get("startTime"));
+				const winEnd = Number(parsed.searchParams.get("endTime"));
+				const rows: unknown[][] = [];
+				let t = Math.ceil(winStart / 3_600_000) * 3_600_000;
+				let i = 0;
+				while (t + 3_600_000 - 1 <= winEnd && i < 120) {
+					const close = 94_200 + (i % 2 === 0 ? 120 : -90);
+					rows.push([
+						t,
+						close,
+						close + 40,
+						close - 40,
+						close,
+						10,
+						t + 3_599_999,
+					]);
+					t += 3_600_000;
+					i += 1;
+				}
+				return new Response(JSON.stringify(rows), { status: 200 });
+			}
+			if (url.includes("deribit.com/api/v2/public/get_volatility_index_data")) {
+				return new Response(
+					JSON.stringify({
+						result: {
+							data: Array.from({ length: 24 }, (_, i) => [
+								asOfMs - (23 - i) * 3_600_000,
+								55,
+								55,
+								55,
+								55,
+							]),
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("deribit.com/api/v2/public/get_funding_rate_history")) {
+				return new Response(
+					JSON.stringify({
+						result: [
+							{
+								timestamp: asOfMs,
+								index_price: 94_200,
+								interest_1h: 0.00001,
+								interest_8h: 0.00008,
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (
+				url.includes("deribit.com/api/v2/public/get_tradingview_chart_data")
+			) {
+				return new Response(
+					JSON.stringify({
+						result: {
+							status: "ok",
+							ticks: [asOfMs - 3_600_000],
+							close: [url.includes("PERPETUAL") ? 94_230 : 95_000],
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("history.deribit.com")) {
+				return new Response(
+					JSON.stringify({ result: { has_more: false, trades: [] } }),
+					{ status: 200 },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const res = await runCryptoLiveOos(10, {
+			fetchImpl: fakeFetch,
+			nowMs: endMs + 7_200_000,
+		});
+		expect(res.matchedMarkets).toBe(1);
+		expect(res.carryCoverage.bnFapi).toBe("geo_blocked");
+		expect(res.carryCoverage.bnFund).toBe(0);
+		expect(res.carryCoverage.bnBasis).toBe(0);
+		expect(res.carryCoverage.dated).toBe(1);
+		expect(res.carryCoverage.dbFund).toBe(1);
+		expect(res.carryCoverage.dbBasis).toBe(1);
+		expect(res.summaries).toHaveLength(8);
 		expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThanOrEqual(
 			MAX_RESULT_BYTES,
 		);

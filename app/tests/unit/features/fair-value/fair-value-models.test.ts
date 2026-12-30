@@ -14,11 +14,14 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	aggregateKlinesToHourlyRv,
+	applyBreedenLitzenbergerSkewAdjustment,
 	BROADIE_GLASSERMAN_KOU_BETA,
 	blendLogOddsProbs,
 	blendTotalVariance,
 	broadieGlassermanKouBarrierDistance,
 	buildCausalDiurnalVarianceProfile,
+	computeAnnualizedForwardCarry,
+	computeCarryAnchoredForward,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
 	computeRealizedVolFromHourlyRv,
@@ -1831,5 +1834,298 @@ describe("Shared SVI fitter, hourly RV helpers, and rv_svi_total_var_ensemble", 
 				rvWeight: 1.5,
 			}),
 		).toMatchObject({ ok: false, reason: "invalid_params" });
+	});
+
+	it("handles forward carry, calendar-vs-diurnal drift separation, and BL skew adjustments", () => {
+		const S = 90_000;
+		const K = 91_000;
+		const sigma = 0.55;
+		const tYears = 12 / (365 * 24);
+		const driftAnn = 0.25;
+
+		// Drift monotonicity, complementarity, and exact forward equivalence.
+		const pUp = digitalAboveProb(S, K, sigma, tYears, "above", false, driftAnn);
+		const pZero = digitalAboveProb(S, K, sigma, tYears, "above", false, 0);
+		const pDown = digitalAboveProb(
+			S,
+			K,
+			sigma,
+			tYears,
+			"above",
+			false,
+			-driftAnn,
+		);
+		const pFwdEq = digitalAboveProb(
+			S * Math.exp(driftAnn * tYears),
+			K,
+			sigma,
+			tYears,
+			"above",
+			false,
+			0,
+		);
+		expect(pUp).toBeGreaterThan(pZero);
+		expect(pZero).toBeGreaterThan(pDown);
+		expect(pUp).toBeCloseTo(pFwdEq, 12);
+		expect(
+			pUp + digitalAboveProb(S, K, sigma, tYears, "below", false, driftAnn),
+		).toBeCloseTo(1, 12);
+		expect(
+			digitalAboveProb(S, K, sigma, tYears, "above", false, Number.NaN),
+		).toBe(0.5);
+		expect(
+			digitalBucketProb(S, 89_000, 92_000, sigma, tYears, false, driftAnn),
+		).toBeCloseTo(
+			digitalBucketProb(
+				S * Math.exp(driftAnn * tYears),
+				89_000,
+				92_000,
+				sigma,
+				tYears,
+				false,
+				0,
+			),
+			12,
+		);
+
+		// Carry helpers and bounds.
+		expect(computeAnnualizedForwardCarry(100, 105, 0.5)).toBeCloseTo(
+			Math.log(1.05) / 0.5,
+			12,
+		);
+		expect(computeAnnualizedForwardCarry(100, 1000, 0.01, 2.0)).toBe(2.0);
+		expect(computeAnnualizedForwardCarry(0, 105, 0.5)).toBeNull();
+		expect(computeAnnualizedForwardCarry(100, -1, 0.5)).toBeNull();
+		expect(computeCarryAnchoredForward(100, 0.2, 0.5)).toBeCloseTo(
+			100 * Math.exp(0.1),
+			12,
+		);
+		expect(computeCarryAnchoredForward(100, 10, 1, 0.25)).toBeCloseTo(
+			100 * Math.exp(0.25),
+			12,
+		);
+		expect(computeCarryAnchoredForward(100, 0.1, -1)).toBeNull();
+
+		// BL skew adjustment sign & zero-weight identity.
+		expect(
+			applyBreedenLitzenbergerSkewAdjustment(
+				0.5,
+				0.02,
+				0.001,
+				-0.0005,
+				"above",
+				0,
+			),
+		).toBe(0.5);
+		expect(
+			applyBreedenLitzenbergerSkewAdjustment(
+				0.5,
+				0.02,
+				0.001,
+				-0.0005,
+				"above",
+				1,
+			),
+		).toBeGreaterThan(0.5);
+		expect(
+			applyBreedenLitzenbergerSkewAdjustment(
+				0.5,
+				0.02,
+				0.001,
+				-0.0005,
+				"below",
+				1,
+			),
+		).toBeLessThan(0.5);
+
+		// Calendar-time carry MUST NOT be scaled by diurnalVarianceMultiplier.
+		const expiryAtMs = AS_OF_MS + 12 * HOUR_MS;
+		const baseNoFwd = evaluateCryptoDistributionFairValue({
+			contractKind: "digital_above",
+			direction: "above",
+			strike: K,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			sigmaShortAnn: sigma,
+			sigmaLongAnn: sigma,
+			sigmaObservedAtMs: AS_OF_MS - 1_000,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		const baseExplicitSpot = evaluateCryptoDistributionFairValue({
+			contractKind: "digital_above",
+			direction: "above",
+			strike: K,
+			spot: S,
+			forward: S,
+			driftAnn: 0,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			sigmaShortAnn: sigma,
+			sigmaLongAnn: sigma,
+			sigmaObservedAtMs: AS_OF_MS - 1_000,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		expect(baseNoFwd.ok && baseExplicitSpot.ok).toBe(true);
+		if (baseNoFwd.ok && baseExplicitSpot.ok) {
+			expect(baseExplicitSpot.pStar).toBe(baseNoFwd.pStar);
+		}
+
+		const driftedDiurnal = evaluateCryptoDistributionFairValue({
+			contractKind: "digital_above",
+			direction: "above",
+			strike: K,
+			spot: S,
+			driftAnn: 0.4,
+			diurnalVarianceMultiplier: 2.0,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			sigmaShortAnn: sigma,
+			sigmaLongAnn: sigma,
+			sigmaObservedAtMs: AS_OF_MS - 1_000,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		const calendarFwdDiurnal = evaluateCryptoDistributionFairValue({
+			contractKind: "digital_above",
+			direction: "above",
+			strike: K,
+			spot: S,
+			forward: S * Math.exp(0.4 * tYears),
+			diurnalVarianceMultiplier: 2.0,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			sigmaShortAnn: sigma,
+			sigmaLongAnn: sigma,
+			sigmaObservedAtMs: AS_OF_MS - 1_000,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		expect(driftedDiurnal.ok && calendarFwdDiurnal.ok).toBe(true);
+		if (driftedDiurnal.ok && calendarFwdDiurnal.ok) {
+			expect(driftedDiurnal.pStar).toBeCloseTo(calendarFwdDiurnal.pStar, 12);
+			expect(driftedDiurnal.diagnostics.forwardAnchor).toBeCloseTo(
+				S * Math.exp(0.4 * tYears),
+				4,
+			);
+		}
+
+		expect(
+			evaluateCryptoDistributionFairValue({
+				contractKind: "digital_above",
+				direction: "above",
+				strike: K,
+				spot: S,
+				forward: -1,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				sigmaShortAnn: sigma,
+				sigmaObservedAtMs: AS_OF_MS - 1_000,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_state" });
+
+		// Ensemble ABSENT_IS_OLD parity & new optional parameter refusals.
+		const klines = Array.from({ length: 40 }, (_, i) => ({
+			openMs: AS_OF_MS - (40 - i) * HOUR_MS,
+			closeMs: AS_OF_MS - (39 - i) * HOUR_MS,
+			close: 90_000 * (i % 2 === 0 ? 1.003 : 0.997),
+		}));
+		const hourlyRv = aggregateKlinesToHourlyRv(klines);
+		const lowerExp = AS_OF_MS + 6 * HOUR_MS;
+		const upperExp = AS_OF_MS + 30 * HOUR_MS;
+		const makePts = (ivBase: number, tY: number) =>
+			[-0.12, -0.06, -0.02, 0, 0.02, 0.06, 0.12].map((k) => ({
+				k,
+				w: (ivBase + 0.35 * k * k) ** 2 * tY,
+			}));
+		const lowFit = fitRawSviSlice(
+			makePts(0.55, (lowerExp - AS_OF_MS) / (365 * DAY_MS)),
+			(lowerExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		const upFit = fitRawSviSlice(
+			makePts(0.58, (upperExp - AS_OF_MS) / (365 * DAY_MS)),
+			(upperExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		expect(lowFit && upFit).toBeTruthy();
+		if (!lowFit || !upFit) return;
+		const ensState = {
+			direction: "above" as const,
+			strike: K,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			hourlyRv,
+			rvObservedAtMs: AS_OF_MS - 1_000,
+			sviSlices: [
+				{
+					expiryMs: lowerExp,
+					forward: S,
+					observedAtMs: AS_OF_MS - 1_000,
+					tYears: (lowerExp - AS_OF_MS) / (365 * DAY_MS),
+					svi: lowFit.params,
+				},
+				{
+					expiryMs: upperExp,
+					forward: S,
+					observedAtMs: AS_OF_MS - 1_000,
+					tYears: (upperExp - AS_OF_MS) / (365 * DAY_MS),
+					svi: upFit.params,
+				},
+			],
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		};
+		const ensDefault = evaluateCryptoRvSviTotalVarEnsemble(ensState);
+		const ensIdentity = evaluateCryptoRvSviTotalVarEnsemble(
+			{ ...ensState, forward: S, driftAnn: 0 },
+			{
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				sviVrpScale: 1,
+				totalVarScale: 1,
+				skewWeight: 0,
+			},
+		);
+		expect(ensDefault.ok && ensIdentity.ok).toBe(true);
+		if (ensDefault.ok && ensIdentity.ok) {
+			expect(ensIdentity.pStar).toBe(ensDefault.pStar);
+		}
+		const ensVrpSkew = evaluateCryptoRvSviTotalVarEnsemble(
+			{ ...ensState, forward: S * 1.005, driftAnn: 0.1 },
+			{
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				sviVrpScale: 0.8,
+				totalVarScale: 0.95,
+				skewWeight: 0.5,
+			},
+		);
+		expect(ensVrpSkew.ok).toBe(true);
+		if (ensDefault.ok && ensVrpSkew.ok) {
+			expect(ensVrpSkew.pStar).toBeGreaterThan(ensDefault.pStar);
+		}
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(ensState, {
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				sviVrpScale: 0,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_params" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(ensState, {
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				totalVarScale: -1,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_params" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(ensState, {
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				skewWeight: 1.5,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_params" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({ ...ensState, forward: -5 }),
+		).toMatchObject({ ok: false, reason: "invalid_state" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({
+				...ensState,
+				driftAnn: Number.NaN,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_state" });
 	});
 });

@@ -25,6 +25,7 @@ import {
 } from "./contract";
 import {
 	aggregateKlinesToHourlyRv,
+	applyBreedenLitzenbergerSkewAdjustment,
 	blendTotalVariance,
 	buildCausalDiurnalVarianceProfile,
 	type CryptoKlineBar,
@@ -104,6 +105,7 @@ export interface CryptoDistributionState {
 	readonly alreadyTouched?: boolean;
 	readonly spot: number;
 	readonly spotObservedAtMs: number;
+	readonly forward?: number | null | undefined;
 	readonly sigmaShortAnn: number;
 	readonly sigmaLongAnn?: number | null;
 	readonly sigmaObservedAtMs: number;
@@ -269,6 +271,7 @@ function evaluateSviPath(
 				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				sviSlopeWp: Number(bl.slopeWp.toFixed(6)),
 				...baseProvenance,
 			},
 		});
@@ -526,6 +529,7 @@ function evaluateBracketingSviPath(
 				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				sviSlopeWp: Number(bl.slopeWp.toFixed(6)),
 				...baseProvenance,
 			},
 		});
@@ -692,6 +696,13 @@ export function evaluateCryptoDistributionFairValue(
 	}
 	if (!Number.isFinite(state.spot) || state.spot <= 0) {
 		return fail("invalid_state", "invalid_spot", state.asOfMs);
+	}
+	if (
+		state.forward !== undefined &&
+		state.forward !== null &&
+		(!Number.isFinite(state.forward) || state.forward <= 0)
+	) {
+		return fail("invalid_state", "invalid_forward", state.asOfMs);
 	}
 	if (!Number.isFinite(state.sigmaShortAnn) || state.sigmaShortAnn <= 0) {
 		return fail("invalid_state", "invalid_sigma_short", state.asOfMs);
@@ -866,16 +877,29 @@ export function evaluateCryptoDistributionFairValue(
 			(1 - params.shortVolWeight) * sLong * sLong,
 	);
 	const tEffYears = rawTYears * diurnalMult;
+	const hasExplicitForward =
+		state.forward !== undefined && state.forward !== null;
+	const baseAnchor = hasExplicitForward
+		? (state.forward as number)
+		: state.spot;
+	const digitalDriftAnn = state.driftAnn ?? 0;
+	const forwardAnchor =
+		digitalDriftAnn !== 0
+			? baseAnchor * Math.exp(digitalDriftAnn * rawTYears)
+			: baseAnchor;
 
 	let bsPoint = 0.5;
 	let uncertaintyProb = 0;
 	let regime = "bs_student_t3_blend";
 
 	if (state.contractKind === "digital_above") {
+		if (!Number.isFinite(forwardAnchor) || forwardAnchor <= 0) {
+			return fail("invalid_state", "invalid_forward_anchor", state.asOfMs);
+		}
 		const strike = state.strike as number;
 		const dir = state.direction ?? "above";
 		const pBs = digitalAboveProb(
-			state.spot,
+			forwardAnchor,
 			strike,
 			sigmaEff,
 			tEffYears,
@@ -883,7 +907,7 @@ export function evaluateCryptoDistributionFairValue(
 			false,
 		);
 		const pT3 = digitalAboveProb(
-			state.spot,
+			forwardAnchor,
 			strike,
 			sigmaEff,
 			tEffYears,
@@ -892,16 +916,19 @@ export function evaluateCryptoDistributionFairValue(
 		);
 		bsPoint = (1 - params.blendWeightT3) * pBs + params.blendWeightT3 * pT3;
 		uncertaintyProb = envelopeHalfSpread([
-			digitalAboveProb(state.spot, strike, sShort, tEffYears, dir, false),
-			digitalAboveProb(state.spot, strike, sLong, tEffYears, dir, false),
-			digitalAboveProb(state.spot, strike, sShort, tEffYears, dir, true),
-			digitalAboveProb(state.spot, strike, sLong, tEffYears, dir, true),
+			digitalAboveProb(forwardAnchor, strike, sShort, tEffYears, dir, false),
+			digitalAboveProb(forwardAnchor, strike, sLong, tEffYears, dir, false),
+			digitalAboveProb(forwardAnchor, strike, sShort, tEffYears, dir, true),
+			digitalAboveProb(forwardAnchor, strike, sLong, tEffYears, dir, true),
 		]);
 	} else if (state.contractKind === "digital_bucket") {
+		if (!Number.isFinite(forwardAnchor) || forwardAnchor <= 0) {
+			return fail("invalid_state", "invalid_forward_anchor", state.asOfMs);
+		}
 		const lowStrike = state.lowStrike as number;
 		const highStrike = state.highStrike as number;
 		const pBs = digitalBucketProb(
-			state.spot,
+			forwardAnchor,
 			lowStrike,
 			highStrike,
 			sigmaEff,
@@ -909,7 +936,7 @@ export function evaluateCryptoDistributionFairValue(
 			false,
 		);
 		const pT3 = digitalBucketProb(
-			state.spot,
+			forwardAnchor,
 			lowStrike,
 			highStrike,
 			sigmaEff,
@@ -919,7 +946,7 @@ export function evaluateCryptoDistributionFairValue(
 		bsPoint = (1 - params.blendWeightT3) * pBs + params.blendWeightT3 * pT3;
 		uncertaintyProb = envelopeHalfSpread([
 			digitalBucketProb(
-				state.spot,
+				forwardAnchor,
 				lowStrike,
 				highStrike,
 				sShort,
@@ -927,7 +954,7 @@ export function evaluateCryptoDistributionFairValue(
 				false,
 			),
 			digitalBucketProb(
-				state.spot,
+				forwardAnchor,
 				lowStrike,
 				highStrike,
 				sLong,
@@ -935,7 +962,7 @@ export function evaluateCryptoDistributionFairValue(
 				false,
 			),
 			digitalBucketProb(
-				state.spot,
+				forwardAnchor,
 				lowStrike,
 				highStrike,
 				sShort,
@@ -943,7 +970,7 @@ export function evaluateCryptoDistributionFairValue(
 				true,
 			),
 			digitalBucketProb(
-				state.spot,
+				forwardAnchor,
 				lowStrike,
 				highStrike,
 				sLong,
@@ -1085,7 +1112,12 @@ export function evaluateCryptoDistributionFairValue(
 						monitoringStepYears: state.monitoringStepYears ?? 0,
 						barrierVolScale: volScaleOut,
 					}
-				: {}),
+				: hasExplicitForward || digitalDriftAnn !== 0
+					? {
+							forwardAnchor: Number(forwardAnchor.toFixed(6)),
+							driftAnn: digitalDriftAnn,
+						}
+					: {}),
 			issuedAtMs: state.asOfMs,
 			spotObservedAtMs: state.spotObservedAtMs,
 			sigmaObservedAtMs: state.sigmaObservedAtMs,
@@ -1118,6 +1150,8 @@ export interface CryptoRvSviEnsembleState {
 	readonly strike: number;
 	readonly spot: number;
 	readonly spotObservedAtMs: number;
+	readonly forward?: number | null | undefined;
+	readonly driftAnn?: number | null | undefined;
 	readonly hourlyRv: readonly HourlyRealizedVarianceBar[];
 	readonly rvObservedAtMs: number;
 	readonly sviSlices: readonly CryptoFittedSviExpirySlice[];
@@ -1133,6 +1167,9 @@ export interface CryptoRvSviEnsembleParams extends CryptoDistributionParams {
 	readonly singleSviMaxTimeRatio: number;
 	readonly diurnalLookbackDays: number;
 	readonly requireSvi: boolean;
+	readonly sviVrpScale?: number | undefined;
+	readonly totalVarScale?: number | undefined;
+	readonly skewWeight?: number | undefined;
 }
 
 export const DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
@@ -1158,7 +1195,15 @@ function areEnsembleParamsValid(params: CryptoRvSviEnsembleParams): boolean {
 		Number.isFinite(params.singleSviMaxTimeRatio) &&
 		params.singleSviMaxTimeRatio >= 1 &&
 		Number.isFinite(params.diurnalLookbackDays) &&
-		params.diurnalLookbackDays > 0
+		params.diurnalLookbackDays > 0 &&
+		(params.sviVrpScale === undefined ||
+			(Number.isFinite(params.sviVrpScale) && params.sviVrpScale > 0)) &&
+		(params.totalVarScale === undefined ||
+			(Number.isFinite(params.totalVarScale) && params.totalVarScale > 0)) &&
+		(params.skewWeight === undefined ||
+			(Number.isFinite(params.skewWeight) &&
+				params.skewWeight >= 0 &&
+				params.skewWeight <= 1))
 	);
 }
 
@@ -1259,6 +1304,20 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 	if (!Number.isFinite(state.spot) || state.spot <= 0) {
 		return fail("invalid_state", "invalid_spot", state.asOfMs);
 	}
+	if (
+		state.forward !== undefined &&
+		state.forward !== null &&
+		(!Number.isFinite(state.forward) || state.forward <= 0)
+	) {
+		return fail("invalid_state", "invalid_forward", state.asOfMs);
+	}
+	if (
+		state.driftAnn !== undefined &&
+		state.driftAnn !== null &&
+		!Number.isFinite(state.driftAnn)
+	) {
+		return fail("invalid_state", "invalid_drift", state.asOfMs);
+	}
 	if (!Number.isFinite(state.strike) || state.strike <= 0) {
 		return fail("invalid_state", "invalid_strike", state.asOfMs);
 	}
@@ -1324,12 +1383,31 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 		diurnalProfile,
 	);
 
+	const sviVrpScale = params.sviVrpScale ?? 1;
+	const totalVarScale = params.totalVarScale ?? 1;
+	const skewWeight = params.skewWeight ?? 0;
+	const targetForward =
+		state.forward !== undefined && state.forward !== null
+			? state.forward
+			: state.spot;
+	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
+	const driftAnn = state.driftAnn ?? 0;
+	const forwardAnchor =
+		driftAnn !== 0
+			? targetForward * Math.exp(driftAnn * rawTYears)
+			: targetForward;
+	if (!Number.isFinite(forwardAnchor) || forwardAnchor <= 0) {
+		return fail("invalid_state", "invalid_forward_anchor", state.asOfMs);
+	}
+
 	const rvEst = evaluateCryptoDistributionFairValue(
 		{
 			contractKind: "digital_above",
 			direction: state.direction,
 			strike: state.strike,
 			spot: state.spot,
+			forward: targetForward,
+			driftAnn: driftAnn !== 0 ? driftAnn : null,
 			spotObservedAtMs: state.spotObservedAtMs,
 			sigmaShortAnn: sigma24h,
 			sigmaLongAnn: sigma7d,
@@ -1360,6 +1438,7 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 	const upper = uppers[0] ?? null;
 
 	let sviW: number | null = null;
+	let sviSlopeWp: number | null = null;
 	let sviPath: "bracketed_interp" | "single_diurnal_scaled" | "rv_fallback" =
 		"rv_fallback";
 	let sviObservedAtMs: number | null = null;
@@ -1410,7 +1489,7 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 						lower: scaledLower.value,
 						upper: scaledUpper.value,
 						varianceFraction: alpha,
-						targetForward: state.spot,
+						targetForward: forwardAnchor,
 					},
 				},
 				params,
@@ -1419,6 +1498,11 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 				const extracted = extractTotalVariance(bEst);
 				if (extracted !== null) {
 					sviW = extracted;
+					const rawSlope = bEst.diagnostics.sviSlopeWp;
+					sviSlopeWp =
+						typeof rawSlope === "number" && Number.isFinite(rawSlope)
+							? rawSlope
+							: null;
 					sviPath = "bracketed_interp";
 					sviObservedAtMs = Math.min(lower.observedAtMs, upper.observedAtMs);
 				}
@@ -1470,7 +1554,7 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 					diurnalVarianceMultiplier: relDiurnal,
 					sviSlice: {
 						...scaledUpper.value,
-						forward: state.spot,
+						forward: forwardAnchor,
 					},
 				},
 				{
@@ -1482,6 +1566,11 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 				const extracted = extractTotalVariance(sEst);
 				if (extracted !== null) {
 					sviW = extracted;
+					const rawSlope = sEst.diagnostics.sviSlopeWp;
+					sviSlopeWp =
+						typeof rawSlope === "number" && Number.isFinite(rawSlope)
+							? rawSlope
+							: null;
 					sviPath = "single_diurnal_scaled";
 					sviObservedAtMs = upper.observedAtMs;
 				}
@@ -1500,11 +1589,12 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 		);
 	}
 
-	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
-	const wBlend =
-		sviW !== null && params.rvWeight < 1
-			? blendTotalVariance(rvW, sviW, params.rvWeight)
+	const scaledSviW = sviW !== null ? sviW * sviVrpScale : null;
+	const baseWBlend =
+		scaledSviW !== null && params.rvWeight < 1
+			? blendTotalVariance(rvW, scaledSviW, params.rvWeight)
 			: rvW;
+	const wBlend = baseWBlend !== null ? baseWBlend * totalVarScale : null;
 	if (wBlend === null || !Number.isFinite(wBlend) || wBlend <= 0) {
 		return fail(
 			"invalid_state",
@@ -1526,6 +1616,8 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			direction: state.direction,
 			strike: state.strike,
 			spot: state.spot,
+			forward: targetForward,
+			driftAnn: driftAnn !== 0 ? driftAnn : null,
 			spotObservedAtMs: state.spotObservedAtMs,
 			sigmaShortAnn: sigmaBlend,
 			sigmaLongAnn: sigmaBlend,
@@ -1537,8 +1629,19 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 		params,
 	);
 	if (!ensEst.ok) return ensEst;
+	const uninvertedP =
+		skewWeight > 0 && sviSlopeWp !== null && sviW !== null
+			? applyBreedenLitzenbergerSkewAdjustment(
+					ensEst.pStar,
+					Math.log(state.strike / forwardAnchor),
+					wBlend,
+					sviSlopeWp * (1 - params.rvWeight) * sviVrpScale * totalVarScale,
+					state.direction,
+					skewWeight,
+				)
+			: ensEst.pStar;
 	const inverted = state.inverted === true;
-	const pStar = inverted ? 1 - ensEst.pStar : ensEst.pStar;
+	const pStar = inverted ? 1 - uninvertedP : uninvertedP;
 	const observedAtMs =
 		sviObservedAtMs !== null
 			? Math.min(state.spotObservedAtMs, state.rvObservedAtMs, sviObservedAtMs)
@@ -1569,6 +1672,11 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			diurnalMult,
 			rawTYears,
 			inverted,
+			sviVrpScale,
+			totalVarScale,
+			skewWeight,
+			sviSlopeWp,
+			forwardAnchor,
 		},
 	});
 }
