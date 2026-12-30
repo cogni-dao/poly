@@ -239,6 +239,80 @@ describe("go1000-vrp-l2-shadow pure contracts", () => {
 		assert.equal(u5.skipReason, "excluded_5m_15m");
 	});
 
+	it("keeps simulateDiagnosticTakerFill strictly causal without future touch look-ahead and caps oversized serialization progressively", () => {
+		const asOfMs = Date.UTC(2026, 11, 20, 5, 0, 0);
+		const endMs = asOfMs + 12 * HOUR_MS;
+		// Even if a barrier touches shortly after decision, entry is NOT dropped via future knowledge;
+		// instead the +60s delay and causal IOC limit check (modelProb - pFill - fee < 0) govern the fill.
+		const postTouchRepriced = simulateDiagnosticTakerFill({
+			eventId: "e-pit-1",
+			marketId: "m-pit-1",
+			eventEndMs: endMs,
+			symbol: "BTCUSDT",
+			outcomeSide: "NO",
+			asOfMs,
+			midAtDecision: 0.9,
+			modelProb: 0.96,
+			settlementOutcome: 0,
+			prints: [
+				{ tsMs: asOfMs + 30_000, price: 0.9, size: 100 },
+				{ tsMs: asOfMs + 90_000, price: 0.97, size: 100 },
+			],
+			halfSpreadPenalty: 0.005,
+			minEdge: 0.01,
+		});
+		assert.equal(postTouchRepriced.quoted, true);
+		assert.equal(postTouchRepriced.trade, null);
+
+		const causalFillAfterCrash = simulateDiagnosticTakerFill({
+			eventId: "e-pit-2",
+			marketId: "m-pit-2",
+			eventEndMs: endMs,
+			symbol: "BTCUSDT",
+			outcomeSide: "NO",
+			asOfMs,
+			midAtDecision: 0.9,
+			modelProb: 0.96,
+			settlementOutcome: 0,
+			prints: [
+				{ tsMs: asOfMs + 30_000, price: 0.9, size: 100 },
+				{ tsMs: asOfMs + 90_000, price: 0.91, size: 100 },
+			],
+			halfSpreadPenalty: 0.005,
+			minEdge: 0.01,
+		});
+		assert.equal(causalFillAfterCrash.quoted, true);
+		assert.ok(causalFillAfterCrash.trade !== null);
+		assert.equal(causalFillAfterCrash.trade.fillTsMs, asOfMs + 90_000);
+		assert.ok(causalFillAfterCrash.trade.netPnlUsd < -99);
+
+		// Progressive trimming drops sanity -> e0 -> nested mkT before truncating.
+		const padded = {
+			mode: "historical-oos",
+			family: "barrier",
+			sanity: { pad: "x".repeat(6_000) },
+			e0: { pad: "y".repeat(6_000) },
+			bucket: {
+				v1: {
+					mk: { nEv: 40 },
+					mkT: { pad: "z".repeat(4_000) },
+				},
+			},
+			verdict: { verdict: "BASELINE_REJECTED", capitalGate: "BLOCK RELEASE" },
+		};
+		const trimmed = JSON.parse(serializeBoundedResult(padded, 500)) as {
+			truncated?: boolean;
+			sanity?: unknown;
+			e0?: unknown;
+			bucket?: { v1?: { mk?: { nEv?: number }; mkT?: unknown } };
+		};
+		assert.equal(trimmed.truncated, undefined);
+		assert.equal(trimmed.sanity, undefined);
+		assert.equal(trimmed.e0, undefined);
+		assert.equal(trimmed.bucket?.v1?.mk?.nEv, 40);
+		assert.equal(trimmed.bucket?.v1?.mkT, undefined);
+	});
+
 	it("wires PR #1004 F(T)+VRP and PR #1000 drifted SV-t3/BGK accurately", () => {
 		const asOfMs = Date.UTC(2026, 11, 20, 5, 0, 0);
 		const expiryAtMs = asOfMs + 12 * HOUR_MS;

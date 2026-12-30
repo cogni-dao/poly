@@ -73,7 +73,7 @@ export const LIVE_CRYPTO_FD: VenueFeeDescriptor = Object.freeze({
 	exponent: 1,
 	takerOnly: true,
 });
-export const MAX_RESULT_BYTES = 13_500;
+export const MAX_RESULT_BYTES = 14_500;
 export const FROZEN_DEV_VRP_RATIO = 0.666;
 export const DEFAULT_NOTIONAL_USD = 100;
 export const MIN_SHARES_DUST_FILTER = 50;
@@ -1683,7 +1683,6 @@ export function simulateDiagnosticTakerFill(inp: {
 	readonly latencyMs?: number;
 	readonly maxDelayWindowMs?: number;
 	readonly notionalUsd?: number;
-	readonly touchTsMs?: number | null;
 }): { readonly quoted: boolean; readonly trade: SimulatedTrade | null } {
 	const fd = inp.fd ?? LIVE_CRYPTO_FD;
 	const maxPrice = inp.maxPrice ?? 0.995;
@@ -1703,13 +1702,6 @@ export function simulateDiagnosticTakerFill(inp: {
 
 	const minExecTs = inp.asOfMs + latencyMs;
 	const maxExecTs = Math.min(inp.eventEndMs, minExecTs + maxDelayWindowMs);
-	if (
-		inp.touchTsMs !== undefined &&
-		inp.touchTsMs !== null &&
-		inp.asOfMs >= inp.touchTsMs - 120_000
-	) {
-		return { quoted: false, trade: null };
-	}
 	let execPrint: TradePrint | null = null;
 	for (const p of inp.prints) {
 		if (p.tsMs < minExecTs) continue;
@@ -2367,17 +2359,6 @@ function causalLastIdx<T>(
 		}
 	}
 	return ans;
-}
-
-function findFirstBarAtOrAfter(arr: readonly Kline[], startMs: number): number {
-	let lo = 0;
-	let hi = arr.length;
-	while (lo < hi) {
-		const mid = (lo + hi) >> 1;
-		if ((arr[mid] as Kline).closeMs < startMs) lo = mid + 1;
-		else hi = mid;
-	}
-	return lo;
 }
 
 // ---------------------------------------------------------------------------
@@ -5379,7 +5360,6 @@ async function runHistoricalBarrierOos(
 		readonly prof: DiurnalVarianceProfile;
 		readonly dMult: number;
 		readonly carry: CarryFeatures;
-		readonly touchTsMs: number | null;
 	}
 	const profileCache = new Map<string, DiurnalVarianceProfile>();
 	const getProfile = (
@@ -5427,17 +5407,6 @@ async function runHistoricalBarrierOos(
 		if (pre.touched) {
 			excludedTouched += 1;
 			continue;
-		}
-		// Find future causal touch timestamp ONLY for taker diagnostic t_signal >= t_touch - 120s check.
-		let touchTsMs: number | null = null;
-		const fStart = findFirstBarAtOrAfter(k5, m.asOfMs + 1);
-		for (let j = fStart; j < k5.length; j += 1) {
-			const b = k5[j] as Kline;
-			if (b.closeMs > m.endMs) break;
-			if (m.touchDir === "up" ? b.high >= m.barrier : b.low <= m.barrier) {
-				touchTsMs = b.openMs;
-				break;
-			}
 		}
 		const hIdx = causalLastIdx(rvAll, m.asOfMs, (h) => h.hourStartMs + HOUR_MS);
 		if (hIdx < 12) continue;
@@ -5494,7 +5463,6 @@ async function runHistoricalBarrierOos(
 			prof,
 			dMult,
 			carry,
-			touchTsMs,
 		});
 		byEvent.set(m.eventId, arr);
 	}
@@ -5858,7 +5826,6 @@ async function runHistoricalBarrierOos(
 					fd: c.m.fd,
 					minPrice: isL2 ? 0.95 : 0.01,
 					maxPrice: maxPx,
-					touchTsMs: c.touchTsMs,
 				});
 				if (msRes.quoted) target.nQM += 1;
 				if (msRes.trade) target.mkS.push(msRes.trade);
@@ -5955,16 +5922,37 @@ async function runHistoricalBarrierOos(
 // Bounded output writer & entrypoint
 // ---------------------------------------------------------------------------
 
+function stripObjectKeyDeep(value: unknown, keyToDrop: string): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => stripObjectKeyDeep(item, keyToDrop));
+	}
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			if (k === keyToDrop) continue;
+			out[k] = stripObjectKeyDeep(v, keyToDrop);
+		}
+		return out;
+	}
+	return value;
+}
+
 export function serializeBoundedResult(
 	payload: Record<string, unknown>,
 	maxBytes = MAX_RESULT_BYTES,
 ): string {
 	let json = JSON.stringify(payload);
 	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-	// Drop verbose optional fields progressively if ever oversized.
-	const clone = { ...payload };
+	// Drop verbose optional fields progressively before ever emitting a stub.
+	const clone: Record<string, unknown> = { ...payload };
 	delete clone.sanity;
 	json = JSON.stringify(clone);
+	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+	delete clone.e0;
+	json = JSON.stringify(clone);
+	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+	const withoutMkT = stripObjectKeyDeep(clone, "mkT");
+	json = JSON.stringify(withoutMkT);
 	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
 	return JSON.stringify({
 		mode: payload.mode ?? "unknown",
