@@ -283,9 +283,22 @@ def test_flush_logs_every_field_and_counts_bytes_today(tmp_path, caplog):
     flushed = [r for r in caplog.records if getattr(r, "event", "") == rec.EVENT_RECORDER_FLUSHED]
     assert len(flushed) == 2
     for record in flushed:
-        for name in ("events", "bytes", "flush_age_s", "buffer_depth", "bytes_today", "upload_failures"):
+        for name in (
+            "events",
+            "bytes",
+            "flush_age_s",
+            "buffer_depth",
+            "bytes_today",
+            "upload_failures",
+            "files_uploaded",
+            "flush_duration_ms",
+            "flush_kind",
+            "carried_events",
+        ):
             assert hasattr(record, name), name
     assert flushed[0].events > 0 and flushed[0].bytes > 0
+    assert flushed[0].flush_kind == "full" and flushed[0].carried_events == 0 and flushed[0].files_uploaded > 0
+    assert flushed[-1].flush_kind == "shutdown" and flushed[-1].carried_events == 0
     assert flushed[-1].bytes_today == recorder.status()["total_bytes"] > 0
 
 
@@ -302,7 +315,7 @@ def test_daily_cap_adds_no_market_and_logs_once(tmp_path, caplog):
         assert not recorder.holds(market.condition_id)
         await venue.wait_ready(market, Budget())
         feed.play_until(at(feed, 30))
-        assert not any(recorder._open.data.values())  # markers only, no market data
+        assert not recorder._open.by_iid and not recorder._open.instruments  # markers only, no market data
         await recorder.stop()
 
     asyncio.run(scenario())
@@ -691,9 +704,9 @@ def test_reholding_a_released_market_writes_a_gap_and_a_snapshot(tmp_path):
         await recorder.sweep()  # closed: released, though an account holds it
         assert not recorder.holds(market.condition_id)
         assert set(feed.subscribed) == set(market.iids)  # the account still holds the feed
-        before = len(recorder._open.data["deltas"])
+        before = sum(len(b.deltas) for b in recorder._open.by_iid.values())
         feed.play_until(at(feed, 60))  # delivered, not recorded
-        assert len(recorder._open.data["deltas"]) == before
+        assert sum(len(b.deltas) for b in recorder._open.by_iid.values()) == before
         result["resume_ns"] = feed.now_ns()
         closed["value"] = False
         await venue.wait_ready(market, Budget())
@@ -755,9 +768,13 @@ def test_cap_drop_keeps_markers_commands_and_fills_and_names_the_tokens(tmp_path
     kinds = [m["kind"] for m in markers]
     assert kinds[0] == "boot_start" and kinds.count("subscribe") == 2 and "raw_book" in kinds
     assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) == 1
-    gap = next(json.loads(m["detail"]) for m in markers if m["kind"] == "gap")
+    gaps = [json.loads(m["detail"]) for m in markers if m["kind"] == "gap"]
     tokens = {t["token_id"] for t in feed.market_record["tokens"]}
-    assert set(gap["tokens"]) == tokens and gap["dropped_events"] > 0 and gap["from_ns"] <= gap["to_ns"]
+    assert gaps
+    assert all(set(g["tokens"]) <= tokens and g["dropped_events"] > 0 and g["dropped_bytes"] > 0 for g in gaps)
+    assert all(g["from_ns"] <= g["to_ns"] for g in gaps)
+    assert {tok for g in gaps for tok in g["tokens"]} == tokens
+    assert sum(g["dropped_events"] for g in gaps) == recorder.status()["dropped_events"]
 
 
 def test_a_batch_that_cannot_be_built_is_a_recorded_gap_not_silent_loss(tmp_path, monkeypatch):
@@ -1182,9 +1199,10 @@ def test_default_caps_let_the_event_trigger_fire_before_either_buffer_cap():
     assert cfg.max_bytes == 64_000_000
     assert cfg.max_events * rec.BYTES_DATA_EVENT <= cfg.max_bytes
     assert cfg.flush_events < cfg.max_events
-    assert cfg.upload_concurrency == 8
+    assert cfg.upload_concurrency == 12
     assert cfg.encode_concurrency == 2
     assert cfg.upload_wave_files == 8
+    assert cfg.min_hot_flush_events == 250
     assert cfg.flush_rss_ratio == 0.75
 
 
@@ -1442,7 +1460,7 @@ def test_prepare_cancellation_records_gap_and_does_not_inflate_total_events(tmp_
     feed, venue = make_venue(recorder)
 
     async def cancelled_prepare(batch):
-        batch.data["deltas"] = []  # simulate partial drain before cancellation
+        batch.by_iid.clear()  # simulate partial drain before cancellation
         raise asyncio.CancelledError()
 
     async def scenario():
@@ -2000,13 +2018,11 @@ def test_peak_ingress_3400_evs_180_instruments_zero_drops(tmp_path):
 
     async def stub_prepare(batch):
         jobs: list[rec._Job] = []
-        items = batch.data["deltas"]
-        batch.data["deltas"] = []
-        if items:
-            buckets: dict[int, int] = {}
-            for d in items:
-                buckets[d.iid] = buckets.get(d.iid, 0) + 1
-            for iid, count in buckets.items():
+        batch.instruments = []
+        for iid in list(batch.by_iid.keys()):
+            bucket = batch.by_iid.pop(iid)
+            count = bucket.events
+            if count > 0:
                 jobs.append(
                     rec._Job(
                         f"b/e/boot/data/inst-{iid}/{recorder._next_seq()}.parquet",
@@ -2028,7 +2044,8 @@ def test_peak_ingress_3400_evs_180_instruments_zero_drops(tmp_path):
                     nbytes=row_bytes,
                 )
             )
-        batch.data = {"deltas": [], "trades": [], "instruments": []}
+        batch.by_iid = {}
+        batch.instruments = []
         return jobs
 
     recorder._prepare = stub_prepare  # type: ignore[method-assign]
@@ -2041,8 +2058,11 @@ def test_peak_ingress_3400_evs_180_instruments_zero_drops(tmp_path):
         t0 = time.monotonic()
         while sent < total_deltas:
             n = min(chunk_size, total_deltas - sent)
-            batch_items = [_StubDelta((sent + k) % n_instruments) for k in range(n)]
-            recorder._add_data("deltas", batch_items, n * rec.BYTES_DATA_EVENT, sent + 1)
+            per_iid = max(1, n // n_instruments)
+            for k in range(0, n, per_iid):
+                cnt = min(per_iid, n - k)
+                iid = (sent + k) % n_instruments
+                recorder._add_data("deltas", [_StubDelta(iid)] * cnt, cnt * rec.BYTES_DATA_EVENT, sent + k + 1, iid=iid)
             sent += n
             peak_events = max(peak_events, recorder._buffer_events)
             peak_bytes = max(peak_bytes, recorder._buffer_bytes)
@@ -2147,3 +2167,689 @@ def test_cancel_mid_upload_preserves_already_retired_events_and_bytes(tmp_path):
             recorder._executor.shutdown(wait=True)
 
     asyncio.run(scenario())
+
+
+# ── story.5075 Slice 1B: selective hot flushes, heaviest-first, partial cap ──
+
+
+def _make_iid_deltas(feed: TapeFeed, iid: Any, count: int, base_ts: int):
+    from nautilus_trader.model.data import BookOrder, OrderBookDelta, OrderBookDeltas
+    from nautilus_trader.model.enums import BookAction, OrderSide, RecordFlag
+
+    inst = feed.instruments[iid]
+    items = [
+        OrderBookDelta(
+            instrument_id=iid,
+            action=BookAction.UPDATE,
+            order=BookOrder(
+                side=OrderSide.BUY,
+                price=inst.make_price(0.30 + (k % 20) * 0.01),
+                size=inst.make_qty(10 + k % 7),
+                order_id=0,
+            ),
+            flags=RecordFlag.F_LAST,
+            sequence=0,
+            ts_event=base_ts + k * 1_000,
+            ts_init=base_ts + k * 1_000,
+        )
+        for k in range(count)
+    ]
+    return OrderBookDeltas(iid, items)
+
+
+def _make_iid_trade(feed: TapeFeed, iid: Any, ts: int, tid: str):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import TradeId
+
+    inst = feed.instruments[iid]
+    return TradeTick(
+        instrument_id=iid,
+        price=inst.make_price(0.45),
+        size=inst.make_qty(12),
+        aggressor_side=AggressorSide.BUYER,
+        trade_id=TradeId(tid),
+        ts_event=ts,
+        ts_init=ts,
+    )
+
+
+def test_slice1b_env_tuning_bounds_and_coupling_guards(caplog):
+    caplog.set_level(logging.ERROR, logger="poly-paper-sidecar")
+    base_file = {"PAPER_RECORD_URI": "file:///tmp/tape"}
+    base_s3 = {
+        "POLY_TAPE_S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
+        "POLY_TAPE_S3_BUCKET": "poly-tape",
+        "POLY_TAPE_S3_WRITE_KEY_ID": "id",
+        "POLY_TAPE_S3_WRITE_SECRET": "secret",
+    }
+
+    # Unset tape settings ignore invalid tuning knobs (no_tape_settings).
+    off, reason = rec.config_from_environ({"PAPER_RECORD_UPLOAD_CONCURRENCY": "999"}, boot_id=BOOT, env=ENV)
+    assert off is None and reason == "no_tape_settings"
+
+    # Defaults apply on both file:// and s3:// branches; whitespace-only falls back to default.
+    for env_vars in (base_file, {**base_s3, "PAPER_RECORD_FLUSH_EVENTS": "   "}):
+        cfg, err = rec.config_from_environ(env_vars, boot_id=BOOT, env=ENV)
+        assert err == "" and cfg is not None
+        assert (
+            cfg.upload_concurrency,
+            cfg.encode_concurrency,
+            cfg.flush_events,
+            cfg.max_events,
+            cfg.max_bytes,
+            cfg.min_hot_flush_events,
+        ) == (12, 2, 120_000, 320_000, 64_000_000, 250)
+
+    # Lower and upper bounds accepted.
+    lo_cfg, err = rec.config_from_environ(
+        {
+            **base_file,
+            "PAPER_RECORD_UPLOAD_CONCURRENCY": "1",
+            "PAPER_RECORD_ENCODE_CONCURRENCY": "1",
+            "PAPER_RECORD_FLUSH_EVENTS": "20000",
+            "PAPER_RECORD_MAX_EVENTS": "80000",
+            "PAPER_RECORD_MAX_BYTES": "16000000",
+            "PAPER_RECORD_MIN_HOT_FLUSH_EVENTS": "0",
+        },
+        boot_id=BOOT,
+        env=ENV,
+    )
+    assert err == "" and lo_cfg is not None
+    assert (
+        lo_cfg.upload_concurrency,
+        lo_cfg.encode_concurrency,
+        lo_cfg.flush_events,
+        lo_cfg.max_events,
+        lo_cfg.max_bytes,
+        lo_cfg.min_hot_flush_events,
+    ) == (1, 1, 20_000, 80_000, 16_000_000, 0)
+
+    hi_cfg, err = rec.config_from_environ(
+        {
+            **base_s3,
+            "PAPER_RECORD_UPLOAD_CONCURRENCY": "16",
+            "PAPER_RECORD_ENCODE_CONCURRENCY": "2",
+            "PAPER_RECORD_FLUSH_EVENTS": "240000",
+            "PAPER_RECORD_MAX_EVENTS": "320000",
+            "PAPER_RECORD_MAX_BYTES": "64000000",
+            "PAPER_RECORD_MIN_HOT_FLUSH_EVENTS": "100000",
+        },
+        boot_id=BOOT,
+        env=ENV,
+    )
+    assert err == "" and hi_cfg is not None
+    assert (
+        hi_cfg.upload_concurrency,
+        hi_cfg.encode_concurrency,
+        hi_cfg.flush_events,
+        hi_cfg.max_events,
+        hi_cfg.max_bytes,
+        hi_cfg.min_hot_flush_events,
+    ) == (16, 2, 240_000, 320_000, 64_000_000, 100_000)
+
+    bad_cases = [
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "0"},
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "17"},
+        {"PAPER_RECORD_ENCODE_CONCURRENCY": "3"},
+        {"PAPER_RECORD_FLUSH_EVENTS": "19999"},
+        {"PAPER_RECORD_FLUSH_EVENTS": "240001"},
+        {"PAPER_RECORD_MAX_EVENTS": "79999"},
+        {"PAPER_RECORD_MAX_EVENTS": "320001"},
+        {"PAPER_RECORD_MAX_BYTES": "15999999"},
+        {"PAPER_RECORD_MAX_BYTES": "64000001"},
+        {"PAPER_RECORD_MIN_HOT_FLUSH_EVENTS": "100001"},
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "١٢"},  # non-ASCII digit
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "+12"},
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "-1"},
+        {"PAPER_RECORD_UPLOAD_CONCURRENCY": "12.0"},
+        {"PAPER_RECORD_FLUSH_EVENTS": "120_000"},
+        {"PAPER_RECORD_MIN_HOT_FLUSH_EVENTS": "abc"},
+        # Coupling guards
+        {"PAPER_RECORD_FLUSH_EVENTS": "200000", "PAPER_RECORD_MAX_EVENTS": "200000"},
+        {"PAPER_RECORD_MAX_EVENTS": "300000", "PAPER_RECORD_MAX_BYTES": "50000000"},
+    ]
+    for override in bad_cases:
+        with pytest.raises(ValueError):
+            rec.config_from_environ({**base_file, **override}, boot_id=BOOT, env=ENV)
+
+    # Recorder.from_environ fails closed cleanly without raising.
+    caplog.clear()
+    disabled = rec.Recorder.from_environ(
+        {**base_file, "PAPER_RECORD_ENCODE_CONCURRENCY": "3"}, boot_id=BOOT, env=ENV
+    )
+    assert disabled.enabled is False and disabled.reason == "settings_failed:ValueError"
+    assert any(getattr(r, "event", "") == rec.EVENT_RECORDER_INIT_FAILED for r in caplog.records)
+
+
+def test_slice1b_selective_hot_flush_defers_cold_flushes_instruments_and_rows_and_falls_back(tmp_path):
+    # Scenario A: hot (249 deltas + 1 trade = 250 >= 250) flushes alongside
+    # instruments + all control rows; cold (248 deltas + 1 trade = 249 < 250) stays buffered.
+    clock = {"now": 10_000.0}
+    cfg_a = rec.RecorderConfig(
+        uri=f"file://{tmp_path / 'a'}",
+        env=ENV,
+        boot_id=BOOT,
+        flush_seconds=3600.0,
+        flush_events=500,
+        min_hot_flush_events=250,
+        maintain_seconds=3600.0,
+    )
+    recorder = rec.Recorder(cfg_a, wall=lambda: clock["now"])
+    feed, _venue = make_venue(recorder)
+    iid0, iid1 = feed.iids
+    base_ts = feed.now_ns()
+
+    async def scenario_a() -> None:
+        await recorder.start()
+        recorder._held_iids.update(feed.iids)
+        recorder.instrument(feed.instruments[iid0])
+        recorder.instrument(feed.instruments[iid1])
+        recorder.deltas(_make_iid_deltas(feed, iid0, 249, base_ts))
+        recorder.trade(_make_iid_trade(feed, iid0, base_ts + 300_000, "t-hot"))
+        recorder.deltas(_make_iid_deltas(feed, iid1, 248, base_ts))
+        recorder.trade(_make_iid_trade(feed, iid1, base_ts + 300_000, "t-cold"))
+        stamp = recorder.stamp()
+        recorder.command(
+            command="place_maker", account_hash="h", received_ns=base_ts, result="accepted", http_status=200, stamp=stamp
+        )
+        from types import SimpleNamespace
+
+        recorder.fill(
+            "h",
+            SimpleNamespace(order_id="o1", client_order_id="c1", side="BUY"),
+            SimpleNamespace(
+                ts_event=base_ts + 1,
+                instrument_id=iid0,
+                last_qty=SimpleNamespace(as_double=lambda: 5.0),
+                last_px=SimpleNamespace(as_double=lambda: 0.45),
+                commission=SimpleNamespace(as_double=lambda: 0.0),
+                liquidity_side=SimpleNamespace(name="MAKER"),
+                trade_id="tr-1",
+            ),
+        )
+        prev_full = recorder._last_full_flush
+        clock["now"] += 20.0
+        await recorder.flush(kind="hot")
+        st = recorder.status()
+        assert st["flush_kind"] == "hot"
+        assert st["carried_events"] == 249
+        assert st["buffer_depth"] == 249
+        assert st["buffer_bytes"] == 249 * rec.BYTES_DATA_EVENT
+        # 2 instruments + 1 hot delta file + 1 hot trade file + 3 control row tables = 7 files.
+        assert st["files_uploaded"] == 7
+        assert recorder._last_full_flush == prev_full  # hot flush must not reset full-flush age clock
+
+        # Immediately after hot flush: instruments + rows are durable; cold token data is still deferred.
+        cat = catalog_of(recorder)
+        assert len(cat.instruments()) == 2
+        assert len(cat.order_book_deltas()) == 249
+        assert len(cat.trade_ticks()) == 1
+        assert len(table_rows(recorder._root, rec.TABLE_COMMANDS)) == 1
+        assert len(table_rows(recorder._root, rec.TABLE_FILLS)) == 1
+        assert len(table_rows(recorder._root, rec.TABLE_MARKERS)) >= 1
+
+        # Shutdown drains carried cold events with exact readback.
+        clock["now"] += 10.0
+        await recorder.stop()
+        st_end = recorder.status()
+        assert st_end["flush_kind"] == "shutdown"
+        assert st_end["carried_events"] == 0
+        assert st_end["buffer_depth"] == 0
+        assert st_end["dropped_events"] == 0
+
+    asyncio.run(scenario_a())
+    cat_a = catalog_of(recorder)
+    assert len(cat_a.order_book_deltas()) == 497
+    assert len(cat_a.trade_ticks()) == 2
+    assert len(cat_a.instruments()) == 2
+
+    # Scenario B: hot_events < flush_events // 2 falls back to a full flush.
+    rec_b = make_recorder(tmp_path / "b", flush_events=600, min_hot_flush_events=250)
+    feed_b, _ = make_venue(rec_b)
+
+    async def scenario_b() -> None:
+        await rec_b.start()
+        rec_b._held_iids.update(feed_b.iids)
+        rec_b.deltas(_make_iid_deltas(feed_b, feed_b.iids[0], 200, base_ts))
+        rec_b.deltas(_make_iid_deltas(feed_b, feed_b.iids[1], 200, base_ts))
+        await rec_b.flush(kind="hot")
+        st = rec_b.status()
+        assert st["flush_kind"] == "full" and st["carried_events"] == 0 and st["buffer_depth"] == 0
+        await rec_b.stop()
+
+    asyncio.run(scenario_b())
+
+    # Scenario C: min_hot_flush_events=0 disables selective flushing.
+    rec_c = make_recorder(tmp_path / "c", flush_events=500, min_hot_flush_events=0)
+    feed_c, _ = make_venue(rec_c)
+
+    async def scenario_c() -> None:
+        await rec_c.start()
+        rec_c._held_iids.update(feed_c.iids)
+        rec_c.deltas(_make_iid_deltas(feed_c, feed_c.iids[0], 400, base_ts))
+        rec_c.deltas(_make_iid_deltas(feed_c, feed_c.iids[1], 100, base_ts))
+        await rec_c.flush(kind="hot")
+        st = rec_c.status()
+        assert st["flush_kind"] == "full" and st["carried_events"] == 0 and st["buffer_depth"] == 0
+        await rec_c.stop()
+
+    asyncio.run(scenario_c())
+
+
+def test_slice1b_max_age_durability_bound_and_rss_override_flush_cold_instruments(tmp_path, monkeypatch):
+    # (a) Continuous hot volume wakes promote to "full" once wall - _last_full_flush >= flush_seconds.
+    clock = {"now": 1_000.0}
+    rec_a = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path / 'age'}",
+            env=ENV,
+            boot_id=BOOT,
+            flush_seconds=120.0,
+            flush_events=500,
+            min_hot_flush_events=250,
+            maintain_seconds=3600.0,
+        ),
+        wall=lambda: clock["now"],
+    )
+    feed_a, _ = make_venue(rec_a)
+    iid0, iid1 = feed_a.iids
+    base_ts = feed_a.now_ns()
+
+    async def scenario_age() -> None:
+        await rec_a.start()
+        rec_a._held_iids.update(feed_a.iids)
+        rec_a.deltas(_make_iid_deltas(feed_a, iid1, 100, base_ts))  # cold
+        rec_a.deltas(_make_iid_deltas(feed_a, iid0, 500, base_ts))  # triggers hot wake
+        for _ in range(200):
+            if rec_a.status()["flush_kind"] == "hot":
+                break
+            await asyncio.sleep(0.01)
+        assert rec_a.status()["flush_kind"] == "hot"
+        assert rec_a.status()["carried_events"] == 100
+        assert rec_a.status()["buffer_depth"] == 100
+
+        # Advance past flush_seconds and trigger another hot wake -> promoted to "full".
+        clock["now"] += 121.0
+        rec_a.deltas(_make_iid_deltas(feed_a, iid0, 500, base_ts + 1_000_000))
+        for _ in range(200):
+            if rec_a.status()["flush_kind"] == "full":
+                break
+            await asyncio.sleep(0.01)
+        assert rec_a.status()["flush_kind"] == "full"
+        assert rec_a.status()["carried_events"] == 0
+        assert rec_a.status()["buffer_depth"] == 0
+        assert len(catalog_of(rec_a).order_book_deltas()) == 1_100
+        await rec_a.stop()
+
+    asyncio.run(scenario_age())
+
+    # (b) Real short timer flushes carried cold events after a hot flush.
+    rec_b = make_recorder(tmp_path / "timer", flush_seconds=0.35, flush_events=500, min_hot_flush_events=250)
+    feed_b, _ = make_venue(rec_b)
+
+    async def scenario_timer() -> None:
+        await rec_b.start()
+        rec_b._held_iids.update(feed_b.iids)
+        rec_b.deltas(_make_iid_deltas(feed_b, feed_b.iids[0], 450, base_ts))
+        rec_b.deltas(_make_iid_deltas(feed_b, feed_b.iids[1], 50, base_ts))
+        await rec_b.flush(kind="hot")
+        assert rec_b.status()["flush_kind"] == "hot" and rec_b.status()["buffer_depth"] == 50
+        for _ in range(200):
+            if rec_b.status()["flush_kind"] == "full" and rec_b.status()["buffer_depth"] == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert rec_b.status()["flush_kind"] == "full" and rec_b.status()["buffer_depth"] == 0
+        assert len(catalog_of(rec_b).order_book_deltas()) == 500
+        await rec_b.stop()
+
+    asyncio.run(scenario_timer())
+
+    # (c) RSS wake overrides a pending "hot" wake and flushes everything.
+    rss_clock = {"now": 5_000.0}
+    rec_c = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path / 'rss'}",
+            env=ENV,
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=20_000,
+            min_hot_flush_events=250,
+            maintain_seconds=3600.0,
+            flush_rss_ratio=0.75,
+        ),
+        wall=lambda: rss_clock["now"],
+    )
+    feed_c, _ = make_venue(rec_c)
+    monkeypatch.setattr(
+        rec,
+        "process_memory",
+        lambda: {"rss_mb": 700.0, "rss_anon_mb": 700.0, "rss_peak_mb": 700.0, "cgroup_mb": 700.0, "mem_limit_mb": 768.0, "pyarrow_mb": 0.0},
+    )
+
+    async def scenario_rss() -> None:
+        await rec_c.start()
+        rec_c._mem_limit_mb = 768.0
+        rec_c._held_iids.update(feed_c.iids)
+        rec_c.deltas(_make_iid_deltas(feed_c, feed_c.iids[0], 10_000, base_ts))
+        rec_c.deltas(_make_iid_deltas(feed_c, feed_c.iids[1], 100, base_ts))
+        rec_c._wake_reason = "hot"  # simulate prior hot wake before RSS trigger fires
+        assert rec_c._maybe_wake_for_rss() is True
+        assert rec_c._wake_reason == "rss"
+        for _ in range(200):
+            if rec_c.status()["flush_kind"] == "rss":
+                break
+            await asyncio.sleep(0.02)
+        assert rec_c.status()["flush_kind"] == "rss"
+        assert rec_c.status()["carried_events"] == 0
+        assert rec_c.status()["buffer_depth"] == 0
+        await rec_c.stop()
+
+    asyncio.run(scenario_rss())
+
+
+def test_slice1b_heaviest_first_upload_order(tmp_path):
+    import pyarrow as pa
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Part 1: _prepare marks is_instrument=True strictly on instrument jobs.
+    rec_prep = make_recorder(tmp_path / "prep")
+    feed, _ = make_venue(rec_prep)
+    base_ts = feed.now_ns()
+
+    async def check_prepare() -> None:
+        rec_prep._held_iids.update(feed.iids)
+        rec_prep.instrument(feed.instruments[feed.iids[0]])
+        rec_prep.deltas(_make_iid_deltas(feed, feed.iids[0], 5, base_ts))
+        rec_prep.deltas(_make_iid_deltas(feed, feed.iids[1], 200, base_ts))
+        rec_prep.marker("subscribe", iid=feed.iids[0])
+        batch = rec_prep._open
+        rec_prep._open = rec._Batch()
+        jobs = await rec_prep._prepare(batch)
+        inst_jobs = [j for j in jobs if j.is_instrument]
+        row_jobs = [j for j in jobs if j.rows is not None]
+        data_jobs = [j for j in jobs if not j.is_instrument and j.rows is None]
+        assert len(inst_jobs) == 1 and len(row_jobs) == 1 and len(data_jobs) == 2
+
+    asyncio.run(check_prepare())
+
+    # Part 2: _upload sends rows & instruments before data jobs, data jobs descending by events.
+    rec_up = make_recorder(tmp_path / "up", upload_concurrency=1)
+    uploaded_order: list[str] = []
+    rec_up._fs = _make_fake_s3(lambda p: uploaded_order.append(p.rsplit("/", 1)[-1]))
+    rec_up._local = False
+
+    async def check_upload() -> None:
+        rec_up._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder-io")
+        try:
+            tbl = pa.table({"a": [1]})
+            jobs = [
+                rec._Job("b/e/boot/data/d5.parquet", tbl, 5, nbytes=5 * rec.BYTES_DATA_EVENT),
+                rec._Job("b/e/boot/data/d500.parquet", tbl, 500, nbytes=500 * rec.BYTES_DATA_EVENT),
+                rec._Job("b/e/boot/data/inst.parquet", tbl, 1, nbytes=rec.BYTES_INSTRUMENT, is_instrument=True),
+                rec._Job("b/e/boot/data/d50.parquet", tbl, 50, nbytes=50 * rec.BYTES_DATA_EVENT),
+                rec._Job("b/e/boot/tables/feed_markers/m.parquet", tbl, 2, rows=rec.TABLE_MARKERS, nbytes=600),
+                rec._Job("b/e/boot/data/d200.parquet", tbl, 200, nbytes=200 * rec.BYTES_DATA_EVENT),
+            ]
+            batch = rec._Batch()
+            batch.jobs = jobs
+            batch.events = sum(j.events for j in jobs)
+            batch.bytes = sum(j.nbytes for j in jobs)
+            rec_up._buffer_events = batch.events
+            rec_up._buffer_bytes = batch.bytes
+            await rec_up._upload(batch)
+            assert uploaded_order[:2] == ["m.parquet", "inst.parquet"]
+            assert uploaded_order[2:] == ["d500.parquet", "d200.parquet", "d50.parquet", "d5.parquet"]
+        finally:
+            rec_up._executor.shutdown(wait=True)
+
+    asyncio.run(check_upload())
+
+
+def test_slice1b_deterministic_partial_open_eviction_protects_instruments_and_rows(tmp_path):
+    recorder = make_recorder(tmp_path, max_events=500, max_bytes=10**9)
+    # Instruments and control rows must never be evicted by _enforce_cap.
+    inst1, inst2 = object(), object()
+    recorder._add_data("instruments", [inst1, inst2], 2 * rec.BYTES_INSTRUMENT, 50, iid="0x1-inst.POLYMARKET")
+    recorder.marker("subscribe", condition_id="0x1", ts_ns=60)
+    recorder.command(
+        command="place_maker", account_hash="h", received_ns=61, result="accepted", http_status=200, client_order_id="c1"
+    )
+
+    iid_a = "0x1-toka.POLYMARKET"  # 400 events, first_ns=200 (evicted 1st: heaviest)
+    iid_b = "0x1-tokb.POLYMARKET"  # 300 events, first_ns=100 (evicted 2nd: earlier first_ns)
+    iid_c = "0x1-tokc.POLYMARKET"  # 300 events, first_ns=150 (evicted 3rd: str(iid) tie-break vs tokd)
+    iid_d = "0x1-tokd.POLYMARKET"  # 300 events, first_ns=150 (survives)
+    iid_e = "0x1-toke.POLYMARKET"  # 100 events, first_ns=50 (survives)
+
+    # Populate directly without triggering cap until the last bucket is added.
+    recorder._dropping = True
+    recorder._add_data("deltas", [object()] * 400, 400 * rec.BYTES_DATA_EVENT, 900, iid=iid_a, first_ts=200)
+    recorder._add_data("deltas", [object()] * 300, 300 * rec.BYTES_DATA_EVENT, 800, iid=iid_b, first_ts=100)
+    recorder._add_data("deltas", [object()] * 300, 300 * rec.BYTES_DATA_EVENT, 850, iid=iid_c, first_ts=150)
+    recorder._add_data("deltas", [object()] * 300, 300 * rec.BYTES_DATA_EVENT, 860, iid=iid_d, first_ts=150)
+    recorder._add_data("deltas", [object()] * 100, 100 * rec.BYTES_DATA_EVENT, 700, iid=iid_e, first_ts=50)
+    recorder._dropping = False
+
+    # Total = 1404 events; target = int(500 * 0.85) = 425 -> evicts A (400), B (300), C (300) => 404 <= 425.
+    recorder._enforce_cap()
+    assert set(recorder._open.by_iid.keys()) == {iid_d, iid_e}
+    assert recorder._open.instruments == [inst1, inst2]
+    assert len(recorder._open.rows[rec.TABLE_COMMANDS]) == 1
+    assert any(m["kind"] == "subscribe" for m in recorder._open.rows[rec.TABLE_MARKERS])
+
+    gap_rows = [m for m in recorder._open.rows[rec.TABLE_MARKERS] if m["kind"] == "gap"]
+    assert len(gap_rows) == 1
+    gap = json.loads(gap_rows[0]["detail"])
+    assert gap["cause"] == "recorder_buffer_overflow"
+    assert gap["dropped_events"] == 1_000
+    assert gap["dropped_bytes"] == 1_000 * rec.BYTES_DATA_EVENT
+    assert set(gap["instruments"]) == {iid_a, iid_b, iid_c}
+    assert set(gap["tokens"]) == {"toka", "tokb", "tokc"}
+    assert gap["from_ns"] == 100 and gap["to_ns"] == 900
+    assert recorder._buffer_events == recorder._open.events
+    assert recorder._buffer_bytes == recorder._open.bytes
+
+
+def test_slice1b_put_reduction_math_and_retry_shutdown_conservation(tmp_path):
+    import pyarrow as pa
+
+    # Part (a): Side-by-side 280-instrument 5-pool simulation (30 hot = 92% of 2,800 ev/s,
+    # 250 cold = 8%) over 600 s with flush_events=120k, flush_seconds=120 s.
+    shared_table = pa.table({"a": [1]})
+
+    def run_sim(min_hot: int) -> dict[str, Any]:
+        clock = {"now": 10_000.0}
+        cfg = rec.RecorderConfig(
+            uri=f"file://{tmp_path / f'sim-{min_hot}'}",
+            env=ENV,
+            boot_id=BOOT,
+            flush_seconds=120.0,
+            flush_events=120_000,
+            max_events=320_000,
+            max_bytes=64_000_000,
+            min_hot_flush_events=min_hot,
+            maintain_seconds=3600.0,
+        )
+        r = rec.Recorder(cfg, wall=lambda: clock["now"])
+        put_counts: list[tuple[str, int]] = []
+        r._fs = _make_fake_s3()
+        r._local = False
+
+        async def stub_prepare(batch):
+            jobs: list[rec._Job] = []
+            batch.instruments = []
+            for iid in list(batch.by_iid.keys()):
+                b = batch.by_iid.pop(iid)
+                if b.events > 0:
+                    jobs.append(
+                        rec._Job(
+                            f"b/e/boot/data/{iid}/{r._next_seq()}.parquet",
+                            shared_table,
+                            b.events,
+                            nbytes=b.events * rec.BYTES_DATA_EVENT,
+                        )
+                    )
+            for name, rows in batch.rows.items():
+                if rows:
+                    jobs.append(
+                        rec._Job(
+                            f"b/e/boot/tables/{name}/{r._next_seq()}.parquet",
+                            shared_table,
+                            len(rows),
+                            rows=name,
+                            nbytes=sum(rec._row_nbytes(name, row) for row in rows),
+                        )
+                    )
+            batch.by_iid = {}
+            return jobs
+
+        r._prepare = stub_prepare  # type: ignore[method-assign]
+
+        async def sim() -> None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            r._wake = asyncio.Event()
+            r._lock = asyncio.Lock()
+            r._executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="recorder-io")
+            r._last_flush = clock["now"]
+            r._last_full_flush = clock["now"]
+            r.marker("boot_start")
+            cold_carry = [0.0] * 250
+            hot_carry = [0.0] * 30
+            hot_rate = (2_800.0 * 0.92) / 30.0
+            cold_rate = (2_800.0 * 0.08) / 250.0
+            try:
+                for sec in range(1, 601):
+                    clock["now"] = 10_000.0 + sec
+                    for i in range(30):
+                        hot_carry[i] += hot_rate
+                        cnt = int(hot_carry[i])
+                        if cnt:
+                            hot_carry[i] -= cnt
+                            r._add_data("deltas", [object()] * cnt, cnt * rec.BYTES_DATA_EVENT, sec * 1_000_000, iid=f"h{i}")
+                    for i in range(250):
+                        cold_carry[i] += cold_rate
+                        cnt = int(cold_carry[i])
+                        if cnt:
+                            cold_carry[i] -= cnt
+                            r._add_data("deltas", [object()] * cnt, cnt * rec.BYTES_DATA_EVENT, sec * 1_000_000, iid=f"c{i}")
+                    due_full = (clock["now"] - r._last_full_flush) >= cfg.flush_seconds
+                    due_vol = r._open.events >= cfg.flush_events
+                    if due_full or due_vol:
+                        await r.flush(kind="full" if due_full else "hot")
+                        st = r.status()
+                        put_counts.append((st["flush_kind"], st["files_uploaded"]))
+                r.marker("boot_end")
+                await r.flush(kind="shutdown")
+                st = r.status()
+                put_counts.append((st["flush_kind"], st["files_uploaded"]))
+            finally:
+                r._executor.shutdown(wait=True)
+
+        asyncio.run(sim())
+        st = r.status()
+        assert st["dropped_events"] == 0 and st["upload_failures"] == 0 and st["buffer_depth"] == 0
+        return {"puts": put_counts, "total_puts": sum(n for _, n in put_counts), "total_events": st["total_events"]}
+
+    base = run_sim(0)
+    s1b = run_sim(250)
+    assert s1b["total_events"] == base["total_events"]
+    base_avg = sum(n for k, n in base["puts"] if k == "full") / max(1, sum(1 for k, _ in base["puts"] if k == "full"))
+    hot_flushes = [n for k, n in s1b["puts"] if k == "hot"]
+    assert hot_flushes
+    hot_avg = sum(hot_flushes) / len(hot_flushes)
+    total_red = 1.0 - (s1b["total_puts"] / base["total_puts"])
+    per_vol_red = 1.0 - (hot_avg / base_avg)
+    assert total_red >= 0.50, f"expected >=50% total PUT reduction, got {total_red:.3f}"
+    assert per_vol_red >= 0.75, f"expected >=75% per-volume-flush PUT reduction, got {per_vol_red:.3f}"
+
+    # Part (b): retry + mid-upload cancel + shutdown with carried cold events conserves all events & bytes.
+    rec_r = make_recorder(tmp_path / "retry", flush_events=500, min_hot_flush_events=250, upload_concurrency=2)
+    fail_once = {"armed": True}
+    block_j2 = {"armed": False}
+    j2_started = threading.Event()
+    j2_release = threading.Event()
+    real_put = rec_r._put
+
+    def flaky_put(job):
+        if fail_once["armed"] and job.path.endswith("hot-b.parquet"):
+            fail_once["armed"] = False
+            raise OSError("transient 503")
+        if block_j2["armed"] and job.path.endswith("hot-b.parquet"):
+            block_j2["armed"] = False
+            j2_started.set()
+            j2_release.wait(timeout=5.0)
+        real_put(job)
+
+    rec_r._fs = _make_fake_s3()
+    rec_r._local = False
+    rec_r._put = flaky_put  # type: ignore[method-assign]
+    expected_sizes: list[rec._Job] = []
+
+    async def retry_prepare(batch):
+        jobs: list[rec._Job] = []
+        for iid in sorted(batch.by_iid.keys()):
+            b = batch.by_iid.pop(iid)
+            if b.events > 0:
+                j = rec._Job(
+                    f"b/e/boot/data/{iid}.parquet",
+                    shared_table,
+                    b.events,
+                    nbytes=b.events * rec.BYTES_DATA_EVENT,
+                )
+                expected_sizes.append(j)
+                jobs.append(j)
+        for name, rows in batch.rows.items():
+            if rows:
+                j = rec._Job(
+                    f"b/e/boot/tables/{name}/{rec_r._next_seq()}.parquet",
+                    shared_table,
+                    len(rows),
+                    rows=name,
+                    nbytes=sum(rec._row_nbytes(name, row) for row in rows),
+                )
+                expected_sizes.append(j)
+                jobs.append(j)
+        batch.by_iid = {}
+        return jobs
+
+    rec_r._prepare = retry_prepare  # type: ignore[method-assign]
+
+    async def scenario_retry() -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        rec_r._wake = asyncio.Event()
+        rec_r._lock = asyncio.Lock()
+        rec_r._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recorder-io")
+        try:
+            rec_r.marker("boot_start")
+            rec_r._add_data("deltas", [object()] * 300, 300 * rec.BYTES_DATA_EVENT, 1, iid="hot-a")
+            rec_r._add_data("deltas", [object()] * 300, 300 * rec.BYTES_DATA_EVENT, 2, iid="hot-b")
+            rec_r._add_data("deltas", [object()] * 50, 50 * rec.BYTES_DATA_EVENT, 3, iid="cold-c")
+
+            # 1st hot flush: hot-b fails once, cold-c stays carried in `_open`.
+            await rec_r.flush(kind="hot")
+            assert rec_r._upload_failures == 1
+            assert set(rec_r._open.by_iid.keys()) == {"cold-c"} and rec_r._open.events == 50
+            assert rec_r._pending and any(j.path.endswith("hot-b.parquet") and not j.released for j in rec_r._pending[0].jobs or [])
+
+            # 2nd hot flush: cancel mid-flight while hot-b blocks; shutdown drains everything.
+            block_j2["armed"] = True
+            task = asyncio.create_task(rec_r.flush(kind="hot"))
+            assert await asyncio.to_thread(j2_started.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            j2_release.set()
+            await rec_r.stop()
+        finally:
+            j2_release.set()
+            rec_r._executor.shutdown(wait=True)
+
+    asyncio.run(scenario_retry())
+    st_r = rec_r.status()
+    assert st_r["dropped_events"] == 0
+    assert st_r["buffer_depth"] == 0 and st_r["buffer_bytes"] == 0
+    assert st_r["total_events"] == 652  # 300 + 300 + 50 + boot_start + boot_end
+    assert st_r["total_bytes"] == sum(j.size for j in expected_sizes)

@@ -236,9 +236,9 @@ class RecorderConfig:
     # preview measured 1,600-2,400 ev/s steady and up to ~3,400 ev/s peak
     # (~24-26 B/ev compressed Parquet). At 900k flush_events (old PR #702
     # default), 20/20 boots OOM-killed at 6-10 min right after the first flush
-    # (buffer + Arrow pool + 52-197 s upload overlap). 120k flush_events yields
-    # ~3,692 ev/s at 1.3 s RTT across ~200 files with 8 sliding I/O workers
-    # (clearing 3,400 ev/s with -33% fewer R2 PUTs than 80k), and 320k
+    # (buffer + Arrow pool + 52-197 s upload overlap). 120k flush_events with
+    # 12 sliding I/O workers and selective hot-instrument flushes (story.5075
+    # Slice 1B) clears peak ingress while cutting small-file R2 PUTs, and 320k
     # max_events / 64 MB leaves headroom for an in-flight batch plus peak
     # ingress while concurrent Arrow->Parquet encodes stay capped at 2.
     flush_seconds: float = 120.0
@@ -259,14 +259,19 @@ class RecorderConfig:
     # instrument only in each file's metadata, so a flush is one Parquet per
     # instrument and type. With PyArrow C++ thread pools pinned to 1,
     # encoding ~1k rows takes ~1 ms CPU while R2 PUTs are RTT-bound
-    # (~1.1-1.5 s), so a sliding pool of 8 I/O workers finishes ~200 files in
-    # ~32.5 s (no wave barriers, bug.5355) while `encode_concurrency=2` caps
-    # concurrent Parquet encodes and temporary Arrow/buffer spikes.
-    upload_concurrency: int = 8
+    # (~1.1-1.5 s), so a sliding pool of 12 I/O workers drains hot flushes
+    # quickly (no wave barriers, bug.5355 / story.5075 Slice 1B) while
+    # `encode_concurrency=2` caps concurrent Parquet encodes and temporary
+    # Arrow/buffer spikes inside 768 MiB.
+    upload_concurrency: int = 12
     encode_concurrency: int = 2
     # Deprecated no-op retained for backwards compatibility with caller kwargs;
     # uploads now use a sliding window bounded by `upload_concurrency`.
     upload_wave_files: int = 8
+    # Minimum `(deltas + trades)` per instrument for inclusion in a volume-triggered
+    # hot flush (`0` disables selective flushing). Cold instruments stay buffered
+    # until the `flush_seconds` full-flush max-age bound, RSS wake, or shutdown.
+    min_hot_flush_events: int = 250
     # Early flush trigger when cgroup memory limit is known (e.g. 0.75 * 768 =
     # 576 MiB), preferring `cgroup_mb` (falling back to `rss_anon_mb`, then
     # `rss_mb`) so shared mapped pages in VmRSS do not trigger 30 s flush storms.
@@ -285,6 +290,72 @@ class RecorderConfig:
         return scheme, f"{base}/{tail}"
 
 
+UPLOAD_CONCURRENCY_BOUNDS = (1, 16)
+ENCODE_CONCURRENCY_BOUNDS = (1, 2)
+FLUSH_EVENTS_BOUNDS = (20_000, 240_000)
+MAX_EVENTS_BOUNDS = (80_000, 320_000)
+MAX_BYTES_BOUNDS = (16_000_000, 64_000_000)
+MIN_HOT_FLUSH_EVENTS_BOUNDS = (0, 100_000)
+
+
+def _parse_env_int(environ: Mapping[str, str], name: str, *, default: int, lo: int, hi: int) -> int:
+    """Parse a strict ASCII unsigned integer env knob within `[lo, hi]`."""
+    raw_val = environ.get(name)
+    if raw_val is None:
+        return default
+    if not isinstance(raw_val, str):
+        raise ValueError(f"{name} must be an ASCII integer in [{lo}, {hi}]")
+    raw = raw_val.strip()
+    if not raw:
+        return default
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f"{name} must be an ASCII integer in [{lo}, {hi}]")
+    value = int(raw)
+    if value < lo or value > hi:
+        raise ValueError(f"{name}={value} out of bounds [{lo}, {hi}]")
+    return value
+
+
+def _tuning_from_environ(environ: Mapping[str, str]) -> dict[str, int]:
+    """Bounded Slice 1B tuning overrides from env, enforcing 768 MiB coupling guards."""
+    upload_concurrency = _parse_env_int(
+        environ, "PAPER_RECORD_UPLOAD_CONCURRENCY", default=12, lo=UPLOAD_CONCURRENCY_BOUNDS[0], hi=UPLOAD_CONCURRENCY_BOUNDS[1]
+    )
+    encode_concurrency = _parse_env_int(
+        environ, "PAPER_RECORD_ENCODE_CONCURRENCY", default=2, lo=ENCODE_CONCURRENCY_BOUNDS[0], hi=ENCODE_CONCURRENCY_BOUNDS[1]
+    )
+    flush_events = _parse_env_int(
+        environ, "PAPER_RECORD_FLUSH_EVENTS", default=120_000, lo=FLUSH_EVENTS_BOUNDS[0], hi=FLUSH_EVENTS_BOUNDS[1]
+    )
+    max_events = _parse_env_int(
+        environ, "PAPER_RECORD_MAX_EVENTS", default=320_000, lo=MAX_EVENTS_BOUNDS[0], hi=MAX_EVENTS_BOUNDS[1]
+    )
+    max_bytes = _parse_env_int(
+        environ, "PAPER_RECORD_MAX_BYTES", default=64_000_000, lo=MAX_BYTES_BOUNDS[0], hi=MAX_BYTES_BOUNDS[1]
+    )
+    min_hot_flush_events = _parse_env_int(
+        environ,
+        "PAPER_RECORD_MIN_HOT_FLUSH_EVENTS",
+        default=250,
+        lo=MIN_HOT_FLUSH_EVENTS_BOUNDS[0],
+        hi=MIN_HOT_FLUSH_EVENTS_BOUNDS[1],
+    )
+    if flush_events >= max_events:
+        raise ValueError(f"PAPER_RECORD_FLUSH_EVENTS={flush_events} must be < PAPER_RECORD_MAX_EVENTS={max_events}")
+    if max_events * BYTES_DATA_EVENT > max_bytes:
+        raise ValueError(
+            f"PAPER_RECORD_MAX_EVENTS={max_events} * {BYTES_DATA_EVENT} exceeds PAPER_RECORD_MAX_BYTES={max_bytes}"
+        )
+    return {
+        "upload_concurrency": upload_concurrency,
+        "encode_concurrency": encode_concurrency,
+        "flush_events": flush_events,
+        "max_events": max_events,
+        "max_bytes": max_bytes,
+        "min_hot_flush_events": min_hot_flush_events,
+    }
+
+
 def config_from_environ(
     environ: Mapping[str, str], *, boot_id: str, env: str
 ) -> tuple[Optional[RecorderConfig], str]:
@@ -293,7 +364,7 @@ def config_from_environ(
     all four `POLY_TAPE_S3_*` settings must be present."""
     uri = (environ.get("PAPER_RECORD_URI") or "").strip()
     if uri:
-        return RecorderConfig(uri=uri, env=env, boot_id=boot_id), ""
+        return RecorderConfig(uri=uri, env=env, boot_id=boot_id, **_tuning_from_environ(environ)), ""
     keys = (
         "POLY_TAPE_S3_ENDPOINT",
         "POLY_TAPE_S3_BUCKET",
@@ -316,6 +387,7 @@ def config_from_environ(
             "use_listings_cache": False,
             "skip_instance_cache": True,
         },
+        **_tuning_from_environ(environ),
     )
     return config, ""
 
@@ -406,6 +478,7 @@ class _Job:
     events: int
     rows: Optional[str] = None  # the row table's name; None for catalog data
     nbytes: int = 0  # charged buffer bytes represented by this job
+    is_instrument: bool = False
     done: bool = False
     released: bool = False  # loop-thread-only: retired from batch and global counters
     size: int = 0
@@ -413,11 +486,39 @@ class _Job:
     lock: threading.Lock = field(default_factory=threading.Lock)  # one attempt at a time per file
 
 
+class _InstrumentBucket:
+    __slots__ = ("iid", "deltas", "trades", "first_ns", "last_ns")
+
+    def __init__(self, iid: Any) -> None:
+        self.iid = iid
+        self.deltas: list[Any] = []
+        self.trades: list[Any] = []
+        self.first_ns = 0
+        self.last_ns = 0
+
+    @property
+    def events(self) -> int:
+        return len(self.deltas) + len(self.trades)
+
+    @property
+    def nbytes(self) -> int:
+        return (len(self.deltas) + len(self.trades)) * BYTES_DATA_EVENT
+
+    def touch(self, ts: int) -> None:
+        if not ts:
+            return
+        if not self.first_ns or ts < self.first_ns:
+            self.first_ns = ts
+        if ts > self.last_ns:
+            self.last_ns = ts
+
+
 class _Batch:
-    __slots__ = ("data", "rows", "events", "bytes", "first_ns", "last_ns", "jobs", "inflight", "iids")
+    __slots__ = ("by_iid", "instruments", "rows", "events", "bytes", "first_ns", "last_ns", "jobs", "inflight", "iids")
 
     def __init__(self) -> None:
-        self.data: dict[str, list[Any]] = {"deltas": [], "trades": [], "instruments": []}
+        self.by_iid: dict[Any, _InstrumentBucket] = {}
+        self.instruments: list[Any] = []
         self.rows: dict[str, list[dict[str, Any]]] = {TABLE_MARKERS: [], TABLE_COMMANDS: [], TABLE_FILLS: []}
         self.events = 0
         self.bytes = 0
@@ -427,14 +528,55 @@ class _Batch:
         self.inflight = False
         self.iids: set[Any] = set()  # instruments whose data this batch holds
 
+    def data_event_count(self) -> int:
+        return sum(b.events for b in self.by_iid.values())
+
     def row_count(self) -> int:
         return sum(len(r) for r in self.rows.values())
 
     def touch(self, ts: int) -> None:
+        if not ts:
+            return
         if not self.first_ns or ts < self.first_ns:
             self.first_ns = ts
         if ts > self.last_ns:
             self.last_ns = ts
+
+
+def _recompute_batch_bounds(batch: _Batch) -> None:
+    """Recompute `iids`, `first_ns`, and `last_ns` from remaining contents."""
+    iids: set[Any] = set()
+    first_ns = 0
+    last_ns = 0
+
+    def _absorb(ts: int) -> None:
+        nonlocal first_ns, last_ns
+        if not ts:
+            return
+        if not first_ns or ts < first_ns:
+            first_ns = ts
+        if ts > last_ns:
+            last_ns = ts
+
+    for bucket in batch.by_iid.values():
+        if bucket.iid is not None:
+            iids.add(bucket.iid)
+        _absorb(bucket.first_ns)
+        _absorb(bucket.last_ns)
+    for inst in batch.instruments:
+        inst_iid = getattr(inst, "id", None)
+        if inst_iid is not None:
+            iids.add(inst_iid)
+        _absorb(getattr(inst, "ts_init", 0) or 0)
+    for name, rows in batch.rows.items():
+        if not rows:
+            continue
+        ts_key = "received_ns" if name == TABLE_COMMANDS else "ts_ns"
+        for row in rows:
+            _absorb(row.get(ts_key) or 0)
+    batch.iids = iids
+    batch.first_ns = first_ns
+    batch.last_ns = last_ns
 
 
 @dataclass
@@ -509,7 +651,13 @@ class Recorder:
         self._total_bytes = 0
         self._last_events = 0
         self._last_bytes = 0
+        self._last_files_uploaded = 0
+        self._last_flush_duration_ms = 0
+        self._last_flush_kind: Optional[str] = None
+        self._last_carried_events = 0
         self._last_flush = self._wall()
+        self._last_full_flush = self._last_flush
+        self._wake_reason: Optional[str] = None
         self._wake: Optional[asyncio.Event] = None
         self._lock: Optional[asyncio.Lock] = None
         self._tasks: list[asyncio.Task] = []
@@ -620,8 +768,15 @@ class Recorder:
         if not self.accepts(deltas.instrument_id):
             return
         items = deltas.deltas
+        if not items:
+            return
         self._add_data(
-            "deltas", items, len(items) * BYTES_DATA_EVENT, items[-1].ts_init if items else 0, deltas.instrument_id
+            "deltas",
+            items,
+            len(items) * BYTES_DATA_EVENT,
+            items[-1].ts_init,
+            deltas.instrument_id,
+            first_ts=items[0].ts_init,
         )
 
     @_safe()
@@ -865,13 +1020,39 @@ class Recorder:
         self._seq += 1
         return self._seq
 
-    def _add_data(self, key: str, items: list[Any], nbytes: int, ts: int, iid: Any = None) -> None:
+    def _add_data(
+        self,
+        key: str,
+        items: list[Any],
+        nbytes: int,
+        ts: int,
+        iid: Any = None,
+        *,
+        first_ts: int = 0,
+    ) -> None:
+        if not items:
+            return
         batch = self._open
-        batch.data[key].extend(items)
+        if key == "instruments":
+            batch.instruments.extend(items)
+        elif key in ("deltas", "trades"):
+            bucket = batch.by_iid.get(iid)
+            if bucket is None:
+                bucket = _InstrumentBucket(iid)
+                batch.by_iid[iid] = bucket
+            if key == "deltas":
+                bucket.deltas.extend(items)
+            else:
+                bucket.trades.extend(items)
+            bucket.touch(first_ts)
+            bucket.touch(ts)
+        else:
+            raise ValueError(f"unknown batch data key: {key!r}")
         if iid is not None:
             batch.iids.add(iid)
         batch.events += len(items)
         batch.bytes += nbytes
+        batch.touch(first_ts)
         batch.touch(ts)
         self._after_add(len(items), nbytes)
 
@@ -894,6 +1075,8 @@ class Recorder:
         if self._buffer_events > cfg.max_events or self._buffer_bytes > cfg.max_bytes:
             self._enforce_cap()
         if self._open.events >= cfg.flush_events and self._wake is not None:
+            if self._wake_reason is None:
+                self._wake_reason = "hot"
             self._wake.set()
 
     def _maybe_wake_for_rss(self) -> bool:
@@ -917,6 +1100,7 @@ class Recorder:
             used = mem.get("rss_mb")
         if used is not None and used >= self._mem_limit_mb * cfg.flush_rss_ratio:
             self._last_rss_wake = now
+            self._wake_reason = "rss"
             self._wake.set()
             return True
         return False
@@ -979,6 +1163,7 @@ class Recorder:
                 "gap",
                 cause=cause,
                 dropped_events=events,
+                dropped_bytes=nbytes,
                 instruments=instruments,
                 tokens=sorted({i.rsplit("-", 1)[-1].split(".")[0] for i in instruments}),
                 from_ns=first,
@@ -1074,25 +1259,55 @@ class Recorder:
             self._dropping = False
 
     def _enforce_cap(self) -> None:
-        """Past the cap, drop the oldest batch's market data and record the
-        loss as a gap (BOUNDED, GAP_IS_RECORDED). Markers, commands and fills
-        are carried forward. A batch an upload is reading stays."""
+        """Past the cap, drop the oldest non-inflight pending batch's market data
+        first; if still over cap, deterministically evict the heaviest `_open`
+        instrument buckets (`(-events, first_ns, str(iid))`) down to 85% of both
+        event and byte caps while preserving instruments and control rows
+        (BOUNDED, GAP_IS_RECORDED)."""
         cfg = self.config
         assert cfg is not None
         events = nbytes = 0
         victims: list[_Batch] = []
         while self._buffer_events > cfg.max_events or self._buffer_bytes > cfg.max_bytes:
             victim = next((b for b in self._pending if not b.inflight), None)
-            if victim is not None:
-                self._pending.remove(victim)
-            elif self._open.events > self._open.row_count():
-                victim, self._open = self._open, _Batch()
-            else:
-                break  # only rows are left: nothing to drop
+            if victim is None:
+                break
+            self._pending.remove(victim)
             e, b = self._discard(victim)
             events += e
             nbytes += b
             victims.append(victim)
+        if (self._buffer_events > cfg.max_events or self._buffer_bytes > cfg.max_bytes) and self._open.by_iid:
+            target_events = int(cfg.max_events * 0.85)
+            target_bytes = int(cfg.max_bytes * 0.85)
+            ordered = sorted(
+                self._open.by_iid.values(),
+                key=lambda b: (-b.events, b.first_ns, str(b.iid)),
+            )
+            evicted_any = False
+            for bucket in ordered:
+                if self._buffer_events <= target_events and self._buffer_bytes <= target_bytes:
+                    break
+                self._open.by_iid.pop(bucket.iid, None)
+                ev = bucket.events
+                if ev <= 0:
+                    continue
+                nb = ev * BYTES_DATA_EVENT
+                self._open.events -= ev
+                self._open.bytes -= nb
+                self._buffer_events -= ev
+                self._buffer_bytes -= nb
+                events += ev
+                nbytes += nb
+                summary = _Batch()
+                if bucket.iid is not None:
+                    summary.iids.add(bucket.iid)
+                summary.first_ns = bucket.first_ns
+                summary.last_ns = bucket.last_ns
+                victims.append(summary)
+                evicted_any = True
+            if evicted_any:
+                _recompute_batch_bounds(self._open)
         self._sort_open_rows()
         self._lose("recorder_buffer_overflow", events, nbytes, victims)
         self._enforce_rows()
@@ -1120,6 +1335,8 @@ class Recorder:
             max_workers=max(1, self.config.upload_concurrency if self.config else 1), thread_name_prefix="recorder-io"
         )
         self._last_flush = self._wall()
+        self._last_full_flush = self._last_flush
+        self._wake_reason = None
         boot_detail: dict[str, Any] = {"root": self._root}
         if self._maker_rebate_enabled is not None:
             boot_detail["maker_rebate_enabled"] = self._maker_rebate_enabled
@@ -1143,7 +1360,7 @@ class Recorder:
         self._tasks = []
         self.marker("boot_end")
         if self._lock is not None:
-            await self.flush()
+            await self.flush(kind="shutdown")
         if self._executor is not None:
             self._executor.shutdown(wait=False)
 
@@ -1152,15 +1369,34 @@ class Recorder:
         assert cfg is not None and self._wake is not None
         drain_now = False
         while True:
+            was_drain = drain_now
+            timed_out = False
             if not drain_now:
+                if self._pending:
+                    remaining = cfg.flush_seconds
+                else:
+                    remaining = max(0.0, cfg.flush_seconds - (self._wall() - self._last_full_flush))
+                    if remaining <= 0.0 and self._open.events == 0:
+                        self._last_full_flush = self._wall()
+                        remaining = cfg.flush_seconds
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=cfg.flush_seconds)
+                    await asyncio.wait_for(self._wake.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
-                    pass
+                    timed_out = True
             drain_now = False
+            reason = self._wake_reason
+            self._wake_reason = None
             self._wake.clear()
+            if reason == "rss":
+                kind = "rss"
+            elif timed_out or (self._wall() - self._last_full_flush >= cfg.flush_seconds):
+                kind = "full"
+            elif reason == "hot" or was_drain:
+                kind = "hot"
+            else:
+                kind = "full"
             try:
-                await self.flush()
+                await self.flush(kind=kind)
                 drain_now = not self._pending and self._open.events >= cfg.flush_events
             except asyncio.CancelledError:
                 raise
@@ -1189,21 +1425,73 @@ class Recorder:
             except Exception:  # noqa: BLE001
                 log.warning("recorder rss check failed", exc_info=True)
 
-    async def flush(self) -> None:
+    def _seal_open(self, kind: str) -> tuple[str, int]:
+        """Seal `_open` into `_pending` (loop-thread-only, no awaits). For
+        `kind == "hot"` with `min_hot_flush_events > 0`, defer cold buckets
+        while flushing all instruments, control rows, and hot buckets; fall
+        back to `"full"` when hot buckets hold `< flush_events // 2` events."""
+        cfg = self.config
+        seal_wall = self._wall()
+        if self._open.events <= 0:
+            if kind in ("full", "rss", "shutdown"):
+                self._last_full_flush = seal_wall
+                return kind, 0
+            return "full", 0
+        if cfg is not None and kind == "hot" and cfg.min_hot_flush_events > 0:
+            hot_iids = [iid for iid, bucket in self._open.by_iid.items() if bucket.events >= cfg.min_hot_flush_events]
+            hot_events = sum(self._open.by_iid[iid].events for iid in hot_iids)
+            if hot_events > 0 and hot_events >= cfg.flush_events // 2:
+                if len(hot_iids) == len(self._open.by_iid):
+                    self._pending.append(self._open)
+                    self._open = _Batch()
+                    self._last_full_flush = seal_wall
+                    return "hot", 0
+                old_open = self._open
+                sealed = _Batch()
+                sealed.instruments = old_open.instruments
+                old_open.instruments = []
+                sealed.rows = old_open.rows
+                old_open.rows = {TABLE_MARKERS: [], TABLE_COMMANDS: [], TABLE_FILLS: []}
+                for iid in hot_iids:
+                    sealed.by_iid[iid] = old_open.by_iid.pop(iid)
+                cold_events = sum(bucket.events for bucket in old_open.by_iid.values())
+                cold_bytes = sum(bucket.nbytes for bucket in old_open.by_iid.values())
+                sealed.events = old_open.events - cold_events
+                sealed.bytes = max(0, old_open.bytes - cold_bytes)
+                old_open.events = cold_events
+                old_open.bytes = cold_bytes
+                _recompute_batch_bounds(sealed)
+                _recompute_batch_bounds(old_open)
+                self._pending.append(sealed)
+                return "hot", cold_events
+            effective_kind = "full"
+        else:
+            effective_kind = "full" if kind == "hot" else kind
+        self._pending.append(self._open)
+        self._open = _Batch()
+        self._last_full_flush = seal_wall
+        return effective_kind, 0
+
+    async def flush(self, *, kind: Optional[str] = None) -> None:
         """Seal the open batch, then prepare each pending batch on the loop
         thread and upload it from the worker. A failed upload stays buffered
         for the next flush (inside the same cap)."""
         if not self.enabled or self._lock is None:
             return
+        if kind is None:
+            kind = "full"
+        if kind not in ("hot", "full", "rss", "shutdown"):
+            raise ValueError(f"invalid flush kind: {kind!r}")
         async with self._lock:
-            if self._open.events > 0:
-                self._pending.append(self._open)
-                self._open = _Batch()
+            t0 = time.monotonic()
+            effective_kind, carried_events = self._seal_open(kind)
             flushed_events = 0
+            flushed_files = 0
 
             def _on_released(n: int) -> None:
-                nonlocal flushed_events
+                nonlocal flushed_events, flushed_files
                 flushed_events += n
+                flushed_files += 1
 
             while self._pending:
                 batch = self._pending[0]
@@ -1213,8 +1501,8 @@ class Recorder:
                         try:
                             batch.jobs = await self._prepare(batch)
                         except asyncio.CancelledError:
-                            # `_prepare` drains `batch.data[key]` as it groups; record
-                            # the cancellation as a gap so shutdown's final flush never
+                            # `_prepare` drains `batch.by_iid` / `batch.instruments` as it groups;
+                            # record the cancellation as a gap so shutdown's final flush never
                             # treats lost data as flushed with zero gap marker.
                             if batch in self._pending:
                                 self._pending.remove(batch)
@@ -1243,7 +1531,15 @@ class Recorder:
                 except asyncio.CancelledError:
                     flushed_bytes = self._drain_uploaded()
                     if flushed_events or flushed_bytes:
-                        self._record_flush(flushed_events, flushed_bytes)
+                        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+                        self._record_flush(
+                            flushed_events,
+                            flushed_bytes,
+                            files_uploaded=flushed_files,
+                            flush_duration_ms=duration_ms,
+                            flush_kind=effective_kind,
+                            carried_events=carried_events,
+                        )
                     raise
                 except Exception as exc:  # noqa: BLE001 - retry at the next flush
                     self._upload_failures += 1
@@ -1282,7 +1578,15 @@ class Recorder:
                 gc.collect()
                 release_pyarrow_memory()
                 release_glibc_memory()
-                self._record_flush(flushed_events, flushed_bytes)
+                duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+                self._record_flush(
+                    flushed_events,
+                    flushed_bytes,
+                    files_uploaded=flushed_files,
+                    flush_duration_ms=duration_ms,
+                    flush_kind=effective_kind,
+                    carried_events=carried_events,
+                )
 
     def _drain_uploaded(self) -> int:
         with self._uploaded_lock:
@@ -1314,7 +1618,16 @@ class Recorder:
             )
         return True
 
-    def _record_flush(self, events: int, nbytes: int) -> None:
+    def _record_flush(
+        self,
+        events: int,
+        nbytes: int,
+        *,
+        files_uploaded: int = 0,
+        flush_duration_ms: int = 0,
+        flush_kind: str = "full",
+        carried_events: int = 0,
+    ) -> None:
         now = self._wall()
         age = now - self._last_flush
         self._last_flush = now
@@ -1324,6 +1637,10 @@ class Recorder:
         self._total_bytes += nbytes
         self._last_events = events
         self._last_bytes = nbytes
+        self._last_files_uploaded = files_uploaded
+        self._last_flush_duration_ms = flush_duration_ms
+        self._last_flush_kind = flush_kind
+        self._last_carried_events = carried_events
         self._cap_reached()
         log.info("recorder flushed", extra={"event": EVENT_RECORDER_FLUSHED, **self._fields(age)})
 
@@ -1335,6 +1652,10 @@ class Recorder:
             "buffer_depth": self._buffer_events,
             "bytes_today": self._bytes_today,
             "upload_failures": self._upload_failures,
+            "files_uploaded": self._last_files_uploaded,
+            "flush_duration_ms": self._last_flush_duration_ms,
+            "flush_kind": self._last_flush_kind,
+            "carried_events": self._last_carried_events,
             **process_memory(),
         }
 
@@ -1372,21 +1693,16 @@ class Recorder:
         assert cfg is not None
         step = cfg.slice_rows
         jobs: list[_Job] = []
-        groups: dict[tuple[bool, type, str], list[Any]] = {}
-        for key in ("instruments", "deltas", "trades"):
-            is_instrument = key == "instruments"
-            items = batch.data[key]
-            batch.data[key] = []  # drop source list as soon as it is consumed (avoid triple-copy)
-            for i in range(0, len(items), step):
-                for obj in items[i : i + step]:
-                    ident = obj.id.value if is_instrument else obj.instrument_id.value
-                    groups.setdefault((is_instrument, type(obj), ident), []).append(obj)
-                await asyncio.sleep(0)
-            del items
-        for key in list(groups.keys()):
-            is_instrument, cls, ident = key
-            unit_bytes = BYTES_INSTRUMENT if is_instrument else BYTES_DATA_EVENT
-            raw_objs = groups.pop(key)
+        inst_groups: dict[tuple[type, str], list[Any]] = {}
+        inst_items = batch.instruments
+        batch.instruments = []
+        for i in range(0, len(inst_items), step):
+            for obj in inst_items[i : i + step]:
+                inst_groups.setdefault((type(obj), obj.id.value), []).append(obj)
+            await asyncio.sleep(0)
+        del inst_items
+        for cls, ident in list(inst_groups.keys()):
+            raw_objs = inst_groups.pop((cls, ident))
             objs = await _by_ts_init(raw_objs, step)
             del raw_objs
             directory = self._catalog._make_path(data_cls=cls, identifier=ident)
@@ -1398,11 +1714,51 @@ class Recorder:
                         f"{directory}/{_filename(start, end)}",
                         table,
                         len(chunk),
-                        nbytes=len(chunk) * unit_bytes,
+                        nbytes=len(chunk) * BYTES_INSTRUMENT,
+                        is_instrument=True,
                     )
                 )
                 await asyncio.sleep(0)
             del objs
+        for iid in list(batch.by_iid.keys()):
+            bucket = batch.by_iid.pop(iid)
+            for attr in ("deltas", "trades"):
+                items = getattr(bucket, attr)
+                if not items:
+                    continue
+                setattr(bucket, attr, [])
+                if iid is not None:
+                    stream_groups: dict[tuple[type, str], list[Any]] = {
+                        (type(items[0]), items[0].instrument_id.value): items
+                    }
+                    await asyncio.sleep(0)
+                else:
+                    stream_groups = {}
+                    for i in range(0, len(items), step):
+                        for obj in items[i : i + step]:
+                            stream_groups.setdefault((type(obj), obj.instrument_id.value), []).append(obj)
+                        await asyncio.sleep(0)
+                del items
+                for cls, ident in list(stream_groups.keys()):
+                    raw_objs = stream_groups.pop((cls, ident))
+                    objs = await _by_ts_init(raw_objs, step)
+                    del raw_objs
+                    directory = self._catalog._make_path(data_cls=cls, identifier=ident)
+                    for chunk in _precision_chunks(objs, step):
+                        table = self._catalog._objects_to_table(chunk, data_cls=cls)
+                        start, end = self._interval(directory, chunk[0].ts_init, chunk[-1].ts_init)
+                        jobs.append(
+                            _Job(
+                                f"{directory}/{_filename(start, end)}",
+                                table,
+                                len(chunk),
+                                nbytes=len(chunk) * BYTES_DATA_EVENT,
+                                is_instrument=False,
+                            )
+                        )
+                        await asyncio.sleep(0)
+                    del objs
+            del bucket
         for name, rows in batch.rows.items():
             if not rows:
                 continue
@@ -1418,7 +1774,8 @@ class Recorder:
                     nbytes=row_bytes,
                 )
             )
-        batch.data = {"deltas": [], "trades": [], "instruments": []}
+        batch.by_iid = {}
+        batch.instruments = []
         return jobs
 
     def _interval(self, directory: str, start: int, end: int) -> tuple[int, int]:
@@ -1474,6 +1831,10 @@ class Recorder:
         if not remaining_jobs:
             batch.jobs = []
             return
+
+        # Control tables and instruments land first; hot market files retire
+        # buffer headroom ahead of tiny cold files (story.5075 Slice 1B).
+        remaining_jobs.sort(key=lambda j: (0 if j.rows or j.is_instrument else 1, -j.events))
 
         max_in_flight = max(1, cfg.upload_concurrency)
         remaining = iter(remaining_jobs)
