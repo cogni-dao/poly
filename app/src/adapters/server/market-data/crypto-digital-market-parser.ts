@@ -24,12 +24,12 @@ export type CryptoDeribitCurrency = "BTC" | "ETH";
 
 export interface CryptoDigitalMarketInfoLike {
 	readonly conditionId: string;
-	readonly marketTitle?: string | null;
-	readonly eventTitle?: string | null;
-	readonly marketSlug?: string | null;
-	readonly eventSlug?: string | null;
+	readonly marketTitle?: string | null | undefined;
+	readonly eventTitle?: string | null | undefined;
+	readonly marketSlug?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
 	readonly sportsMarketType: string | null;
-	readonly endDate: string | null;
+	readonly endDate?: string | null | undefined;
 	readonly outcomes: readonly [string, string];
 }
 
