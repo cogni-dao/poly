@@ -294,7 +294,7 @@ describe("metar-weather-ranker/v1", () => {
 			"sha256:b8550b05cf4a77b5d7efbd7d9bc2d4cdf601c86422e23c6171a9b085ff03dca1",
 		);
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
+			"sha256:d8105349c9475c4984e9ecc7bf83f44eb6dc7541946bc4a29818195964709bf4",
 		);
 	});
 
@@ -368,7 +368,7 @@ describe("metar-weather-ranker/v1", () => {
 			{ conditionId: "c-held-low", rank: r1.keep[0]?.rank },
 		]);
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
+			"sha256:d8105349c9475c4984e9ecc7bf83f44eb6dc7541946bc4a29818195964709bf4",
 		);
 	});
 });

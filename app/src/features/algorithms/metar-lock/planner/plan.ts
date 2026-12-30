@@ -143,6 +143,8 @@ export interface MetarLockInput {
 	readonly metarObs: readonly MetarLockObs[];
 	readonly nowMs: number;
 	readonly bookObservedAtMs: number | null;
+	readonly yesBookObservedAtMs?: number | null | undefined;
+	readonly noBookObservedAtMs?: number | null | undefined;
 	readonly metarReceiptAtMs: number | null;
 	readonly yesBook: MetarLockBookTop | null;
 	readonly noBook: MetarLockBookTop | null;
@@ -255,7 +257,7 @@ function validBookTop(book: MetarLockBookTop | null): book is MetarLockBookTop {
 		book.bestBid > 0 &&
 		book.bestBid < 1 &&
 		book.bestAsk > 0 &&
-		book.bestAsk <= 1 &&
+		book.bestAsk < 1 &&
 		book.bestAsk > book.bestBid + EPS
 	);
 }
@@ -728,25 +730,8 @@ export function planMetarLockOrders(args: {
 				: null,
 		});
 	}
-	if (input.bookObservedAtMs === null) {
-		return skipPlan("blocked", "invalid_input", "none", {
-			detail: "missing_book_timestamp",
-		});
-	}
-	const bookAgeSec = (input.nowMs - input.bookObservedAtMs) / 1_000;
-	if (
-		!Number.isFinite(bookAgeSec) ||
-		bookAgeSec < 0 ||
-		bookAgeSec > MAX_BOOK_AGE_SEC
-	) {
-		return skipPlan("blocked", "stale_book_fact", "none", {
-			bookAgeSec: Number.isFinite(bookAgeSec)
-				? Number(bookAgeSec.toFixed(1))
-				: null,
-		});
-	}
-
-	// IDLE -> ARMED_LOCK gates.
+	// IDLE -> ARMED_LOCK gates run before book freshness so idle/ended/SPECI
+	// markets never block on one-sided books.
 	if (derived.latestObsIsSpeci) {
 		return skipPlan("skipped", "no_lock_signal", "none", {
 			detail: "speci_ignored",
@@ -782,21 +767,57 @@ export function planMetarLockOrders(args: {
 		});
 	}
 
-	// ARMED_LOCK checks.
-	if (input.alreadyEntered || openSorted.length > 0) {
-		return skipPlan("skipped", "already_placed", derived.signalKind);
-	}
 	const lockAgeSec = (input.nowMs - derived.lockActivatedAtMs) / 1_000;
+	// With no resting orders, already-entered holdings and expired lock windows
+	// skip cleanly even when the market has gone one-sided. When resting orders
+	// exist, target-side freshness and validity still run first for fail-safe cancel.
+	if (openSorted.length === 0) {
+		if (input.alreadyEntered) {
+			return skipPlan("skipped", "already_placed", derived.signalKind);
+		}
+		if (
+			!Number.isFinite(lockAgeSec) ||
+			lockAgeSec < 0 ||
+			lockAgeSec > config.maxLockAgeSec
+		) {
+			return skipPlan("skipped", "lock_window_expired", derived.signalKind, {
+				lockAgeSec: Number.isFinite(lockAgeSec)
+					? Number(lockAgeSec.toFixed(1))
+					: null,
+				maxLockAgeSec: config.maxLockAgeSec,
+			});
+		}
+	}
+
+	// Target-side book freshness and validity (ABSENT_IS_OLD fallback to bookObservedAtMs).
+	const targetBookObservedAtMs =
+		derived.targetSide === "YES"
+			? input.yesBookObservedAtMs !== undefined
+				? input.yesBookObservedAtMs
+				: input.bookObservedAtMs
+			: input.noBookObservedAtMs !== undefined
+				? input.noBookObservedAtMs
+				: input.bookObservedAtMs;
+	if (targetBookObservedAtMs === null) {
+		return skipPlan("blocked", "invalid_input", derived.signalKind, {
+			detail:
+				derived.targetSide === "YES"
+					? "missing_book_timestamp:yes"
+					: "missing_book_timestamp:no",
+			targetSide: derived.targetSide,
+		});
+	}
+	const bookAgeSec = (input.nowMs - targetBookObservedAtMs) / 1_000;
 	if (
-		!Number.isFinite(lockAgeSec) ||
-		lockAgeSec < 0 ||
-		lockAgeSec > config.maxLockAgeSec
+		!Number.isFinite(bookAgeSec) ||
+		bookAgeSec < 0 ||
+		bookAgeSec > MAX_BOOK_AGE_SEC
 	) {
-		return skipPlan("skipped", "lock_window_expired", derived.signalKind, {
-			lockAgeSec: Number.isFinite(lockAgeSec)
-				? Number(lockAgeSec.toFixed(1))
+		return skipPlan("blocked", "stale_book_fact", derived.signalKind, {
+			bookAgeSec: Number.isFinite(bookAgeSec)
+				? Number(bookAgeSec.toFixed(1))
 				: null,
-			maxLockAgeSec: config.maxLockAgeSec,
+			targetSide: derived.targetSide,
 		});
 	}
 
@@ -807,6 +828,11 @@ export function planMetarLockOrders(args: {
 			detail: "invalid_target_book",
 			targetSide: derived.targetSide,
 		});
+	}
+
+	// ARMED_LOCK resting-order guard (after target-side freshness & validity).
+	if (input.alreadyEntered || openSorted.length > 0) {
+		return skipPlan("skipped", "already_placed", derived.signalKind);
 	}
 
 	const refPrice =

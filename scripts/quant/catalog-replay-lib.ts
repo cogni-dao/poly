@@ -5028,7 +5028,9 @@ export async function runCatalogReplay(
 							metarObs: metarSnap.metarObs,
 							nowMs,
 							bookObservedAtMs:
-								yesBook !== null && noBook !== null ? nowMs : null,
+								yesBook !== null || noBook !== null ? nowMs : null,
+							yesBookObservedAtMs: yesBook !== null ? nowMs : null,
+							noBookObservedAtMs: noBook !== null ? nowMs : null,
 							metarReceiptAtMs: metarSnap.metarReceiptAtMs,
 							yesBook,
 							noBook,
@@ -5043,16 +5045,26 @@ export async function runCatalogReplay(
 					let rk = detail ? `${mlPlan.reason}:${detail}` : mlPlan.reason;
 					if (
 						mlPlan.reason === "invalid_input" &&
-						detail === "missing_book_timestamp"
+						(detail === "missing_book_timestamp" ||
+							detail === "missing_book_timestamp:yes" ||
+							detail === "missing_book_timestamp:no")
 					) {
 						const bookReason =
-							yesSnap.status === "crossed_book" ||
-							noSnap.status === "crossed_book"
-								? "crossed_book"
-								: yesSnap.status === "one_sided_book" ||
-										noSnap.status === "one_sided_book"
-									? "one_sided_book"
-									: "absent_book";
+							detail === "missing_book_timestamp:yes"
+								? yesSnap.status === "ok"
+									? "absent_book"
+									: yesSnap.status
+								: detail === "missing_book_timestamp:no"
+									? noSnap.status === "ok"
+										? "absent_book"
+										: noSnap.status
+									: yesSnap.status === "crossed_book" ||
+											noSnap.status === "crossed_book"
+										? "crossed_book"
+										: yesSnap.status === "one_sided_book" ||
+												noSnap.status === "one_sided_book"
+											? "one_sided_book"
+											: "absent_book";
 						rk = `invalid_input:${bookReason}`;
 					} else if (
 						mlPlan.reason === "invalid_input" &&

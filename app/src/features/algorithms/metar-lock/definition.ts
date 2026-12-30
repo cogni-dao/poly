@@ -4,7 +4,7 @@
 /**
  * Module: `@features/algorithms/metar-lock/definition`
  * Purpose: Pure `AlgorithmDefinition`, strict Zod schemas (15 unit-bearing
- *   config knobs, 24 split/join input fields), and plugin registration for
+ *   config knobs, 24–26 split/join input fields), and plugin registration for
  *   `poly.metar-lock`.
  * Scope: Pure validation and decision adapter only. Zero I/O, zero clocks.
  * Side-effects: none
@@ -126,6 +126,8 @@ export const MetarLockInputSchema = z
 		metarObs: z.array(MetarLockObsSchema).max(MAX_METAR_OBS_COUNT),
 		nowMs: finiteNumber,
 		bookObservedAtMs: nullableFinite,
+		yesBookObservedAtMs: nullableFinite.optional(),
+		noBookObservedAtMs: nullableFinite.optional(),
 		metarReceiptAtMs: nullableFinite,
 		yesBook: MetarLockBookTopSchema.nullable(),
 		noBook: MetarLockBookTopSchema.nullable(),
