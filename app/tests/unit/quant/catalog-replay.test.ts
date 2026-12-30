@@ -36,6 +36,7 @@ import {
 	computeShardStartingBalanceUsdc,
 	computeTakerFeeUsdc,
 	createHttpCatalogReplayClient,
+	DEFAULT_CATALOG_REPLAY_OPTIONS,
 	evaluateRewardsSelectorSnapshot,
 	isMergeLotsIntegrityOk,
 	mergeCatalogReplayReports,
@@ -48,7 +49,10 @@ import {
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
 } from "../../../../scripts/quant/catalog-replay-lib";
-import { KALSHI_ORDERBOOK_STREAM_KEY } from "../../../../scripts/quant/external-signals";
+import {
+	AWC_METAR_STREAM_KEY,
+	KALSHI_ORDERBOOK_STREAM_KEY,
+} from "../../../../scripts/quant/external-signals";
 import {
 	pairedDifference,
 	pairingLine,
@@ -60,6 +64,7 @@ import {
 	POLY_MAKER_REWARDS_CONFIG,
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
+	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
 } from "../../../../scripts/quant/replay-config";
@@ -72,6 +77,7 @@ import {
 	v2LegBidTicks,
 } from "../../../src/features/algorithms/market-maker/planner/plan";
 import { MARKET_MAKER_REFERENCE_CONFIG } from "../../../src/features/algorithms/market-maker/presets";
+import { METAR_LOCK_PLANNER_DIGEST } from "../../../src/features/algorithms/metar-lock/runtime/planner-digest";
 import {
 	REWARDS_RANKER_V2_CONFIG,
 	REWARDS_RANKER_V3_CONFIG,
@@ -7376,5 +7382,876 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		expect(wire.executionModel).toEqual(em);
 		expect(wire.arms[0]?.frameCancelsSent).toBe(5);
 		expect(wire.arms[0]?.frameCancelsRaced).toBe(5);
+	});
+});
+
+describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
+	const WEATHER_COND = `0x${"1".repeat(64)}`;
+	const ABOVE_COND = `0x${"2".repeat(64)}`;
+	const MMMX_COND = `0x${"3".repeat(64)}`;
+	const NON_WEATHER_COND = `0x${"4".repeat(64)}`;
+	const YES_1 = "1001";
+	const NO_1 = "1002";
+	const YES_2 = "2001";
+	const NO_2 = "2002";
+	const YES_3 = "3001";
+	const NO_3 = "3002";
+	const YES_4 = "4001";
+	const NO_4 = "4002";
+	const OBS1_MS = Date.parse("2026-12-26T18:51:00Z"); // 13:51 EST
+	const START_MS = Date.parse("2026-12-26T18:56:00Z"); // 13:56 EST (5m after obs1)
+
+	function makeWeatherMeta(opts: {
+		conditionId: string;
+		yesTok: string;
+		noTok: string;
+		icao?: string;
+		groupItemTitle?: string;
+		eventSlug?: string;
+		takerFeeRate?: number | null;
+		rewardsParamSource?: string;
+	}) {
+		const icao = opts.icao ?? "KLGA";
+		return {
+			conditionId: opts.conditionId,
+			eventSlug:
+				opts.eventSlug ?? `highest-temp-${icao.toLowerCase()}-2026-12-26`,
+			marketSlug: `${icao.toLowerCase()}-${opts.conditionId.slice(2, 8)}`,
+			question: `Will the highest temperature at ${icao} be ${opts.groupItemTitle ?? "40-41°F"}?`,
+			groupItemTitle: opts.groupItemTitle ?? "40-41°F",
+			resolutionSource: `https://aviationweather.gov/api/data/metar?ids=${icao}&date=2026-12-27T08:00:00Z`,
+			gameStartTime: null,
+			endDateIso: "2026-12-27T05:00:00Z",
+			tickSize: 0.01,
+			minOrderShares: 5,
+			minOrderUsdc: 1,
+			winnerTokenId: opts.noTok,
+			tokens: [
+				{ tokenId: opts.yesTok, outcome: "Yes", tapeOutcome: "Yes" },
+				{ tokenId: opts.noTok, outcome: "No", tapeOutcome: "No" },
+			] as const,
+			acceptingOrders: true,
+			closed: false,
+			rewardsParamSource: opts.rewardsParamSource ?? "marker",
+			rewardsParamChanges: [
+				{
+					atMs: START_MS - 60_000,
+					dailyRateUsd: null,
+					maxSpreadCents: null,
+					minSizeShares: null,
+					acceptingOrders: true,
+					closed: false,
+					takerFeeRate: opts.takerFeeRate ?? null,
+				},
+			],
+		};
+	}
+
+	function makeFakeMetarClient(opts: {
+		startMs: number;
+		endMs: number;
+		books: Record<
+			string,
+			{
+				bid: number;
+				ask: number;
+				bid_size: number;
+				ask_size: number;
+				epoch: number;
+			}
+		>;
+		fillFirstPlace?: boolean;
+		fillTaker?: boolean;
+		takerFeeOnWire?: number;
+	}) {
+		let curMs = opts.startMs;
+		const placedMaker: PlaceMakerRequest[] = [];
+		const placedTaker: PlaceTakerFokRequest[] = [];
+		const canceled: string[] = [];
+		let open: PaperOrderReceipt[] = [];
+		const history: PaperHistoryRow[] = [];
+		const unusedPlanner: ReplayPlanner = {
+			plan() {
+				throw new Error(
+					"sports planner must not be called for poly.metar-lock",
+				);
+			},
+			gameStateKey() {
+				return "unused";
+			},
+		};
+		const client: CatalogReplayClient = {
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: Number(BigInt(curMs) * 1_000_000n),
+					now_ns_str: String(BigInt(curMs) * 1_000_000n),
+					boot_id: "metar-boot",
+					exhausted: false,
+					subscribed: Object.keys(opts.books),
+					books: opts.books,
+				};
+			},
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				curMs = untilMs;
+				return {
+					now_ns: Number(BigInt(curMs) * 1_000_000n),
+					now_ns_str: String(BigInt(curMs) * 1_000_000n),
+					boot_id: "metar-boot",
+					exhausted: curMs >= opts.endMs,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books: opts.books,
+				};
+			},
+			async orders() {
+				return open;
+			},
+			async history() {
+				return history;
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return { cash: 1000, free: 1000, locked: 0, starting_balance: 1000 };
+			},
+			async cancel(_accountId: string, orderId: string) {
+				canceled.push(orderId);
+				open = open.filter((o) => o.order_id !== orderId);
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				placedMaker.push(req);
+				const oid = `m-${placedMaker.length}`;
+				if (opts.fillFirstPlace && placedMaker.length === 1) {
+					const shares = req.size_usdc / req.limit_price;
+					history.push({
+						order_id: oid,
+						token_id: req.token_id,
+						side: req.side,
+						shares,
+						amount_usd: req.size_usdc,
+						avg_price: req.limit_price,
+						fees_usdc: 0,
+						maker_rebate_usdc: 0,
+						liquidity: ["MAKER"],
+					});
+					return {
+						order_id: oid,
+						client_order_id: req.client_order_id,
+						status: "filled",
+						filled_size_usdc: req.size_usdc,
+						fill_price: req.limit_price,
+						total_shares: shares,
+						fees_usdc: 0,
+						submitted_at: new Date(curMs).toISOString(),
+						attributes: {
+							tokenId: req.token_id,
+							price: req.limit_price,
+							originalSize: shares,
+							sizeMatched: shares,
+							side: req.side,
+						},
+					};
+				}
+				const shares = req.size_usdc / req.limit_price;
+				const rec: PaperOrderReceipt = {
+					order_id: oid,
+					client_order_id: req.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(curMs).toISOString(),
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: shares,
+						sizeMatched: 0,
+						side: req.side,
+					},
+				};
+				open.push(rec);
+				return rec;
+			},
+			async placeTakerFok(
+				req: PlaceTakerFokRequest,
+			): Promise<PaperOrderReceipt> {
+				placedTaker.push(req);
+				const oid = `t-${placedTaker.length}`;
+				const shares = req.size_usdc / req.limit_price;
+				const fee = opts.takerFeeOnWire ?? 0;
+				if (opts.fillTaker !== false) {
+					history.push({
+						order_id: oid,
+						token_id: req.token_id,
+						side: "BUY",
+						shares,
+						amount_usd: req.size_usdc,
+						avg_price: req.limit_price,
+						fees_usdc: fee,
+						maker_rebate_usdc: 0,
+						liquidity: ["TAKER"],
+					});
+				}
+				return {
+					order_id: oid,
+					client_order_id: req.client_order_id,
+					status: "filled",
+					filled_size_usdc: req.size_usdc,
+					fill_price: req.limit_price,
+					total_shares: shares,
+					fees_usdc: fee,
+					submitted_at: new Date(curMs).toISOString(),
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: shares,
+						sizeMatched: shares,
+						side: "BUY",
+					},
+				};
+			},
+		};
+		return { client, unusedPlanner, placedMaker, placedTaker, canceled };
+	}
+
+	it("resolveMetarLockReplayConfig strips selector keys from hash and fails closed on invalid inputs", () => {
+		const a = resolveMetarLockReplayConfig("DEFAULT");
+		const b = resolveMetarLockReplayConfig(
+			"DEFAULT,metarSelector=v1,metarSelectorMaxMarkets=5",
+		);
+		const c = resolveMetarLockReplayConfig("DEFAULT,metarSelector=none");
+		expect(a.metarSelector).toEqual({ versionId: "metar-weather-ranker/v1" });
+		expect(b.metarSelector).toEqual({
+			versionId: "metar-weather-ranker/v1",
+			maxMarkets: 5,
+		});
+		expect(c.metarSelector).toBeNull();
+		expect(a.hash).toBe(b.hash);
+		expect(a.hash).toBe(c.hash);
+
+		const off = resolveMetarLockReplayConfig("DEFAULT,metarSelector=off");
+		expect(off.metarSelector).toBeNull();
+
+		expect(() => resolveMetarLockReplayConfig("OTHER")).toThrow(/DEFAULT/);
+		expect(() =>
+			resolveMetarLockReplayConfig("DEFAULT,metarSelector=unset"),
+		).toThrow(/unset/);
+		expect(() =>
+			resolveMetarLockReplayConfig("DEFAULT,metarSelector=false"),
+		).toThrow(/version string/);
+		expect(() =>
+			resolveMetarLockReplayConfig(
+				"DEFAULT,metarSelector=none,metarSelectorMaxMarkets=2",
+			),
+		).toThrow(/active metarSelector/);
+		expect(() =>
+			resolveMetarLockReplayConfig("DEFAULT,metarSelector=v99"),
+		).toThrow(/unknown/);
+		expect(() =>
+			resolveMetarLockReplayConfig("DEFAULT,maxEntryPrice=0.97"),
+		).toThrow();
+		expect(() => resolveMetarLockReplayConfig("DEFAULT,bogus=1")).toThrow();
+
+		expect(() =>
+			parseArgs([
+				"--algorithm-id",
+				"poly.metar-lock",
+				"--config",
+				"DEFAULT",
+				"--roots",
+				"/tmp/r",
+			]),
+		).not.toThrow();
+		expect(
+			parseArgs(["--algorithm-id", "poly.metar-lock", "--metar-selector", "v1"])
+				.metarSelector,
+		).toBe("v1");
+	});
+
+	it("places maker_only eliminated_no BUY, prevents duplicate entry, omits rewards fields, and skips non-weather markets", async () => {
+		const endMs = START_MS + 10_000;
+		const meta: CatalogReplayMeta = {
+			startMs: START_MS,
+			endMs,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					KLGA: [
+						{
+							atMs: OBS1_MS + 30_000,
+							obsTimeMs: OBS1_MS,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 6.1,
+								raw_ob: "KLGA 261851Z 06/00 RMK T00610000",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeWeatherMeta({
+					conditionId: WEATHER_COND,
+					yesTok: YES_1,
+					noTok: NO_1,
+					groupItemTitle: "40-41°F",
+				}),
+				{
+					conditionId: NON_WEATHER_COND,
+					eventSlug: "nba-lal-bos-2026-12-26",
+					marketSlug: "nba-lal-bos",
+					question: "Lakers vs Celtics",
+					gameStartTime: null,
+					endDateIso: "2026-12-27T05:00:00Z",
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					winnerTokenId: null,
+					tokens: [
+						{ tokenId: YES_4, outcome: "Lakers", tapeOutcome: "Lakers" },
+						{ tokenId: NO_4, outcome: "Celtics", tapeOutcome: "Celtics" },
+					],
+				},
+			],
+		};
+		const { client, unusedPlanner, placedMaker, placedTaker } =
+			makeFakeMetarClient({
+				startMs: START_MS,
+				endMs,
+				fillFirstPlace: true,
+				books: {
+					[`${WEATHER_COND}-${YES_1}.POLYMARKET`]: {
+						bid: 0.07,
+						ask: 0.09,
+						bid_size: 100,
+						ask_size: 100,
+						epoch: 1,
+					},
+					[`${WEATHER_COND}-${NO_1}.POLYMARKET`]: {
+						bid: 0.91,
+						ask: 0.93,
+						bid_size: 100,
+						ask_size: 100,
+						epoch: 1,
+					},
+				},
+			});
+		const cfg = resolveMetarLockReplayConfig("DEFAULT");
+		const report = await runCatalogReplay(
+			client,
+			meta,
+			[
+				{
+					spec: "DEFAULT",
+					hash: cfg.hash,
+					config: cfg.config,
+					metarSelector: cfg.metarSelector,
+				},
+			],
+			unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(placedTaker).toHaveLength(0);
+		expect(placedMaker).toHaveLength(1);
+		expect(placedMaker[0]?.token_id).toBe(NO_1);
+		expect(placedMaker[0]?.limit_price).toBe(0.91);
+		expect(placedMaker[0]?.size_usdc).toBeCloseTo(20 * 0.91, 6);
+		const arm = report.arms[0] as NonNullable<(typeof report.arms)[number]>;
+		expect(arm.feesUsdc).toBe(0);
+		expect(arm.modeledRewardsUsdc).toBeUndefined();
+		expect(arm.result.refusedByReason.already_placed).toBeGreaterThanOrEqual(1);
+		expect(
+			arm.result.refusedByReason.non_metar_weather_market,
+		).toBeGreaterThanOrEqual(1);
+		expect(arm.metarSelector?.version).toBe("metar-weather-ranker/v1");
+		const wire = buildCatalogReplayJson(report, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			plannerDigest: METAR_LOCK_PLANNER_DIGEST,
+		});
+		expect(wire.plannerDigest).toBe(METAR_LOCK_PLANNER_DIGEST);
+	});
+
+	it("routes diagnostic_cross to placeTakerFok with exact PIT fd taker fee and refuses when fee rate is unknown", async () => {
+		const endMs = START_MS + 5_000;
+		const makeMeta = (takerFeeRate: number | null): CatalogReplayMeta => ({
+			startMs: START_MS,
+			endMs,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					KLGA: [
+						{
+							atMs: OBS1_MS + 30_000,
+							obsTimeMs: OBS1_MS,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 6.1,
+								raw_ob: "KLGA 261851Z 06/00 RMK T00610000",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeWeatherMeta({
+					conditionId: WEATHER_COND,
+					yesTok: YES_1,
+					noTok: NO_1,
+					takerFeeRate,
+				}),
+			],
+		});
+		const books = {
+			[`${WEATHER_COND}-${YES_1}.POLYMARKET`]: {
+				bid: 0.07,
+				ask: 0.09,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+			[`${WEATHER_COND}-${NO_1}.POLYMARKET`]: {
+				bid: 0.91,
+				ask: 0.93,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+		};
+		const crossCfg = resolveMetarLockReplayConfig(
+			"DEFAULT,executionMode=diagnostic_cross",
+		);
+
+		// Known takerFeeRate=0.05 -> FOK placed & exact fd fee patched.
+		const known = makeFakeMetarClient({
+			startMs: START_MS,
+			endMs,
+			books,
+			fillTaker: true,
+			takerFeeOnWire: 0,
+		});
+		const repKnown = await runCatalogReplay(
+			known.client,
+			makeMeta(0.05),
+			[
+				{
+					spec: "DEFAULT,executionMode=diagnostic_cross",
+					hash: crossCfg.hash,
+					config: crossCfg.config,
+					metarSelector: crossCfg.metarSelector,
+				},
+			],
+			known.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(known.placedMaker).toHaveLength(0);
+		expect(known.placedTaker).toHaveLength(1);
+		expect(known.placedTaker[0]?.limit_price).toBe(0.95);
+		expect(repKnown.arms[0]?.takerFillsCount).toBe(1);
+		expect(repKnown.arms[0]?.takerFeesUsdc).toBeCloseTo(
+			computeTakerFeeUsdc(20, 0.05, 0.95),
+			5,
+		);
+
+		// Unknown takerFeeRate=null -> fails closed as taker_fee_unknown.
+		const unknown = makeFakeMetarClient({
+			startMs: START_MS,
+			endMs,
+			books,
+			fillTaker: true,
+		});
+		const repUnknown = await runCatalogReplay(
+			unknown.client,
+			makeMeta(null),
+			[
+				{
+					spec: "DEFAULT,executionMode=diagnostic_cross",
+					hash: crossCfg.hash,
+					config: crossCfg.config,
+					metarSelector: crossCfg.metarSelector,
+				},
+			],
+			unknown.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(unknown.placedTaker).toHaveLength(0);
+		expect(
+			repUnknown.arms[0]?.takesRefusedByReason?.taker_fee_unknown,
+		).toBeGreaterThanOrEqual(1);
+	});
+
+	it("supports SPECI pause, top-tail above post-peak rewarm_cancel, and lock_expired_cancel", async () => {
+		// 1) SPECI pauses entry.
+		const speciMs = START_MS - 30_000;
+		const speciMeta: CatalogReplayMeta = {
+			startMs: START_MS,
+			endMs: START_MS + 5_000,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					KLGA: [
+						{
+							atMs: OBS1_MS + 30_000,
+							obsTimeMs: OBS1_MS,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 6.1,
+								raw_ob: "KLGA 261851Z 06/00 RMK T00610000",
+							},
+						},
+						{
+							atMs: speciMs + 5_000,
+							obsTimeMs: speciMs,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "SPECI",
+								temp_c: 5.0,
+								raw_ob: "SPECI KLGA 261855Z 05/00 RMK T00500000",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeWeatherMeta({
+					conditionId: WEATHER_COND,
+					yesTok: YES_1,
+					noTok: NO_1,
+				}),
+			],
+		};
+		const books = {
+			[`${WEATHER_COND}-${YES_1}.POLYMARKET`]: {
+				bid: 0.07,
+				ask: 0.09,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+			[`${WEATHER_COND}-${NO_1}.POLYMARKET`]: {
+				bid: 0.91,
+				ask: 0.93,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+		};
+		const speciClient = makeFakeMetarClient({
+			startMs: START_MS,
+			endMs: START_MS + 5_000,
+			books,
+		});
+		const defCfg = resolveMetarLockReplayConfig("DEFAULT");
+		await runCatalogReplay(
+			speciClient.client,
+			speciMeta,
+			[
+				{
+					spec: "DEFAULT",
+					hash: defCfg.hash,
+					config: defCfg.config,
+					metarSelector: defCfg.metarSelector,
+				},
+			],
+			speciClient.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(speciClient.placedMaker).toHaveLength(0);
+
+		// 2) Top-tail `above` post_peak_above_no order placed, then canceled on warmer obs (`rewarm_cancel`).
+		const peakObs = Date.parse("2026-12-26T19:51:00Z"); // 14:51 EST, 42°F (5.6C)
+		const coolObs = Date.parse("2026-12-26T21:51:00Z"); // 16:51 EST (2h after peak >= 1.5h), 39°F (3.9C -> drop 3F >= 2F)
+		const rwStart = coolObs + 60_000;
+		const warmObs = rwStart + 60_000;
+		const rwEnd = warmObs + 60_000;
+		const rwMeta: CatalogReplayMeta = {
+			startMs: rwStart,
+			endMs: rwEnd,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					KLGA: [
+						{
+							atMs: peakObs + 10_000,
+							obsTimeMs: peakObs,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 5.6,
+								raw_ob: "KLGA 261951Z 06/00 RMK T00560000",
+							},
+						},
+						{
+							atMs: coolObs + 10_000,
+							obsTimeMs: coolObs,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 3.9,
+								raw_ob: "KLGA 262151Z 04/00 RMK T00390000",
+							},
+						},
+						{
+							atMs: warmObs + 10_000,
+							obsTimeMs: warmObs,
+							payload: {
+								icao_id: "KLGA",
+								metar_type: "METAR",
+								temp_c: 6.7,
+								raw_ob: "KLGA 262153Z 07/00 RMK T00670000",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeWeatherMeta({
+					conditionId: ABOVE_COND,
+					yesTok: YES_2,
+					noTok: NO_2,
+					groupItemTitle: "44°F or higher",
+				}),
+			],
+		};
+		const rwBooks = {
+			[`${ABOVE_COND}-${YES_2}.POLYMARKET`]: {
+				bid: 0.07,
+				ask: 0.09,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+			[`${ABOVE_COND}-${NO_2}.POLYMARKET`]: {
+				bid: 0.91,
+				ask: 0.93,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+		};
+		const rwClient = makeFakeMetarClient({
+			startMs: rwStart,
+			endMs: rwEnd,
+			books: rwBooks,
+		});
+		const rwRep = await runCatalogReplay(
+			rwClient.client,
+			rwMeta,
+			[
+				{
+					spec: "DEFAULT",
+					hash: defCfg.hash,
+					config: defCfg.config,
+					metarSelector: defCfg.metarSelector,
+				},
+			],
+			rwClient.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 30_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(rwClient.placedMaker).toHaveLength(1);
+		expect(rwClient.canceled).toContain("m-1");
+		expect(
+			rwRep.arms[0]?.result.refusedByReason.rewarm_cancel,
+		).toBeGreaterThanOrEqual(1);
+
+		// 3) lock_expired_cancel fires when nowMs - placedAtMs > maxQuoteHoldSec * 1000.
+		const expCfg = resolveMetarLockReplayConfig("DEFAULT,maxQuoteHoldSec=10");
+		const expEnd = START_MS + 15_000;
+		const expClient = makeFakeMetarClient({
+			startMs: START_MS,
+			endMs: expEnd,
+			books,
+		});
+		const expRep = await runCatalogReplay(
+			expClient.client,
+			{
+				startMs: START_MS,
+				endMs: expEnd,
+				externalSignals: {
+					[AWC_METAR_STREAM_KEY]: {
+						KLGA: [
+							{
+								atMs: OBS1_MS + 30_000,
+								obsTimeMs: OBS1_MS,
+								payload: {
+									icao_id: "KLGA",
+									metar_type: "METAR",
+									temp_c: 6.1,
+									raw_ob: "KLGA 261851Z 06/00 RMK T00610000",
+								},
+							},
+						],
+					},
+				},
+				markets: [
+					makeWeatherMeta({
+						conditionId: WEATHER_COND,
+						yesTok: YES_1,
+						noTok: NO_1,
+					}),
+				],
+			},
+			[
+				{
+					spec: "DEFAULT,maxQuoteHoldSec=10",
+					hash: expCfg.hash,
+					config: expCfg.config,
+					metarSelector: expCfg.metarSelector,
+				},
+			],
+			expClient.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(expClient.placedMaker).toHaveLength(1);
+		expect(expClient.canceled).toContain("m-1");
+		expect(
+			expRep.arms[0]?.result.refusedByReason.lock_expired_cancel,
+		).toBeGreaterThanOrEqual(1);
+	});
+
+	it("gates MMMX by default via metar-weather-ranker/v1 and bypasses when metarSelector=none", async () => {
+		const endMs = START_MS + 5_000;
+		const mmmxMeta: CatalogReplayMeta = {
+			startMs: START_MS,
+			endMs,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					MMMX: [
+						{
+							atMs: OBS1_MS + 30_000,
+							obsTimeMs: OBS1_MS,
+							payload: {
+								icao_id: "MMMX",
+								metar_type: "METAR",
+								temp_c: 24.0,
+								raw_ob: "MMMX 261851Z 24/05 A3010",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeWeatherMeta({
+					conditionId: MMMX_COND,
+					yesTok: YES_3,
+					noTok: NO_3,
+					icao: "MMMX",
+					groupItemTitle: "20°C",
+				}),
+			],
+		};
+		const books = {
+			[`${MMMX_COND}-${YES_3}.POLYMARKET`]: {
+				bid: 0.07,
+				ask: 0.09,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+			[`${MMMX_COND}-${NO_3}.POLYMARKET`]: {
+				bid: 0.91,
+				ask: 0.93,
+				bid_size: 100,
+				ask_size: 100,
+				epoch: 1,
+			},
+		};
+
+		const gatedClient = makeFakeMetarClient({
+			startMs: START_MS,
+			endMs,
+			books,
+		});
+		const gatedCfg = resolveMetarLockReplayConfig("DEFAULT");
+		const gatedRep = await runCatalogReplay(
+			gatedClient.client,
+			mmmxMeta,
+			[
+				{
+					spec: "DEFAULT",
+					hash: gatedCfg.hash,
+					config: gatedCfg.config,
+					metarSelector: gatedCfg.metarSelector,
+				},
+			],
+			gatedClient.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(gatedClient.placedMaker).toHaveLength(0);
+		expect(
+			gatedRep.arms[0]?.metarSelector?.excludedByReason.gated_icao,
+		).toBeGreaterThanOrEqual(1);
+
+		const openClient = makeFakeMetarClient({ startMs: START_MS, endMs, books });
+		const openCfg = resolveMetarLockReplayConfig("DEFAULT,metarSelector=none");
+		await runCatalogReplay(
+			openClient.client,
+			mmmxMeta,
+			[
+				{
+					spec: "DEFAULT,metarSelector=none",
+					hash: openCfg.hash,
+					config: openCfg.config,
+					metarSelector: openCfg.metarSelector,
+				},
+			],
+			openClient.unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+		expect(openClient.placedMaker).toHaveLength(1);
 	});
 });
