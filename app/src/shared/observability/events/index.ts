@@ -413,6 +413,8 @@ export const EVENT_NAMES = {
 		"poly.ledger.merge_retired_cost_anomalous",
 	// Multi-venue Kalshi read-only stream and public SSE endpoint (task.1791071344): zero secrets/PEMs/raw IPs.
 	POLY_KALSHI_STREAM_STATE: "poly.kalshi.stream.state",
+	// Keyless Binance spot + Deribit options IV external-fair feed (story.5069): default-off opt-in, zero secrets.
+	POLY_CRYPTO_FAIR_FEED_STATE: "poly.crypto_fair_feed.state",
 	POLY_VOLATILITY_STREAM_CONNECT: "poly.volatility.stream.connect",
 	// User-boundary IP/country-domain awareness (task.1791071341): zero raw visitor IPs.
 	POLY_GEO_DOMAIN_ACCESS: "poly.geo.domain_access",

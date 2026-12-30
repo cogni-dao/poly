@@ -324,6 +324,9 @@ export const serverSchema = z.object({
 	// Required for Kalshi market data in poly-brain. Polymarket works without credentials.
 	KALSHI_API_KEY: optionalString,
 	KALSHI_API_SECRET: optionalString,
+	// Optional opt-in keyless Binance spot + Deribit IV external-fair feed for anchored maker lanes (story.5069).
+	// Default off (ABSENT_IS_OLD); set "1" or "true" to enable.
+	POLY_BINANCE_DERIBIT_FAIR_FEED_ENABLED: optionalString,
 
 	// Redis (stream plane — ephemeral only)
 	// Per unified-graph-launch spec: REDIS_IS_STREAM_PLANE
