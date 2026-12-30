@@ -211,7 +211,8 @@ function parseRetryAfterMs(
 	const trimmed = header.trim();
 	if (trimmed.length === 0) return null;
 	const asSeconds = Number(trimmed);
-	if (Number.isFinite(asSeconds) && asSeconds >= 0) {
+	if (Number.isFinite(asSeconds)) {
+		if (asSeconds < 0) return INITIAL_BACKOFF_MS;
 		return Math.min(
 			MAX_BACKOFF_MS,
 			Math.max(INITIAL_BACKOFF_MS, Math.round(asSeconds * 1_000)),
@@ -322,8 +323,11 @@ export function parseBinanceBookTickerFrame(
 
 	const bidQty = parseFiniteNum(payload.B);
 	const askQty = parseFiniteNum(payload.A);
+	if ((bidQty !== null && bidQty <= 0) || (askQty !== null && askQty <= 0)) {
+		return null;
+	}
 	const microPrice =
-		bidQty !== null && askQty !== null && bidQty > 0 && askQty > 0
+		bidQty !== null && askQty !== null
 			? (bestAsk * bidQty + bestBid * askQty) / (bidQty + askQty)
 			: (bestBid + bestAsk) / 2;
 	if (!Number.isFinite(microPrice) || microPrice <= 0) return null;
@@ -650,16 +654,19 @@ export function composeExternalFairPorts(
 		register(conditionId, market, onUpdate) {
 			if (ports.length === 0) return noopSubscription();
 			let stopped = false;
-			const subs = ports.map((port) =>
-				port.register(conditionId, market, (observedAtMs) => {
-					if (stopped) return;
-					try {
-						onUpdate(observedAtMs);
-					} catch {
-						// Isolate listener failures across composed ports.
-					}
-				}),
-			);
+			const subs: MarketMakerExternalFairSubscription[] = [];
+			for (const port of ports) {
+				subs.push(
+					port.register(conditionId, market, (observedAtMs) => {
+						if (stopped) return;
+						try {
+							onUpdate(observedAtMs);
+						} catch {
+							// Isolate listener failures across composed ports.
+						}
+					}),
+				);
+			}
 			return {
 				current() {
 					if (stopped) return null;
@@ -693,6 +700,7 @@ async function readJsonBounded(
 	if (contentLengthRaw !== null) {
 		const contentLength = Number(contentLengthRaw);
 		if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+			await response.body?.cancel?.().catch(() => {});
 			throw new Error("deribit_response_too_large");
 		}
 	}
@@ -765,7 +773,8 @@ export function createBinanceDeribitFairValueFeed(
 		config.deribitBaseUrl ?? DEFAULT_DERIBIT_BASE_URL
 	).replace(/\/+$/, "");
 	const webSocketFactory =
-		config.webSocketFactory ?? ((url: string) => new WebSocket(url));
+		config.webSocketFactory ??
+		((url: string) => new WebSocket(url) as unknown as BinanceWsLike);
 	const fetchImpl = config.fetchImpl ?? fetch;
 	const deribitPollMs = Math.max(
 		MIN_DERIBIT_POLL_MS,
@@ -796,6 +805,7 @@ export function createBinanceDeribitFairValueFeed(
 	let activeWs: BinanceWsLike | null = null;
 	let activeWsDetach: (() => void) | null = null;
 	let activeSymbolsKey = "";
+	let activeCurrenciesKey = "";
 	let activeSymbols: readonly CryptoSpotSymbol[] = [];
 	let activeCurrencies: readonly CryptoDeribitCurrency[] = [];
 
@@ -941,6 +951,7 @@ export function createBinanceDeribitFairValueFeed(
 		}
 		closeSocket();
 		activeSymbolsKey = "";
+		activeCurrenciesKey = "";
 		activeSymbols = [];
 		activeCurrencies = [];
 		spotBySymbol.clear();
@@ -1163,6 +1174,8 @@ export function createBinanceDeribitFairValueFeed(
 				ws.onclose = null;
 			};
 		}
+		// Arm handshake watchdog so a stalled CONNECTING socket reconnects cleanly.
+		resetWsIdleWatchdog();
 	}
 
 	function scheduleNextDeribitPoll(delayMs: number): void {
@@ -1195,7 +1208,11 @@ export function createBinanceDeribitFairValueFeed(
 				if (closed || !activeCurrencies.includes(currency)) continue;
 				const controller = new AbortController();
 				deribitAbort = controller;
-				const timer = setTimeout(() => controller.abort(), deribitTimeoutMs);
+				let timedOut = false;
+				const timer = setTimeout(() => {
+					timedOut = true;
+					controller.abort();
+				}, deribitTimeoutMs);
 				(timer as { unref?: () => void }).unref?.();
 				try {
 					const url = `${deribitBaseUrl}/api/v2/public/get_book_summary_by_currency?currency=${currency}&kind=option`;
@@ -1209,6 +1226,7 @@ export function createBinanceDeribitFairValueFeed(
 							response.headers.get("retry-after"),
 							now(),
 						);
+						await response.body?.cancel?.().catch(() => {});
 						config.logger.warn(
 							{
 								event: stateEventName,
@@ -1225,6 +1243,7 @@ export function createBinanceDeribitFairValueFeed(
 						break;
 					}
 					if (!response.ok) {
+						await response.body?.cancel?.().catch(() => {});
 						config.logger.warn(
 							{
 								event: stateEventName,
@@ -1264,12 +1283,15 @@ export function createBinanceDeribitFairValueFeed(
 					surfaceByCurrency.set(currency, surface);
 					recomputeForCurrency(currency, receiptAtMs);
 				} catch (err) {
-					if (!closed) {
+					if (
+						!closed &&
+						!(err instanceof Error && err.name === "AbortError" && !timedOut)
+					) {
 						const code =
 							err instanceof Error &&
 							err.message === "deribit_response_too_large"
 								? "deribit_response_too_large"
-								: err instanceof Error && err.name === "AbortError"
+								: timedOut
 									? "deribit_timeout"
 									: "deribit_fetch_error";
 						config.logger.warn(
@@ -1359,11 +1381,14 @@ export function createBinanceDeribitFairValueFeed(
 		}
 
 		const symbolsChanged = nextKey !== activeSymbolsKey;
+		const nextCurrenciesKey = nextCurrencies.join(",");
+		const currenciesChanged = nextCurrenciesKey !== activeCurrenciesKey;
 		activeSymbolsKey = nextKey;
+		activeCurrenciesKey = nextCurrenciesKey;
 		activeSymbols = nextSymbols;
 		activeCurrencies = nextCurrencies;
 
-		if (symbolsChanged || activeWs === null) {
+		if (symbolsChanged || (activeWs === null && wsReconnectTimer === null)) {
 			openWs();
 		}
 
@@ -1371,7 +1396,11 @@ export function createBinanceDeribitFairValueFeed(
 			(cur) => !surfaceByCurrency.has(cur),
 		);
 		if (
-			(missingCurrencySurface || symbolsChanged || deribitTimer === null) &&
+			(currenciesChanged ||
+				(!deribitInFlight &&
+					(missingCurrencySurface ||
+						symbolsChanged ||
+						deribitTimer === null))) &&
 			now() >= deribitRateLimitedUntilMs
 		) {
 			void pollDeribitOnce();

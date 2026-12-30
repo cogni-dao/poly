@@ -328,6 +328,17 @@ describe("BinanceDeribitFairValueFeed pure parsers and pricing", () => {
 				JSON.stringify({ s: "BTCUSDT", b: "90020", a: "90010" }),
 			),
 		).toBeNull();
+		expect(
+			parseBinanceBookTickerFrame(
+				JSON.stringify({
+					s: "BTCUSDT",
+					b: "90000",
+					a: "90010",
+					B: "0",
+					A: "2",
+				}),
+			),
+		).toBeNull();
 		expect(parseBinanceBookTickerFrame("not-json")).toBeNull();
 	});
 
@@ -576,6 +587,161 @@ describe("BinanceDeribitFairValueFeed lifecycle and integration", () => {
 		sportsSub.stop();
 		expect(feed.getState()).toBe("disabled");
 		expect(sockets.every((s) => s.closed)).toBe(true);
+		feed.close();
+	});
+
+	it("preserves WS backoff on same-symbol register, times out hung handshakes, ignores superseded sockets, and suppresses intentional abort warns", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		const logger = makeFakeLogger();
+		let abortObserved = false;
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			wsIdleTimeoutMs: 5_000,
+			deribitPollMs: 60_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn((_url, init) => {
+				const sig = (init as RequestInit | undefined)?.signal;
+				return new Promise<Response>((_resolve, reject) => {
+					sig?.addEventListener("abort", () => {
+						abortObserved = true;
+						const err = new Error("aborted");
+						err.name = "AbortError";
+						reject(err);
+					});
+				});
+			}) as unknown as typeof fetch,
+		});
+
+		const sub1 = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sockets).toHaveLength(1);
+		const hungSocket = sockets[0];
+		if (!hungSocket) throw new Error("expected hung socket");
+
+		// Never emits open -> handshake idle watchdog triggers reconnect at 5s.
+		nowMs += 5_000;
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(feed.getState()).toBe("reconnecting");
+		expect(hungSocket.closed).toBe(true);
+
+		// Registering a second BTC market during 1s backoff must NOT bypass wsReconnectTimer.
+		const sub2 = feed.register(
+			"0xbtc2",
+			{ ...BTC_DIGITAL_MARKET, conditionId: "0xbtc2" },
+			() => {},
+		);
+		expect(sockets).toHaveLength(1);
+		expect(feed.getState()).toBe("reconnecting");
+
+		// Superseded hung socket events must be ignored cleanly.
+		hungSocket.open();
+		hungSocket.emit("error", {});
+		hungSocket.emit("close", {});
+		expect(sockets).toHaveLength(1);
+		expect(feed.getState()).toBe("reconnecting");
+
+		// Backoff completes -> second socket opens cleanly.
+		nowMs += 1_000;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(sockets).toHaveLength(2);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected reconnect socket");
+		ws2.open();
+		expect(feed.getState()).toBe("live");
+
+		// Unsubscribing while Deribit fetch is in flight aborts cleanly with zero deribit_timeout warning.
+		sub1.stop();
+		sub2.stop();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(abortObserved).toBe(true);
+		expect(
+			logger.warnLines.filter((l) => l.error_code === "deribit_timeout"),
+		).toHaveLength(0);
+		feed.close();
+	});
+
+	it("supports resolveMarket recovery, chunked oversized body rejection, and multi-symbol BTC+ETH streams", async () => {
+		vi.useFakeTimers();
+		const nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		const logger = makeFakeLogger();
+		let btcCalls = 0;
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			deribitPollMs: 60_000,
+			resolveMarket: async (cid) =>
+				cid === "0xbtc1" ? BTC_DIGITAL_MARKET : null,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn(async (rawUrl: string) => {
+				if (rawUrl.includes("currency=BTC")) {
+					btcCalls += 1;
+					if (btcCalls === 1) {
+						// Stream > 2 MiB with no content-length header.
+						const chunk = new Uint8Array(1024 * 1024 + 16);
+						const stream = new ReadableStream<Uint8Array>({
+							start(ctrl) {
+								ctrl.enqueue(chunk);
+								ctrl.enqueue(chunk);
+								ctrl.enqueue(chunk);
+								ctrl.close();
+							},
+						});
+						return new Response(stream, { status: 200 });
+					}
+					return makeJsonResponse(makeDeribitPayload("BTC"));
+				}
+				return makeJsonResponse(makeDeribitPayload("ETH"));
+			}) as unknown as typeof fetch,
+		});
+
+		// Recovery via resolveMarket.
+		const btcSub = feed.register("0xbtc1", null, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sockets).toHaveLength(1);
+		expect(logger.warnLines).toContainEqual(
+			expect.objectContaining({
+				currency: "BTC",
+				error_code: "deribit_response_too_large",
+			}),
+		);
+
+		// Adding ETH opens combined stream and fetches fresh BTC + ETH surfaces.
+		const ethSub = feed.register("0xeth1", ETH_DIGITAL_INVERTED, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const combined = sockets[sockets.length - 1];
+		if (!combined) throw new Error("expected combined socket");
+		expect(combined.url).toContain("btcusdt@bookTicker/ethusdt@bookTicker");
+		combined.open();
+		combined.sendTicker("BTCUSDT", "90000", "90010");
+		combined.sendTicker("ETHUSDT", "3200", "3202");
+		expect(btcSub.current()).not.toBeNull();
+		expect(ethSub.current()).not.toBeNull();
+
+		// Stop idempotency and clean shutdown.
+		btcSub.stop();
+		btcSub.stop();
+		ethSub.stop();
+		expect(feed.getState()).toBe("disabled");
 		feed.close();
 	});
 
