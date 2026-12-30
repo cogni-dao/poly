@@ -2881,13 +2881,25 @@ function createContainer(): Container {
 						typeof metadataModule.createGammaMetadataRecorder
 					>[0]["logger"],
 				});
-				const cancelAggregator =
-					cancelTelemetryModule.createMakerCancelTelemetryAggregator({
-						environment: deployEnvironment,
-						buildSha: revision,
-						store:
-							cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb),
-						onError: (err) => {
+				const rawCancelTelemetryStore =
+					cancelTelemetryModule.createMakerQuantTelemetryStore(serviceDb);
+				const cancelAggregator = asCaller(
+					"maker-cancel-telemetry",
+					cancelTelemetryModule.createMakerCancelTelemetryAggregator,
+				)({
+					environment: deployEnvironment,
+					buildSha: revision,
+					store: {
+						upsertCancelTelemetry: asCaller(
+							"maker-cancel-telemetry",
+							rawCancelTelemetryStore.upsertCancelTelemetry,
+						),
+						refreshCancelObservedAt: asCaller(
+							"maker-cancel-telemetry",
+							rawCancelTelemetryStore.refreshCancelObservedAt,
+						),
+					},
+					onError: (err) => {
 							log.warn(
 								{
 									err: err instanceof Error ? err.message : String(err),
@@ -3679,8 +3691,10 @@ function createContainer(): Container {
 				);
 				const providerLog =
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-				const rewardsControl =
-					rewardsRuntimeModule.startRewardsMakerControlRuntime({
+				const rewardsControl = asCaller(
+					"rewards-maker-control-runtime",
+					rewardsRuntimeModule.startRewardsMakerControlRuntime,
+				)({
 						db: serviceDb,
 						readDb: getServiceReadDb(),
 						environment: deployEnvironment,
@@ -3977,7 +3991,10 @@ function createContainer(): Container {
 				);
 				const providerLog =
 					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
-				const metarControl = metarRuntimeModule.startMetarLockControlRuntime({
+				const metarControl = asCaller(
+					"metar-lock-control-runtime",
+					metarRuntimeModule.startMetarLockControlRuntime,
+				)({
 					db: serviceDb,
 					readDb: getServiceReadDb(),
 					environment: deployEnvironment,

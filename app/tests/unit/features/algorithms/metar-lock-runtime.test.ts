@@ -30,6 +30,7 @@ import {
 } from "@/features/algorithms/metar-lock";
 import {
 	createMetarLockRuntime,
+	METAR_LOCK_HEARTBEAT_INTERVAL_MS,
 	METAR_LOCK_PLANNER_DIGEST,
 	METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
 	type MetarLockFactsFeed,
@@ -51,6 +52,7 @@ import {
 	mapMakerControlRow,
 } from "@/features/capability-plane/algorithm-control-handler";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { asCaller, currentCaller } from "@/shared/observability/pool-caller";
 import { metarLockTargetId } from "@/shared/util/poly-target-id";
 
 const IMPL_REV = "0123456789abcdef0123456789abcdef01234567";
@@ -2080,6 +2082,164 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 						s.includes("acct-high") && s.includes(METAR_LOCK_PLANNER_DIGEST),
 				),
 			).toBe(true);
+		} finally {
+			await control.stop();
+		}
+	});
+
+	it("widens heartbeat to 10s, batches steady-state enabled observations per row digest, skips confirmed STOPPED rows, evicts deleted rows, and preserves asCaller (bug.5378)", async () => {
+		expect(METAR_LOCK_HEARTBEAT_INTERVAL_MS).toBe(10_000);
+		expect(METAR_LOCK_HEARTBEAT_INTERVAL_MS * 3).toBe(30_000);
+
+		const dailyLowPolicy: MetarLockControlPolicy = {
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+				maxEvents: 5,
+			},
+			maxMarkets: 2,
+			risk: {
+				nightLossStopUsd: 25,
+				lossBudgetUsd: 50,
+				maxOpenCostUsd: 100,
+			},
+			config: {
+				...DEFAULT_METAR_DAILY_LOW_CONFIG,
+				temperatureMode: "daily_low",
+				executionMode: "maker_only",
+			},
+		};
+		const dailyHighPolicy = makePolicy({
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_VERSION,
+			},
+		});
+		const nowIso = new Date(BASE_NOW_MS).toISOString();
+		let rows: Array<Record<string, unknown>> = [
+			{
+				billing_account_id: "acct-low",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 3,
+				enabled_revision: 3,
+				config: dailyLowPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+			{
+				billing_account_id: "acct-high",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 7,
+				enabled_revision: 7,
+				config: dailyHighPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+			{
+				billing_account_id: "acct-off",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 0,
+				revision: 2,
+				enabled_revision: null,
+				config: dailyHighPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+		];
+		const sqlWrites: string[] = [];
+		const callers: string[] = [];
+		let failNextWrite = false;
+		const listMakerRecoveryPage = vi.fn(async () => []);
+		const control = asCaller(
+			"metar-lock-control-runtime",
+			startMetarLockControlRuntime,
+		)({
+			db: {
+				execute: vi.fn(async (q: unknown) => {
+					callers.push(currentCaller());
+					if (failNextWrite) {
+						failNextWrite = false;
+						throw new Error("transient_db_error");
+					}
+					sqlWrites.push(JSON.stringify(q));
+					return [];
+				}),
+			} as never,
+			readDb: {
+				$client: vi.fn(async () => rows),
+			} as never,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: IMPL_REV,
+			current: () => true,
+			ledger: { listMakerRecoveryPage } as never,
+			recoveryModes: async () => ["paper"],
+			inferRealizedFillSource: () => "paper_order_receipt",
+			supportsTradeLookup: () => false,
+			supportsSimulatorLost: () => true,
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+				getOrder: async () => ({ status: "not_found" as const }),
+			}),
+			bootLane: async () => ({ stop: async () => {} }),
+			emit: vi.fn(),
+			intervalMs: 25,
+			orphanSweepIntervalMs: 60_000,
+			now: () => BASE_NOW_MS,
+		});
+
+		try {
+			// Tick 1 boots both enabled lanes and confirms acct-off STOPPED once.
+			await vi.waitFor(() => {
+				expect(sqlWrites.length).toBeGreaterThanOrEqual(3);
+			});
+			expect(listMakerRecoveryPage).toHaveBeenCalledTimes(1);
+			expect(callers.every((c) => c === "metar-lock-control-runtime")).toBe(
+				true,
+			);
+
+			// Subsequent ticks batch both enabled lanes into 1 jsonb_to_recordset statement
+			// and skip recoverStoppedOrders + writeObservation for acct-off.
+			await vi.waitFor(() => {
+				const batched = sqlWrites.filter((s) =>
+					s.includes("jsonb_to_recordset"),
+				);
+				expect(batched.length).toBeGreaterThanOrEqual(2);
+				const latest = batched.at(-1) ?? "";
+				expect(latest).toContain("acct-low");
+				expect(latest).toContain(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST);
+				expect(latest).toContain("acct-high");
+				expect(latest).toContain(METAR_LOCK_PLANNER_DIGEST);
+				expect(latest).not.toContain("acct-off");
+			});
+			expect(listMakerRecoveryPage).toHaveBeenCalledTimes(1);
+
+			// Deleting acct-off evicts lastObserved (Note 1); re-inserting re-confirms STOPPED.
+			const offRow = rows[2] as Record<string, unknown>;
+			rows = rows.slice(0, 2);
+			await new Promise((r) => setTimeout(r, 70));
+			rows = [...rows, offRow];
+			await vi.waitFor(() => {
+				expect(listMakerRecoveryPage).toHaveBeenCalledTimes(2);
+			});
+
+			// Bumping revision re-verifies STOPPED; transient write failure retries on next tick.
+			failNextWrite = true;
+			rows = [
+				rows[0] as Record<string, unknown>,
+				rows[1] as Record<string, unknown>,
+				{ ...offRow, revision: 3 },
+			];
+			await vi.waitFor(() => {
+				expect(listMakerRecoveryPage.mock.calls.length).toBeGreaterThanOrEqual(
+					4,
+				);
+			});
 		} finally {
 			await control.stop();
 		}

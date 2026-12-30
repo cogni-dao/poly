@@ -350,8 +350,25 @@ function receiptFillSource(row: LedgerRow, receipt: OrderReceipt) {
 		row.mode === "paper" &&
 		(receipt.attributes?.realizedFillSource === undefined ||
 			receipt.attributes?.realizedFillSource === "paper_order_receipt")
-	)
+	) {
+		const shares = receipt.total_shares;
+		const cost = receipt.filled_size_usdc;
+		const price = receipt.fill_price;
+		if (
+			typeof shares !== "number" ||
+			!Number.isFinite(shares) ||
+			shares <= 0 ||
+			typeof cost !== "number" ||
+			!Number.isFinite(cost) ||
+			cost <= 0 ||
+			typeof price !== "number" ||
+			!Number.isFinite(price) ||
+			price <= 0
+		) {
+			return undefined;
+		}
 		return "paper_order_receipt" as const;
+	}
 	return undefined;
 }
 

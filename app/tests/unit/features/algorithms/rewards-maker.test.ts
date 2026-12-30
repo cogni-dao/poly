@@ -43,6 +43,7 @@ import {
 } from "@/features/algorithms/rewards-maker";
 import {
 	createRewardsMakerRuntime,
+	REWARDS_MAKER_HEARTBEAT_INTERVAL_MS,
 	REWARDS_MAKER_PLANNER_DIGEST,
 	type RewardsMakerSlotCandidate,
 	startRewardsMakerControlRuntime,
@@ -59,6 +60,7 @@ import {
 	type OrderLedger,
 	startQuoteSession,
 } from "@/features/trading";
+import { asCaller, currentCaller } from "@/shared/observability/pool-caller";
 
 const REVISION = "1111111111111111111111111111111111111111";
 const NOW = 1_798_276_000_000;
@@ -1570,6 +1572,113 @@ describe("rewards-maker handover and rotation orphan sweep (bug.5354)", () => {
 		await new Promise((r) => setTimeout(r, 30));
 		expect(canceledIds).toEqual(["ord-1"]);
 		expect(abortEmitted.some((f) => f.phase === "orphan_sweep")).toBe(false);
+	});
+
+	it("widens heartbeat to 10s, batches steady-state enabled heartbeats, skips confirmed STOPPED rows, evicts deleted rows, and preserves asCaller (bug.5378)", async () => {
+		expect(REWARDS_MAKER_HEARTBEAT_INTERVAL_MS).toBe(10_000);
+		expect(REWARDS_MAKER_HEARTBEAT_INTERVAL_MS * 3).toBe(30_000);
+
+		const makeRow = (
+			billingAccountId: string,
+			desiredEnabled: number,
+			revision: number,
+		) => ({
+			billing_account_id: billingAccountId,
+			environment: "production",
+			algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+			desired_enabled: desiredEnabled,
+			revision,
+			enabled_revision: desiredEnabled === 1 ? revision : null,
+			config: {},
+			risk_start: new Date(NOW - 10_000),
+			updated_at: new Date(NOW),
+		});
+		const offRow = makeRow("acct-off", 0, 1);
+		let rows = [makeRow("acct-a", 1, 2), makeRow("acct-b", 1, 4), offRow];
+		const sqlWrites: string[] = [];
+		const callers: string[] = [];
+		let failNextWrite = false;
+		const listMakerRecoveryPage = vi.fn(async () => []);
+		const handle = asCaller(
+			"rewards-maker-control-runtime",
+			startRewardsMakerControlRuntime,
+		)({
+			db: {
+				execute: vi.fn(async (q: unknown) => {
+					callers.push(currentCaller());
+					if (failNextWrite) {
+						failNextWrite = false;
+						throw new Error("transient_db_error");
+					}
+					sqlWrites.push(JSON.stringify(q));
+					return [];
+				}),
+			} as unknown as Database,
+			readDb: {
+				$client: async () => rows,
+			} as unknown as Database,
+			environment: "production",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: { listMakerRecoveryPage } as unknown as OrderLedger,
+			resolveVenue: async () => "paper",
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+				getOrder: async () => ({ status: "not_found" as const }),
+			}),
+			bootLane: async () => ({ stop: async () => {} }),
+			emit: vi.fn(),
+			intervalMs: 25,
+			orphanSweepIntervalMs: 60_000,
+			now: () => NOW,
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(sqlWrites.length).toBeGreaterThanOrEqual(3);
+			});
+			expect(listMakerRecoveryPage).toHaveBeenCalledTimes(2); // live + paper once
+			expect(callers.every((c) => c === "rewards-maker-control-runtime")).toBe(
+				true,
+			);
+
+			await vi.waitFor(() => {
+				const batched = sqlWrites.filter((s) =>
+					s.includes("jsonb_to_recordset"),
+				);
+				expect(batched.length).toBeGreaterThanOrEqual(2);
+				const latest = batched.at(-1) ?? "";
+				expect(latest).toContain("acct-a");
+				expect(latest).toContain("acct-b");
+				expect(latest).toContain(REWARDS_MAKER_PLANNER_DIGEST);
+				expect(latest).not.toContain("acct-off");
+			});
+			expect(listMakerRecoveryPage).toHaveBeenCalledTimes(2);
+
+			// Deleting acct-off evicts lastObserved (Note 1); re-inserting re-confirms STOPPED.
+			rows = rows.slice(0, 2);
+			await new Promise((r) => setTimeout(r, 70));
+			rows = [...rows, offRow];
+			await vi.waitFor(() => {
+				expect(listMakerRecoveryPage).toHaveBeenCalledTimes(4);
+			});
+
+			// Bumping revision re-verifies STOPPED; transient write failure retries on next tick.
+			failNextWrite = true;
+			rows = [
+				rows[0] as typeof offRow,
+				rows[1] as typeof offRow,
+				{ ...offRow, revision: 2 },
+			];
+			await vi.waitFor(() => {
+				expect(listMakerRecoveryPage.mock.calls.length).toBeGreaterThanOrEqual(
+					8,
+				);
+			});
+		} finally {
+			await handle.stop("handover");
+		}
 	});
 });
 
