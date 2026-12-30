@@ -30,6 +30,7 @@ import {
 	buildCausalDiurnalVarianceProfile,
 	type CryptoKlineBar,
 	clampProb,
+	computeCarryAnchoredForward,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
 	computeRealizedVolFromHourlyRv,
@@ -90,8 +91,8 @@ export interface CryptoSviSliceInput extends SviSliceParams {
 export interface CryptoSviBracketingSlicesInput {
 	readonly lower: CryptoSviSliceInput;
 	readonly upper: CryptoSviSliceInput;
-	readonly varianceFraction?: number | null;
-	readonly targetForward?: number | null;
+	readonly varianceFraction?: number | null | undefined;
+	readonly targetForward?: number | null | undefined;
 }
 
 export interface CryptoDistributionState {
@@ -107,16 +108,19 @@ export interface CryptoDistributionState {
 	readonly spotObservedAtMs: number;
 	readonly forward?: number | null | undefined;
 	readonly sigmaShortAnn: number;
-	readonly sigmaLongAnn?: number | null;
+	readonly sigmaLongAnn?: number | null | undefined;
 	readonly sigmaObservedAtMs: number;
 	readonly expiryAtMs: number;
 	readonly asOfMs: number;
 	readonly diurnalVarianceMultiplier?: number;
-	readonly driftAnn?: number | null;
-	readonly monitoringStepYears?: number | null;
+	readonly driftAnn?: number | null | undefined;
+	readonly monitoringStepYears?: number | null | undefined;
 	readonly barrierPricingMode?: "reflection" | "drifted_sv_t3_bgk";
-	readonly sviSlice?: CryptoSviSliceInput | null;
-	readonly sviBracketingSlices?: CryptoSviBracketingSlicesInput | null;
+	readonly sviSlice?: CryptoSviSliceInput | null | undefined;
+	readonly sviBracketingSlices?:
+		| CryptoSviBracketingSlicesInput
+		| null
+		| undefined;
 }
 
 export interface CryptoDistributionParams {
@@ -1112,7 +1116,8 @@ export function evaluateCryptoDistributionFairValue(
 						monitoringStepYears: state.monitoringStepYears ?? 0,
 						barrierVolScale: volScaleOut,
 					}
-				: hasExplicitForward || digitalDriftAnn !== 0
+				: state.contractKind !== "one_touch_barrier" &&
+						(hasExplicitForward || digitalDriftAnn !== 0)
 					? {
 							forwardAnchor: Number(forwardAnchor.toFixed(6)),
 							driftAnn: digitalDriftAnn,
@@ -1137,6 +1142,231 @@ export const cryptoDistributionFairValueModel: FairValueModel<
 	evaluate: evaluateCryptoDistributionFairValue,
 });
 
+export type CryptoCarrySignalMode =
+	| "rn_blend"
+	| "rn_dated"
+	| "rn_funding"
+	| "perp_basis"
+	| "funding_minus_dated";
+
+export interface CryptoForwardCarrySnapshot {
+	readonly observedAtMs: number;
+	readonly datedCarryAnn?: number | null | undefined;
+	readonly deribitFundingAnn?: number | null | undefined;
+	readonly binanceFundingAnn?: number | null | undefined;
+	readonly deribitPerpBasis?: number | null | undefined;
+	readonly binancePerpBasis?: number | null | undefined;
+	readonly indexPrice?: number | null | undefined;
+}
+
+export interface CryptoCarryAnchorConfig {
+	readonly signalMode?: CryptoCarrySignalMode | undefined;
+	readonly driftBeta?: number | undefined;
+	readonly maxAbsCarryAnn?: number | undefined;
+	readonly maxAbsDriftAnn?: number | undefined;
+	readonly maxCarryAgeMs?: number | undefined;
+}
+
+export type CryptoCarryResolutionResult =
+	| {
+			readonly ok: true;
+			readonly rnCarryAnn: number;
+			readonly fundingBlendAnn: number | null;
+			readonly perpBasis: number;
+			readonly forwardRn: number;
+			readonly signalAnn: number;
+			readonly driftAnn: number;
+			readonly anchoredForward: number;
+			readonly observedAtMs: number;
+	  }
+	| {
+			readonly ok: false;
+			readonly reason: Parameters<typeof buildFairValueRefusal>[0]["reason"];
+			readonly detail: string;
+	  };
+
+const DEFAULT_MAX_CARRY_AGE_MS = 300_000;
+const DEFAULT_MAX_ABS_CARRY_ANN = 1.5;
+const DEFAULT_MAX_ABS_DRIFT_ANN = 2.0;
+const DEFAULT_MAX_ABS_PERP_BASIS = 0.05;
+const DEFAULT_MAX_FORWARD_LOG_SHIFT = 0.25;
+
+function clampSymmetric(value: number, maxAbs: number): number {
+	return Math.max(-maxAbs, Math.min(maxAbs, value));
+}
+
+function meanOfFiniteOptional(
+	values: readonly (number | null | undefined)[],
+): number | null {
+	let sum = 0;
+	let count = 0;
+	for (const v of values) {
+		if (typeof v === "number" && Number.isFinite(v)) {
+			sum += v;
+			count += 1;
+		}
+	}
+	return count > 0 ? sum / count : null;
+}
+
+function isOptionalFiniteNumber(
+	value: number | null | undefined,
+	requirePositive = false,
+): boolean {
+	if (value === undefined || value === null) return true;
+	if (!Number.isFinite(value)) return false;
+	return !requirePositive || value > 0;
+}
+
+/**
+ * Pure causal resolver converting dated futures carry, perpetual funding rates,
+ * and perpetual basis into calendar-time risk-neutral forward `F(T)` and drift.
+ */
+export function resolveCryptoCarryForwardAndDrift(args: {
+	readonly spot: number;
+	readonly rawTYears: number;
+	readonly asOfMs: number;
+	readonly carry: CryptoForwardCarrySnapshot;
+	readonly config?: CryptoCarryAnchorConfig | undefined;
+}): CryptoCarryResolutionResult {
+	const cfg = args.config ?? {};
+	const signalMode: CryptoCarrySignalMode = cfg.signalMode ?? "rn_blend";
+	const driftBeta = cfg.driftBeta ?? 1;
+	const maxAbsCarryAnn = cfg.maxAbsCarryAnn ?? DEFAULT_MAX_ABS_CARRY_ANN;
+	const maxAbsDriftAnn = cfg.maxAbsDriftAnn ?? DEFAULT_MAX_ABS_DRIFT_ANN;
+	const maxCarryAgeMs = cfg.maxCarryAgeMs ?? DEFAULT_MAX_CARRY_AGE_MS;
+
+	if (
+		!Number.isFinite(args.spot) ||
+		args.spot <= 0 ||
+		!Number.isFinite(args.rawTYears) ||
+		args.rawTYears <= 0 ||
+		!Number.isFinite(args.asOfMs)
+	) {
+		return { ok: false, reason: "invalid_state", detail: "invalid_carry_args" };
+	}
+	if (
+		!Number.isFinite(driftBeta) ||
+		!Number.isFinite(maxAbsCarryAnn) ||
+		maxAbsCarryAnn <= 0 ||
+		!Number.isFinite(maxAbsDriftAnn) ||
+		maxAbsDriftAnn <= 0 ||
+		!Number.isFinite(maxCarryAgeMs) ||
+		maxCarryAgeMs < 0
+	) {
+		return {
+			ok: false,
+			reason: "invalid_params",
+			detail: "invalid_carry_config",
+		};
+	}
+
+	const tsCheck = validateCausalTimestamp(
+		args.carry.observedAtMs,
+		args.asOfMs,
+		maxCarryAgeMs,
+		"carry",
+	);
+	if (!tsCheck.ok) {
+		return { ok: false, reason: tsCheck.reason, detail: tsCheck.detail };
+	}
+
+	if (
+		!isOptionalFiniteNumber(args.carry.datedCarryAnn) ||
+		!isOptionalFiniteNumber(args.carry.deribitFundingAnn) ||
+		!isOptionalFiniteNumber(args.carry.binanceFundingAnn) ||
+		!isOptionalFiniteNumber(args.carry.deribitPerpBasis) ||
+		!isOptionalFiniteNumber(args.carry.binancePerpBasis) ||
+		!isOptionalFiniteNumber(args.carry.indexPrice, true)
+	) {
+		return {
+			ok: false,
+			reason: "invalid_state",
+			detail: "invalid_carry_snapshot_value",
+		};
+	}
+
+	const datedCarryAnn =
+		typeof args.carry.datedCarryAnn === "number"
+			? clampSymmetric(args.carry.datedCarryAnn, maxAbsCarryAnn)
+			: null;
+	const deribitFundingAnn =
+		typeof args.carry.deribitFundingAnn === "number"
+			? args.carry.deribitFundingAnn
+			: null;
+	const binanceFundingAnn =
+		typeof args.carry.binanceFundingAnn === "number"
+			? args.carry.binanceFundingAnn
+			: null;
+
+	const fundingBlendRaw = meanOfFiniteOptional([
+		binanceFundingAnn,
+		deribitFundingAnn,
+	]);
+	const fundingBlendAnn =
+		fundingBlendRaw !== null
+			? clampSymmetric(fundingBlendRaw, maxAbsDriftAnn)
+			: null;
+	const rnCarryRaw = meanOfFiniteOptional([datedCarryAnn, fundingBlendAnn]);
+	const rnCarryAnn =
+		rnCarryRaw !== null ? clampSymmetric(rnCarryRaw, maxAbsCarryAnn) : 0;
+	const perpBasisRaw = meanOfFiniteOptional([
+		args.carry.binancePerpBasis,
+		args.carry.deribitPerpBasis,
+	]);
+	const perpBasis =
+		perpBasisRaw !== null
+			? clampSymmetric(perpBasisRaw, DEFAULT_MAX_ABS_PERP_BASIS)
+			: 0;
+
+	const forwardRn =
+		computeCarryAnchoredForward(
+			args.spot,
+			rnCarryAnn,
+			args.rawTYears,
+			DEFAULT_MAX_FORWARD_LOG_SHIFT,
+		) ?? args.spot;
+
+	let signalAnn: number;
+	switch (signalMode) {
+		case "rn_blend":
+			signalAnn = rnCarryAnn;
+			break;
+		case "rn_dated":
+			signalAnn = datedCarryAnn ?? rnCarryAnn;
+			break;
+		case "rn_funding":
+			signalAnn = fundingBlendAnn ?? rnCarryAnn;
+			break;
+		case "perp_basis":
+			signalAnn = clampSymmetric(perpBasis / args.rawTYears, maxAbsCarryAnn);
+			break;
+		case "funding_minus_dated":
+			signalAnn = (fundingBlendAnn ?? 0) - (datedCarryAnn ?? 0);
+			break;
+	}
+	const driftAnn = clampSymmetric(driftBeta * signalAnn, maxAbsDriftAnn);
+	const anchoredForward =
+		computeCarryAnchoredForward(
+			args.spot,
+			driftAnn,
+			args.rawTYears,
+			DEFAULT_MAX_FORWARD_LOG_SHIFT,
+		) ?? args.spot;
+
+	return {
+		ok: true,
+		rnCarryAnn,
+		fundingBlendAnn,
+		perpBasis,
+		forwardRn,
+		signalAnn,
+		driftAnn,
+		anchoredForward,
+		observedAtMs: args.carry.observedAtMs,
+	};
+}
+
 export interface CryptoFittedSviExpirySlice {
 	readonly expiryMs: number;
 	readonly forward: number;
@@ -1152,6 +1382,7 @@ export interface CryptoRvSviEnsembleState {
 	readonly spotObservedAtMs: number;
 	readonly forward?: number | null | undefined;
 	readonly driftAnn?: number | null | undefined;
+	readonly carry?: CryptoForwardCarrySnapshot | null | undefined;
 	readonly hourlyRv: readonly HourlyRealizedVarianceBar[];
 	readonly rvObservedAtMs: number;
 	readonly sviSlices: readonly CryptoFittedSviExpirySlice[];
@@ -1170,6 +1401,11 @@ export interface CryptoRvSviEnsembleParams extends CryptoDistributionParams {
 	readonly sviVrpScale?: number | undefined;
 	readonly totalVarScale?: number | undefined;
 	readonly skewWeight?: number | undefined;
+	readonly skewVrpBeta?: number | undefined;
+	readonly carrySignalMode?: CryptoCarrySignalMode | undefined;
+	readonly carryDriftBeta?: number | undefined;
+	readonly maxCarryAgeMs?: number | undefined;
+	readonly requireCarry?: boolean | undefined;
 }
 
 export const DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
@@ -1182,6 +1418,36 @@ export const DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
 		singleSviMaxTimeRatio: 4.0,
 		diurnalLookbackDays: 30,
 		requireSvi: true,
+	});
+
+/**
+ * Frozen opt-in forward-anchored + DEV VRP-shrunk ensemble params from
+ * `story.5074` Slice 5 EU run `6bec0845` (clean risk-neutral V7 without V8
+ * grid-bound `skewVrpBeta`). Live capital stays `BLOCK RELEASE`.
+ */
+export const CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
+	Object.freeze({
+		...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+		rvWeight: 0.1,
+		sviVrpScale: 0.666,
+		totalVarScale: 1.15,
+		blendWeightT3: 0.4,
+		skewWeight: 0,
+		skewVrpBeta: 0,
+		carrySignalMode: "rn_blend",
+		carryDriftBeta: 1,
+		maxCarryAgeMs: DEFAULT_MAX_CARRY_AGE_MS,
+		requireCarry: true,
+	});
+
+/**
+ * Frozen opt-in funding-carry drift + DEV VRP-shrunk ensemble params for
+ * causal parity comparison against dated-futures risk-neutral carry.
+ */
+export const CRYPTO_FORWARD_FUNDING_VRP_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
+	Object.freeze({
+		...CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS,
+		carrySignalMode: "rn_funding",
 	});
 
 function areEnsembleParamsValid(params: CryptoRvSviEnsembleParams): boolean {
@@ -1203,7 +1469,15 @@ function areEnsembleParamsValid(params: CryptoRvSviEnsembleParams): boolean {
 		(params.skewWeight === undefined ||
 			(Number.isFinite(params.skewWeight) &&
 				params.skewWeight >= 0 &&
-				params.skewWeight <= 1))
+				params.skewWeight <= 1)) &&
+		(params.skewVrpBeta === undefined ||
+			(Number.isFinite(params.skewVrpBeta) &&
+				Math.abs(params.skewVrpBeta) <= 2)) &&
+		(params.carryDriftBeta === undefined ||
+			(Number.isFinite(params.carryDriftBeta) &&
+				Math.abs(params.carryDriftBeta) <= 4)) &&
+		(params.maxCarryAgeMs === undefined ||
+			(Number.isFinite(params.maxCarryAgeMs) && params.maxCarryAgeMs >= 0))
 	);
 }
 
@@ -1386,11 +1660,45 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 	const sviVrpScale = params.sviVrpScale ?? 1;
 	const totalVarScale = params.totalVarScale ?? 1;
 	const skewWeight = params.skewWeight ?? 0;
+	const skewVrpBeta = params.skewVrpBeta ?? 0;
+	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
+
+	let carryRes: Extract<CryptoCarryResolutionResult, { ok: true }> | null =
+		null;
+	if (state.carry !== undefined && state.carry !== null) {
+		const resolved = resolveCryptoCarryForwardAndDrift({
+			spot: state.spot,
+			rawTYears,
+			asOfMs: state.asOfMs,
+			carry: state.carry,
+			config: {
+				signalMode: params.carrySignalMode,
+				driftBeta: params.carryDriftBeta,
+				maxCarryAgeMs: params.maxCarryAgeMs,
+			},
+		});
+		if (!resolved.ok) {
+			return fail(resolved.reason, resolved.detail, state.asOfMs);
+		}
+		carryRes = resolved;
+	} else if (params.requireCarry === true) {
+		return fail(
+			"insufficient_history",
+			"carry_snapshot_unavailable",
+			state.asOfMs,
+		);
+	}
+
+	const useCarryAnchored =
+		params.carrySignalMode !== undefined || params.carryDriftBeta !== undefined;
 	const targetForward =
 		state.forward !== undefined && state.forward !== null
 			? state.forward
-			: state.spot;
-	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
+			: carryRes !== null
+				? useCarryAnchored
+					? carryRes.anchoredForward
+					: carryRes.forwardRn
+				: state.spot;
 	const driftAnn = state.driftAnn ?? 0;
 	const forwardAnchor =
 		driftAnn !== 0
@@ -1610,6 +1918,32 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			state.asOfMs,
 		);
 	}
+	const skewVrpDriftAnn =
+		skewVrpBeta !== 0 && sviSlopeWp !== null && sviW !== null
+			? clampSymmetric(
+					(-sviSlopeWp *
+						Math.max(
+							0,
+							Math.sqrt(sviW / rawTYears) - Math.sqrt(rvW / rawTYears),
+						)) /
+						rawTYears,
+					DEFAULT_MAX_ABS_CARRY_ANN,
+				)
+			: 0;
+	const finalDriftAnn =
+		skewVrpDriftAnn !== 0
+			? clampSymmetric(
+					driftAnn + skewVrpBeta * skewVrpDriftAnn,
+					DEFAULT_MAX_ABS_DRIFT_ANN,
+				)
+			: driftAnn;
+	const finalForwardAnchor =
+		finalDriftAnn !== 0
+			? targetForward * Math.exp(finalDriftAnn * rawTYears)
+			: targetForward;
+	if (!Number.isFinite(finalForwardAnchor) || finalForwardAnchor <= 0) {
+		return fail("invalid_state", "invalid_forward_anchor", state.asOfMs);
+	}
 	const ensEst = evaluateCryptoDistributionFairValue(
 		{
 			contractKind: "digital_above",
@@ -1617,7 +1951,7 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			strike: state.strike,
 			spot: state.spot,
 			forward: targetForward,
-			driftAnn: driftAnn !== 0 ? driftAnn : null,
+			driftAnn: finalDriftAnn !== 0 ? finalDriftAnn : null,
 			spotObservedAtMs: state.spotObservedAtMs,
 			sigmaShortAnn: sigmaBlend,
 			sigmaLongAnn: sigmaBlend,
@@ -1633,7 +1967,7 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 		skewWeight > 0 && sviSlopeWp !== null && sviW !== null
 			? applyBreedenLitzenbergerSkewAdjustment(
 					ensEst.pStar,
-					Math.log(state.strike / forwardAnchor),
+					Math.log(state.strike / finalForwardAnchor),
 					wBlend,
 					sviSlopeWp * (1 - params.rvWeight) * sviVrpScale * totalVarScale,
 					state.direction,
@@ -1642,10 +1976,13 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			: ensEst.pStar;
 	const inverted = state.inverted === true;
 	const pStar = inverted ? 1 - uninvertedP : uninvertedP;
-	const observedAtMs =
-		sviObservedAtMs !== null
-			? Math.min(state.spotObservedAtMs, state.rvObservedAtMs, sviObservedAtMs)
-			: Math.min(state.spotObservedAtMs, state.rvObservedAtMs);
+	let observedAtMs = Math.min(state.spotObservedAtMs, state.rvObservedAtMs);
+	if (sviObservedAtMs !== null) {
+		observedAtMs = Math.min(observedAtMs, sviObservedAtMs);
+	}
+	if (carryRes !== null) {
+		observedAtMs = Math.min(observedAtMs, carryRes.observedAtMs);
+	}
 	return buildFairValueEstimate({
 		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
 		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
@@ -1675,8 +2012,536 @@ export function evaluateCryptoRvSviTotalVarEnsemble(
 			sviVrpScale,
 			totalVarScale,
 			skewWeight,
+			skewVrpBeta,
+			skewVrpDriftAnn,
 			sviSlopeWp,
-			forwardAnchor,
+			forwardAnchor: finalForwardAnchor,
+			...(carryRes !== null
+				? {
+						carrySignalMode: params.carrySignalMode ?? "rn_blend",
+						rnCarryAnn: carryRes.rnCarryAnn,
+						carryDriftAnn: carryRes.driftAnn,
+						fundingBlendAnn: carryRes.fundingBlendAnn,
+						perpBasis: carryRes.perpBasis,
+					}
+				: {}),
+		},
+	});
+}
+
+export interface CryptoBarrierRvSviEnsembleState {
+	readonly touchDir: "up" | "down";
+	readonly barrier: number;
+	readonly alreadyTouched?: boolean | undefined;
+	readonly spot: number;
+	readonly spotObservedAtMs: number;
+	readonly hourlyRv: readonly HourlyRealizedVarianceBar[];
+	readonly rvObservedAtMs: number;
+	readonly sviSlices: readonly CryptoFittedSviExpirySlice[];
+	readonly expiryAtMs: number;
+	readonly asOfMs: number;
+	readonly diurnalProfile?: DiurnalVarianceProfile | null | undefined;
+	readonly driftAnn?: number | null | undefined;
+	readonly carry?: CryptoForwardCarrySnapshot | null | undefined;
+	readonly monitoringStepYears?: number | null | undefined;
+	readonly inverted?: boolean | undefined;
+}
+
+export interface CryptoBarrierRvSviEnsembleParams
+	extends CryptoDistributionParams {
+	readonly rvWeight: number;
+	readonly minCompletedRvHours: number;
+	readonly singleSviMaxTimeRatio: number;
+	readonly diurnalLookbackDays: number;
+	readonly requireSvi: boolean;
+	readonly sviVrpScale?: number | undefined;
+	readonly totalVarScale?: number | undefined;
+	readonly monitoringStepYears: number;
+	readonly useCarryDrift?: boolean | undefined;
+	readonly maxAbsDriftAnn?: number | undefined;
+	readonly maxCarryAgeMs?: number | undefined;
+	readonly requireCarry?: boolean | undefined;
+}
+
+export const DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS: CryptoBarrierRvSviEnsembleParams =
+	Object.freeze({
+		...DEFAULT_CRYPTO_DISTRIBUTION_PARAMS,
+		maxSigmaAgeMs: 1_800_000,
+		maxSviAgeMs: 180_000,
+		rvWeight: 0.5,
+		minCompletedRvHours: 13,
+		singleSviMaxTimeRatio: 4.0,
+		diurnalLookbackDays: 30,
+		requireSvi: true,
+		barrierVolScale: 1.0,
+		monitoringStepYears: 1 / (365 * 1440),
+		useCarryDrift: true,
+		maxAbsDriftAnn: 0.5,
+		maxCarryAgeMs: DEFAULT_MAX_CARRY_AGE_MS,
+		requireCarry: false,
+	});
+
+function areBarrierEnsembleParamsValid(
+	params: CryptoBarrierRvSviEnsembleParams,
+): boolean {
+	return (
+		areParamsValid(params) &&
+		Number.isFinite(params.rvWeight) &&
+		params.rvWeight >= 0 &&
+		params.rvWeight <= 1 &&
+		Number.isFinite(params.minCompletedRvHours) &&
+		params.minCompletedRvHours >= 10 &&
+		Number.isFinite(params.singleSviMaxTimeRatio) &&
+		params.singleSviMaxTimeRatio >= 1 &&
+		Number.isFinite(params.diurnalLookbackDays) &&
+		params.diurnalLookbackDays > 0 &&
+		Number.isFinite(params.monitoringStepYears) &&
+		params.monitoringStepYears >= 0 &&
+		(params.sviVrpScale === undefined ||
+			(Number.isFinite(params.sviVrpScale) && params.sviVrpScale > 0)) &&
+		(params.totalVarScale === undefined ||
+			(Number.isFinite(params.totalVarScale) && params.totalVarScale > 0)) &&
+		(params.maxAbsDriftAnn === undefined ||
+			(Number.isFinite(params.maxAbsDriftAnn) && params.maxAbsDriftAnn >= 0)) &&
+		(params.maxCarryAgeMs === undefined ||
+			(Number.isFinite(params.maxCarryAgeMs) && params.maxCarryAgeMs >= 0))
+	);
+}
+
+/**
+ * Evaluate the causal one-touch barrier RV+SVI ensemble using drifted
+ * GBM + Student-t3 scale mixture with Broadie-Glasserman-Kou discrete
+ * monitoring shift (`story.5074`, `spike.5050`).
+ */
+export function evaluateCryptoBarrierRvSviEnsemble(
+	state: CryptoBarrierRvSviEnsembleState,
+	params: CryptoBarrierRvSviEnsembleParams = DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS,
+): FairValueResult {
+	if (!areBarrierEnsembleParamsValid(params)) {
+		return fail(
+			"invalid_params",
+			"invalid_barrier_ensemble_params",
+			state.asOfMs,
+		);
+	}
+	if (!Number.isFinite(state.asOfMs) || !Number.isFinite(state.expiryAtMs)) {
+		return fail("invalid_state", "invalid_clock_fields", state.asOfMs);
+	}
+	if (!Number.isFinite(state.spot) || state.spot <= 0) {
+		return fail("invalid_state", "invalid_spot", state.asOfMs);
+	}
+	if (!Number.isFinite(state.barrier) || state.barrier <= 0) {
+		return fail("invalid_state", "invalid_barrier", state.asOfMs);
+	}
+	if (state.touchDir !== "up" && state.touchDir !== "down") {
+		return fail("invalid_state", "invalid_touch_direction", state.asOfMs);
+	}
+	if (
+		state.driftAnn !== undefined &&
+		state.driftAnn !== null &&
+		!Number.isFinite(state.driftAnn)
+	) {
+		return fail("invalid_state", "invalid_drift", state.asOfMs);
+	}
+	if (
+		state.monitoringStepYears !== undefined &&
+		state.monitoringStepYears !== null &&
+		(!Number.isFinite(state.monitoringStepYears) ||
+			state.monitoringStepYears < 0)
+	) {
+		return fail("invalid_state", "invalid_monitoring_step", state.asOfMs);
+	}
+
+	const spotCheck = validateCausalTimestamp(
+		state.spotObservedAtMs,
+		state.asOfMs,
+		params.maxSpotAgeMs,
+		"spot",
+	);
+	if (!spotCheck.ok) {
+		return fail(spotCheck.reason, spotCheck.detail, state.asOfMs);
+	}
+
+	const inverted = state.inverted === true;
+	const crossed =
+		state.touchDir === "up"
+			? state.spot >= state.barrier
+			: state.spot <= state.barrier;
+	if (state.alreadyTouched === true || crossed) {
+		return buildFairValueEstimate({
+			modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+			modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+			vertical: "crypto",
+			pStar: inverted ? 0 : 1,
+			uncertaintyProb: 0,
+			sigmaLogit: null,
+			observedAtMs: state.spotObservedAtMs,
+			asOfMs: state.asOfMs,
+			sourceId: "fair_value:crypto_barrier_drifted_sv_t3_bgk",
+			regime: "barrier_already_touched",
+			diagnostics: {
+				contractKind: "one_touch_barrier",
+				alreadyTouchedFlag: state.alreadyTouched === true,
+				spotCrossedBarrier: crossed,
+				inverted,
+				issuedAtMs: state.asOfMs,
+				spotObservedAtMs: state.spotObservedAtMs,
+			},
+		});
+	}
+
+	if (state.expiryAtMs <= state.asOfMs) {
+		return fail("unsupported_contract", "at_or_past_expiry", state.asOfMs);
+	}
+	const rvCheck = validateCausalTimestamp(
+		state.rvObservedAtMs,
+		state.asOfMs,
+		params.maxSigmaAgeMs,
+		"sigma",
+	);
+	if (!rvCheck.ok) {
+		return fail(rvCheck.reason, rvCheck.detail, state.asOfMs);
+	}
+
+	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
+	const maxAbsDriftAnn = params.maxAbsDriftAnn ?? 0.5;
+	let carryRes: Extract<CryptoCarryResolutionResult, { ok: true }> | null =
+		null;
+	if (state.carry !== undefined && state.carry !== null) {
+		const resolved = resolveCryptoCarryForwardAndDrift({
+			spot: state.spot,
+			rawTYears,
+			asOfMs: state.asOfMs,
+			carry: state.carry,
+			config: {
+				signalMode: "rn_blend",
+				driftBeta: 1,
+				maxAbsCarryAnn: Math.max(EPS, maxAbsDriftAnn),
+				maxAbsDriftAnn: Math.max(EPS, maxAbsDriftAnn),
+				maxCarryAgeMs: params.maxCarryAgeMs,
+			},
+		});
+		if (!resolved.ok) {
+			return fail(resolved.reason, resolved.detail, state.asOfMs);
+		}
+		carryRes = resolved;
+	} else if (params.requireCarry === true) {
+		return fail(
+			"insufficient_history",
+			"carry_snapshot_unavailable",
+			state.asOfMs,
+		);
+	}
+
+	const completed = state.hourlyRv
+		.filter(
+			(h) =>
+				Number.isFinite(h.hourStartMs) &&
+				Number.isFinite(h.rvSumSq) &&
+				h.rvSumSq >= 0 &&
+				h.hourStartMs + HOUR_MS <= state.asOfMs,
+		)
+		.sort((a, b) => a.hourStartMs - b.hourStartMs);
+	if (completed.length < params.minCompletedRvHours) {
+		return fail("insufficient_history", "insufficient_hourly_rv", state.asOfMs);
+	}
+	const slice7d = completed.slice(-168);
+	const slice24h = slice7d.slice(-24);
+	const sigma7d = computeRealizedVolFromHourlyRv(slice7d);
+	const sigma24h = computeRealizedVolFromHourlyRv(slice24h);
+	if (sigma7d === null || sigma24h === null) {
+		return fail("insufficient_history", "invalid_realized_vol", state.asOfMs);
+	}
+
+	let diurnalProfile: DiurnalVarianceProfile;
+	if (state.diurnalProfile !== undefined && state.diurnalProfile !== null) {
+		diurnalProfile = state.diurnalProfile;
+	} else {
+		const windowStartMs = state.asOfMs - params.diurnalLookbackDays * DAY_MS;
+		const maxDiurnalBars = Math.ceil(params.diurnalLookbackDays * 24) + 1;
+		const samples: HourlyVarianceSample[] = [];
+		for (const h of completed.slice(-maxDiurnalBars)) {
+			if (h.hourStartMs < windowStartMs) continue;
+			samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
+		}
+		diurnalProfile = buildCausalDiurnalVarianceProfile(samples, state.asOfMs);
+	}
+	const diurnalMult = computeDiurnalVarianceMultiplier(
+		state.asOfMs,
+		state.expiryAtMs,
+		diurnalProfile,
+	);
+	const rvSigmaEff = Math.sqrt(
+		params.shortVolWeight * sigma24h * sigma24h +
+			(1 - params.shortVolWeight) * sigma7d * sigma7d,
+	);
+	const rvW = rvSigmaEff * rvSigmaEff * rawTYears * diurnalMult;
+	if (!Number.isFinite(rvW) || rvW <= 0) {
+		return fail("invalid_state", "invalid_rv_total_variance", state.asOfMs);
+	}
+
+	const futureSlices = state.sviSlices
+		.filter((s) => Number.isFinite(s.expiryMs) && s.expiryMs > state.asOfMs)
+		.sort((a, b) => a.expiryMs - b.expiryMs);
+	const lowers = futureSlices.filter((s) => s.expiryMs <= state.expiryAtMs);
+	const uppers = futureSlices.filter((s) => s.expiryMs >= state.expiryAtMs);
+	const lower = lowers[lowers.length - 1] ?? null;
+	const upper = uppers[0] ?? null;
+
+	const targetForward = carryRes !== null ? carryRes.forwardRn : state.spot;
+	let sviW: number | null = null;
+	let sviPath: "bracketed_interp" | "single_diurnal_scaled" | "rv_fallback" =
+		"rv_fallback";
+	let sviObservedAtMs: number | null = null;
+	let lastSviRefusal: FairValueRefusal | null = null;
+
+	if (lower && upper && lower.expiryMs < upper.expiryMs) {
+		const scaledLower = scaleSviExpirySlice(
+			lower,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		const scaledUpper = scaleSviExpirySlice(
+			upper,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		if (!scaledLower.ok) {
+			if (scaledLower.refusal.reason === "future_observation_leak") {
+				return scaledLower.refusal;
+			}
+			lastSviRefusal = scaledLower.refusal;
+		} else if (!scaledUpper.ok) {
+			if (scaledUpper.refusal.reason === "future_observation_leak") {
+				return scaledUpper.refusal;
+			}
+			lastSviRefusal = scaledUpper.refusal;
+		} else {
+			const alpha = computeDiurnalVarianceFraction(
+				state.asOfMs,
+				lower.expiryMs,
+				state.expiryAtMs,
+				upper.expiryMs,
+				diurnalProfile,
+			);
+			const bEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "one_touch_barrier",
+					touchDir: state.touchDir,
+					barrier: state.barrier,
+					alreadyTouched: false,
+					spot: state.spot,
+					spotObservedAtMs: state.spotObservedAtMs,
+					sigmaShortAnn: sigma24h,
+					sigmaLongAnn: sigma7d,
+					sigmaObservedAtMs: state.rvObservedAtMs,
+					expiryAtMs: state.expiryAtMs,
+					asOfMs: state.asOfMs,
+					barrierPricingMode: "reflection",
+					sviBracketingSlices: {
+						lower: scaledLower.value,
+						upper: scaledUpper.value,
+						varianceFraction: alpha,
+						targetForward,
+					},
+				},
+				{ ...params, barrierVolScale: 1 },
+			);
+			if (bEst.ok) {
+				const extracted = extractTotalVariance(bEst);
+				if (extracted !== null) {
+					sviW = extracted;
+					sviPath = "bracketed_interp";
+					sviObservedAtMs = Math.min(lower.observedAtMs, upper.observedAtMs);
+				}
+			} else {
+				if (bEst.reason === "future_observation_leak") return bEst;
+				lastSviRefusal = bEst;
+			}
+		}
+	}
+
+	if (sviW === null && upper) {
+		const scaledUpper = scaleSviExpirySlice(
+			upper,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		if (!scaledUpper.ok) {
+			if (scaledUpper.refusal.reason === "future_observation_leak") {
+				return scaledUpper.refusal;
+			}
+			lastSviRefusal = scaledUpper.refusal;
+		} else {
+			const relDiurnal =
+				computeDiurnalVarianceMultiplier(
+					state.asOfMs,
+					state.expiryAtMs,
+					diurnalProfile,
+				) /
+				Math.max(
+					1e-6,
+					computeDiurnalVarianceMultiplier(
+						state.asOfMs,
+						upper.expiryMs,
+						diurnalProfile,
+					),
+				);
+			const sEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "one_touch_barrier",
+					touchDir: state.touchDir,
+					barrier: state.barrier,
+					alreadyTouched: false,
+					spot: state.spot,
+					spotObservedAtMs: state.spotObservedAtMs,
+					sigmaShortAnn: sigma24h,
+					sigmaLongAnn: sigma7d,
+					sigmaObservedAtMs: state.rvObservedAtMs,
+					expiryAtMs: state.expiryAtMs,
+					asOfMs: state.asOfMs,
+					diurnalVarianceMultiplier: relDiurnal,
+					barrierPricingMode: "reflection",
+					sviSlice: {
+						...scaledUpper.value,
+						forward: targetForward,
+					},
+				},
+				{
+					...params,
+					barrierVolScale: 1,
+					maxSviTimeRatio: params.singleSviMaxTimeRatio,
+				},
+			);
+			if (sEst.ok) {
+				const extracted = extractTotalVariance(sEst);
+				if (extracted !== null) {
+					sviW = extracted;
+					sviPath = "single_diurnal_scaled";
+					sviObservedAtMs = upper.observedAtMs;
+				}
+			} else {
+				if (sEst.reason === "future_observation_leak") return sEst;
+				lastSviRefusal = sEst;
+			}
+		}
+	}
+
+	if (sviW === null && params.requireSvi) {
+		return fail(
+			lastSviRefusal?.reason ?? "insufficient_history",
+			lastSviRefusal?.detail ?? "svi_surface_unavailable",
+			state.asOfMs,
+		);
+	}
+
+	const sviVrpScale = params.sviVrpScale ?? 1;
+	const totalVarScale = params.totalVarScale ?? 1;
+	const scaledSviW = sviW !== null ? sviW * sviVrpScale : null;
+	const baseWBlend =
+		scaledSviW !== null && params.rvWeight < 1
+			? blendTotalVariance(rvW, scaledSviW, params.rvWeight)
+			: rvW;
+	const wBlend = baseWBlend !== null ? baseWBlend * totalVarScale : null;
+	if (wBlend === null || !Number.isFinite(wBlend) || wBlend <= 0) {
+		return fail(
+			"invalid_state",
+			"invalid_blended_total_variance",
+			state.asOfMs,
+		);
+	}
+	const sigmaBlend = Math.sqrt(wBlend / rawTYears);
+	if (!Number.isFinite(sigmaBlend) || sigmaBlend <= 0) {
+		return fail(
+			"invalid_state",
+			"invalid_blended_total_variance",
+			state.asOfMs,
+		);
+	}
+	const driftAnn =
+		state.driftAnn !== undefined && state.driftAnn !== null
+			? clampSymmetric(state.driftAnn, maxAbsDriftAnn)
+			: params.useCarryDrift !== false && carryRes !== null
+				? clampSymmetric(carryRes.rnCarryAnn, maxAbsDriftAnn)
+				: 0;
+	const monitoringStepYears =
+		state.monitoringStepYears !== undefined &&
+		state.monitoringStepYears !== null
+			? state.monitoringStepYears
+			: params.monitoringStepYears;
+	const barrierVolScale = params.barrierVolScale ?? 1;
+
+	const ensEst = evaluateCryptoDistributionFairValue(
+		{
+			contractKind: "one_touch_barrier",
+			touchDir: state.touchDir,
+			barrier: state.barrier,
+			alreadyTouched: false,
+			spot: state.spot,
+			spotObservedAtMs: state.spotObservedAtMs,
+			sigmaShortAnn: sigmaBlend,
+			sigmaLongAnn: sigmaBlend,
+			sigmaObservedAtMs: state.rvObservedAtMs,
+			expiryAtMs: state.expiryAtMs,
+			asOfMs: state.asOfMs,
+			diurnalVarianceMultiplier: 1,
+			driftAnn,
+			monitoringStepYears,
+			barrierPricingMode: "drifted_sv_t3_bgk",
+		},
+		{
+			...params,
+			barrierVolScale,
+		},
+	);
+	if (!ensEst.ok) return ensEst;
+	const pStar = inverted ? 1 - ensEst.pStar : ensEst.pStar;
+	let observedAtMs = Math.min(state.spotObservedAtMs, state.rvObservedAtMs);
+	if (sviObservedAtMs !== null) {
+		observedAtMs = Math.min(observedAtMs, sviObservedAtMs);
+	}
+	if (carryRes !== null) {
+		observedAtMs = Math.min(observedAtMs, carryRes.observedAtMs);
+	}
+	return buildFairValueEstimate({
+		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+		vertical: "crypto",
+		pStar,
+		uncertaintyProb: ensEst.uncertaintyProb,
+		sigmaLogit: ensEst.sigmaLogit,
+		observedAtMs,
+		asOfMs: state.asOfMs,
+		sourceId: "fair_value:crypto_barrier_drifted_sv_t3_bgk",
+		regime:
+			sviPath === "rv_fallback"
+				? "barrier_drifted_sv_t3_bgk_rv_fallback"
+				: "barrier_drifted_sv_t3_bgk_ensemble",
+		diagnostics: {
+			contractKind: "one_touch_barrier",
+			sviPath,
+			rvWeight: params.rvWeight,
+			rvW,
+			sviW,
+			wBlend,
+			sigmaBlend,
+			sigma24h,
+			sigma7d,
+			diurnalMult,
+			rawTYears,
+			sviVrpScale,
+			totalVarScale,
+			barrierVolScale,
+			driftAnn,
+			monitoringStepYears,
+			inverted,
+			...(carryRes !== null
+				? {
+						rnCarryAnn: carryRes.rnCarryAnn,
+						fundingBlendAnn: carryRes.fundingBlendAnn,
+						perpBasis: carryRes.perpBasis,
+					}
+				: {}),
 		},
 	});
 }
@@ -1725,20 +2590,55 @@ export interface CryptoRvSviEnsembleEvaluator {
 		readonly maxSpotAgeMs: number;
 		readonly maxRvAgeMs: number;
 		readonly maxSviAgeMs: number;
+		readonly forward?: number | null | undefined;
+		readonly driftAnn?: number | null | undefined;
+		readonly carry?: CryptoForwardCarrySnapshot | null | undefined;
+		readonly maxCarryAgeMs?: number | undefined;
+		readonly carrySignalMode?: CryptoCarrySignalMode | undefined;
+		readonly carryDriftBeta?: number | undefined;
+		readonly requireCarry?: boolean | undefined;
+	}): number | null;
+	evaluateBarrier(args: {
+		readonly barrier: number;
+		readonly touchDir: "up" | "down";
+		readonly alreadyTouched?: boolean | undefined;
+		readonly inverted: boolean;
+		readonly expiryAtMs: number;
+		readonly spot: number;
+		readonly spotObservedAtMs: number;
+		readonly rvCache: CryptoRvSviRvCache;
+		readonly rvObservedAtMs: number;
+		readonly sviCache: CryptoRvSviSurfaceCache;
+		readonly asOfMs: number;
+		readonly maxSpotAgeMs: number;
+		readonly maxRvAgeMs: number;
+		readonly maxSviAgeMs: number;
+		readonly driftAnn?: number | null | undefined;
+		readonly carry?: CryptoForwardCarrySnapshot | null | undefined;
+		readonly maxCarryAgeMs?: number | undefined;
+		readonly monitoringStepYears?: number | null | undefined;
+		readonly barrierVolScale?: number | undefined;
+		readonly requireSvi?: boolean | undefined;
+		readonly requireCarry?: boolean | undefined;
 	}): number | null;
 }
 
 /**
- * Build a pure, stateless `rv_svi_total_var_ensemble` evaluator suitable for
- * DI injection from `bootstrap/container.ts` into the Binance/Deribit adapter
- * without creating any adapter -> feature runtime import.
+ * Build a pure, stateless `rv_svi_total_var_ensemble` + barrier evaluator
+ * suitable for DI injection from `bootstrap/container.ts` into market-data
+ * adapters without creating any adapter -> feature runtime import.
  */
 export function createCryptoRvSviEnsembleEvaluator(
 	paramsOverride: Partial<CryptoRvSviEnsembleParams> = {},
+	barrierParamsOverride: Partial<CryptoBarrierRvSviEnsembleParams> = {},
 ): CryptoRvSviEnsembleEvaluator {
 	const baseParams: CryptoRvSviEnsembleParams = Object.freeze({
 		...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
 		...paramsOverride,
+	});
+	const baseBarrierParams: CryptoBarrierRvSviEnsembleParams = Object.freeze({
+		...DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS,
+		...barrierParamsOverride,
 	});
 	return {
 		prepareSurface(slices, receiptAtMs) {
@@ -1822,6 +2722,9 @@ export function createCryptoRvSviEnsembleEvaluator(
 					strike: args.strike,
 					spot: args.spot,
 					spotObservedAtMs: args.spotObservedAtMs,
+					...(args.forward !== undefined ? { forward: args.forward } : {}),
+					...(args.driftAnn !== undefined ? { driftAnn: args.driftAnn } : {}),
+					...(args.carry !== undefined ? { carry: args.carry } : {}),
 					hourlyRv: args.rvCache.hourlyRv,
 					rvObservedAtMs: args.rvObservedAtMs,
 					sviSlices: args.sviCache.slices,
@@ -1835,6 +2738,68 @@ export function createCryptoRvSviEnsembleEvaluator(
 					maxSpotAgeMs: args.maxSpotAgeMs,
 					maxSigmaAgeMs: args.maxRvAgeMs,
 					maxSviAgeMs: args.maxSviAgeMs,
+					...(args.maxCarryAgeMs !== undefined
+						? { maxCarryAgeMs: args.maxCarryAgeMs }
+						: {}),
+					...(args.carrySignalMode !== undefined
+						? { carrySignalMode: args.carrySignalMode }
+						: {}),
+					...(args.carryDriftBeta !== undefined
+						? { carryDriftBeta: args.carryDriftBeta }
+						: {}),
+					...(args.requireCarry !== undefined
+						? { requireCarry: args.requireCarry }
+						: {}),
+				},
+			);
+			const fact = toExternalFairFact(res);
+			return fact?.pStar ?? null;
+		},
+		evaluateBarrier(args) {
+			const sameHour =
+				Number.isFinite(args.asOfMs) &&
+				Number.isFinite(args.rvCache.asOfMs) &&
+				Math.floor(args.asOfMs / HOUR_MS) ===
+					Math.floor(args.rvCache.asOfMs / HOUR_MS);
+			const res = evaluateCryptoBarrierRvSviEnsemble(
+				{
+					touchDir: args.touchDir,
+					barrier: args.barrier,
+					...(args.alreadyTouched !== undefined
+						? { alreadyTouched: args.alreadyTouched }
+						: {}),
+					spot: args.spot,
+					spotObservedAtMs: args.spotObservedAtMs,
+					hourlyRv: args.rvCache.hourlyRv,
+					rvObservedAtMs: args.rvObservedAtMs,
+					sviSlices: args.sviCache.slices,
+					expiryAtMs: args.expiryAtMs,
+					asOfMs: args.asOfMs,
+					diurnalProfile: sameHour ? args.rvCache.diurnalProfile : undefined,
+					...(args.driftAnn !== undefined ? { driftAnn: args.driftAnn } : {}),
+					...(args.carry !== undefined ? { carry: args.carry } : {}),
+					...(args.monitoringStepYears !== undefined
+						? { monitoringStepYears: args.monitoringStepYears }
+						: {}),
+					inverted: args.inverted,
+				},
+				{
+					...baseBarrierParams,
+					maxSpotAgeMs: args.maxSpotAgeMs,
+					maxSigmaAgeMs: args.maxRvAgeMs,
+					maxSviAgeMs: args.maxSviAgeMs,
+					...(args.maxCarryAgeMs !== undefined
+						? { maxCarryAgeMs: args.maxCarryAgeMs }
+						: {}),
+					...(args.barrierVolScale !== undefined
+						? { barrierVolScale: args.barrierVolScale }
+						: {}),
+					...(args.requireSvi !== undefined
+						? { requireSvi: args.requireSvi }
+						: {}),
+					...(args.requireCarry !== undefined
+						? { requireCarry: args.requireCarry }
+						: {}),
 				},
 			);
 			const fact = toExternalFairFact(res);

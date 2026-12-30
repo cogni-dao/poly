@@ -20,6 +20,8 @@ import {
 	blendTotalVariance,
 	broadieGlassermanKouBarrierDistance,
 	buildCausalDiurnalVarianceProfile,
+	CRYPTO_FORWARD_FUNDING_VRP_ENSEMBLE_PARAMS,
+	CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS,
 	computeAnnualizedForwardCarry,
 	computeCarryAnchoredForward,
 	computeDiurnalVarianceFraction,
@@ -27,10 +29,12 @@ import {
 	computeRealizedVolFromHourlyRv,
 	createCryptoRvSviEnsembleEvaluator,
 	cryptoDistributionFairValueModel,
+	DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS,
 	DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
 	DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
 	digitalAboveProb,
 	digitalBucketProb,
+	evaluateCryptoBarrierRvSviEnsemble,
 	evaluateCryptoDistributionFairValue,
 	evaluateCryptoRvSviTotalVarEnsemble,
 	evaluateNegRiskParityFairValue,
@@ -49,6 +53,7 @@ import {
 	oneTouchReflectionProb,
 	oneTouchStudentT3ScaleMixtureProb,
 	poissonPmfTable,
+	resolveCryptoCarryForwardAndDrift,
 	sigmoid,
 	skellamOutcomeProbs,
 	solvePowerDevigExponent,
@@ -2127,5 +2132,486 @@ describe("Shared SVI fitter, hourly RV helpers, and rv_svi_total_var_ensemble", 
 				driftAnn: Number.NaN,
 			}),
 		).toMatchObject({ ok: false, reason: "invalid_state" });
+	});
+
+	it("wires carry forward resolver, VRP/funding presets, skew sign tests, reflection diagnostics fix, and drifted BGK barrier ensemble", () => {
+		const S = 90_000;
+		const K = 91_000;
+		const tYears = 12 / (365 * 24);
+		const expiryAtMs = AS_OF_MS + 12 * HOUR_MS;
+
+		// 1. resolveCryptoCarryForwardAndDrift modes, clamps, and causal refusals.
+		const carry = {
+			observedAtMs: AS_OF_MS - 5_000,
+			datedCarryAnn: 0.08,
+			deribitFundingAnn: 0.04,
+			binanceFundingAnn: 0.06,
+			deribitPerpBasis: 0.0005,
+			binancePerpBasis: 0.0003,
+			indexPrice: 89_990,
+		};
+		const cBlend = resolveCryptoCarryForwardAndDrift({
+			spot: S,
+			rawTYears: tYears,
+			asOfMs: AS_OF_MS,
+			carry,
+		});
+		expect(cBlend.ok).toBe(true);
+		if (!cBlend.ok) return;
+		expect(cBlend.fundingBlendAnn).toBeCloseTo(0.05, 12);
+		expect(cBlend.rnCarryAnn).toBeCloseTo(0.065, 12);
+		expect(cBlend.perpBasis).toBeCloseTo(0.0004, 12);
+		expect(cBlend.forwardRn).toBeCloseTo(S * Math.exp(0.065 * tYears), 8);
+
+		const cDated = resolveCryptoCarryForwardAndDrift({
+			spot: S,
+			rawTYears: tYears,
+			asOfMs: AS_OF_MS,
+			carry,
+			config: { signalMode: "rn_dated" },
+		});
+		const cFund = resolveCryptoCarryForwardAndDrift({
+			spot: S,
+			rawTYears: tYears,
+			asOfMs: AS_OF_MS,
+			carry,
+			config: { signalMode: "rn_funding" },
+		});
+		const cBasis = resolveCryptoCarryForwardAndDrift({
+			spot: S,
+			rawTYears: tYears,
+			asOfMs: AS_OF_MS,
+			carry,
+			config: { signalMode: "perp_basis" },
+		});
+		const cSpread = resolveCryptoCarryForwardAndDrift({
+			spot: S,
+			rawTYears: tYears,
+			asOfMs: AS_OF_MS,
+			carry,
+			config: { signalMode: "funding_minus_dated" },
+		});
+		expect(cDated.ok && cFund.ok && cBasis.ok && cSpread.ok).toBe(true);
+		if (cDated.ok && cFund.ok && cBasis.ok && cSpread.ok) {
+			expect(cDated.signalAnn).toBeCloseTo(0.08, 12);
+			expect(cFund.signalAnn).toBeCloseTo(0.05, 12);
+			expect(cBasis.signalAnn).toBeCloseTo(0.0004 / tYears, 8);
+			expect(cSpread.signalAnn).toBeCloseTo(-0.03, 12);
+		}
+
+		expect(
+			resolveCryptoCarryForwardAndDrift({
+				spot: S,
+				rawTYears: tYears,
+				asOfMs: AS_OF_MS,
+				carry: { ...carry, observedAtMs: AS_OF_MS + 100 },
+			}),
+		).toMatchObject({ ok: false, reason: "future_observation_leak" });
+		expect(
+			resolveCryptoCarryForwardAndDrift({
+				spot: S,
+				rawTYears: tYears,
+				asOfMs: AS_OF_MS,
+				carry: { ...carry, observedAtMs: AS_OF_MS - 400_000 },
+			}),
+		).toMatchObject({ ok: false, reason: "stale_observation" });
+		expect(
+			resolveCryptoCarryForwardAndDrift({
+				spot: S,
+				rawTYears: tYears,
+				asOfMs: AS_OF_MS,
+				carry: { ...carry, datedCarryAnn: Number.NaN },
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_state" });
+		expect(
+			resolveCryptoCarryForwardAndDrift({
+				spot: S,
+				rawTYears: tYears,
+				asOfMs: AS_OF_MS,
+				carry: { ...carry, indexPrice: -10 },
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_state" });
+
+		// 2. wia-4cfc6a1f nit: one_touch_barrier reflection omits forwardAnchor/driftAnn diagnostics.
+		const reflDiag = evaluateCryptoDistributionFairValue({
+			contractKind: "one_touch_barrier",
+			touchDir: "up",
+			barrier: 95_000,
+			spot: S,
+			forward: 90_500,
+			driftAnn: 0.25,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			sigmaShortAnn: 0.55,
+			sigmaObservedAtMs: AS_OF_MS - 1_000,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+			barrierPricingMode: "reflection",
+		});
+		expect(reflDiag.ok).toBe(true);
+		if (reflDiag.ok) {
+			expect("forwardAnchor" in reflDiag.diagnostics).toBe(false);
+			expect("driftAnn" in reflDiag.diagnostics).toBe(false);
+		}
+
+		// 3. ABSENT_IS_OLD, skewWeight > 0 sign tests, and skewVrpBeta clamping on ensemble.
+		const klines = Array.from({ length: 40 }, (_, i) => ({
+			openMs: AS_OF_MS - (40 - i) * HOUR_MS,
+			closeMs: AS_OF_MS - (39 - i) * HOUR_MS,
+			close: 90_000 * (i % 2 === 0 ? 1.003 : 0.997),
+		}));
+		const hourlyRv = aggregateKlinesToHourlyRv(klines);
+		const lowerExp = AS_OF_MS + 6 * HOUR_MS;
+		const upperExp = AS_OF_MS + 30 * HOUR_MS;
+		const makeSkewPts = (ivBase: number, slope: number, tY: number) =>
+			[-0.12, -0.06, -0.02, 0, 0.02, 0.06, 0.12].map((k) => ({
+				k,
+				w: (ivBase + slope * k + 0.35 * k * k) ** 2 * tY,
+			}));
+		const negLow = fitRawSviSlice(
+			makeSkewPts(0.55, -0.25, (lowerExp - AS_OF_MS) / (365 * DAY_MS)),
+			(lowerExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		const negUp = fitRawSviSlice(
+			makeSkewPts(0.58, -0.25, (upperExp - AS_OF_MS) / (365 * DAY_MS)),
+			(upperExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		const posLow = fitRawSviSlice(
+			makeSkewPts(0.55, 0.25, (lowerExp - AS_OF_MS) / (365 * DAY_MS)),
+			(lowerExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		const posUp = fitRawSviSlice(
+			makeSkewPts(0.58, 0.25, (upperExp - AS_OF_MS) / (365 * DAY_MS)),
+			(upperExp - AS_OF_MS) / (365 * DAY_MS),
+		);
+		expect(negLow && negUp && posLow && posUp).toBeTruthy();
+		if (!negLow || !negUp || !posLow || !posUp) return;
+
+		const negSlices = [
+			{
+				expiryMs: lowerExp,
+				forward: S,
+				observedAtMs: AS_OF_MS - 1_000,
+				tYears: (lowerExp - AS_OF_MS) / (365 * DAY_MS),
+				svi: negLow.params,
+			},
+			{
+				expiryMs: upperExp,
+				forward: S,
+				observedAtMs: AS_OF_MS - 1_000,
+				tYears: (upperExp - AS_OF_MS) / (365 * DAY_MS),
+				svi: negUp.params,
+			},
+		];
+		const posSlices = [
+			{
+				expiryMs: lowerExp,
+				forward: S,
+				observedAtMs: AS_OF_MS - 1_000,
+				tYears: (lowerExp - AS_OF_MS) / (365 * DAY_MS),
+				svi: posLow.params,
+			},
+			{
+				expiryMs: upperExp,
+				forward: S,
+				observedAtMs: AS_OF_MS - 1_000,
+				tYears: (upperExp - AS_OF_MS) / (365 * DAY_MS),
+				svi: posUp.params,
+			},
+		];
+		const ensNegZeroSkew = evaluateCryptoRvSviTotalVarEnsemble({
+			direction: "above",
+			strike: K,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			hourlyRv,
+			rvObservedAtMs: AS_OF_MS - 1_000,
+			sviSlices: negSlices,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		const ensNegSkew = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewWeight: 1.0 },
+		);
+		const ensNegSkewBelow = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "below",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewWeight: 1.0 },
+		);
+		const ensPosZeroSkew = evaluateCryptoRvSviTotalVarEnsemble({
+			direction: "above",
+			strike: K,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			hourlyRv,
+			rvObservedAtMs: AS_OF_MS - 1_000,
+			sviSlices: posSlices,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+		});
+		const ensPosSkew = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: posSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewWeight: 1.0 },
+		);
+		expect(
+			ensNegZeroSkew.ok &&
+				ensNegSkew.ok &&
+				ensNegSkewBelow.ok &&
+				ensPosZeroSkew.ok &&
+				ensPosSkew.ok,
+		).toBe(true);
+		if (
+			ensNegZeroSkew.ok &&
+			ensNegSkew.ok &&
+			ensNegSkewBelow.ok &&
+			ensPosZeroSkew.ok &&
+			ensPosSkew.ok
+		) {
+			// Negative dw/dk increases P(S_T > K) and decreases P(S_T < K); positive reverses.
+			expect(ensNegSkew.pStar).toBeGreaterThan(ensNegZeroSkew.pStar);
+			expect(ensNegSkew.pStar + ensNegSkewBelow.pStar).toBeCloseTo(1, 12);
+			expect(ensPosSkew.pStar).toBeLessThan(ensPosZeroSkew.pStar);
+		}
+
+		const ensZeroBeta = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewVrpBeta: 0 },
+		);
+		const ensWithBeta = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewVrpBeta: 0.5 },
+		);
+		expect(ensZeroBeta.ok && ensWithBeta.ok && ensNegZeroSkew.ok).toBe(true);
+		if (ensZeroBeta.ok && ensWithBeta.ok && ensNegZeroSkew.ok) {
+			expect(ensZeroBeta.pStar).toBe(ensNegZeroSkew.pStar);
+			expect(Number.isFinite(ensWithBeta.pStar)).toBe(true);
+		}
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(
+				{
+					direction: "above",
+					strike: K,
+					spot: S,
+					spotObservedAtMs: AS_OF_MS - 1_000,
+					hourlyRv,
+					rvObservedAtMs: AS_OF_MS - 1_000,
+					sviSlices: negSlices,
+					expiryAtMs,
+					asOfMs: AS_OF_MS,
+				},
+				{ ...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS, skewVrpBeta: 3.5 },
+			),
+		).toMatchObject({ ok: false, reason: "invalid_params" });
+
+		// Frozen forward/VRP presets require carry and match evaluator parity.
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(
+				{
+					direction: "above",
+					strike: K,
+					spot: S,
+					spotObservedAtMs: AS_OF_MS - 1_000,
+					hourlyRv,
+					rvObservedAtMs: AS_OF_MS - 1_000,
+					sviSlices: negSlices,
+					expiryAtMs,
+					asOfMs: AS_OF_MS,
+				},
+				CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS,
+			),
+		).toMatchObject({ ok: false, reason: "insufficient_history" });
+
+		const fwdDirect = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				carry,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS,
+		);
+		const fundDirect = evaluateCryptoRvSviTotalVarEnsemble(
+			{
+				direction: "above",
+				strike: K,
+				spot: S,
+				spotObservedAtMs: AS_OF_MS - 1_000,
+				carry,
+				hourlyRv,
+				rvObservedAtMs: AS_OF_MS - 1_000,
+				sviSlices: negSlices,
+				expiryAtMs,
+				asOfMs: AS_OF_MS,
+			},
+			CRYPTO_FORWARD_FUNDING_VRP_ENSEMBLE_PARAMS,
+		);
+		expect(fwdDirect.ok && fundDirect.ok).toBe(true);
+		if (fwdDirect.ok && fundDirect.ok) {
+			// datedCarryAnn=0.08 > fundingBlend=0.05 -> rn_blend forward > rn_funding forward.
+			expect(fwdDirect.pStar).toBeGreaterThan(fundDirect.pStar);
+		}
+
+		// 4. evaluateCryptoBarrierRvSviEnsemble + evaluator.evaluateBarrier parity, Doob, BGK, touch lock.
+		const barrierState = {
+			touchDir: "up" as const,
+			barrier: 94_000,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			hourlyRv,
+			rvObservedAtMs: AS_OF_MS - 1_000,
+			sviSlices: negSlices,
+			expiryAtMs,
+			asOfMs: AS_OF_MS,
+			carry,
+			inverted: false,
+		};
+		const bRes = evaluateCryptoBarrierRvSviEnsemble(barrierState);
+		const bInv = evaluateCryptoBarrierRvSviEnsemble({
+			...barrierState,
+			inverted: true,
+		});
+		const bZeroDrift = evaluateCryptoBarrierRvSviEnsemble(
+			{ ...barrierState, carry: null, driftAnn: 0 },
+			{ ...DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS, useCarryDrift: false },
+		);
+		const bCoarseBgk = evaluateCryptoBarrierRvSviEnsemble(
+			{ ...barrierState, monitoringStepYears: 5 / (365 * 1440) },
+			DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS,
+		);
+		const bTouched = evaluateCryptoBarrierRvSviEnsemble({
+			...barrierState,
+			spot: 94_000,
+		});
+		const bTouchedInv = evaluateCryptoBarrierRvSviEnsemble({
+			...barrierState,
+			alreadyTouched: true,
+			inverted: true,
+		});
+		expect(
+			bRes.ok &&
+				bInv.ok &&
+				bZeroDrift.ok &&
+				bCoarseBgk.ok &&
+				bTouched.ok &&
+				bTouchedInv.ok,
+		).toBe(true);
+		if (
+			bRes.ok &&
+			bInv.ok &&
+			bZeroDrift.ok &&
+			bCoarseBgk.ok &&
+			bTouched.ok &&
+			bTouchedInv.ok
+		) {
+			expect(bRes.sourceId).toBe("fair_value:crypto_barrier_drifted_sv_t3_bgk");
+			expect(bRes.pStar + bInv.pStar).toBeCloseTo(1, 12);
+			// Doob martingale upper bound for zero-drift up-barrier: P_up <= S / B.
+			expect(bZeroDrift.pStar).toBeLessThanOrEqual(S / 94_000 + 1e-12);
+			// Coarser discrete monitoring lowers touch probability (BGK shift).
+			expect(bCoarseBgk.pStar).toBeLessThan(bRes.pStar);
+			// Positive carry drift raises up-barrier touch probability.
+			expect(bRes.pStar).toBeGreaterThan(bZeroDrift.pStar);
+			expect(bTouched.pStar).toBe(1);
+			expect(bTouchedInv.pStar).toBe(0);
+		}
+		expect(
+			evaluateCryptoBarrierRvSviEnsemble({
+				...barrierState,
+				carry: { ...carry, observedAtMs: AS_OF_MS + 500 },
+			}),
+		).toMatchObject({ ok: false, reason: "future_observation_leak" });
+
+		// Evaluator parity check.
+		const evaluator = createCryptoRvSviEnsembleEvaluator(
+			CRYPTO_FORWARD_VRP_ENSEMBLE_PARAMS,
+			DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS,
+		);
+		const rvCache = {
+			asOfMs: AS_OF_MS,
+			hourlyRv,
+			diurnalProfile: buildCausalDiurnalVarianceProfile(
+				hourlyRv.map((h) => ({
+					hourStartMs: h.hourStartMs,
+					variance: h.rvSumSq,
+				})),
+				AS_OF_MS,
+			),
+		};
+		const sviCache = { receiptAtMs: AS_OF_MS - 1_000, slices: negSlices };
+		const pBarEval = evaluator.evaluateBarrier({
+			barrier: 94_000,
+			touchDir: "up",
+			inverted: false,
+			expiryAtMs,
+			spot: S,
+			spotObservedAtMs: AS_OF_MS - 1_000,
+			rvCache,
+			rvObservedAtMs: AS_OF_MS - 1_000,
+			sviCache,
+			asOfMs: AS_OF_MS,
+			maxSpotAgeMs: DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS.maxSpotAgeMs,
+			maxRvAgeMs: DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS.maxSigmaAgeMs,
+			maxSviAgeMs: DEFAULT_CRYPTO_BARRIER_ENSEMBLE_PARAMS.maxSviAgeMs,
+			carry,
+		});
+		expect(pBarEval).not.toBeNull();
+		if (bRes.ok) {
+			expect(Math.abs((pBarEval as number) - bRes.pStar)).toBeLessThan(1e-12);
+		}
 	});
 });
