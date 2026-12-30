@@ -2,12 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
+import {
+	POLY_ALL_ALGORITHMS_ID,
+	PolyAccountAlgorithmNetPnlQuerySchema,
+	PolyAccountAlgorithmNetPnlResponseSchema,
+} from "@cogni/poly-node-contracts";
 /**
  * `poly.algorithm-net-pnl@1` (task.1791071044): params strictness, the composer's net P&L,
  * each refusal row of the design atom `independent-paper-pnl-design`, a valid control per
  * output, and fresh capability authorization for every output. No database.
  */
 import type { CalculatorContext } from "@cogni-dao/metrics";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
 	ALGORITHM_NET_PNL_BUDGET,
@@ -18,8 +24,10 @@ import {
 	netPerMarket,
 } from "@/bootstrap/capabilities/algorithm-net-pnl-calculator";
 import {
+	algorithmNetPnlSelect,
 	composeAlgorithmNetPnl,
 	type RawAlgorithmNetPnlRow,
+	type RawFamilyBreakdown,
 } from "@/features/wallet-analysis/server/algorithm-net-pnl-read";
 
 const ACCOUNT = "9d6b6c9e-6a3b-4b36-8a2e-2f6f9c7d1a01";
@@ -582,5 +590,292 @@ describe("poly.algorithm-net-pnl@1 last_markets mode (task.1791071206 slice B)",
 		expect(
 			composeLast(5, { oldest_resolved_at: null }).settled.oldest_resolved_at,
 		).toBeNull();
+	});
+});
+
+describe('poly.algorithm-net-pnl@1 portfolio algorithm_id="all" (task.1791071429)', () => {
+	const familyRow = (
+		algorithm_id: string,
+		over: Partial<RawFamilyBreakdown> = {},
+	): RawFamilyBreakdown => ({
+		algorithm_id,
+		markets: 2,
+		fills: 4,
+		buy_cost: "10.0",
+		sell_proceeds: "0",
+		settlement: "12.0",
+		fees: "0",
+		maker_fills: 4,
+		recorded_fee_fills: 0,
+		unknown_fee_fills: 0,
+		fill_size_unknown: 0,
+		net_short_tokens: 0,
+		outcome_conflicts: 0,
+		lookback_truncated: 0,
+		open_markets: 0,
+		open_cost: "0",
+		...over,
+	});
+
+	const composeAll = (
+		families: RawFamilyBreakdown[],
+		over: Partial<RawAlgorithmNetPnlRow> = {},
+	) =>
+		composeAlgorithmNetPnl({
+			accountId: ACCOUNT,
+			query: {
+				algorithm_id: POLY_ALL_ALGORITHMS_ID,
+				mode: "live",
+				window_start: START,
+				window_end: END,
+			},
+			lookbackStart: "2026-11-06T00:00:00.000Z",
+			row: row({
+				modes: ["live"],
+				by_family: families,
+				...over,
+			}),
+		});
+
+	it("validates query, response, and calculator params strictly", () => {
+		expect(
+			AlgorithmNetPnlParamsSchema.safeParse({
+				algorithm_id: "all",
+				billing_account_id: ACCOUNT,
+				mode: "live",
+				days: 7,
+				output: "net_pnl",
+			}).success,
+		).toBe(true);
+		expect(
+			AlgorithmNetPnlParamsSchema.safeParse({
+				algorithm_id: "all",
+				billing_account_id: ACCOUNT,
+				days: 7,
+				output: "net_pnl",
+			}).success,
+		).toBe(false);
+		expect(
+			AlgorithmNetPnlParamsSchema.safeParse({
+				algorithm_id: MAKER,
+				billing_account_id: ACCOUNT,
+				mode: "paper",
+				last_markets: 20,
+				output: "edge_pct",
+			}).success,
+		).toBe(false);
+		expect(
+			PolyAccountAlgorithmNetPnlQuerySchema.safeParse({
+				billing_account_id: ACCOUNT,
+				algorithm_id: "all",
+				mode: "live",
+				window_start: START,
+				window_end: END,
+			}).success,
+		).toBe(true);
+		for (const bad of [
+			{ algorithm_id: "all" },
+			{ algorithm_id: "all", mode: "live", per_condition: "true" },
+			{ algorithm_id: "all", mode: "live", last_markets: 20 },
+		]) {
+			expect(
+				PolyAccountAlgorithmNetPnlQuerySchema.safeParse({
+					billing_account_id: ACCOUNT,
+					window_start: START,
+					window_end: END,
+					...bad,
+				}).success,
+			).toBe(false);
+		}
+		const allResp = composeAll([
+			familyRow("poly.rewards-maker"),
+			familyRow("poly.market-maker.two-sided"),
+		]);
+		expect(
+			PolyAccountAlgorithmNetPnlResponseSchema.safeParse(allResp).success,
+		).toBe(true);
+		expect(
+			PolyAccountAlgorithmNetPnlResponseSchema.safeParse({
+				...allResp,
+				by_family: undefined,
+			}).success,
+		).toBe(false);
+		expect(
+			PolyAccountAlgorithmNetPnlResponseSchema.safeParse({
+				...compose(),
+				by_family: [],
+			}).success,
+		).toBe(false);
+		expect(
+			PolyAccountAlgorithmNetPnlResponseSchema.safeParse({
+				...allResp,
+				by_family: [familyRow("all")],
+			}).success,
+		).toBe(false);
+	});
+
+	it("composes sorted by_family, omits lineage/activity, and fails closed per family", () => {
+		const res = composeAll(
+			[
+				familyRow("poly.rewards-maker", {
+					markets: 1,
+					buy_cost: "5.0",
+					settlement: "3.0",
+					unknown_fee_fills: 1,
+				}),
+				familyRow("poly.market-maker.two-sided", {
+					markets: 2,
+					buy_cost: "10.0",
+					settlement: "12.0",
+				}),
+				familyRow("poly.late-settle", {
+					markets: 0,
+					fills: 0,
+					buy_cost: "0",
+					settlement: "0",
+					open_markets: 2,
+					open_cost: "4.0",
+				}),
+			],
+			{
+				settled_markets: "3",
+				buy_cost: "15.0",
+				sell_proceeds: "0",
+				settlement: "15.0",
+				fees: "0",
+				unknown_fee_fills: "1",
+			},
+		);
+		expect(res.lineage).toBeUndefined();
+		expect(res.activity).toBeUndefined();
+		expect(res.settled.net_pnl_usdc).toBeNull();
+		expect(res.by_family?.map((f) => f.algorithm_id)).toEqual([
+			"poly.late-settle",
+			"poly.market-maker.two-sided",
+			"poly.rewards-maker",
+		]);
+		expect(res.by_family?.[0]?.net_pnl_usdc).toBeNull();
+		expect(res.by_family?.[1]?.net_pnl_usdc).toBe(2);
+		expect(res.by_family?.[2]?.net_pnl_usdc).toBeNull();
+	});
+
+	it("forwards mode, checks mode/modes echo & by_family, and caps family evidenceRefs at 12", async () => {
+		const families = Array.from({ length: 14 }, (_, i) =>
+			familyRow(`poly.fam-${String(i).padStart(2, "0")}`),
+		);
+		const agg = composeAll(families, {
+			settled_markets: "28",
+			buy_cost: "140",
+			sell_proceeds: "0",
+			settlement: "168",
+			fees: "0",
+		});
+		const { calculator, read } = calculatorFor(ok(agg));
+		const sample = await calculator.compute(
+			{
+				algorithm_id: "all",
+				billing_account_id: ACCOUNT,
+				mode: "live",
+				days: 7,
+				output: "net_pnl",
+			},
+			ctx,
+		);
+		expect(read).toHaveBeenCalledWith(
+			expect.objectContaining({ algorithmId: "all", mode: "live" }),
+		);
+		expect(sample).toMatchObject({ value: 28, unit: "usdc", complete: true });
+		expect(sample.evidenceRefs[0]).toContain(":all:live:");
+		expect(sample.evidenceRefs).toContain(
+			"scope=all_families,mode=live,families=14,rewards_excluded=poly-rewards-usdc-7d,rebates_excluded=no_ledger_spine",
+		);
+		expect(
+			sample.evidenceRefs.filter((r) => r.startsWith("family:")),
+		).toHaveLength(12);
+		expect(sample.evidenceRefs).toContain("families_omitted=2");
+
+		const noModeEcho = calculatorFor(ok({ ...agg, mode: undefined }));
+		expect(
+			await noModeEcho.calculator.compute(
+				{
+					algorithm_id: "all",
+					billing_account_id: ACCOUNT,
+					mode: "live",
+					days: 7,
+					output: "net_pnl",
+				},
+				ctx,
+			),
+		).toMatchObject({
+			complete: false,
+			reason: "incomplete_or_invalid_source",
+		});
+		const wrongModes = calculatorFor(ok({ ...agg, modes: ["paper"] }));
+		expect(
+			(
+				await wrongModes.calculator.compute(
+					{
+						algorithm_id: "all",
+						billing_account_id: ACCOUNT,
+						mode: "live",
+						days: 7,
+						output: "net_pnl",
+					},
+					ctx,
+				)
+			).evidenceRefs,
+		).toContain("detail=unexpected_mode");
+		const missingFamilies = calculatorFor(ok({ ...agg, by_family: undefined }));
+		expect(
+			(
+				await missingFamilies.calculator.compute(
+					{
+						algorithm_id: "all",
+						billing_account_id: ACCOUNT,
+						mode: "live",
+						days: 7,
+						output: "net_pnl",
+					},
+					ctx,
+				)
+			).evidenceRefs,
+		).toContain("detail=by_family_missing");
+	});
+
+	it("emits recursive loose index scan and skips lineage/activity only for algorithm_id='all'", () => {
+		const dialect = new PgDialect();
+		const allSql = dialect.sqlToQuery(
+			algorithmNetPnlSelect({
+				accountId: ACCOUNT,
+				algorithmId: "all",
+				mode: "live",
+				windowStart: START,
+				windowEnd: END,
+				lookbackStart: "2026-11-06T00:00:00.000Z",
+			}),
+		).sql;
+		expect(allSql).toContain("WITH RECURSIVE acct_algos");
+		expect(allSql).toContain("per_family AS");
+		expect(allSql).toContain("by_family");
+		expect(allSql).toContain("algorithm_id IS NOT NULL");
+		expect(allSql).toContain("SELECT DISTINCT");
+		expect(allSql).toContain("USING (algorithm_id, condition_id)");
+		expect(allSql).not.toContain("lineage_rows");
+		expect(allSql).not.toContain("activity_orders");
+
+		const singleSql = dialect.sqlToQuery(
+			algorithmNetPnlSelect({
+				accountId: ACCOUNT,
+				algorithmId: MAKER,
+				mode: "live",
+				windowStart: START,
+				windowEnd: END,
+				lookbackStart: "2026-11-06T00:00:00.000Z",
+			}),
+		).sql;
+		expect(singleSql).not.toContain("acct_algos");
+		expect(singleSql).not.toContain("per_family");
+		expect(singleSql).toContain("lineage_rows");
+		expect(singleSql).toContain("activity_orders");
 	});
 });

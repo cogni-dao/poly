@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import {
 	buildGoalDaoProfitUpdateEntry,
 	buildMakerNetPnlKpiPayload,
+	buildPortfolioNetPnlKpiPayload,
 	DEFAULT_PROD_BILLING_ACCOUNT_ID,
 	type ExistingKnowledgeGoal,
 } from "../../app/src/features/algorithms/market-maker/kpi-binding";
@@ -67,16 +68,26 @@ async function listAllMetricIds(
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	let accountId = DEFAULT_PROD_BILLING_ACCOUNT_ID;
+	let scope: "maker" | "portfolio" = "maker";
 	let apply = false;
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === "--apply") apply = true;
 		else if (args[i] === "--dry-run") apply = false;
 		else if (args[i] === "--account" && args[i + 1])
 			accountId = args[++i] as string;
-		else throw new Error(`Unknown flag: ${args[i]}`);
+		else if (args[i] === "--scope" && args[i + 1]) {
+			const next = args[++i];
+			if (next !== "maker" && next !== "portfolio") {
+				throw new Error(`Invalid --scope value: ${next}`);
+			}
+			scope = next;
+		} else throw new Error(`Unknown flag: ${args[i]}`);
 	}
 
-	const payload = buildMakerNetPnlKpiPayload(accountId);
+	const payload =
+		scope === "portfolio"
+			? buildPortfolioNetPnlKpiPayload(accountId)
+			: buildMakerNetPnlKpiPayload(accountId);
 	const key = readNodeKey();
 	if (!key) {
 		console.log(

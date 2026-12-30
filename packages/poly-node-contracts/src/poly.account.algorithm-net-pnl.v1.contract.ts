@@ -45,16 +45,28 @@ export const POLY_ALGORITHM_NET_PNL_MAX_WINDOW_DAYS = 30;
 /** Longest search window with `last_markets`, in days. */
 export const POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS = 3;
 
+/** Sentinel `algorithm_id` selecting all non-null algorithm families in one account. */
+export const POLY_ALL_ALGORITHMS_ID = "all" as const;
+
 /** A dotted algorithm family id, e.g. `poly.market-maker.two-sided`. */
 export const PolyAlgorithmFamilyIdSchema = z
 	.string()
 	.max(80)
 	.regex(/^[a-z][a-z0-9-]*(\.[a-z0-9-]+)+$/, "dotted algorithm family id");
 
+/** Target selector for algorithm net P&L: one family id, or `"all"` with explicit `mode`. */
+export const PolyAlgorithmNetPnlTargetIdSchema = z.union([
+	PolyAlgorithmFamilyIdSchema,
+	z.literal(POLY_ALL_ALGORITHMS_ID),
+]);
+export type PolyAlgorithmNetPnlTargetId = z.infer<
+	typeof PolyAlgorithmNetPnlTargetIdSchema
+>;
+
 export const PolyAccountAlgorithmNetPnlQuerySchema = z
 	.object({
 		billing_account_id: z.string().uuid(),
-		algorithm_id: PolyAlgorithmFamilyIdSchema,
+		algorithm_id: PolyAlgorithmNetPnlTargetIdSchema,
 		mode: z.enum(["live", "paper"]).optional(),
 		window_start: IsoTimestampSchema,
 		window_end: IsoTimestampSchema,
@@ -69,6 +81,29 @@ export const PolyAccountAlgorithmNetPnlQuerySchema = z
 		 */
 		last_markets: z.coerce.number().int().min(5).max(100).optional(),
 	})
+	.refine(
+		(q) => q.algorithm_id !== POLY_ALL_ALGORITHMS_ID || q.mode !== undefined,
+		{
+			message: '`algorithm_id="all"` requires explicit `mode`',
+			path: ["mode"],
+		},
+	)
+	.refine(
+		(q) =>
+			q.algorithm_id !== POLY_ALL_ALGORITHMS_ID || q.per_condition !== "true",
+		{
+			message: '`per_condition` is not available with `algorithm_id="all"`',
+			path: ["per_condition"],
+		},
+	)
+	.refine(
+		(q) =>
+			q.algorithm_id !== POLY_ALL_ALGORITHMS_ID || q.last_markets === undefined,
+		{
+			message: '`last_markets` is not available with `algorithm_id="all"`',
+			path: ["last_markets"],
+		},
+	)
 	.refine((q) => q.per_condition !== "true" || q.mode !== undefined, {
 		message: "`per_condition` requires `mode`",
 		path: ["per_condition"],
@@ -206,74 +241,115 @@ export type PolyAlgorithmNetPnlCondition = z.infer<
 	typeof PolyAlgorithmNetPnlConditionSchema
 >;
 
-export const PolyAccountAlgorithmNetPnlResponseSchema = z.object({
-	billing_account_id: z.string().uuid(),
+/** Per-family breakdown row emitted when `algorithm_id === "all"` (task.1791071429). */
+export const PolyAlgorithmNetPnlFamilyBreakdownSchema = z.object({
 	algorithm_id: PolyAlgorithmFamilyIdSchema,
-	/** Explicit ledger mode applied to every scoped read, if requested. */
-	mode: z.enum(["live", "paper"]).optional(),
-	window_start: IsoTimestampSchema,
-	window_end: IsoTimestampSchema,
-	/** Echo of the request's `last_markets`; absent when it was not requested. */
-	last_markets: z.number().int().optional(),
-	/** Fills observed before this time are not read. */
-	lookback_start: IsoTimestampSchema,
-	/** Database time of the read snapshot. */
-	read_at: IsoTimestampSchema,
-	/** Newest `updated_at` of the outcome rows read; null when none was read. */
-	outcomes_as_of: IsoTimestampSchema.nullable(),
-	/** Distinct ledger modes of the rows read (`live`, `paper`). */
-	modes: z.array(z.string()),
-	lineage: z
-		.object({
-			complete: z.boolean(),
-			assignment_ids: z.array(z.string()).max(200),
-			algorithm_version_id: z.string().nullable(),
-			config_hash: z.string().nullable(),
-			/**
-			 * Resolved entry config hash stamped on ledger rows (task.1791071163):
-			 * the one hash among stamped rows; null when none or more than one.
-			 * Unlike `config_hash` it does not move with the guard's slot cap.
-			 */
-			entry_config_hash: z.string().nullable().optional(),
-			/** Distinct entry hashes among stamped rows. */
-			entry_config_hashes: z.number().int().nonnegative().optional(),
-			/** Fill-side rows (30-day lookback, NULL `order_id` included) with no stamp. */
-			entry_config_unstamped_fills: z.number().int().nonnegative().optional(),
-			/** Window order rows with no stamp. */
-			entry_config_unstamped_orders: z.number().int().nonnegative().optional(),
-		})
-		.optional(),
-	activity: z
-		.object({
-			complete: z.boolean(),
-			as_of_complete: z.boolean(),
-			open_cost_complete: z.boolean(),
-			execution_window_complete: z.boolean(),
-			open_positions: count,
-			open_positions_complete: z.boolean(),
-			placed_orders: count,
-			filled_orders: count,
-			filled_markets: count,
-			sizes_complete: z.boolean(),
-			min_size_usdc: usd.nullable(),
-			max_size_usdc: usd.nullable(),
-		})
-		.optional(),
-	settled: PolyAlgorithmNetPnlSettledSchema,
-	/** In-lookback markets with no complete terminal outcome; not a full inventory. */
-	open: z.object({ markets: count, cost_usdc: usd }),
-	/** Orders placed (`order_id` set) and observed in the window. */
-	orders: z.object({
-		placed: count,
-		/** Stamped `post_only = false`: the order could take liquidity. */
-		taker: count,
-		/** No post-only stamp: placement unproven. */
-		unproven: count,
-	}),
-	spine: z.literal("poly_copy_trade_fills"),
-	/** Present only when the query asked for `per_condition=true`. */
-	conditions: z.array(PolyAlgorithmNetPnlConditionSchema).optional(),
+	markets: count,
+	fills: count,
+	buy_cost_usdc: usd,
+	sell_proceeds_usdc: usd,
+	settlement_usdc: usd,
+	fees_usdc: usd,
+	net_pnl_usdc: usd.nullable(),
+	maker_fills: count,
+	recorded_fee_fills: count,
+	unknown_fee_fills: count,
+	fill_size_unknown: count,
+	net_short_tokens: count,
+	outcome_conflicts: count,
+	lookback_truncated: count,
+	open_markets: count,
+	open_cost_usdc: usd,
 });
+export type PolyAlgorithmNetPnlFamilyBreakdown = z.infer<
+	typeof PolyAlgorithmNetPnlFamilyBreakdownSchema
+>;
+
+export const PolyAccountAlgorithmNetPnlResponseSchema = z
+	.object({
+		billing_account_id: z.string().uuid(),
+		algorithm_id: PolyAlgorithmNetPnlTargetIdSchema,
+		/** Explicit ledger mode applied to every scoped read, if requested. */
+		mode: z.enum(["live", "paper"]).optional(),
+		window_start: IsoTimestampSchema,
+		window_end: IsoTimestampSchema,
+		/** Echo of the request's `last_markets`; absent when it was not requested. */
+		last_markets: z.number().int().optional(),
+		/** Fills observed before this time are not read. */
+		lookback_start: IsoTimestampSchema,
+		/** Database time of the read snapshot. */
+		read_at: IsoTimestampSchema,
+		/** Newest `updated_at` of the outcome rows read; null when none was read. */
+		outcomes_as_of: IsoTimestampSchema.nullable(),
+		/** Distinct ledger modes of the rows read (`live`, `paper`). */
+		modes: z.array(z.string()),
+		lineage: z
+			.object({
+				complete: z.boolean(),
+				assignment_ids: z.array(z.string()).max(200),
+				algorithm_version_id: z.string().nullable(),
+				config_hash: z.string().nullable(),
+				/**
+				 * Resolved entry config hash stamped on ledger rows (task.1791071163):
+				 * the one hash among stamped rows; null when none or more than one.
+				 * Unlike `config_hash` it does not move with the guard's slot cap.
+				 */
+				entry_config_hash: z.string().nullable().optional(),
+				/** Distinct entry hashes among stamped rows. */
+				entry_config_hashes: z.number().int().nonnegative().optional(),
+				/** Fill-side rows (30-day lookback, NULL `order_id` included) with no stamp. */
+				entry_config_unstamped_fills: z.number().int().nonnegative().optional(),
+				/** Window order rows with no stamp. */
+				entry_config_unstamped_orders: z
+					.number()
+					.int()
+					.nonnegative()
+					.optional(),
+			})
+			.optional(),
+		activity: z
+			.object({
+				complete: z.boolean(),
+				as_of_complete: z.boolean(),
+				open_cost_complete: z.boolean(),
+				execution_window_complete: z.boolean(),
+				open_positions: count,
+				open_positions_complete: z.boolean(),
+				placed_orders: count,
+				filled_orders: count,
+				filled_markets: count,
+				sizes_complete: z.boolean(),
+				min_size_usdc: usd.nullable(),
+				max_size_usdc: usd.nullable(),
+			})
+			.optional(),
+		settled: PolyAlgorithmNetPnlSettledSchema,
+		/** In-lookback markets with no complete terminal outcome; not a full inventory. */
+		open: z.object({ markets: count, cost_usdc: usd }),
+		/** Orders placed (`order_id` set) and observed in the window. */
+		orders: z.object({
+			placed: count,
+			/** Stamped `post_only = false`: the order could take liquidity. */
+			taker: count,
+			/** No post-only stamp: placement unproven. */
+			unproven: count,
+		}),
+		spine: z.literal("poly_copy_trade_fills"),
+		/** Present only when the query asked for `per_condition=true`. */
+		conditions: z.array(PolyAlgorithmNetPnlConditionSchema).optional(),
+		/** Present only when `algorithm_id === "all"`, sorted by `algorithm_id` ascending. */
+		by_family: z.array(PolyAlgorithmNetPnlFamilyBreakdownSchema).optional(),
+	})
+	.refine(
+		(r) =>
+			(r.algorithm_id === POLY_ALL_ALGORITHMS_ID) ===
+			(r.by_family !== undefined),
+		{
+			message:
+				'`by_family` must be present if and only if `algorithm_id="all"`',
+			path: ["by_family"],
+		},
+	);
 export type PolyAccountAlgorithmNetPnlResponse = z.infer<
 	typeof PolyAccountAlgorithmNetPnlResponseSchema
 >;
@@ -281,7 +357,7 @@ export type PolyAccountAlgorithmNetPnlResponse = z.infer<
 export const polyAccountAlgorithmNetPnlOperation = {
 	id: "poly.account.algorithm-net-pnl.v1",
 	summary:
-		"Net P&L after fees of one algorithm in this account over a window: settled markets from the order ledger and saved payouts, fee basis per fill, open markets and taker-order counts",
+		'Net P&L after fees of one algorithm (or all families via `algorithm_id="all"` with explicit `mode`) in this account over a window: settled markets from the order ledger and saved payouts, fee basis per fill, open markets, taker-order counts, and optional `by_family` breakdown',
 	input: PolyAccountAlgorithmNetPnlQuerySchema,
 	output: PolyAccountAlgorithmNetPnlResponseSchema,
 } as const;

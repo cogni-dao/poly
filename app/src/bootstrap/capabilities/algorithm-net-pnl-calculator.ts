@@ -31,7 +31,8 @@
 import type { PolyAccountAlgorithmNetPnlResponse } from "@cogni/poly-node-contracts";
 import {
 	POLY_ALGORITHM_NET_PNL_LAST_MARKETS_WINDOW_DAYS,
-	PolyAlgorithmFamilyIdSchema,
+	POLY_ALL_ALGORITHMS_ID,
+	PolyAlgorithmNetPnlTargetIdSchema,
 } from "@cogni/poly-node-contracts";
 import type { MetricCalculator, MetricSample } from "@cogni-dao/metrics";
 import { z } from "zod";
@@ -72,13 +73,26 @@ const COHORT_OUTPUTS: ReadonlySet<Output> = new Set<Output>([
  */
 export const AlgorithmNetPnlParamsSchema = z
 	.strictObject({
-		algorithm_id: PolyAlgorithmFamilyIdSchema,
+		algorithm_id: PolyAlgorithmNetPnlTargetIdSchema,
 		billing_account_id: z.string().uuid(),
+		/** Required when `algorithm_id === "all"`; forbidden with `last_markets`. */
+		mode: z.enum(["live", "paper"]).optional(),
 		days: z.number().int().min(1).max(30).optional(),
 		hours: z.number().int().min(1).max(23).optional(),
 		/** The N most recent settled markets of a 3 d search window (net_per_market, settled_markets, edge_pct). */
 		last_markets: z.number().int().min(5).max(100).optional(),
 		output: z.enum(Object.keys(OUTPUTS) as [Output, ...Output[]]),
+	})
+	.refine(
+		(p) => p.algorithm_id !== POLY_ALL_ALGORITHMS_ID || p.mode !== undefined,
+		{
+			message: '`algorithm_id="all"` requires explicit `mode`',
+			path: ["mode"],
+		},
+	)
+	.refine((p) => p.last_markets === undefined || p.mode === undefined, {
+		message: "`last_markets` is not available with `mode`",
+		path: ["last_markets"],
 	})
 	.refine(
 		(p) =>
@@ -127,6 +141,7 @@ export function edgePct(net: number | null, buyCost: number): number | null {
 export type AlgorithmNetPnlRequest = {
 	billingAccountId: string;
 	algorithmId: string;
+	mode?: "live" | "paper" | undefined;
 	windowStart: string;
 	windowEnd: string;
 	/** Count only this many most recent settled markets of the window. */
@@ -249,7 +264,10 @@ export function createAlgorithmNetPnlCalculator(deps: {
 		compute: async (params, ctx): Promise<MetricSample> => {
 			const p = AlgorithmNetPnlParamsSchema.parse(params);
 			const unit = OUTPUTS[p.output].unit;
-			const windowRef = `${SOURCE}:${p.algorithm_id}:${ctx.window.start}..${ctx.window.end}`;
+			const windowRef =
+				p.mode !== undefined
+					? `${SOURCE}:${p.algorithm_id}:${p.mode}:${ctx.window.start}..${ctx.window.end}`
+					: `${SOURCE}:${p.algorithm_id}:${ctx.window.start}..${ctx.window.end}`;
 			const unavailable = (
 				refusal: Refusal,
 				evidenceRefs: string[],
@@ -268,6 +286,7 @@ export function createAlgorithmNetPnlCalculator(deps: {
 				deps.read({
 					billingAccountId: p.billing_account_id,
 					algorithmId: p.algorithm_id,
+					...(p.mode !== undefined ? { mode: p.mode } : {}),
 					windowStart: ctx.window.start,
 					windowEnd: ctx.window.end,
 					...(p.last_markets !== undefined
@@ -309,8 +328,52 @@ export function createAlgorithmNetPnlCalculator(deps: {
 							`last_markets=${p.last_markets},oldest_resolved_at=${s.oldest_resolved_at ?? "none"}`,
 						]
 					: []),
+				...(p.algorithm_id === POLY_ALL_ALGORITHMS_ID && a.by_family
+					? [
+							`scope=all_families,mode=${p.mode},families=${a.by_family.length},rewards_excluded=poly-rewards-usdc-7d,rebates_excluded=no_ledger_spine`,
+							...a.by_family
+								.slice(0, 12)
+								.map(
+									(fam) =>
+										`family:${fam.algorithm_id}:markets=${fam.markets},fills=${fam.fills},net=${fam.net_pnl_usdc ?? "null"},fees=${fam.fees_usdc},open=${fam.open_markets}`,
+								),
+							...(a.by_family.length > 12
+								? [`families_omitted=${a.by_family.length - 12}`]
+								: []),
+						]
+					: []),
 			];
-			// The reader must echo `last_markets`: an old node would drop the param silently.
+			// The reader must echo `last_markets` and `mode`: an old node would drop them silently.
+			if (p.mode !== undefined && a.mode !== p.mode)
+				return unavailable(
+					{
+						reason: "incomplete_or_invalid_source",
+						detail: "mode_not_echoed",
+					},
+					evidenceRefs,
+					a.read_at,
+				);
+			if (p.mode !== undefined && a.modes.some((m) => m !== p.mode))
+				return unavailable(
+					{
+						reason: "incomplete_or_invalid_source",
+						detail: "unexpected_mode",
+					},
+					evidenceRefs,
+					a.read_at,
+				);
+			if (
+				p.algorithm_id === POLY_ALL_ALGORITHMS_ID &&
+				a.by_family === undefined
+			)
+				return unavailable(
+					{
+						reason: "incomplete_or_invalid_source",
+						detail: "by_family_missing",
+					},
+					evidenceRefs,
+					a.read_at,
+				);
 			if (p.last_markets !== undefined && a.last_markets !== p.last_markets)
 				return unavailable(
 					{
