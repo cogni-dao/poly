@@ -326,15 +326,23 @@ class TestSandboxPatchGuard(unittest.TestCase):
     def test_expanded_rewards_allowlist_and_cross_family_bundle_isolation(self) -> None:
         self.assertTrue(guard.is_allowed_path("app/src/features/algorithms/rewards-maker/planner/plan.ts"))
         self.assertTrue(guard.is_allowed_path("app/src/features/algorithms/selectors/rewards-ranker/rules/rank-rewards.ts"))
+        self.assertTrue(guard.is_allowed_path("app/src/features/algorithms/metar-lock/planner/plan.ts"))
+        self.assertTrue(guard.is_allowed_path("app/src/features/algorithms/selectors/metar-weather-ranker/rules/rank-metar-weather.ts"))
         self.assertFalse(guard.is_allowed_path("app/src/features/algorithms/selectors/market-ranker/rules.ts"))
+        self.assertFalse(guard.is_allowed_path("app/src/features/algorithms/metar-lock/../contract.ts"))
 
         bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
         src = bundler.read_text(encoding="utf-8")
         self.assertIn("fromRewardsMaker", src)
         self.assertIn("fromRewardsRanker", src)
+        self.assertIn("fromMetarLock", src)
+        self.assertIn("fromMetarWeatherRanker", src)
         self.assertIn("rewards-ranker disallowed zod import", src)
         self.assertIn("rewards-maker disallowed builtin import", src)
         self.assertIn("rewards-ranker disallowed builtin import", src)
+        self.assertIn("metar-weather-ranker disallowed zod import", src)
+        self.assertIn("metar-lock disallowed builtin import", src)
+        self.assertIn("metar-weather-ranker disallowed builtin import", src)
 
 
 if __name__ == "__main__":

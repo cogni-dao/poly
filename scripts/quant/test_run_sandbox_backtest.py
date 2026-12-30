@@ -957,6 +957,46 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertEqual(rm_sum["catalogArms"][0]["scoringMinutes"], 14)
             self.assertEqual(rm_sum["catalogArms"][0]["quotedMinutes"], 18)
 
+            # 3d-metar. task.1791071430: poly.metar-lock defaults, --algorithm-id forwarding, externalSignalCounts kept, rewardsParamSourceCounts omitted.
+            ml_run = rm_bt / "runs" / "77777777-3333-4333-8333-333333333400"
+            ml_run.mkdir(parents=True, exist_ok=True)
+            ml_proc = ml_run / "fake_proc"
+            ml_proc.mkdir(parents=True, exist_ok=True)
+            ml_trace = ml_run / "trace.log"
+            (ml_run / "request.json").write_text(json.dumps({"runId": "77777777-3333-4333-8333-333333333400", "replayEngine": "catalog", "skipParity": True, "algorithmId": "poly.metar-lock"}))
+            rm_tsx.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"tsx:$*\" >> '{ml_trace}'\n"
+                "jout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--json-out\" ]; then jout=\"$2\"; shift 2; else shift; fi; done\n"
+                "printf '{\"arms\":[{\"spec\":\"DEFAULT\",\"hash\":\"h1\",\"fillsCount\":0,\"marketsWithFills\":0,\"settledMarkets\":0,\"totalMarkets\":3,\"unsettledMarkets\":3}]}' > \"$jout\"\n"
+                "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 0, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0, freeBalanceRejects 0 {}'\n"
+            )
+            rm_tsx.chmod(0o755)
+            ml_res = subprocess.run(
+                [bash_bin, str(rm_repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(ml_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(rm_bt),
+                    "BACKTEST_CACHE_DIR": str(rm_cache),
+                    "BACKTEST_PROC_ROOT": str(ml_proc),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                    "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ml_res.returncode, 0, msg=ml_res.stderr)
+            ml_trace_txt = ml_trace.read_text()
+            self.assertIn("--algorithm-id poly.metar-lock", ml_trace_txt)
+            self.assertIn("--config DEFAULT", ml_trace_txt)
+            ml_sum = json.loads((ml_run / "summary.json").read_text())
+            self.assertEqual(ml_sum["config"], "DEFAULT")
+            self.assertEqual(ml_sum["versus"], "")
+            self.assertEqual(ml_sum["externalSignalCounts"], {"awc_metar:metar_obs": 2})
+            self.assertIsNone(ml_sum.get("rewardsParamSourceCounts"))
+
             # 3e. task.1791071368 / task.1791071398: converged market-maker rewardsBand / poly-maker-rewards / RN1_V2_REWARDS triggers trusted rewardsParamSourceCounts.
             for idx, (cfg_spec, vs_spec) in enumerate([
                 ("poly-maker-rewards", ""),
@@ -1972,6 +2012,80 @@ class TestRunSandboxBacktest(unittest.TestCase):
             ]
             for label, code, expected_msg in bad_mc_cases:
                 res = run_bundle(make_mc_repo(label, code), f"{label}.mjs")
+                self.assertEqual(res.returncode, 10, msg=f"{label}: rc={res.returncode} stderr={res.stderr}")
+                err_obj = json.loads(res.stderr.strip())
+                self.assertEqual(err_obj["errorCode"], "patch_outside_allowlist", msg=label)
+                self.assertIn(expected_msg, err_obj["message"], msg=label)
+
+            # (c) Live bundle includes metar-lock and metar-weather-ranker; escapes from either fail closed.
+            self.assertIn("metar-weather-ranker/v1", live_bundle)
+
+            def make_ml_repo(name: str, ml_code: str, mwr_code: str) -> Path:
+                fake_repo = tmp / name
+                ml_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "metar-lock"
+                mwr_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "selectors" / "metar-weather-ranker"
+                rm_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "rewards-maker"
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                ml_dir.mkdir(parents=True)
+                mwr_dir.mkdir(parents=True)
+                rm_dir.mkdir(parents=True)
+                (fake_repo / "app" / "src" / "features" / "algorithms" / "contract.ts").write_text(
+                    "export const CONTRACT_OK = true;\n"
+                )
+                (rm_dir / "other.ts").write_text("export const RM_OTHER = 1;\n")
+                (ml_dir / "plan.ts").write_text(ml_code)
+                (mwr_dir / "rank.ts").write_text(mwr_code)
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { ML_VAL } from "../../app/src/features/algorithms/metar-lock/plan";\n'
+                    'import { MWR_VAL } from "../../app/src/features/algorithms/selectors/metar-weather-ranker/rank";\n'
+                    "console.log(JSON.stringify({ ok: true, ml: ML_VAL, mwr: MWR_VAL }));\n"
+                )
+                return fake_repo
+
+            ok_ml = run_bundle(
+                make_ml_repo(
+                    "ml_valid",
+                    'import { z } from "zod";\nexport const ML_VAL = z.number().parse(1);\n',
+                    "export const MWR_VAL = 2;\n",
+                ),
+                "ml_valid.mjs",
+            )
+            self.assertEqual(ok_ml.returncode, 0, msg=ok_ml.stderr)
+
+            bad_ml_cases = [
+                (
+                    "ml_cross_family",
+                    'import { RM_OTHER } from "../rewards-maker/other";\nexport const ML_VAL = RM_OTHER;\n',
+                    "export const MWR_VAL = 2;\n",
+                    "metar-lock import escapes allowlist",
+                ),
+                (
+                    "ml_builtin",
+                    'import fs from "node:fs";\nexport const ML_VAL = fs ? 1 : 0;\n',
+                    "export const MWR_VAL = 2;\n",
+                    "metar-lock disallowed builtin import",
+                ),
+                (
+                    "mwr_zod",
+                    "export const ML_VAL = 1;\n",
+                    'import { z } from "zod";\nexport const MWR_VAL = z.number().parse(2);\n',
+                    "metar-weather-ranker disallowed zod import",
+                ),
+                (
+                    "mwr_builtin",
+                    "export const ML_VAL = 1;\n",
+                    'import crypto from "node:crypto";\nexport const MWR_VAL = crypto ? 2 : 0;\n',
+                    "metar-weather-ranker disallowed builtin import",
+                ),
+                (
+                    "mwr_escape",
+                    "export const ML_VAL = 1;\n",
+                    'import { CONTRACT_OK } from "../../contract";\nexport const MWR_VAL = CONTRACT_OK ? 2 : 0;\n',
+                    "metar-weather-ranker import escapes allowlist",
+                ),
+            ]
+            for label, ml_code, mwr_code, expected_msg in bad_ml_cases:
+                res = run_bundle(make_ml_repo(label, ml_code, mwr_code), f"{label}.mjs")
                 self.assertEqual(res.returncode, 10, msg=f"{label}: rc={res.returncode} stderr={res.stderr}")
                 err_obj = json.loads(res.stderr.strip())
                 self.assertEqual(err_obj["errorCode"], "patch_outside_allowlist", msg=label)

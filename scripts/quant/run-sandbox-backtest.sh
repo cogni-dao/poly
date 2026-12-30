@@ -448,7 +448,7 @@ MAX_ROOTS="$(jq -r '.maxRoots // 200' "$REQUEST_FILE")"
 ALGORITHM_ID="$(jq -r 'if has("algorithmId") and .algorithmId != null then .algorithmId else "poly.market-maker.two-sided" end' "$REQUEST_FILE")"
 DEFAULT_CONFIG_MM="R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96"
 DEFAULT_VERSUS_MM="R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,maxFairPrice=0.40;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,requoteTicks=4;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,velocityPauseCents=20;R,pairSum=0.98,inventoryCapShares=5,maxUnhedgedCostUsd=20,minHalfSpreadCents=1,maxHedgePairSum=0.96,hedgeCapBasis=unmatched"
-if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then
+if [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || [ "$ALGORITHM_ID" = "poly.metar-lock" ]; then
   CONFIG="$(jq -r 'if has("config") and .config != null then .config else "DEFAULT" end' "$REQUEST_FILE")"
   VERSUS="$(jq -r 'if has("versus") and .versus != null then .versus else "" end' "$REQUEST_FILE")"
 else
@@ -482,7 +482,7 @@ LIVE_LATENCY_PROFILES_JSON="$(jq -c 'if (.liveOrdersReplay | type) == "object" a
 [[ "$BOOT_ID" =~ ^[A-Za-z0-9._-]*$ ]] && [ "$BOOT_ID" != "." ] && [[ "$BOOT_ID" != *..* ]] || fail_with "invalid_request" "bootId has invalid characters" 1
 [[ "$SINCE_HOURS" =~ ^[0-9]+$ ]] && [ "$SINCE_HOURS" -ge 0 ] && [ "$SINCE_HOURS" -le 720 ] || fail_with "invalid_request" "sinceHours must be 0..720" 1
 [[ "$MAX_ROOTS" =~ ^[0-9]+$ ]] && [ "$MAX_ROOTS" -ge 1 ] && [ "$MAX_ROOTS" -le 200 ] || fail_with "invalid_request" "maxRoots must be 1..200" 1
-[ "$ALGORITHM_ID" = "poly.market-maker.two-sided" ] || [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || fail_with "invalid_request" "algorithmId must be poly.market-maker.two-sided or poly.rewards-maker" 1
+[ "$ALGORITHM_ID" = "poly.market-maker.two-sided" ] || [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || [ "$ALGORITHM_ID" = "poly.metar-lock" ] || fail_with "invalid_request" "algorithmId must be poly.market-maker.two-sided, poly.rewards-maker, or poly.metar-lock" 1
 [ -n "$CONFIG" ] && [[ "$CONFIG;$VERSUS" =~ ^[A-Za-z0-9.,=_\;-]+$ ]] || fail_with "invalid_request" "config/versus contain disallowed characters" 1
 [[ "$HEAP_MB" =~ ^[0-9]+$ ]] && [ "$HEAP_MB" -ge 512 ] && [ "$HEAP_MB" -le 2560 ] || fail_with "invalid_request" "heapMb must be 512..2560" 1
 [[ "$WAVE_MB" =~ ^[0-9]+$ ]] && [ "$WAVE_MB" -ge 64 ] && [ "$WAVE_MB" -le 1024 ] || fail_with "invalid_request" "waveMb must be 64..1024" 1
@@ -1664,7 +1664,7 @@ except Exception:
     BUNDLE_META_REAL="${BUNDLE_DIR_REAL}/inputs/catalog-meta.json"
     if [ "$SHARD_COUNT" -eq 1 ]; then
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
-      if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+      if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
       if [ -n "$CONDITIONS_FILE" ]; then
         BUNDLE_COND_JSON="${CANDIDATE_INPUTS_DIR}/conditions.json"
         copy_clean_input_file "$CONDITIONS_FILE" "$BUNDLE_COND_JSON"
@@ -1680,12 +1680,12 @@ except Exception:
       done
       CONDS_CSV="$(IFS=,; echo "${BUNDLE_COND_FILES[*]}")"
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
-      if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+      if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
     fi
     verify_clean_permission_dirs "$BUNDLE_DIR_REAL" "$OUT_DIR_REAL"
   elif [ "$SHARD_COUNT" -eq 1 ]; then
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
-    if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+    if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
     if [ -n "$CONDITIONS_FILE" ]; then
       catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
     fi
@@ -1693,7 +1693,7 @@ except Exception:
     URLS_CSV="$(IFS=,; echo "${CATALOG_URLS[*]}")"
     CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
-    if [ "$ALGORITHM_ID" = "poly.rewards-maker" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+    if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
   fi
 
   kill_pid_tree() {
@@ -2311,7 +2311,7 @@ if [ -f "$REPLAY_JSON" ]; then
 fi
 
 REWARDS_PARAM_SOURCE_COUNTS_JSON="null"
-if ( [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;=])(rewardsBand|poly-maker-rewards|RN1_V2_REWARDS)([.,;=]|$)' ) && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
+if [ "$ALGORITHM_ID" != "poly.metar-lock" ] && ( [ "$ALGORITHM_ID" = "poly.rewards-maker" ] || printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;=])(rewardsBand|poly-maker-rewards|RN1_V2_REWARDS)([.,;=]|$)' ) && [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then
   REWARDS_PARAM_SOURCE_COUNTS_JSON="$(python3 -I -c '
 import json, os, sys
 counts = {"marker": 0, "gamma_fallback_non_pit": 0, "unavailable": 0}

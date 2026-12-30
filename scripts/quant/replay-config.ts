@@ -27,6 +27,11 @@ import {
 	type PolyMakerProfileId,
 	resolvePolyMakerProfile,
 } from "../../app/src/features/algorithms/market-maker/presets";
+import { MetarLockConfigSchema } from "../../app/src/features/algorithms/metar-lock/definition";
+import {
+	DEFAULT_METAR_LOCK_CONFIG,
+	type MetarLockConfig,
+} from "../../app/src/features/algorithms/metar-lock/planner/plan";
 import { RewardsMakerConfigSchema } from "../../app/src/features/algorithms/rewards-maker/definition";
 import {
 	DEFAULT_REWARDS_MAKER_CONFIG,
@@ -34,9 +39,13 @@ import {
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import {
 	MAX_SCORING_SLOT_CAP_USD,
+	METAR_WEATHER_RANKER_ABSENT_VERSION,
+	METAR_WEATHER_RANKER_VERSIONS,
+	type MetarWeatherRankerVersion,
 	MIN_SCORING_SLOT_CAP_USD,
 	REWARDS_RANKER_VERSIONS,
 	type RewardsRankerVersion,
+	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
 } from "../../app/src/features/algorithms/selectors";
 import { parseConfigSpec } from "./planner-replay-lib";
@@ -413,5 +422,195 @@ export function resolveRewardsMakerReplayConfig(
 		hash: hashCanonical(parsed),
 		overrides: configOverrides,
 		...(rewardsSelector ? { rewardsSelector } : {}),
+	};
+}
+
+const METAR_SELECTOR_KEYS = new Set([
+	"metarSelector",
+	"metarSelectorMaxMarkets",
+]);
+const METAR_SELECTOR_DASH_RE =
+	/^metar-weather-ranker-v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+const METAR_SELECTOR_SLASH_RE =
+	/^metar-weather-ranker\/v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+
+export interface MetarSelectorReplayConfig {
+	readonly versionId: string;
+	readonly maxMarkets?: number | null;
+}
+
+export interface ResolvedMetarLockReplayConfig {
+	readonly config: MetarLockConfig;
+	readonly hash: string;
+	readonly overrides: Record<string, number | boolean | string>;
+	readonly metarSelector: MetarSelectorReplayConfig | null;
+}
+
+/**
+ * Normalize `v<N>`, `metar-weather-ranker-v<N>`, or `metar-weather-ranker/v<N>`
+ * and resolve dynamically via `resolveMetarWeatherRankerVersion`.
+ */
+export function normalizeAndResolveMetarSelectorVersion(
+	raw: string,
+	resolveVersion: (
+		version: string | undefined,
+	) => MetarWeatherRankerVersion | null = resolveMetarWeatherRankerVersion,
+): string {
+	if (typeof raw !== "string") {
+		throw new Error("metarSelector must be a version string");
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "" || FORBIDDEN_OVERRIDE_SEGMENTS.has(trimmed)) {
+		throw new Error(`metarSelector "${raw}" is forbidden or empty`);
+	}
+	let canonicalId: string | null = null;
+	const shortMatch = SELECTOR_SHORTHAND_RE.exec(trimmed);
+	if (shortMatch) {
+		canonicalId = `metar-weather-ranker/v${shortMatch[1]}`;
+	} else {
+		const dashMatch = METAR_SELECTOR_DASH_RE.exec(trimmed);
+		if (dashMatch) {
+			canonicalId = `metar-weather-ranker/v${dashMatch[1]}`;
+		} else {
+			const slashMatch = METAR_SELECTOR_SLASH_RE.exec(trimmed);
+			if (slashMatch) {
+				canonicalId = `metar-weather-ranker/v${slashMatch[1]}`;
+			}
+		}
+	}
+	if (!canonicalId) {
+		const available = Object.keys(METAR_WEATHER_RANKER_VERSIONS)
+			.sort()
+			.join(", ");
+		throw new Error(
+			`unknown metar-weather-ranker selector version "${raw}" (available: ${available})`,
+		);
+	}
+	const resolved = resolveVersion(canonicalId);
+	if (!resolved) {
+		const available = Object.keys(METAR_WEATHER_RANKER_VERSIONS)
+			.sort()
+			.join(", ");
+		throw new Error(
+			`unknown metar-weather-ranker selector version "${raw}" (available: ${available})`,
+		);
+	}
+	return resolved.id;
+}
+
+function extractMetarSelectorOverrides(
+	overrides: Record<string, number | boolean | string>,
+	defaultMetarSelector?: string | null,
+): {
+	readonly configOverrides: Record<string, number | boolean | string>;
+	readonly metarSelector: MetarSelectorReplayConfig | null;
+} {
+	const configOverrides: Record<string, number | boolean | string> = {};
+	let rawVersion: number | boolean | string | undefined;
+	let hasVersion = false;
+	let rawMaxMarkets: number | boolean | string | undefined;
+	let hasMaxMarkets = false;
+
+	for (const [key, value] of Object.entries(overrides)) {
+		if (!METAR_SELECTOR_KEYS.has(key)) {
+			configOverrides[key] = value;
+			continue;
+		}
+		if (key === "metarSelector") {
+			rawVersion = value;
+			hasVersion = true;
+		} else if (key === "metarSelectorMaxMarkets") {
+			rawMaxMarkets = value;
+			hasMaxMarkets = true;
+		}
+	}
+
+	const effRaw: number | boolean | string | null = hasVersion
+		? (rawVersion as number | boolean | string)
+		: defaultMetarSelector !== undefined
+			? defaultMetarSelector
+			: METAR_WEATHER_RANKER_ABSENT_VERSION;
+
+	let metarSelector: MetarSelectorReplayConfig | null = null;
+	if (effRaw !== null) {
+		if (typeof effRaw !== "string") {
+			throw new Error(
+				`metarSelector must be a version string or "none"/"off" (got ${typeof effRaw}: ${String(effRaw)})`,
+			);
+		}
+		const trimmed = effRaw.trim();
+		if (trimmed === "unset") {
+			throw new Error('cannot unset "metarSelector"');
+		}
+		if (trimmed === "none" || trimmed === "off") {
+			metarSelector = null;
+		} else {
+			const versionId = normalizeAndResolveMetarSelectorVersion(trimmed);
+			metarSelector = { versionId };
+		}
+	}
+
+	if (hasMaxMarkets) {
+		if (metarSelector === null) {
+			throw new Error(
+				"metarSelectorMaxMarkets requires an active metarSelector (not none/off)",
+			);
+		}
+		if (
+			typeof rawMaxMarkets !== "number" ||
+			!Number.isFinite(rawMaxMarkets) ||
+			!Number.isInteger(rawMaxMarkets) ||
+			rawMaxMarkets < 1 ||
+			rawMaxMarkets > MAX_SELECTOR_MAX_MARKETS
+		) {
+			throw new Error(
+				`metarSelectorMaxMarkets must be an integer in [1, ${MAX_SELECTOR_MAX_MARKETS}]`,
+			);
+		}
+		metarSelector = { ...metarSelector, maxMarkets: rawMaxMarkets };
+	}
+
+	return { configOverrides, metarSelector };
+}
+
+/**
+ * Resolve `"DEFAULT[,k=v...]"` (including replay-only `metarSelector*` stripped
+ * before schema parse and `hashCanonical`) for `poly.metar-lock` hosted replays.
+ * Defaults `metarSelector` to `metar-weather-ranker/v1` so `MMMX` is gated.
+ */
+export function resolveMetarLockReplayConfig(
+	spec: string,
+	options?: { readonly defaultMetarSelector?: string | null },
+): ResolvedMetarLockReplayConfig {
+	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
+	if (presetId !== "DEFAULT") {
+		throw new Error(
+			`unknown metar-lock preset "${presetId}"; expected "DEFAULT"`,
+		);
+	}
+	const { configOverrides, metarSelector } = extractMetarSelectorOverrides(
+		rawOverrides,
+		options?.defaultMetarSelector,
+	);
+	const merged: Record<string, unknown> = { ...DEFAULT_METAR_LOCK_CONFIG };
+	for (const [key, value] of Object.entries(configOverrides)) {
+		if (FORBIDDEN_OVERRIDE_SEGMENTS.has(key)) {
+			throw new Error(`override key "${key}" is forbidden`);
+		}
+		if (value === "unset") {
+			if (!Object.hasOwn(DEFAULT_METAR_LOCK_CONFIG, key)) {
+				throw new Error(`cannot unset "${key}": not set on preset "DEFAULT"`);
+			}
+			delete merged[key];
+		} else {
+			merged[key] = value;
+		}
+	}
+	const parsed = MetarLockConfigSchema.parse(merged);
+	return {
+		config: parsed as MetarLockConfig,
+		hash: hashCanonical(parsed),
+		overrides: configOverrides,
+		metarSelector,
 	};
 }

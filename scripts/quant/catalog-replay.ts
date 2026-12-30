@@ -45,10 +45,12 @@ import {
 	MARKET_MAKER_PLANNER_DIGEST,
 	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
 } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
+import { METAR_LOCK_PLANNER_DIGEST } from "../../app/src/features/algorithms/metar-lock/runtime/planner-digest";
 import { resolveRewardsRankerVersion } from "../../app/src/features/algorithms/selectors";
 import {
 	armHasRewardsBand,
 	type CatalogAlgorithmId,
+	type CatalogArmMetarSelectorSummary,
 	type CatalogArmResult,
 	type CatalogArmRewardsSelectorSummary,
 	type CatalogExecutionModel,
@@ -70,7 +72,9 @@ import {
 } from "./catalog-replay-lib";
 import { mean, pairedDifference, pairingLine } from "./planner-replay-lib";
 import {
+	normalizeAndResolveMetarSelectorVersion,
 	normalizeAndResolveRewardsSelectorVersion,
+	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
 } from "./replay-config";
@@ -105,6 +109,7 @@ interface Args {
 	simMergeBufferShares: number;
 	simMergeGasUsd: number;
 	rewardsSelector: string | null;
+	metarSelector: string | null;
 }
 
 const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
@@ -202,6 +207,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		simMergeBufferShares: 0.1,
 		simMergeGasUsd: 0,
 		rewardsSelector: null,
+		metarSelector: null,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -214,10 +220,11 @@ export function parseArgs(argv: readonly string[]): Args {
 			const val = v();
 			if (
 				val !== "poly.market-maker.two-sided" &&
-				val !== "poly.rewards-maker"
+				val !== "poly.rewards-maker" &&
+				val !== "poly.metar-lock"
 			) {
 				throw new Error(
-					`invalid --algorithm-id "${val}" (expected poly.market-maker.two-sided or poly.rewards-maker)`,
+					`invalid --algorithm-id "${val}" (expected poly.market-maker.two-sided, poly.rewards-maker, or poly.metar-lock)`,
 				);
 			}
 			a.algorithmId = val;
@@ -245,6 +252,7 @@ export function parseArgs(argv: readonly string[]): Args {
 			a.simMergeBufferShares = Number(v());
 		else if (k === "--sim-merge-gas-usd") a.simMergeGasUsd = Number(v());
 		else if (k === "--rewards-selector") a.rewardsSelector = v();
+		else if (k === "--metar-selector") a.metarSelector = v();
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
@@ -337,6 +345,7 @@ export interface CatalogReplayJsonArm {
 	readonly simulatedMergeGasUsdc?: number;
 	readonly simulatedRecycledUsdc?: number;
 	readonly rewardsSelector?: CatalogArmRewardsSelectorSummary;
+	readonly metarSelector?: CatalogArmMetarSelectorSummary;
 	/** Internal per-UTC-day gross rewards map... omitted on wire. */
 	readonly finalBalance: CatalogArmResult["finalBalance"];
 	readonly marketsWithFills: number;
@@ -485,6 +494,9 @@ export function buildCatalogReplayJson(
 				...(arm.rewardsSelector !== undefined
 					? { rewardsSelector: arm.rewardsSelector }
 					: {}),
+				...(arm.metarSelector !== undefined
+					? { metarSelector: arm.metarSelector }
+					: {}),
 				finalBalance: arm.finalBalance,
 				marketsWithFills: r.markets.filter((m) => m.fills > 0).length,
 				settledMarkets: settled.length,
@@ -629,6 +641,7 @@ function printArm(
 	arm: CatalogArmResult,
 	config: MarketMakerConfig | undefined,
 	isRewardsMaker: boolean,
+	isMetarLock: boolean,
 ): void {
 	const r = arm.result;
 	console.log(`\n=== config ${arm.spec}  ${arm.hash}  (${arm.accountId})`);
@@ -669,6 +682,7 @@ function printArm(
 	const settledPriced = settled.filter((m) => Number.isFinite(m.netUsdc));
 	if (
 		!isRewardsMaker &&
+		!isMetarLock &&
 		config &&
 		(arm.spec.includes("hedgeCapBasis") || config.hedgeCapBasis !== undefined)
 	) {
@@ -676,7 +690,10 @@ function printArm(
 			`\nhedge-cap ${arm.spec}: hedgeCapBound ${r.hedgeCapBound} of ${r.plans} plans (${r.plans > 0 ? ((100 * r.hedgeCapBound) / r.plans).toFixed(1) : "0.0"}%), hedgeLotsUnknown ${r.hedgeLotsUnknown}; SIMULATED LOTS (Nautilus fills), not production's`,
 		);
 	}
-	if (isRewardsMaker || arm.modeledRewardsUsdc !== undefined) {
+	if (
+		isRewardsMaker ||
+		(!isMetarLock && arm.modeledRewardsUsdc !== undefined)
+	) {
 		console.log(
 			`  modeled-rewards ${arm.spec}: net ${(arm.modeledRewardsUsdc ?? 0).toFixed(4)} USDC (gross ${(arm.modeledGrossRewardsUsdc ?? 0).toFixed(4)} USDC, $1/day UTC cliff) | scoringMinutes ${arm.scoringMinutes ?? 0} quotedMinutes ${arm.quotedMinutes ?? 0} (separate from settledNetUsdc)`,
 		);
@@ -690,6 +707,12 @@ function printArm(
 		const rs = arm.rewardsSelector;
 		console.log(
 			`  rewards-selector ${arm.spec}: ${rs.version} slotCap $${rs.scoringSlotCapUsd} maxMarkets ${rs.maxMarkets ?? "unbounded"} | evals ${rs.evaluations} uniqueAdmitted ${rs.uniqueAdmittedMarkets} admittedMin ${rs.totalAdmittedMarketMinutes} preselectFiltered ${rs.preselectFiltered} excluded ${JSON.stringify(rs.excludedByReason)}`,
+		);
+	}
+	if (arm.metarSelector !== undefined) {
+		const ms = arm.metarSelector;
+		console.log(
+			`  metar-selector ${arm.spec}: ${ms.version} maxMarkets ${ms.maxMarkets ?? "unbounded"} | evals ${ms.evaluations} uniqueAdmitted ${ms.uniqueAdmittedMarkets} admittedMin ${ms.totalAdmittedMarketMinutes} excluded ${JSON.stringify(ms.excludedByReason)}`,
 		);
 	}
 	console.log(
@@ -767,6 +790,23 @@ async function main(): Promise<void> {
 	}
 
 	const isRewardsMaker = args.algorithmId === "poly.rewards-maker";
+	const isMetarLock = args.algorithmId === "poly.metar-lock";
+	if (isMetarLock && args.rewardsSelector !== null) {
+		throw new Error(
+			"--rewards-selector cannot be used with --algorithm-id poly.metar-lock",
+		);
+	}
+	if (!isMetarLock && args.metarSelector !== null) {
+		throw new Error("--metar-selector requires --algorithm-id poly.metar-lock");
+	}
+	const cliMetarSelectorDefault =
+		isMetarLock && args.metarSelector !== null
+			? (() => {
+					const trimmed = args.metarSelector.trim();
+					if (trimmed === "none" || trimmed === "off") return trimmed;
+					return normalizeAndResolveMetarSelectorVersion(trimmed);
+				})()
+			: undefined;
 	const versusArms = (args.versus ?? "")
 		.split(";")
 		.map((x) => x.trim())
@@ -779,6 +819,18 @@ async function main(): Promise<void> {
 	const deprecationWarnings: string[] = [];
 	const seenDeprecationAliases = new Set<string>();
 	const arms = specs.map((spec) => {
+		if (isMetarLock) {
+			const resolved = resolveMetarLockReplayConfig(
+				spec,
+				cliMetarSelectorDefault !== undefined
+					? { defaultMetarSelector: cliMetarSelectorDefault }
+					: undefined,
+			);
+			return {
+				spec,
+				...resolved,
+			};
+		}
 		if (isRewardsMaker) {
 			const resolved = resolveRewardsMakerReplayConfig(spec);
 			const rewardsSelector =
@@ -821,16 +873,21 @@ async function main(): Promise<void> {
 		};
 	});
 	const anyRewardsBand =
-		!isRewardsMaker && arms.some((a) => armHasRewardsBand(a.config));
+		!isRewardsMaker &&
+		!isMetarLock &&
+		arms.some((a) => armHasRewardsBand(a.config));
 	const allRewardsBand =
 		!isRewardsMaker &&
+		!isMetarLock &&
 		arms.length > 0 &&
 		arms.every((a) => armHasRewardsBand(a.config));
 	const activePlannerDigest = isRewardsMaker
 		? null
-		: anyRewardsBand
-			? MARKET_MAKER_REWARDS_PLANNER_DIGEST
-			: MARKET_MAKER_PLANNER_DIGEST;
+		: isMetarLock
+			? METAR_LOCK_PLANNER_DIGEST
+			: anyRewardsBand
+				? MARKET_MAKER_REWARDS_PLANNER_DIGEST
+				: MARKET_MAKER_PLANNER_DIGEST;
 
 	const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 	const repoDir = path.resolve(scriptDir, "../..");
@@ -1075,6 +1132,7 @@ async function main(): Promise<void> {
 		const totalStartingBalanceUsdc = shardBalances.reduce((a, b) => a + b, 0);
 		const needsDepthCollapse =
 			!isRewardsMaker &&
+			!isMetarLock &&
 			arms.some(
 				(a) =>
 					((a.config as MarketMakerConfig).depthCollapsePauseMs ?? 0) > 0 ||
@@ -1218,7 +1276,7 @@ async function main(): Promise<void> {
 					},
 					unpricedMarkets: [],
 					eventNets: [],
-					...(isRewardsMaker || armHasRewardsBand(arm.config)
+					...(isRewardsMaker || (!isMetarLock && armHasRewardsBand(arm.config))
 						? {
 								modeledRewardsUsdc: 0,
 								modeledGrossRewardsUsdc: 0,
@@ -1236,7 +1294,7 @@ async function main(): Promise<void> {
 								simulatedRecycledUsdc: 0,
 							}
 						: {}),
-					...(arm.rewardsSelector
+					...("rewardsSelector" in arm && arm.rewardsSelector
 						? {
 								rewardsSelector: {
 									version: arm.rewardsSelector.versionId,
@@ -1250,6 +1308,18 @@ async function main(): Promise<void> {
 									uniqueAdmittedMarkets: 0,
 									totalAdmittedMarketMinutes: 0,
 									preselectFiltered: 0,
+									excludedByReason: {},
+								},
+							}
+						: {}),
+					...("metarSelector" in arm && arm.metarSelector
+						? {
+								metarSelector: {
+									version: arm.metarSelector.versionId,
+									maxMarkets: arm.metarSelector.maxMarkets ?? null,
+									evaluations: 0,
+									uniqueAdmittedMarkets: 0,
+									totalAdmittedMarketMinutes: 0,
 									excludedByReason: {},
 								},
 							}
@@ -1270,6 +1340,10 @@ async function main(): Promise<void> {
 		for (const w of report.warnings) console.log(`WARNING: ${w}`);
 		if (isRewardsMaker) {
 			console.log(`algorithm: ${args.algorithmId} (planner digest n/a)`);
+		} else if (isMetarLock) {
+			console.log(
+				`planner digest (committed constant, metar-lock) ${METAR_LOCK_PLANNER_DIGEST}`,
+			);
 		} else if (anyRewardsBand && !allRewardsBand) {
 			console.log(
 				`planner digest (mixed-arm sweep; rewardsBand arms use ${MARKET_MAKER_REWARDS_PLANNER_DIGEST}; sports arms use ${MARKET_MAKER_PLANNER_DIGEST})`,
@@ -1301,10 +1375,11 @@ async function main(): Promise<void> {
 		}
 
 		for (const [i, arm] of report.arms.entries()) {
-			const cfg = isRewardsMaker
-				? undefined
-				: (arms[i]?.config as MarketMakerConfig | undefined);
-			printArm(arm, cfg, isRewardsMaker);
+			const cfg =
+				isRewardsMaker || isMetarLock
+					? undefined
+					: (arms[i]?.config as MarketMakerConfig | undefined);
+			printArm(arm, cfg, isRewardsMaker, isMetarLock);
 		}
 
 		if (report.arms.length >= 2) {

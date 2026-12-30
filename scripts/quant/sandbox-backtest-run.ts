@@ -1070,7 +1070,7 @@ function usageText(): string {
 		"  --wave-mb <64..1024>              Retained for manifest compat (unused in catalog mode)",
 		"  --cycle-ms <1000..60000>          Catalog replay cycle interval in ms (default: 5000)",
 		"  --starting-balance-usdc <int>     Total bankroll USD across shards (100..10000000; default: $1000/market)",
-		"  --algorithm-id <id>               poly.market-maker.two-sided|poly.rewards-maker",
+		`  --algorithm-id <id>               ${BacktestAlgorithmIdSchema.options.join("|")}`,
 		"  --skip-parity                     Skip replay_tape.py parity check",
 		"  --force-parity                    Force replay_tape.py parity check",
 		"  --commit-sha <40-hex>             Pin repo commit SHA on sandbox",

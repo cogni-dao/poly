@@ -299,11 +299,13 @@ export const CANDIDATE_PATCH_PREFIX =
 export const CANDIDATE_PATCH_PREFIXES = [
 	"app/src/features/algorithms/market-maker/",
 	"app/src/features/algorithms/rewards-maker/",
+	"app/src/features/algorithms/metar-lock/",
 	"app/src/features/algorithms/selectors/rewards-ranker/",
+	"app/src/features/algorithms/selectors/metar-weather-ranker/",
 ] as const;
 const CANDIDATE_PATCH_ALLOWED_DESC = CANDIDATE_PATCH_PREFIXES.join(", ");
 const CANDIDATE_PATCH_PATH_RE =
-	/^app\/src\/features\/algorithms\/(?:market-maker|rewards-maker|selectors\/rewards-ranker)\/[A-Za-z0-9._/-]+$/;
+	/^app\/src\/features\/algorithms\/(?:market-maker|rewards-maker|metar-lock|selectors\/rewards-ranker|selectors\/metar-weather-ranker)\/[A-Za-z0-9._/-]+$/;
 const DIFF_GIT_RE = /^diff --git a\/(\S+) b\/(\S+)$/;
 const HUNK_HEADER_RE =
 	/^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/;
@@ -387,11 +389,13 @@ export type BacktestTrialInput = z.infer<typeof BacktestTrialInputSchema>;
 export const BacktestAlgorithmIdSchema = z.enum([
 	"poly.market-maker.two-sided",
 	"poly.rewards-maker",
+	"poly.metar-lock",
 ]);
 
 export type BacktestAlgorithmId = z.infer<typeof BacktestAlgorithmIdSchema>;
 
 export const DEFAULT_REWARDS_MAKER_BACKTEST_CONFIG = "DEFAULT";
+export const DEFAULT_METAR_LOCK_BACKTEST_CONFIG = "DEFAULT";
 
 export const BacktestReplayEngineSchema = z.enum(["legacy", "catalog"]);
 
@@ -533,14 +537,18 @@ export const BacktestStartInputSchema = z
 	)
 	.transform((v) => {
 		const isRewards = v.algorithmId === "poly.rewards-maker";
+		const isMetarLock = v.algorithmId === "poly.metar-lock";
 		return {
 			...v,
 			config:
 				v.config ??
 				(isRewards
 					? DEFAULT_REWARDS_MAKER_BACKTEST_CONFIG
-					: DEFAULT_BACKTEST_CONFIG),
-			versus: v.versus ?? (isRewards ? "" : DEFAULT_BACKTEST_VERSUS),
+					: isMetarLock
+						? DEFAULT_METAR_LOCK_BACKTEST_CONFIG
+						: DEFAULT_BACKTEST_CONFIG),
+			versus:
+				v.versus ?? (isRewards || isMetarLock ? "" : DEFAULT_BACKTEST_VERSUS),
 		};
 	});
 
