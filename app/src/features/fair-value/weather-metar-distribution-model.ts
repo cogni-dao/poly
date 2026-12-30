@@ -427,15 +427,31 @@ export function evaluateWeatherMetarDistributionFairValue(
 		: 0;
 
 	const baseSigma = forecast ? forecast.forecastSigma : defaultSigma;
+	const coolingDecay = postPeakCooling
+		? Math.exp(-params.coolingDecayRate * coolingScore)
+		: 1;
 	const sigmaRem = Math.max(
 		minSigma,
-		baseSigma *
-			Math.sqrt(diurnalFactor) *
-			Math.exp(-params.coolingDecayRate * coolingScore),
+		baseSigma * Math.sqrt(diurnalFactor) * coolingDecay,
 	);
+	const metarMuRem = derived.latestContinuous + expectedWarming * diurnalFactor;
+	const forecastWeight = forecast
+		? postPeakCooling
+			? diurnalFactor * coolingDecay
+			: Math.min(1, Math.max(0.25, diurnalFactor))
+		: 0;
+	const effectiveForecastHigh = forecast
+		? postPeakCooling
+			? Math.min(
+					forecast.forecastHigh,
+					derived.observedHighContinuous +
+						expectedWarming * diurnalFactor * coolingDecay,
+				)
+			: forecast.forecastHigh
+		: metarMuRem;
 	const muRem = forecast
-		? forecast.forecastHigh
-		: derived.latestContinuous + expectedWarming * diurnalFactor;
+		? forecastWeight * effectiveForecastHigh + (1 - forecastWeight) * metarMuRem
+		: metarMuRem;
 	const tailMean = derived.observedHighContinuous + tailShift;
 	const wTail = params.rewarmTailProb;
 	const cut = derived.observedHighWhole - 0.5;
@@ -502,6 +518,7 @@ export function evaluateWeatherMetarDistributionFairValue(
 			localHour: Number(derived.localHour.toFixed(2)),
 			diurnalFactor: Number(diurnalFactor.toFixed(4)),
 			postPeakCooling,
+			forecastWeight: Number(forecastWeight.toFixed(4)),
 			muRem: Number(muRem.toFixed(3)),
 			sigmaRem: Number(sigmaRem.toFixed(3)),
 			rewarmTailProb: wTail,

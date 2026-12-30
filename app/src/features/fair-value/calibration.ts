@@ -28,6 +28,12 @@ export type FairValueCalibrationVerdict =
 	| "UNPROVEN"
 	| "BASELINE_REJECTED";
 
+export interface VenueFeeDescriptor {
+	readonly rate: number;
+	readonly exponent: number;
+	readonly takerOnly: boolean;
+}
+
 export interface CalibrationObservation {
 	readonly eventId: string;
 	readonly marketId: string;
@@ -35,6 +41,8 @@ export interface CalibrationObservation {
 	readonly modelProb: number;
 	readonly marketProb: number;
 	readonly outcome: 0 | 1;
+	readonly feeDescriptor?: VenueFeeDescriptor | null;
+	readonly halfSpreadPenalty?: number;
 }
 
 export interface SplitObservation extends CalibrationObservation {
@@ -123,9 +131,31 @@ export function computeLogLoss(
 	outcome: 0 | 1,
 	clipEps = 1e-6,
 ): number {
-	const safeEps = Math.min(0.49, Math.max(1e-6, clipEps));
+	const rawEps = Number.isFinite(clipEps) ? clipEps : 1e-6;
+	const safeEps = Math.min(0.49, Math.max(1e-6, rawEps));
 	const p = clampProb(prob, safeEps, 1 - safeEps);
 	return outcome === 1 ? -Math.log(p) : -Math.log(1 - p);
+}
+
+/** Exact Polymarket Intl per-share fee rounded to 5 decimals; makers pay 0 when `takerOnly`. */
+export function computePolymarketPerShareFee(
+	price: number,
+	fee: VenueFeeDescriptor,
+	executionMode: "maker" | "taker",
+): number {
+	if (executionMode === "maker" && fee.takerOnly) return 0;
+	if (
+		!Number.isFinite(price) ||
+		!Number.isFinite(fee.rate) ||
+		!Number.isFinite(fee.exponent) ||
+		fee.rate <= 0
+	) {
+		return 0;
+	}
+	const p = Math.min(1, Math.max(0, price));
+	const raw = fee.rate * (p * (1 - p)) ** fee.exponent;
+	if (!Number.isFinite(raw) || raw <= 0) return 0;
+	return Math.round(raw * 100_000) / 100_000;
 }
 
 export function computeBrierSkillScore(
@@ -145,7 +175,7 @@ export function computeBrierSkillScore(
 /** One-sided Bonferroni z-threshold `max(zFloor, Phi^-1(1 - 0.05 / N))`. */
 export function bonferroniTThreshold(trialCount: number, zFloor = 2): number {
 	const raw = Number.isFinite(trialCount) ? trialCount : 1;
-	const n = Math.max(1, Math.floor(raw));
+	const n = Math.min(1e9, Math.max(1, Math.floor(raw)));
 	const floor = Number.isFinite(zFloor) ? zFloor : 2;
 	return Math.max(floor, normInv(1 - 0.05 / n));
 }
@@ -224,7 +254,8 @@ export function computeCalibrationBins(
 	outcomes: readonly (0 | 1)[],
 	binCount = 10,
 ): { readonly bins: readonly ReliabilityBin[]; readonly ece: number | null } {
-	const count = Math.max(1, Math.floor(binCount));
+	const rawCount = Number.isFinite(binCount) ? binCount : 10;
+	const count = Math.max(1, Math.floor(rawCount));
 	const n = Math.min(probs.length, outcomes.length);
 	if (n === 0) return { bins: [], ece: null };
 
@@ -274,7 +305,10 @@ function eventClusteredTStat(values: readonly number[]): number | null {
 		varSum += d * d;
 	}
 	const sampleVar = varSum / (n - 1);
-	if (!Number.isFinite(sampleVar) || sampleVar <= 0) return null;
+	const scale = Math.max(1, Math.abs(mean));
+	if (!Number.isFinite(sampleVar) || sampleVar <= 1e-24 * scale * scale) {
+		return null;
+	}
 	return mean / Math.sqrt(sampleVar / n);
 }
 
@@ -450,5 +484,184 @@ export function evaluateFairValueCalibration(
 		verdict,
 		tradeEdgeNote:
 			"Brier/log-loss beating market mid satisfies Layer 1 only; live capital requires positive net-of-fee, pessimistic-fill OOS trade P&L.",
+	};
+}
+
+export interface NetOfFeeExecutionMetrics {
+	readonly nTradedMarkets: number;
+	readonly nTradedEvents: number;
+	readonly meanGrossPnl: number | null;
+	readonly meanFee: number | null;
+	readonly meanNetPnl: number | null;
+	readonly totalNetPnl: number;
+	readonly netPnlEventTStat: number | null;
+}
+
+export interface NetOfFeeSplitMetrics {
+	readonly taker: NetOfFeeExecutionMetrics;
+	readonly makerMidReference: NetOfFeeExecutionMetrics;
+}
+
+export interface NetOfFeeCalibrationOptions {
+	readonly minEdge?: number;
+	readonly defaultFee?: VenueFeeDescriptor;
+	readonly takerHalfSpread?: number;
+	readonly splitRatios?: CalibrationSplitRatios;
+}
+
+export interface NetOfFeeCalibrationReport {
+	readonly minEdge: number;
+	readonly takerHalfSpread: number;
+	readonly defaultFee: VenueFeeDescriptor;
+	readonly overlapCount: number;
+	readonly overall: NetOfFeeSplitMetrics;
+	readonly splits: Readonly<Record<CalibrationSplitName, NetOfFeeSplitMetrics>>;
+	readonly referenceNote: string;
+}
+
+const DEFAULT_FEE_DESCRIPTOR: VenueFeeDescriptor = Object.freeze({
+	rate: 0.01,
+	exponent: 1,
+	takerOnly: true,
+});
+
+function summarizeNetOfFeeRows(
+	rows: readonly CalibrationObservation[],
+	executionMode: "maker" | "taker",
+	minEdge: number,
+	defaultFee: VenueFeeDescriptor,
+	takerHalfSpread: number,
+): NetOfFeeExecutionMetrics {
+	let nTraded = 0;
+	let sumGross = 0;
+	let sumFee = 0;
+	let sumNet = 0;
+	const byEvent = new Map<string, { sumNet: number; count: number }>();
+
+	for (const row of rows) {
+		const edge = row.modelProb - row.marketProb;
+		if (!Number.isFinite(edge) || Math.abs(edge) < minEdge) continue;
+		const buyYes = edge > 0;
+		const slip =
+			executionMode === "taker"
+				? Number.isFinite(row.halfSpreadPenalty) &&
+					(row.halfSpreadPenalty as number) >= 0
+					? (row.halfSpreadPenalty as number)
+					: takerHalfSpread
+				: 0;
+		const rawEntry = buyYes ? row.marketProb + slip : 1 - row.marketProb + slip;
+		const pEntry = Math.min(0.99, Math.max(0.01, rawEntry));
+		const payout = buyYes ? row.outcome : 1 - row.outcome;
+		const gross = payout - pEntry;
+		const feeDesc = row.feeDescriptor ?? defaultFee;
+		const fee = computePolymarketPerShareFee(pEntry, feeDesc, executionMode);
+		const net = gross - fee;
+
+		nTraded += 1;
+		sumGross += gross;
+		sumFee += fee;
+		sumNet += net;
+		const cur = byEvent.get(row.eventId) ?? { sumNet: 0, count: 0 };
+		cur.sumNet += net;
+		cur.count += 1;
+		byEvent.set(row.eventId, cur);
+	}
+
+	if (nTraded === 0) {
+		return {
+			nTradedMarkets: 0,
+			nTradedEvents: 0,
+			meanGrossPnl: null,
+			meanFee: null,
+			meanNetPnl: null,
+			totalNetPnl: 0,
+			netPnlEventTStat: null,
+		};
+	}
+
+	const eventMeans: number[] = [];
+	for (const ev of byEvent.values()) {
+		eventMeans.push(ev.sumNet / ev.count);
+	}
+	return {
+		nTradedMarkets: nTraded,
+		nTradedEvents: byEvent.size,
+		meanGrossPnl: sumGross / nTraded,
+		meanFee: sumFee / nTraded,
+		meanNetPnl: sumNet / nTraded,
+		totalNetPnl: sumNet,
+		netPnlEventTStat: eventClusteredTStat(eventMeans),
+	};
+}
+
+function summarizeNetSplit(
+	rows: readonly CalibrationObservation[],
+	minEdge: number,
+	defaultFee: VenueFeeDescriptor,
+	takerHalfSpread: number,
+): NetOfFeeSplitMetrics {
+	return {
+		taker: summarizeNetOfFeeRows(
+			rows,
+			"taker",
+			minEdge,
+			defaultFee,
+			takerHalfSpread,
+		),
+		makerMidReference: summarizeNetOfFeeRows(
+			rows,
+			"maker",
+			minEdge,
+			defaultFee,
+			0,
+		),
+	};
+}
+
+/**
+ * Evaluate pre-registered 1-share directional trade PnL across the same
+ * chronological event-grouped `DEV`/`VAL`/`HOLDOUT` splits. `makerMidReference`
+ * assumes mid fill with 0 fee / 0 rebate as an upper-bound reference only.
+ */
+export function evaluateNetOfFeeCalibration(
+	observations: readonly CalibrationObservation[],
+	options: NetOfFeeCalibrationOptions = {},
+): NetOfFeeCalibrationReport {
+	const rawEdge = Number.isFinite(options.minEdge)
+		? (options.minEdge as number)
+		: 0.02;
+	const minEdge = Math.max(0, Math.min(0.49, rawEdge));
+	const rawSlip = Number.isFinite(options.takerHalfSpread)
+		? (options.takerHalfSpread as number)
+		: 0.01;
+	const takerHalfSpread = Math.max(0, Math.min(0.25, rawSlip));
+	const defaultFee = options.defaultFee ?? DEFAULT_FEE_DESCRIPTOR;
+
+	const { assigned, overlapCount } = assignChronologicalEventSplits(
+		observations,
+		options.splitRatios ?? DEFAULT_SPLIT_RATIOS,
+	);
+	const devRows = assigned.filter((r) => r.split === "DEV");
+	const valRows = assigned.filter((r) => r.split === "VAL");
+	const holdoutRows = assigned.filter((r) => r.split === "HOLDOUT");
+
+	return {
+		minEdge,
+		takerHalfSpread,
+		defaultFee,
+		overlapCount,
+		overall: summarizeNetSplit(assigned, minEdge, defaultFee, takerHalfSpread),
+		splits: {
+			DEV: summarizeNetSplit(devRows, minEdge, defaultFee, takerHalfSpread),
+			VAL: summarizeNetSplit(valRows, minEdge, defaultFee, takerHalfSpread),
+			HOLDOUT: summarizeNetSplit(
+				holdoutRows,
+				minEdge,
+				defaultFee,
+				takerHalfSpread,
+			),
+		},
+		referenceNote:
+			"taker charges exact Polymarket 5dp fd fee + half-spread slip; makerMidReference assumes mid fill with $0 fee and $0 rebate (upper-bound reference, not fill-rate proof).",
 	};
 }

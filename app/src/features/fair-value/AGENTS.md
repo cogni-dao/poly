@@ -37,4 +37,4 @@ Pure, zero-I/O causal probability models `p*(S_t)`, shared `FairValueModel<TStat
 
 ## Public Surface
 
-- `index.ts` re-exports `contract.ts`, `math.ts`, `crypto-distribution-model.ts`, `weather-metar-distribution-model.ts`, `negrisk-parity-model.ts`, `calibration.ts`, and frozen `FAIR_VALUE_MODEL_REGISTRY`.
+- `index.ts` re-exports `contract.ts`, `math.ts`, `crypto-distribution-model.ts`, `weather-metar-distribution-model.ts`, `negrisk-parity-model.ts`, `sports-game-state-model.ts`, `calibration.ts`, and frozen `FAIR_VALUE_MODEL_REGISTRY`.

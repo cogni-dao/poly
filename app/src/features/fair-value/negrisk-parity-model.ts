@@ -217,13 +217,13 @@ export function evaluateNegRiskParityFairValue(
 
 		for (let i = 0; i < state.legs.length; i += 1) {
 			const leg = state.legs[i] as NegRiskLegQuote;
+			const priced = validateAndPriceLeg(leg, asOfMs, params);
+			if (!priced.ok) return fail(priced.reason, priced.detail, asOfMs);
 			const normLegId = leg.legId.trim();
 			if (seenIds.has(normLegId)) {
 				return fail("invalid_state", "duplicate_leg_id", asOfMs);
 			}
 			seenIds.add(normLegId);
-			const priced = validateAndPriceLeg(leg, asOfMs, params);
-			if (!priced.ok) return fail(priced.reason, priced.detail, asOfMs);
 			if (leg.observedAtMs < minObs) minObs = leg.observedAtMs;
 			if (leg.observedAtMs > maxObs) maxObs = leg.observedAtMs;
 			mids.push(priced.mid);
@@ -314,13 +314,13 @@ export function evaluateNegRiskParityFairValue(
 		let sumBucketVar = 0;
 
 		for (const bucket of state.coveredBuckets) {
+			const priced = validateAndPriceLeg(bucket, asOfMs, params);
+			if (!priced.ok) return fail(priced.reason, priced.detail, asOfMs);
 			const normBucketId = bucket.legId.trim();
 			if (seenIds.has(normBucketId)) {
 				return fail("invalid_state", "duplicate_bucket_leg_id", asOfMs);
 			}
 			seenIds.add(normBucketId);
-			const priced = validateAndPriceLeg(bucket, asOfMs, params);
-			if (!priced.ok) return fail(priced.reason, priced.detail, asOfMs);
 			if (bucket.observedAtMs < minObs) minObs = bucket.observedAtMs;
 			if (bucket.observedAtMs > maxObs) maxObs = bucket.observedAtMs;
 			sumBucketMids += priced.mid;

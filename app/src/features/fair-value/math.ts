@@ -56,6 +56,7 @@ export function logit(p: number, clipEps = 1e-6): number {
 }
 
 export function sigmoid(x: number): number {
+	if (Number.isNaN(x)) return Number.NaN;
 	if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
 	if (x >= 0) {
 		const e = Math.exp(-x);
@@ -67,12 +68,14 @@ export function sigmoid(x: number): number {
 
 /** Standard normal PDF. */
 export function normPdf(x: number): number {
+	if (Number.isNaN(x)) return Number.NaN;
 	if (!Number.isFinite(x)) return 0;
 	return INV_SQRT_2PI * Math.exp(-0.5 * x * x);
 }
 
 /** Standard normal CDF (Abramowitz & Stegun 26.2.17, max abs error < 7.5e-8). */
 export function normCdf(x: number): number {
+	if (Number.isNaN(x)) return Number.NaN;
 	if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
 	const t = 1 / (1 + 0.2316419 * Math.abs(x));
 	const d = INV_SQRT_2PI * Math.exp(-0.5 * x * x);
@@ -88,6 +91,7 @@ export function normCdf(x: number): number {
 
 /** Inverse standard normal CDF (Acklam rational approximation, max error < 1.15e-9). */
 export function normInv(p: number): number {
+	if (Number.isNaN(p)) return Number.NaN;
 	if (p <= 0) return Number.NEGATIVE_INFINITY;
 	if (p >= 1) return Number.POSITIVE_INFINITY;
 	const a = [
@@ -128,6 +132,7 @@ export function normInv(p: number): number {
 
 /** Unit-variance Student-t (nu=3) CDF evaluated at standardized z. */
 export function studentT3Cdf(z: number): number {
+	if (Number.isNaN(z)) return Number.NaN;
 	if (!Number.isFinite(z)) return z > 0 ? 1 : 0;
 	return 0.5 + (1 / Math.PI) * (z / (1 + z * z) + Math.atan(z));
 }
@@ -405,4 +410,136 @@ export function solvePowerDevigExponent(
 		else hi = mid;
 	}
 	return 0.5 * (lo + hi);
+}
+
+/**
+ * Solve Shin (1993) insider-trading devigged probabilities for `n >= 2`
+ * strictly interior implied probabilities `p_i in (0, 1)`. Falls back cleanly
+ * to proportional normalization when `sum(p_i) <= 1`.
+ */
+export function solveShinDevig(
+	probs: readonly number[],
+): readonly number[] | null {
+	if (probs.length < 2) return null;
+	let sum = 0;
+	for (const p of probs) {
+		if (!Number.isFinite(p) || p <= 0 || p >= 1) return null;
+		sum += p;
+	}
+	if (!Number.isFinite(sum) || sum <= 0) return null;
+	if (sum <= 1) {
+		return probs.map((p) => p / sum);
+	}
+	const evalZ = (z: number): number[] => {
+		const denom = 2 * (1 - z);
+		const z2 = z * z;
+		const out: number[] = [];
+		for (const p of probs) {
+			out.push((Math.sqrt(z2 + (4 * (1 - z) * p * p) / sum) - z) / denom);
+		}
+		return out;
+	};
+	let lo = 0;
+	let hi = 1 - 1e-9;
+	for (let i = 0; i < 64; i += 1) {
+		const mid = 0.5 * (lo + hi);
+		const qs = evalZ(mid);
+		let total = 0;
+		for (const q of qs) total += q;
+		if (Math.abs(total - 1) <= 1e-13 || hi - lo <= 1e-13) {
+			return qs.map((q) => q / total);
+		}
+		if (total > 1) lo = mid;
+		else hi = mid;
+	}
+	const finalQs = evalZ(0.5 * (lo + hi));
+	let total = 0;
+	for (const q of finalQs) total += q;
+	if (!Number.isFinite(total) || total <= 0) return null;
+	return finalQs.map((q) => q / total);
+}
+
+/**
+ * Peak-centered log-space Poisson PMF table over `k = 0..kMax`, normalized to sum to 1.
+ */
+export function poissonPmfTable(
+	lambda: number,
+	maxK?: number,
+): readonly number[] | null {
+	if (!Number.isFinite(lambda) || lambda < 0 || lambda > 100) return null;
+	if (lambda === 0) return [1];
+	const kMax =
+		maxK !== undefined
+			? Math.floor(maxK)
+			: Math.min(
+					160,
+					Math.max(20, Math.ceil(lambda + 10 * Math.sqrt(Math.max(1, lambda)))),
+				);
+	if (!Number.isFinite(kMax) || kMax < 0 || kMax > 300) return null;
+	const logLambda = Math.log(lambda);
+	const logProbs = new Array<number>(kMax + 1);
+	let logFact = 0;
+	let maxLog = Number.NEGATIVE_INFINITY;
+	for (let k = 0; k <= kMax; k += 1) {
+		if (k > 0) logFact += Math.log(k);
+		const lp = k * logLambda - lambda - logFact;
+		logProbs[k] = lp;
+		if (lp > maxLog) maxLog = lp;
+	}
+	const weights = new Array<number>(kMax + 1);
+	let sum = 0;
+	for (let k = 0; k <= kMax; k += 1) {
+		const w = Math.exp((logProbs[k] as number) - maxLog);
+		weights[k] = w;
+		sum += w;
+	}
+	if (!Number.isFinite(sum) || sum <= 0) return null;
+	return weights.map((w) => w / sum);
+}
+
+/**
+ * Exact Skellam win/draw/loss probabilities for remaining independent Poisson
+ * goals `(lambdaHome, lambdaAway)` starting from integer `scoreDiff = home - away`.
+ */
+export function skellamOutcomeProbs(
+	lambdaHome: number,
+	lambdaAway: number,
+	scoreDiff: number,
+): {
+	readonly pHomeWin: number;
+	readonly pDraw: number;
+	readonly pAwayWin: number;
+} | null {
+	if (
+		!Number.isFinite(lambdaHome) ||
+		!Number.isFinite(lambdaAway) ||
+		lambdaHome < 0 ||
+		lambdaAway < 0 ||
+		!Number.isInteger(scoreDiff)
+	) {
+		return null;
+	}
+	const pH = poissonPmfTable(lambdaHome);
+	const pA = poissonPmfTable(lambdaAway);
+	if (!pH || !pA) return null;
+	let win = 0;
+	let draw = 0;
+	let away = 0;
+	for (let i = 0; i < pH.length; i += 1) {
+		const ph = pH[i] as number;
+		for (let j = 0; j < pA.length; j += 1) {
+			const mass = ph * (pA[j] as number);
+			const endDiff = scoreDiff + i - j;
+			if (endDiff > 0) win += mass;
+			else if (endDiff === 0) draw += mass;
+			else away += mass;
+		}
+	}
+	const total = win + draw + away;
+	if (!Number.isFinite(total) || total <= 0) return null;
+	return {
+		pHomeWin: win / total,
+		pDraw: draw / total,
+		pAwayWin: away / total,
+	};
 }

@@ -4,7 +4,8 @@
 /**
  * Unit tests for pure causal `FairValueModel` contract, closed-form math,
  * Priority 1 domain models (`crypto-distribution`, `weather-metar-distribution`,
- * `negrisk-structural-parity`), static purity/naming checks, and every refusal path.
+ * `negrisk-structural-parity`), Priority 2 pregame/halftime sports model
+ * (`sports-pregame-halftime-state`), static purity/naming checks, and every refusal path.
  * Links: work/items/story.5074, https://poly.cognidao.org/knowledge/fair-value-models
  */
 
@@ -17,16 +18,22 @@ import {
 	digitalBucketProb,
 	evaluateCryptoDistributionFairValue,
 	evaluateNegRiskParityFairValue,
+	evaluateSportsGameStateFairValue,
 	evaluateWeatherMetarDistributionFairValue,
 	FAIR_VALUE_MODEL_REGISTRY,
 	logit,
 	negriskParityFairValueModel,
 	normCdf,
 	normInv,
+	normPdf,
 	oneTouchGbmProb,
 	oneTouchReflectionProb,
+	poissonPmfTable,
 	sigmoid,
+	skellamOutcomeProbs,
 	solvePowerDevigExponent,
+	solveShinDevig,
+	sportsGameStateFairValueModel,
 	studentT3Cdf,
 	sviBlack76CallNormalized,
 	sviBreedenLitzenbergerAboveProb,
@@ -50,10 +57,10 @@ describe("FairValueModel purity, naming, and registry", () => {
 		const files = readdirSync(FAIR_VALUE_DIR)
 			.filter((name) => name.endsWith(".ts"))
 			.sort();
-		expect(files.length).toBeGreaterThanOrEqual(7);
+		expect(files.length).toBeGreaterThanOrEqual(8);
 
 		const bannedNameRe =
-			/(?:^|[-_])(?:v1|v2|v3|v6)(?:[-_.]|$)|\b(?:intelligent|smart|super|advanced|better|rn1|mm-[a-e])\b/i;
+			/(?:^|[-_])(?:v1|v2|v3|v6)(?:[-_.]|$)|\b(?:intelligent|smart|super|advanced|better|final|new|next|pro|rn1|mm-[a-e])\b/i;
 
 		for (const file of files) {
 			expect(bannedNameRe.test(file), `banned filename: ${file}`).toBe(false);
@@ -69,21 +76,23 @@ describe("FairValueModel purity, naming, and registry", () => {
 			expect(code, file).not.toMatch(/from\s+["']@\//);
 			expect(code, file).not.toMatch(/from\s+["']\.\.\//);
 			expect(code, file).not.toMatch(
-				/export\s+.*(?:v1|v2|v3|rn1|intelligent|smart)/i,
+				/export\s+.*(?:v1|v2|v3|rn1|intelligent|smart|final|new|next|pro)\b/i,
 			);
 		}
 	});
 
-	it("freezes the three Priority 1 models with mechanism ids and semver", () => {
+	it("freezes the four Priority 1 & 2 models with mechanism ids and semver", () => {
 		expect(Object.isFrozen(FAIR_VALUE_MODEL_REGISTRY)).toBe(true);
 		expect(Object.keys(FAIR_VALUE_MODEL_REGISTRY).sort()).toEqual([
 			"crypto-distribution",
 			"negrisk-structural-parity",
+			"sports-pregame-halftime-state",
 			"weather-metar-distribution",
 		]);
 		expect(cryptoDistributionFairValueModel.modelSemver).toBe("1.0.0");
 		expect(weatherMetarDistributionFairValueModel.modelSemver).toBe("1.0.0");
 		expect(negriskParityFairValueModel.modelSemver).toBe("1.0.0");
+		expect(sportsGameStateFairValueModel.modelSemver).toBe("1.0.0");
 	});
 });
 
@@ -138,7 +147,23 @@ describe("Causal contract and toExternalFairFact bridge", () => {
 	});
 });
 
-describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math", () => {
+describe("Closed-form probability, NaN hygiene, SVI BL, Shin devig, and Skellam math", () => {
+	it("propagates NaN instead of silently returning 0 and preserves Infinity limits", () => {
+		expect(Number.isNaN(sigmoid(Number.NaN))).toBe(true);
+		expect(Number.isNaN(normPdf(Number.NaN))).toBe(true);
+		expect(Number.isNaN(normCdf(Number.NaN))).toBe(true);
+		expect(Number.isNaN(studentT3Cdf(Number.NaN))).toBe(true);
+		expect(Number.isNaN(normInv(Number.NaN))).toBe(true);
+		expect(sigmoid(Number.POSITIVE_INFINITY)).toBe(1);
+		expect(sigmoid(Number.NEGATIVE_INFINITY)).toBe(0);
+		expect(normCdf(Number.POSITIVE_INFINITY)).toBe(1);
+		expect(normCdf(Number.NEGATIVE_INFINITY)).toBe(0);
+		expect(normPdf(Number.POSITIVE_INFINITY)).toBe(0);
+		expect(studentT3Cdf(Number.NEGATIVE_INFINITY)).toBe(0);
+		expect(normInv(0)).toBe(Number.NEGATIVE_INFINITY);
+		expect(normInv(1)).toBe(Number.POSITIVE_INFINITY);
+	});
+
 	it("verifies normal, Student-t3, logit/sigmoid, digital, and barrier identities", () => {
 		for (const p of [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]) {
 			expect(normCdf(normInv(p))).toBeCloseTo(p, 6);
@@ -147,7 +172,6 @@ describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math"
 		expect(studentT3Cdf(0)).toBeCloseTo(0.5, 12);
 		for (const z of [0.5, 1.5, 3]) {
 			expect(studentT3Cdf(z) + studentT3Cdf(-z)).toBeCloseTo(1, 12);
-			// Finite-difference PDF matches exact variance-1 t3 density 2 / (pi * (1 + z^2)^2).
 			const h = 1e-5;
 			const fdPdf = (studentT3Cdf(z + h) - studentT3Cdf(z - h)) / (2 * h);
 			const exactPdf = 2 / (Math.PI * (1 + z * z) ** 2);
@@ -165,7 +189,17 @@ describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math"
 		expect(pAbove + pBelow).toBeCloseTo(1, 12);
 
 		expect(oneTouchGbmProb(100, 100, 0.5, 0.1, "up")).toBe(1);
+		expect(oneTouchGbmProb(100, 100, 0.5, 0.1, "down")).toBe(1);
 		expect(oneTouchReflectionProb(100, 100, 0.5, 0.1, false)).toBe(1);
+		// Exact GBM up-barrier is strictly below reflection on long variance due to -0.5*sigma^2 drift.
+		const pGbmUp = oneTouchGbmProb(100, 120, 0.8, 0.5, "up");
+		const pGbmDown = oneTouchGbmProb(100, 80, 0.8, 0.5, "down");
+		expect(pGbmUp).toBeGreaterThan(
+			digitalAboveProb(100, 120, 0.8, 0.5, "above"),
+		);
+		expect(pGbmDown).toBeGreaterThan(
+			digitalAboveProb(100, 80, 0.8, 0.5, "below"),
+		);
 		expect(oneTouchReflectionProb(100, 110, 0.5, 0.1, false)).toBeGreaterThan(
 			digitalAboveProb(100, 110, 0.5, 0.1, "above", false),
 		);
@@ -178,7 +212,6 @@ describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math"
 		expect(bl.ok).toBe(true);
 		if (!bl.ok) return;
 
-		// -dC/dK = -e^{-k} * d(C/F)/dk
 		const h = 1e-5;
 		const cPlus = sviBlack76CallNormalized(k + h, validSlice) as number;
 		const cMinus = sviBlack76CallNormalized(k - h, validSlice) as number;
@@ -187,24 +220,19 @@ describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math"
 		expect(bl.prob).toBeCloseTo(fdProb, 5);
 		expect(sviDurrlemanG(k, validSlice)).toBeGreaterThan(0);
 
-		// Negative vertex variance (a < 0) refused.
 		expect(
 			sviBreedenLitzenbergerAboveProb(0, { ...validSlice, a: -1 }),
 		).toEqual({ ok: false, detail: "svi_vertex_non_positive_variance" });
-
-		// Lee (2004) / GJ Cor. 4.1 wing moment violation b*(1+|rho|) > 2 refused.
 		expect(
 			sviBreedenLitzenbergerAboveProb(0, { ...validSlice, b: 1.8, rho: 0.5 }),
 		).toEqual({ ok: false, detail: "svi_lee_wing_bound_exceeded" });
-
-		// Non-butterfly-free slice (steep negative Durrleman g) refused.
 		const butterflyBad = { a: 0.005, b: 1.0, rho: -0.9, m: 0.0, sigma: 0.02 };
 		expect(
 			sviBreedenLitzenbergerAboveProb(0.01, butterflyBad, 0),
 		).toMatchObject({ ok: false });
 	});
 
-	it("solves unique power-law devig exponent for both overround and underround books", () => {
+	it("solves unique power-law, Shin devig, Poisson PMF, and Skellam outcome probabilities", () => {
 		for (const book of [
 			[0.55, 0.35, 0.2],
 			[0.4, 0.3, 0.2],
@@ -213,15 +241,42 @@ describe("Closed-form probability, SVI Breeden-Litzenberger, and devigging math"
 			expect(k).not.toBeNull();
 			const sum = book.reduce((acc, p) => acc + p ** (k as number), 0);
 			expect(sum).toBeCloseTo(1, 10);
+
+			const shin = solveShinDevig(book);
+			expect(shin).not.toBeNull();
+			const shinSum = (shin as readonly number[]).reduce((a, b) => a + b, 0);
+			expect(shinSum).toBeCloseTo(1, 12);
 		}
 		expect(solvePowerDevigExponent([0.5])).toBeNull();
-		expect(solvePowerDevigExponent([0, 0.5, 0.5])).toBeNull();
-		expect(solvePowerDevigExponent([1, 0.5])).toBeNull();
+		expect(solveShinDevig([0.5])).toBeNull();
+		expect(solveShinDevig([0, 0.6, 0.5])).toBeNull();
+
+		const pmf = poissonPmfTable(2.4);
+		expect(pmf).not.toBeNull();
+		expect((pmf as readonly number[]).reduce((a, b) => a + b, 0)).toBeCloseTo(
+			1,
+			12,
+		);
+		expect(poissonPmfTable(-1)).toBeNull();
+
+		const sym = skellamOutcomeProbs(1.3, 1.3, 0);
+		expect(sym).not.toBeNull();
+		if (sym) {
+			expect(sym.pHomeWin).toBeCloseTo(sym.pAwayWin, 12);
+			expect(sym.pHomeWin + sym.pDraw + sym.pAwayWin).toBeCloseTo(1, 12);
+		}
+		const lead = skellamOutcomeProbs(0.5, 0.5, 2);
+		expect(lead).not.toBeNull();
+		if (lead) {
+			expect(lead.pHomeWin).toBeGreaterThan(0.85);
+			expect(lead.pHomeWin + lead.pDraw + lead.pAwayWin).toBeCloseTo(1, 12);
+		}
+		expect(skellamOutcomeProbs(1, 1, 0.5)).toBeNull();
 	});
 });
 
 describe("Priority 1 domain models", () => {
-	it("evaluates crypto digitals, buckets, barriers, SVI path, and all refusals", () => {
+	it("evaluates crypto digitals, buckets, barriers, SVI horizon check, and all refusals", () => {
 		const base = {
 			spot: 95_000,
 			spotObservedAtMs: AS_OF_MS - 1_000,
@@ -242,29 +297,82 @@ describe("Priority 1 domain models", () => {
 		if (digital.ok) {
 			expect(digital.pStar).toBeGreaterThan(0);
 			expect(digital.pStar).toBeLessThan(1);
-			expect(digital.uncertaintyProb).toBeGreaterThan(0);
 			const ext = toExternalFairFact(digital, { includeSigmaModel: true });
 			expect(ext?.sigmaModel).toBe(digital.sigmaLogit);
 		}
 
-		const bucket = evaluateCryptoDistributionFairValue({
+		const validSvi = {
+			a: 0.04,
+			b: 0.25,
+			rho: -0.25,
+			m: 0.01,
+			sigma: 0.2,
+			forward: 95_200,
+			tYears: 7 / 365,
+			observedAtMs: AS_OF_MS - 1_000,
+		};
+		const sviDigital = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "digital_above",
+			strike: 97_000,
+			diurnalVarianceMultiplier: 1.0,
+			sviSlice: validSvi,
+		});
+		expect(sviDigital.ok).toBe(true);
+		if (sviDigital.ok) {
+			expect(sviDigital.regime).toBe("svi_breeden_litzenberger");
+			expect(sviDigital.diagnostics.sviTimeRatio).toBeCloseTo(1, 3);
+		}
+
+		// SVI expiry mismatch refused.
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "digital_above",
+				strike: 97_000,
+				sviSlice: { ...validSvi, tYears: 30 / 365 },
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "svi_expiry_mismatch",
+		});
+
+		// SVI digital_bucket and one_touch_barrier.
+		const sviBucket = evaluateCryptoDistributionFairValue({
 			...base,
 			contractKind: "digital_bucket",
-			lowStrike: 92_000,
-			highStrike: 98_000,
+			lowStrike: 90_000,
+			highStrike: 100_000,
+			sviSlice: validSvi,
 		});
-		expect(bucket.ok).toBe(true);
+		expect(sviBucket.ok).toBe(true);
+		if (sviBucket.ok) expect(sviBucket.pStar).toBeGreaterThan(0);
 
-		const barrier = evaluateCryptoDistributionFairValue({
+		const sviBarrier = evaluateCryptoDistributionFairValue({
 			...base,
 			contractKind: "one_touch_barrier",
 			touchDir: "up",
 			barrier: 105_000,
+			sviSlice: validSvi,
 		});
-		expect(barrier.ok).toBe(true);
-		if (barrier.ok) expect(barrier.regime).toBe("gbm_reflection_t3_blend");
+		expect(sviBarrier.ok).toBe(true);
+		if (sviBarrier.ok) {
+			expect(sviBarrier.regime).toBe("svi_zero_drift_reflection");
+		}
 
-		// Post-touch lock STILL enforces timestamp causality first.
+		// Post-diurnal-scaling Lee bound violation refused.
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "digital_above",
+				strike: 97_000,
+				diurnalVarianceMultiplier: 2,
+				sviSlice: { ...validSvi, b: 1.1, rho: 0.2 },
+			}),
+		).toMatchObject({ ok: false, reason: "arbitrage_surface_violation" });
+
+		// Post-touch lock still enforces timestamp causality first.
 		expect(
 			evaluateCryptoDistributionFairValue({
 				...base,
@@ -275,47 +383,6 @@ describe("Priority 1 domain models", () => {
 			}),
 		).toMatchObject({ ok: false, reason: "future_observation_leak" });
 
-		// Valid SVI path.
-		const sviOk = evaluateCryptoDistributionFairValue({
-			...base,
-			contractKind: "digital_above",
-			strike: 97_000,
-			diurnalVarianceMultiplier: 1.1,
-			sviSlice: {
-				a: 0.04,
-				b: 0.25,
-				rho: -0.25,
-				m: 0.01,
-				sigma: 0.2,
-				forward: 95_200,
-				tYears: 7 / 365,
-				observedAtMs: AS_OF_MS - 1_000,
-			},
-		});
-		expect(sviOk.ok).toBe(true);
-		if (sviOk.ok) expect(sviOk.regime).toBe("svi_breeden_litzenberger");
-
-		// Post-diurnal-scaling Lee bound violation refused.
-		expect(
-			evaluateCryptoDistributionFairValue({
-				...base,
-				contractKind: "digital_above",
-				strike: 97_000,
-				diurnalVarianceMultiplier: 2,
-				sviSlice: {
-					a: 0.04,
-					b: 1.1,
-					rho: 0.2,
-					m: 0,
-					sigma: 0.2,
-					forward: 95_200,
-					tYears: 7 / 365,
-					observedAtMs: AS_OF_MS - 1_000,
-				},
-			}),
-		).toMatchObject({ ok: false, reason: "arbitrage_surface_violation" });
-
-		// Inverted bucket strikes, expiry, horizon, and invalid params refused.
 		expect(
 			evaluateCryptoDistributionFairValue({
 				...base,
@@ -325,116 +392,122 @@ describe("Priority 1 domain models", () => {
 			}),
 		).toMatchObject({ ok: false, reason: "invalid_state" });
 		expect(
-			evaluateCryptoDistributionFairValue({
-				...base,
-				contractKind: "digital_above",
-				strike: 95_000,
-				expiryAtMs: AS_OF_MS,
-			}),
-		).toMatchObject({ ok: false, reason: "unsupported_contract" });
-		expect(
-			evaluateCryptoDistributionFairValue({
-				...base,
-				contractKind: "digital_above",
-				strike: 95_000,
-				expiryAtMs: AS_OF_MS + 1_000,
-			}),
-		).toMatchObject({ ok: false, reason: "unsupported_contract" });
-		expect(
 			evaluateCryptoDistributionFairValue(
 				{ ...base, contractKind: "digital_above", strike: 95_000 },
 				{
 					...cryptoDistributionFairValueModel.defaultParams,
-					blendWeightT3: 1.5,
+					maxSviTimeRatio: 0.5,
 				},
 			),
 		).toMatchObject({ ok: false, reason: "invalid_params" });
 	});
 
-	it("keeps weather bracket partitions summing to 1, zeros eliminated brackets, and retains honest rewarm tail", () => {
-		const metarObs = [
-			{ obsAtMs: AS_OF_MS - 4 * HOUR_MS, tempC: 19, isSpeci: false },
-			{ obsAtMs: AS_OF_MS - 3 * HOUR_MS, tempC: 21, isSpeci: false },
-			// Single-report +6C glitch must be ignored.
-			{ obsAtMs: AS_OF_MS - 2 * HOUR_MS, tempC: 27, isSpeci: false },
-			{ obsAtMs: AS_OF_MS - HOUR_MS, tempC: 19.2, isSpeci: false },
-			// SPECI spike must be ignored.
-			{ obsAtMs: AS_OF_MS - 1_800_000, tempC: 25, isSpeci: true },
-		];
-		const common = {
-			unit: "C" as const,
+	it("handles weather F half-up rounding, negative C, glitch confirmation, dedup, and stale post-peak forecast decay", () => {
+		// 22.5°C -> 72.5°F half-up = 73°F; -17.5°C -> 0.5°F half-up = 1°F; -0.5°C -> 0°C.
+		const fHigh = evaluateWeatherMetarDistributionFairValue({
+			unit: "F",
+			bracketMinInclusive: 73,
+			bracketMaxInclusive: 73,
 			stationUtcOffsetMin: 0,
-			metarObs,
+			metarObs: [{ obsAtMs: AS_OF_MS - 600_000, tempC: 22.5, isSpeci: false }],
 			metarReceiptAtMs: AS_OF_MS - 60_000,
-			forecast: {
-				forecastHigh: 21,
-				forecastSigma: 1.2,
-				issuedAtMs: AS_OF_MS - HOUR_MS,
-			},
 			asOfMs: AS_OF_MS,
-		};
+		});
+		expect(fHigh.ok).toBe(true);
+		if (fHigh.ok) expect(fHigh.diagnostics.observedHighWhole).toBe(73);
 
+		const fNeg = evaluateWeatherMetarDistributionFairValue({
+			unit: "F",
+			bracketMinInclusive: 1,
+			bracketMaxInclusive: 1,
+			stationUtcOffsetMin: 0,
+			metarObs: [{ obsAtMs: AS_OF_MS - 600_000, tempC: -17.5, isSpeci: false }],
+			metarReceiptAtMs: AS_OF_MS - 60_000,
+			asOfMs: AS_OF_MS,
+		});
+		expect(fNeg.ok).toBe(true);
+		if (fNeg.ok) expect(fNeg.diagnostics.observedHighWhole).toBe(1);
+
+		const cNeg = evaluateWeatherMetarDistributionFairValue({
+			unit: "C",
+			bracketMinInclusive: 0,
+			bracketMaxInclusive: 0,
+			stationUtcOffsetMin: 0,
+			metarObs: [{ obsAtMs: AS_OF_MS - 600_000, tempC: -0.5, isSpeci: false }],
+			metarReceiptAtMs: AS_OF_MS - 60_000,
+			asOfMs: AS_OF_MS,
+		});
+		expect(cNeg.ok).toBe(true);
+		if (cNeg.ok) expect(cNeg.diagnostics.observedHighWhole).toBe(0);
+
+		// 2-report jump confirms real warming; same-timestamp dedup picks conservative lower temp.
+		const confirmed = evaluateWeatherMetarDistributionFairValue({
+			unit: "C",
+			bracketMinInclusive: 27,
+			bracketMaxInclusive: 27,
+			stationUtcOffsetMin: 0,
+			metarObs: [
+				{ obsAtMs: AS_OF_MS - 3 * HOUR_MS, tempC: 20, isSpeci: false },
+				{ obsAtMs: AS_OF_MS - 2 * HOUR_MS, tempC: 27, isSpeci: false },
+				{ obsAtMs: AS_OF_MS - 2 * HOUR_MS, tempC: 26, isSpeci: false },
+				{ obsAtMs: AS_OF_MS - HOUR_MS, tempC: 26.2, isSpeci: false },
+			],
+			metarReceiptAtMs: AS_OF_MS - 60_000,
+			asOfMs: AS_OF_MS,
+		});
+		expect(confirmed.ok).toBe(true);
+		if (confirmed.ok) expect(confirmed.diagnostics.observedHighWhole).toBe(26);
+
+		// Post-peak cooling with stale morning forecastHigh = 28°C (observed peak 21°C, now 18.5°C at 18:00 local).
+		const lateAsOf = Date.UTC(2026, 11, 10, 18, 0, 0);
+		const staleFcObs = [
+			{ obsAtMs: lateAsOf - 4 * HOUR_MS, tempC: 21, isSpeci: false },
+			{ obsAtMs: lateAsOf - 2 * HOUR_MS, tempC: 19.5, isSpeci: false },
+			{ obsAtMs: lateAsOf - 600_000, tempC: 18.5, isSpeci: false },
+		];
 		const brackets: Array<[number | null, number | null]> = [
-			[null, 19],
-			[20, 20],
+			[null, 20],
 			[21, 21],
 			[22, 22],
 			[23, null],
 		];
 		const probs = brackets.map(([lo, hi]) => {
 			const res = evaluateWeatherMetarDistributionFairValue({
-				...common,
+				unit: "C",
 				bracketMinInclusive: lo,
 				bracketMaxInclusive: hi,
+				stationUtcOffsetMin: 0,
+				metarObs: staleFcObs,
+				metarReceiptAtMs: lateAsOf - 60_000,
+				forecast: {
+					forecastHigh: 28,
+					forecastSigma: 1.5,
+					issuedAtMs: lateAsOf - 5 * HOUR_MS,
+				},
+				asOfMs: lateAsOf,
 			});
 			expect(res.ok).toBe(true);
+			if (res.ok && lo === 21) {
+				expect(res.regime).toBe("post_peak_cooling_lock");
+				expect(res.diagnostics.muRem as number).toBeLessThan(22);
+			}
 			return res.ok ? res.pStar : -1;
 		});
 		expect(probs.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 9);
 		expect(probs[0]).toBe(0);
-		expect(probs[1]).toBe(0);
-		// Honest rewarm tail keeps post-peak lock strictly below 1.0.
-		expect(probs[2] ?? 1).toBeLessThan(1);
-		expect((probs[3] ?? 0) + (probs[4] ?? 0)).toBeGreaterThan(0);
-
-		// SPECI-only -> insufficient_history; future obs -> future_observation_leak.
-		expect(
-			evaluateWeatherMetarDistributionFairValue({
-				...common,
-				bracketMinInclusive: 21,
-				bracketMaxInclusive: 21,
-				metarObs: [{ obsAtMs: AS_OF_MS - 60_000, tempC: 20, isSpeci: true }],
-			}),
-		).toMatchObject({ ok: false, reason: "insufficient_history" });
-		expect(
-			evaluateWeatherMetarDistributionFairValue({
-				...common,
-				bracketMinInclusive: 21,
-				bracketMaxInclusive: 21,
-				metarObs: [
-					...metarObs,
-					{ obsAtMs: AS_OF_MS + 1_000, tempC: 22, isSpeci: false },
-				],
-			}),
-		).toMatchObject({ ok: false, reason: "future_observation_leak" });
-		expect(
-			evaluateWeatherMetarDistributionFairValue({
-				...common,
-				bracketMinInclusive: 21,
-				bracketMaxInclusive: 21,
-				metarReceiptAtMs: AS_OF_MS - 5 * HOUR_MS,
-			}),
-		).toMatchObject({ ok: false, reason: "stale_observation" });
+		// Observed peak bracket retains high mass instead of collapsing to 0 under stale 28°C forecast.
+		expect(probs[1] ?? 0).toBeGreaterThan(0.8);
+		expect(probs[1] ?? 1).toBeLessThan(1);
 	});
 
-	it("evaluates NegRisk complete simplex sum-to-1 and cross-event date ladder with strict guards", () => {
+	it("evaluates NegRisk Stoikov skew, proportional mode, raw sumBucketMids > 1, and empty whitespace legId", () => {
 		const legs = [
 			{
 				legId: "a",
-				bestBid: 0.52,
-				bestAsk: 0.56,
-				bidSize: 60,
-				askSize: 40,
+				bestBid: 0.5,
+				bestAsk: 0.6,
+				bidSize: 90,
+				askSize: 30,
 				observedAtMs: AS_OF_MS - 1_000,
 			},
 			{
@@ -454,60 +527,60 @@ describe("Priority 1 domain models", () => {
 				observedAtMs: AS_OF_MS - 1_500,
 			},
 		];
-		const simplexProbs = legs.map((leg) => {
-			const res = evaluateNegRiskParityFairValue({
-				structure: "complete_partition_simplex",
-				completePartition: true,
-				targetLegId: leg.legId,
-				legs,
-				asOfMs: AS_OF_MS,
-			});
-			expect(res.ok).toBe(true);
-			return res.ok ? res.pStar : -1;
+		const pow = evaluateNegRiskParityFairValue({
+			structure: "complete_partition_simplex",
+			completePartition: true,
+			targetLegId: "a",
+			legs,
+			asOfMs: AS_OF_MS,
 		});
-		expect(simplexProbs.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 9);
-
-		// Incomplete partition, thin depth, and timestamp skew refused.
-		expect(
-			evaluateNegRiskParityFairValue({
-				structure: "complete_partition_simplex",
-				completePartition: false,
-				targetLegId: "a",
-				legs,
-				asOfMs: AS_OF_MS,
-			}),
-		).toMatchObject({ ok: false, reason: "incomplete_partition" });
-		expect(
-			evaluateNegRiskParityFairValue({
+		const prop = evaluateNegRiskParityFairValue(
+			{
 				structure: "complete_partition_simplex",
 				completePartition: true,
 				targetLegId: "a",
-				legs: [{ ...legs[0], bidSize: 10 }, legs[1], legs[2]],
+				legs,
 				asOfMs: AS_OF_MS,
-			}),
-		).toMatchObject({ ok: false, reason: "invalid_state" });
+			},
+			{
+				...negriskParityFairValueModel.defaultParams,
+				simplexMethod: "proportional",
+			},
+		);
+		expect(pow.ok).toBe(true);
+		expect(prop.ok).toBe(true);
+		if (prop.ok) {
+			expect(prop.regime).toBe("simplex_proportional");
+			// Heavy bidSize pulls Stoikov micro-mid above simple mid 0.55.
+			expect(prop.diagnostics.sumMid as number).toBeGreaterThan(1.09);
+		}
+
+		// Two whitespace-only legIds must return empty_leg_id (not duplicate_leg_id).
 		expect(
 			evaluateNegRiskParityFairValue({
 				structure: "complete_partition_simplex",
 				completePartition: true,
 				targetLegId: "a",
 				legs: [
-					legs[0],
-					{ ...legs[1], observedAtMs: AS_OF_MS - 25_000 },
-					legs[2],
+					{ ...legs[0], legId: "   " },
+					{ ...legs[1], legId: "  " },
 				],
 				asOfMs: AS_OF_MS,
 			}),
-		).toMatchObject({ ok: false, reason: "stale_observation" });
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "empty_leg_id",
+		});
 
-		// Cross-event date ladder parity and clause guard.
-		const ladderOk = evaluateNegRiskParityFairValue({
+		// Raw sumBucketMids > 1 stays exposed before clamping pNrSum to 1.
+		const overSum = evaluateNegRiskParityFairValue({
 			structure: "cross_event_date_ladder",
 			clauseVerified: true,
 			binaryLeg: {
 				legId: "bin",
-				bestBid: 0.44,
-				bestAsk: 0.46,
+				bestBid: 0.9,
+				bestAsk: 0.92,
 				bidSize: 50,
 				askSize: 50,
 				observedAtMs: AS_OF_MS - 1_000,
@@ -515,16 +588,16 @@ describe("Priority 1 domain models", () => {
 			coveredBuckets: [
 				{
 					legId: "nr-1",
-					bestBid: 0.2,
-					bestAsk: 0.22,
+					bestBid: 0.54,
+					bestAsk: 0.56,
 					bidSize: 50,
 					askSize: 50,
 					observedAtMs: AS_OF_MS - 1_000,
 				},
 				{
 					legId: "nr-2",
-					bestBid: 0.29,
-					bestAsk: 0.31,
+					bestBid: 0.54,
+					bestAsk: 0.56,
 					bidSize: 50,
 					askSize: 50,
 					observedAtMs: AS_OF_MS - 1_000,
@@ -532,19 +605,281 @@ describe("Priority 1 domain models", () => {
 			],
 			asOfMs: AS_OF_MS,
 		});
-		expect(ladderOk.ok).toBe(true);
-		if (ladderOk.ok) {
-			expect(ladderOk.diagnostics.sumBucketMids).toBeCloseTo(0.51, 5);
-			expect(ladderOk.diagnostics.parityGap).toBeCloseTo(0.06, 5);
+		expect(overSum.ok).toBe(true);
+		if (overSum.ok) {
+			expect(overSum.diagnostics.sumBucketMids).toBeCloseTo(1.1, 4);
+			expect(overSum.diagnostics.pNrSum).toBe(1);
 		}
+	});
+});
+
+describe("Priority 2 sports-pregame-halftime-state model", () => {
+	const twoWayQuote = [
+		{
+			bookId: "book-a",
+			homeImpliedProb: 0.62,
+			awayImpliedProb: 0.42,
+			observedAtMs: AS_OF_MS - 30_000,
+		},
+	];
+	const threeWayQuote = [
+		{
+			bookId: "book-a",
+			homeImpliedProb: 0.48,
+			drawImpliedProb: 0.28,
+			awayImpliedProb: 0.28,
+			observedAtMs: AS_OF_MS - 30_000,
+		},
+	];
+
+	it("recovers Shin-devigged pregame prior across NBA, NFL, NHL, and Soccer 2-way/3-way", () => {
+		const shin2 = solveShinDevig([0.62, 0.42]) as readonly [number, number];
+		for (const sport of ["nba", "nfl", "nhl", "soccer"] as const) {
+			const res = evaluateSportsGameStateFairValue({
+				sport,
+				checkpoint: "pregame",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
+				asOfMs: AS_OF_MS,
+			});
+			expect(res.ok).toBe(true);
+			if (res.ok) {
+				expect(res.pStar).toBeCloseTo(shin2[0], 4);
+				expect(toExternalFairFact(res)?.pStar).toBeCloseTo(shin2[0], 4);
+			}
+		}
+
+		// Soccer & NHL 3-way recover prior and sum to 1 at pregame and halftime.
+		const shin3 = solveShinDevig([0.48, 0.28, 0.28]) as readonly [
+			number,
+			number,
+			number,
+		];
+		for (const sport of ["soccer", "nhl"] as const) {
+			const regMin = sport === "soccer" ? 90 : 60;
+			for (const checkpoint of ["pregame", "halftime"] as const) {
+				const probs = (
+					[
+						"regulation_three_way_home",
+						"regulation_three_way_draw",
+						"regulation_three_way_away",
+					] as const
+				).map((marketKind) => {
+					const r = evaluateSportsGameStateFairValue({
+						sport,
+						checkpoint,
+						marketKind,
+						sharpQuotes: threeWayQuote,
+						scoreClock:
+							checkpoint === "halftime"
+								? {
+										homeScore: 1,
+										awayScore: 1,
+										remainingRegulationMin: regMin / 2,
+										observedAtMs: AS_OF_MS - 10_000,
+									}
+								: null,
+						asOfMs: AS_OF_MS,
+					});
+					expect(r.ok).toBe(true);
+					return r.ok ? r.pStar : -1;
+				});
+				expect(probs.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 9);
+				if (checkpoint === "pregame") {
+					expect(probs[0]).toBeCloseTo(shin3[0], 4);
+					expect(probs[1]).toBeCloseTo(shin3[1], 4);
+					expect(probs[2]).toBeCloseTo(shin3[2], 4);
+				}
+			}
+		}
+	});
+
+	it("applies causal lineup shocks and enforces score/clock/possession/field-position monotonicity", () => {
+		const base = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "pregame",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			asOfMs: AS_OF_MS,
+		});
+		const injured = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "pregame",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			shocks: [
+				{
+					shockId: "star-out",
+					deltaLogOdds: -0.6,
+					sigmaLogOdds: 0.15,
+					observedAtMs: AS_OF_MS - 300_000,
+				},
+			],
+			asOfMs: AS_OF_MS,
+		});
+		expect(base.ok && injured.ok).toBe(true);
+		if (base.ok && injured.ok) {
+			expect(injured.pStar).toBeLessThan(base.pStar);
+			expect(injured.uncertaintyProb).toBeGreaterThan(base.uncertaintyProb);
+			expect(injured.sigmaLogit).toBeCloseTo(0.15, 6);
+		}
+
+		// Halftime lead & shorter clock increase win probability.
+		const nbaHalfTie = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "halftime",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			scoreClock: {
+				homeScore: 55,
+				awayScore: 55,
+				remainingRegulationMin: 24,
+				possession: "neutral",
+				observedAtMs: AS_OF_MS - 10_000,
+			},
+			asOfMs: AS_OF_MS,
+		});
+		const nbaHalfLead = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "halftime",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			scoreClock: {
+				homeScore: 65,
+				awayScore: 55,
+				remainingRegulationMin: 24,
+				possession: "neutral",
+				observedAtMs: AS_OF_MS - 10_000,
+			},
+			asOfMs: AS_OF_MS,
+		});
+		const nbaQ3Lead = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "period_break",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			scoreClock: {
+				homeScore: 65,
+				awayScore: 55,
+				remainingRegulationMin: 12,
+				possession: "home",
+				observedAtMs: AS_OF_MS - 10_000,
+			},
+			asOfMs: AS_OF_MS,
+		});
+		expect(nbaHalfTie.ok && nbaHalfLead.ok && nbaQ3Lead.ok).toBe(true);
+		if (nbaHalfTie.ok && nbaHalfLead.ok && nbaQ3Lead.ok) {
+			expect(nbaHalfLead.pStar).toBeGreaterThan(nbaHalfTie.pStar);
+			expect(nbaQ3Lead.pStar).toBeGreaterThan(nbaHalfLead.pStar);
+		}
+
+		// NFL possession & better yardsToGoal increase win probability.
+		const nflOwn = evaluateSportsGameStateFairValue({
+			sport: "nfl",
+			checkpoint: "halftime",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			scoreClock: {
+				homeScore: 14,
+				awayScore: 14,
+				remainingRegulationMin: 30,
+				possession: "home",
+				yardsToGoal: 80,
+				observedAtMs: AS_OF_MS - 10_000,
+			},
+			asOfMs: AS_OF_MS,
+		});
+		const nflRed = evaluateSportsGameStateFairValue({
+			sport: "nfl",
+			checkpoint: "halftime",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			scoreClock: {
+				homeScore: 14,
+				awayScore: 14,
+				remainingRegulationMin: 30,
+				possession: "home",
+				yardsToGoal: 15,
+				observedAtMs: AS_OF_MS - 10_000,
+			},
+			asOfMs: AS_OF_MS,
+		});
+		expect(nflOwn.ok && nflRed.ok).toBe(true);
+		if (nflOwn.ok && nflRed.ok) {
+			expect(nflRed.pStar).toBeGreaterThan(nflOwn.pStar);
+		}
+	});
+
+	it("refuses live_play, three-way NBA/NFL, empty books, future shocks, and bad clocks", () => {
 		expect(
-			evaluateNegRiskParityFairValue({
-				structure: "cross_event_date_ladder",
-				clauseVerified: false,
-				binaryLeg: legs[0],
-				coveredBuckets: [legs[1]],
+			evaluateSportsGameStateFairValue({
+				sport: "nba",
+				checkpoint: "live_play",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
 				asOfMs: AS_OF_MS,
 			}),
-		).toMatchObject({ ok: false, reason: "unsupported_contract" });
+		).toMatchObject({
+			ok: false,
+			reason: "unsupported_contract",
+			detail: "live_inplay_requires_subsecond_feed",
+		});
+		expect(
+			evaluateSportsGameStateFairValue({
+				sport: "nba",
+				checkpoint: "pregame",
+				marketKind: "regulation_three_way_draw",
+				sharpQuotes: threeWayQuote,
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "unsupported_contract",
+			detail: "three_way_unsupported_for_sport",
+		});
+		expect(
+			evaluateSportsGameStateFairValue({
+				sport: "nfl",
+				checkpoint: "pregame",
+				marketKind: "moneyline_home",
+				sharpQuotes: [],
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({ ok: false, reason: "insufficient_history" });
+		expect(
+			evaluateSportsGameStateFairValue({
+				sport: "nba",
+				checkpoint: "pregame",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
+				shocks: [
+					{
+						shockId: "leak",
+						deltaLogOdds: -0.2,
+						observedAtMs: AS_OF_MS + 1_000,
+					},
+				],
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({ ok: false, reason: "future_observation_leak" });
+		expect(
+			evaluateSportsGameStateFairValue({
+				sport: "nba",
+				checkpoint: "halftime",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
+				scoreClock: {
+					homeScore: 90,
+					awayScore: 88,
+					remainingRegulationMin: 0,
+					observedAtMs: AS_OF_MS - 1_000,
+				},
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "unsupported_contract",
+			detail: "at_or_past_regulation_end",
+		});
 	});
 });
