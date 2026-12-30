@@ -44,6 +44,9 @@ import {
 import {
 	computeNetExposureCapBasis,
 	DEFAULT_NET_EXPOSURE_CAP,
+	DEFAULT_POST_SELL_COOLDOWN_MS,
+	DEFAULT_SELL_MIN_TP_CENTS,
+	DEFAULT_SELL_STRICT_TP_CAP_GUARD,
 	flooredSellSizeUsdc,
 } from "@/features/algorithms/market-maker/v3-intelligent";
 import {
@@ -231,12 +234,15 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		expect(plannerDigestForPolicy({ engineVersion: "v3" })).toBe(
 			MARKET_MAKER_V3_PLANNER_DIGEST,
 		);
-		expect(MARKET_MAKER_V3_REASONS).toHaveLength(7);
+		expect(MARKET_MAKER_V3_REASONS).toHaveLength(8);
 		expect(MARKET_MAKER_V3_REASON_CLASSES.external_fair_missing).toBe(
 			"failure",
 		);
 		expect(MARKET_MAKER_V3_REASON_CLASSES.external_fair_stale).toBe("failure");
 		expect(MARKET_MAKER_V3_REASON_CLASSES.adverse_freeze).toBe("expected_hold");
+		expect(MARKET_MAKER_V3_REASON_CLASSES.post_sell_cooldown).toBe(
+			"expected_hold",
+		);
 		expect(MARKET_MAKER_V3_REASON_CLASSES.feed_jump_cancel).toBe("acting");
 		expect(MARKET_MAKER_V3_REASON_CLASSES.quoted_v3_normal).toBe("acting");
 		expect(MARKET_MAKER_V3_REASON_CLASSES.sell_unwind_post_only).toBe("acting");
@@ -275,7 +281,13 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		expect(parsedMin).not.toHaveProperty("adverseFreezeCents");
 		expect(parsedMin).not.toHaveProperty("sellUnwindEnabled");
 		expect(parsedMin).not.toHaveProperty("netExposureCap");
+		expect(parsedMin).not.toHaveProperty("sellStrictTpCapGuard");
+		expect(parsedMin).not.toHaveProperty("sellMinTpCents");
+		expect(parsedMin).not.toHaveProperty("postSellCooldownMs");
 		expect(DEFAULT_NET_EXPOSURE_CAP).toBe(false);
+		expect(DEFAULT_SELL_STRICT_TP_CAP_GUARD).toBe(false);
+		expect(DEFAULT_SELL_MIN_TP_CENTS).toBe(2);
+		expect(DEFAULT_POST_SELL_COOLDOWN_MS).toBe(120_000);
 
 		const netCapV3 = {
 			...minimalV3,
@@ -283,6 +295,17 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		};
 		expect(hashCanonical(MarketMakerConfigSchema.parse(netCapV3))).toBe(
 			hashCanonical(MarketMakerPlannerConfigSchema.parse(netCapV3)),
+		);
+
+		const strictGuardV3 = {
+			...minimalV3,
+			sellUnwindEnabled: true,
+			sellStrictTpCapGuard: true,
+			sellMinTpCents: 2,
+			postSellCooldownMs: 120_000,
+		};
+		expect(hashCanonical(MarketMakerConfigSchema.parse(strictGuardV3))).toBe(
+			hashCanonical(MarketMakerPlannerConfigSchema.parse(strictGuardV3)),
 		);
 
 		// Reject v3-only keys when engineVersion !== "v3".
@@ -294,6 +317,9 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 			{ adverseFreezeCents: 5 },
 			{ sellUnwindEnabled: true },
 			{ netExposureCap: true },
+			{ sellStrictTpCapGuard: true },
+			{ sellMinTpCents: 2 },
+			{ postSellCooldownMs: 120_000 },
 		]) {
 			expect(
 				MarketMakerConfigSchema.safeParse({
@@ -306,6 +332,23 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 					...POLY_MAKER_CORE_CONFIG,
 					...bad,
 				}).success,
+			).toBe(false);
+		}
+
+		// Reject out-of-bounds strict TP guard knobs on both schemas.
+		for (const bad of [
+			{ sellMinTpCents: -1 },
+			{ sellMinTpCents: 51 },
+			{ postSellCooldownMs: -1 },
+			{ postSellCooldownMs: 600_001 },
+			{ postSellCooldownMs: 1.5 },
+		]) {
+			expect(
+				MarketMakerConfigSchema.safeParse({ ...minimalV3, ...bad }).success,
+			).toBe(false);
+			expect(
+				MarketMakerPlannerConfigSchema.safeParse({ ...minimalV3, ...bad })
+					.success,
 			).toBe(false);
 		}
 
@@ -2113,5 +2156,550 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 		expect(p100.quotes.map((q) => q.limitPrice)).toEqual(
 			p1000.quotes.map((q) => q.limitPrice),
 		);
+	});
+});
+
+describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
+	it("preserves ABSENT_IS_OLD split/join and stores lastSellAtMs strictly in runFacts", () => {
+		const bare = makeInput();
+		const sBare = splitMarketMakerV3Input(bare);
+		expect("retiredSellShares" in sBare.facts).toBe(false);
+		expect("retiredSellCostUsdc" in sBare.facts).toBe(false);
+		expect("lastSellAtMs" in sBare.runFacts).toBe(false);
+		expect(joinMarketMakerV3Input(sBare.facts, sBare.runFacts)).toEqual(bare);
+
+		const withFacts = makeInput({
+			retiredSellShares: 5,
+			retiredSellCostUsdc: 2.5,
+			lastSellAtMs: NOW_MS - 30_000,
+		});
+		const s1 = marketMakerDefinition.splitInput(withFacts) as {
+			facts: Record<string, unknown>;
+			runFacts: Record<string, unknown>;
+		};
+		const s2 = marketMakerDefinition.splitInput({
+			...withFacts,
+			lastSellAtMs: NOW_MS - 5_000,
+		}) as {
+			facts: Record<string, unknown>;
+			runFacts: Record<string, unknown>;
+		};
+		expect(s1.facts.retiredSellShares).toBe(5);
+		expect(s1.facts.retiredSellCostUsdc).toBe(2.5);
+		expect("lastSellAtMs" in s1.facts).toBe(false);
+		expect(s1.runFacts.lastSellAtMs).toBe(NOW_MS - 30_000);
+		expect(hashCanonical(s1.facts)).toBe(hashCanonical(s2.facts));
+		expect(marketMakerDefinition.joinInput(s1.facts, s1.runFacts)).toEqual(
+			withFacts,
+		);
+	});
+
+	it("rejects strict TP guard keys combined with cycleMode=logit_oscillator and malformed input facts", () => {
+		for (const bad of [
+			{ sellStrictTpCapGuard: true },
+			{ sellMinTpCents: 2 },
+			{ postSellCooldownMs: 120_000 },
+		]) {
+			expect(
+				MarketMakerConfigSchema.safeParse(
+					makeConfig({ cycleMode: "logit_oscillator", ...bad }),
+				).success,
+			).toBe(false);
+			const direct = planV3Intelligent(
+				makeInput(),
+				makeConfig({ cycleMode: "logit_oscillator", ...bad }),
+			);
+			expect(direct.status).toBe("blocked");
+			expect(direct.reason).toBe("invalid_input");
+		}
+		expect(
+			planV3Intelligent(
+				makeInput({ retiredSellShares: -1 }),
+				makeConfig({ sellStrictTpCapGuard: true }),
+			).detail,
+		).toBe("retired_sell_shares");
+		expect(
+			planV3Intelligent(
+				makeInput({ retiredSellCostUsdc: Number.NaN }),
+				makeConfig({ sellStrictTpCapGuard: true }),
+			).detail,
+		).toBe("retired_sell_cost_usdc");
+		expect(
+			planV3Intelligent(
+				makeInput({ lastSellAtMs: -1 }),
+				makeConfig({ sellStrictTpCapGuard: true }),
+			).detail,
+		).toBe("last_sell_at_ms");
+	});
+
+	it("stays bit-identical when sellStrictTpCapGuard is omitted or false", () => {
+		const inp = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 2.5,
+						lots: [{ shares: 5, costUsdc: 2.5 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 500,
+			},
+			externalFair: makeFair({ pStar: 0.44 }),
+			retiredSellShares: 15,
+			retiredSellCostUsdc: 100,
+			lastSellAtMs: NOW_MS - 1_000,
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.42,
+						bestBidShares: 100,
+						bestAsk: 0.45,
+						bestAskShares: 100,
+						observedAtMs: NOW_MS - 200,
+					},
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.46,
+						bestBidShares: 100,
+						bestAsk: 0.56,
+						bestAskShares: 100,
+						observedAtMs: NOW_MS - 200,
+					},
+				},
+			],
+		});
+		const cfgOmitted = makeConfig({
+			sellUnwindEnabled: true,
+			adverseFreezeCents: 3,
+		});
+		const cfgFalse = makeConfig({
+			sellUnwindEnabled: true,
+			adverseFreezeCents: 3,
+			sellStrictTpCapGuard: false,
+			sellMinTpCents: 5,
+			postSellCooldownMs: 120_000,
+		});
+		const pOmitted = planV3Intelligent(inp, cfgOmitted);
+		const pFalse = planV3Intelligent(inp, cfgFalse);
+		expect(pFalse).toEqual(pOmitted);
+		expect(pOmitted.sellIntents).toHaveLength(1);
+		expect(pOmitted.diagnostics.sellGuardReason).toBeUndefined();
+		expect(pOmitted.diagnostics.postSellCooldownActive).toBeUndefined();
+	});
+
+	it("withholds SELL and cancels resting SELL on adverse_freeze or unknown FIFO basis", () => {
+		const adverseInp = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 2.5,
+						lots: [{ shares: 5, costUsdc: 2.5 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 500,
+			},
+			externalFair: makeFair({ pStar: 0.44 }),
+			ownOrders: [
+				{
+					orderId: "resting-sell-a",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.55,
+					shares: 5,
+					side: "SELL",
+				},
+			],
+		});
+		const adversePlan = planV3Intelligent(
+			adverseInp,
+			makeConfig({
+				sellUnwindEnabled: true,
+				adverseFreezeCents: 3,
+				sellStrictTpCapGuard: true,
+			}),
+		);
+		expect(adversePlan.sellIntents).toHaveLength(0);
+		expect(adversePlan.diagnostics.sellGuardReason).toBe("adverse_freeze_hold");
+		expect(adversePlan.cancels).toContainEqual({
+			orderId: "resting-sell-a",
+			tokenId: TOKEN_A,
+			level: 0,
+			reason: "adverse_freeze",
+		});
+
+		const unknownLotsInp = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 2.5,
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 500,
+			},
+			externalFair: makeFair({ pStar: 0.52 }),
+		});
+		const unknownPlan = planV3Intelligent(
+			unknownLotsInp,
+			makeConfig({
+				sellUnwindEnabled: true,
+				adverseFreezeCents: 0,
+				sellStrictTpCapGuard: true,
+			}),
+		);
+		expect(unknownPlan.sellIntents).toHaveLength(0);
+		expect(unknownPlan.diagnostics.sellGuardReason).toBe("basis_unknown");
+	});
+
+	it("enforces pair-first hold when lightLegBestBid + basis <= pairSum and strict TP floor above it", () => {
+		const baseHoldings = {
+			holdings: [
+				{
+					tokenId: TOKEN_A,
+					shares: 5,
+					costUsdc: 2.5,
+					lots: [{ shares: 5, costUsdc: 2.5 }],
+				},
+			],
+			foreignExposure: [],
+			observedAtMs: NOW_MS - 500,
+		};
+		const makeBooks = (bidB: number, askA: number, tickSize = 0.01) =>
+			makeInput(
+				{
+					account: baseHoldings,
+					externalFair: makeFair({ pStar: 0.5 }),
+					tokens: [
+						{
+							...makeInput({}, tickSize).tokens[0]!,
+							book: {
+								bestBid: 0.48,
+								bestBidShares: 100,
+								bestAsk: askA,
+								bestAskShares: 100,
+								observedAtMs: NOW_MS - 200,
+							},
+						},
+						{
+							...makeInput({}, tickSize).tokens[1]!,
+							book: {
+								bestBid: bidB,
+								bestBidShares: 100,
+								bestAsk: 0.55,
+								bestAskShares: 100,
+								observedAtMs: NOW_MS - 200,
+							},
+						},
+					],
+				},
+				tickSize,
+			);
+		const cfg = makeConfig({
+			pairSum: 0.98,
+			sellUnwindEnabled: true,
+			sellStrictTpCapGuard: true,
+			sellMinTpCents: 2,
+		});
+
+		// 0.48 + 0.50 = 0.98 <= 0.98 -> pair-first hold, light leg hedge BUY stays active.
+		const heldPair = planV3Intelligent(makeBooks(0.48, 0.52), cfg);
+		expect(heldPair.sellIntents).toHaveLength(0);
+		expect(heldPair.diagnostics.sellGuardReason).toBe("pair_first_hold");
+		expect(heldPair.quotes.map((q) => q.tokenId)).toContain(TOKEN_B);
+
+		// 0.49 + 0.50 = 0.99 > 0.98 -> strict TP SELL emitted at >= 0.52 (default 2c over 0.50 basis).
+		const tpSell = planV3Intelligent(makeBooks(0.49, 0.51), cfg);
+		expect(tpSell.sellIntents).toHaveLength(1);
+		expect(tpSell.sellIntents[0]?.limitPrice).toBeGreaterThanOrEqual(0.52);
+		expect(tpSell.diagnostics.sellGuardReason).toBe("strict_tp_sell");
+		expect(tpSell.diagnostics.sellTpFloorPrice).toBeCloseTo(0.52, 6);
+		expect(tpSell.quotes.map((q) => q.tokenId)).not.toContain(TOKEN_A);
+
+		// SAME_RULE_NO_CHURN: resting emitted SELL never trips staleOwnedV3Bids.
+		const emitted = tpSell.sellIntents[0]!;
+		expect(
+			staleOwnedV3Bids(
+				{
+					...makeBooks(0.49, 0.51),
+					ownOrders: [
+						{
+							orderId: "s1",
+							tokenId: emitted.tokenId,
+							level: emitted.level,
+							limitPrice: emitted.limitPrice,
+							shares: emitted.shares,
+							side: "SELL",
+						},
+					],
+				},
+				cfg,
+			),
+		).toEqual([]);
+
+		// Custom 0c and 5c floors.
+		expect(
+			planV3Intelligent(makeBooks(0.49, 0.5), { ...cfg, sellMinTpCents: 0 })
+				.sellIntents[0]?.limitPrice,
+		).toBeGreaterThanOrEqual(0.5);
+		expect(
+			planV3Intelligent(makeBooks(0.49, 0.51), { ...cfg, sellMinTpCents: 5 })
+				.sellIntents[0]?.limitPrice,
+		).toBeGreaterThanOrEqual(0.55);
+
+		// TP floor exceeding grid (> 1 - tick) withholds SELL cleanly.
+		const highBasisInp = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 5,
+						costUsdc: 4.85,
+						lots: [{ shares: 5, costUsdc: 4.85 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 500,
+			},
+			externalFair: makeFair({ pStar: 0.96 }),
+			tokens: [
+				{
+					...makeInput().tokens[0]!,
+					book: {
+						bestBid: 0.94,
+						bestBidShares: 100,
+						bestAsk: 0.97,
+						bestAskShares: 100,
+						observedAtMs: NOW_MS - 200,
+					},
+				},
+				{
+					...makeInput().tokens[1]!,
+					book: {
+						bestBid: 0.03,
+						bestBidShares: 100,
+						bestAsk: 0.06,
+						bestAskShares: 100,
+						observedAtMs: NOW_MS - 200,
+					},
+				},
+			],
+		});
+		const exceeds = planV3Intelligent(highBasisInp, {
+			...cfg,
+			sellMinTpCents: 5,
+		});
+		expect(exceeds.sellIntents).toHaveLength(0);
+		expect(exceeds.diagnostics.sellGuardReason).toBe("tp_floor_exceeds_grid");
+
+		// Gate 5 parity at scale=100 (0.01) and scale=1000 (0.001).
+		const p100 = planV3Intelligent(makeBooks(0.49, 0.51, 0.01), cfg);
+		const p1000 = planV3Intelligent(makeBooks(0.49, 0.51, 0.001), cfg);
+		expect(p100.sellIntents[0]?.limitPrice).toBe(
+			p1000.sellIntents[0]?.limitPrice,
+		);
+		expect(p100.diagnostics.sellGuardReason).toBe(
+			p1000.diagnostics.sellGuardReason,
+		);
+	});
+
+	it("preserves cumulative caps (shares + cost) and enforces flat-state post_sell_cooldown", () => {
+		const cfg = makeConfig({
+			inventoryCapShares: 15,
+			marketCapUsd: 6,
+			maxUnhedgedCostUsd: 5,
+			sizeShares: 5,
+			sellUnwindEnabled: true,
+			sellStrictTpCapGuard: true,
+			postSellCooldownMs: 120_000,
+		});
+
+		// Flat-state cumulative retiredSellShares blocks opening BUY via inventory_cap.
+		const capByShares = planV3Intelligent(
+			makeInput({ retiredSellShares: 12, retiredSellCostUsdc: 0 }),
+			cfg,
+		);
+		expect(capByShares.status).toBe("refused");
+		expect(capByShares.reason).toBe("inventory_cap");
+
+		// Flat-state cumulative retiredSellCostUsdc blocks opening BUY via maxUnhedgedCostUsd/marketCapUsd.
+		const capByCost = planV3Intelligent(
+			makeInput({ retiredSellShares: 0, retiredSellCostUsdc: 4 }),
+			cfg,
+		);
+		expect(capByCost.status).toBe("refused");
+		expect(["inventory_cap", "market_cap"]).toContain(capByCost.reason);
+
+		// Heavy state with retiredSellCostUsdc still permits light-leg hedge under 2 * marketCapUsd.
+		const heavyWithRetired = planV3Intelligent(
+			makeInput({
+				retiredSellShares: 0,
+				retiredSellCostUsdc: 4,
+				account: {
+					holdings: [
+						{
+							tokenId: TOKEN_A,
+							shares: 5,
+							costUsdc: 2.4,
+							lots: [{ shares: 5, costUsdc: 2.4 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW_MS - 500,
+				},
+			}),
+			{ ...cfg, maxUnhedgedCostUsd: 10 },
+		);
+		expect(heavyWithRetired.quotes.map((q) => q.tokenId)).toEqual([TOKEN_B]);
+
+		// Flat-state post_sell_cooldown refuses new BUYs and cancels resting opening BUYs.
+		const flatCooldown = planV3Intelligent(
+			makeInput({
+				retiredSellShares: 5,
+				retiredSellCostUsdc: 2.4,
+				lastSellAtMs: NOW_MS - 30_000,
+				ownOrders: [
+					{
+						orderId: "open-buy-a",
+						tokenId: TOKEN_A,
+						level: 0,
+						limitPrice: 0.45,
+						shares: 5,
+						side: "BUY",
+					},
+				],
+			}),
+			{ ...cfg, marketCapUsd: 60, maxUnhedgedCostUsd: 20 },
+		);
+		expect(flatCooldown.status).toBe("refused");
+		expect(flatCooldown.reason).toBe("post_sell_cooldown");
+		expect(flatCooldown.diagnostics.postSellCooldownActive).toBe(true);
+		expect(flatCooldown.cancels).toContainEqual({
+			orderId: "open-buy-a",
+			tokenId: TOKEN_A,
+			level: 0,
+			reason: "post_sell_cooldown",
+		});
+
+		// Once cooldown elapses, flat opening resumes cleanly.
+		const afterCooldown = planV3Intelligent(
+			makeInput({
+				retiredSellShares: 5,
+				retiredSellCostUsdc: 2.4,
+				lastSellAtMs: NOW_MS - 120_000,
+			}),
+			{ ...cfg, marketCapUsd: 60, maxUnhedgedCostUsdc: 20 },
+		);
+		expect(afterCooldown.status).toBe("quoted");
+		expect(afterCooldown.reason).toBe("quoted_v3_normal");
+		expect(afterCooldown.diagnostics.postSellCooldownActive).toBe(false);
+	});
+
+	it("tracks in-session SELL ownFills in createMarketMakerRuntime when guard is on", async () => {
+		const facts: MarketMakerMarketFacts = {
+			conditionId: CONDITION_ID,
+			tokens: makeInput().tokens,
+			game: makeInput().game,
+			externalFair: makeFair(),
+		};
+		const baseAssignment = {
+			assignmentId: "asgn-strict-guard",
+			billingAccountId: "acct-strict-guard",
+			createdByUserId: "user-strict-guard",
+			conditionId: CONDITION_ID,
+			tokens: [
+				{ tokenId: TOKEN_A, outcome: "Yes" },
+				{ tokenId: TOKEN_B, outcome: "No" },
+			],
+		};
+		const rtOn = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: makeConfig({
+					sellUnwindEnabled: true,
+					sellStrictTpCapGuard: true,
+					postSellCooldownMs: 120_000,
+				}),
+			},
+			targetId: "tgt-strict",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => facts,
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [],
+			now: () => NOW_MS,
+		});
+		await rtOn.refreshAccount();
+		const decOn = await rtOn.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-on",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "sell-1",
+					tokenId: TOKEN_A,
+					shares: 5,
+					costUsdc: 2.75,
+					observedAtMs: NOW_MS - 10_000,
+					recordedAtMs: NOW_MS - 9_000,
+					side: "SELL",
+				},
+			],
+		});
+		expect(decOn.status).toBe("skipped");
+		expect(decOn.reason).toBe("post_sell_cooldown");
+
+		// Off-mode runtime ignores SELL ownFills completely (ABSENT_IS_OLD).
+		const rtOff = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: makeConfig({
+					sellUnwindEnabled: true,
+				}),
+			},
+			targetId: "tgt-strict",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => facts,
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [],
+			now: () => NOW_MS,
+		});
+		await rtOff.refreshAccount();
+		const decOff = await rtOff.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-off",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "sell-1",
+					tokenId: TOKEN_A,
+					shares: 5,
+					costUsdc: 2.75,
+					observedAtMs: NOW_MS - 10_000,
+					recordedAtMs: NOW_MS - 9_000,
+					side: "SELL",
+				},
+			],
+		});
+		expect(decOff.status).toBe("ready");
+		expect(decOff.reason).toBe("quoted_v3_normal");
 	});
 });

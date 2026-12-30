@@ -114,6 +114,9 @@ type MarketMakerCombinedConfig = Omit<
 		| "sellUnwindEnabled"
 		| "netExposureCap"
 		| "regimeFreezeEnabled"
+		| "sellStrictTpCapGuard"
+		| "sellMinTpCents"
+		| "postSellCooldownMs"
 		| "cycleMode"
 	>;
 
@@ -193,6 +196,7 @@ export function marketMakerAccountFacts(
 	options: {
 		readonly hedgeCapBasis?: "unmatched" | undefined;
 		readonly netExposureCap?: boolean | undefined;
+		readonly sellStrictTpCapGuard?: boolean | undefined;
 	} = {},
 ): MarketMakerAccountFacts {
 	const ownRows = rows.filter(
@@ -208,7 +212,9 @@ export function marketMakerAccountFacts(
 	// id (empty last). The two sort keys are dropped here, so no stamp reaches the
 	// hashed facts. Key absent: holdings and facts are exactly as before.
 	const holdings =
-		options.hedgeCapBasis === "unmatched" || options.netExposureCap === true
+		options.hedgeCapBasis === "unmatched" ||
+		options.netExposureCap === true ||
+		options.sellStrictTpCapGuard === true
 			? [...new Set(ownRows.map((row) => row.token_id as string))]
 					.map((tokenId) => {
 						const group = ownRows.filter((row) => row.token_id === tokenId);
@@ -399,6 +405,8 @@ export function createMarketMakerRuntime(
 	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
 	const isV3 = deps.assignment.config.engineVersion === "v3";
+	const isSellStrictGuard =
+		isV3 && deps.assignment.config.sellStrictTpCapGuard === true;
 	const isRewardsBand = deps.assignment.config.rewardsBand !== undefined;
 	// The assignment is fixed for this runtime: parse the config and hash the
 	// assignment ids once, never per evaluation (bug.5283).
@@ -425,6 +433,13 @@ export function createMarketMakerRuntime(
 	const latestOwnOrderIdsByToken = new Map<string, Set<string>>();
 	const latestOrderPlacedAtMsByCoid = new Map<string, number>();
 	const lastFillAtByToken = new Map<string, number>();
+	const seenSellOrderTotals = new Map<
+		string,
+		{ shares: number; costUsdc: number }
+	>();
+	let retiredSellSharesTotal = 0;
+	let retiredSellCostUsdcTotal = 0;
+	let lastSellAtMsObserved: number | null = null;
 	const orderMetaByOrderId = new Map<
 		string,
 		{ fairAtPlacement: number; gameStateKeyAtPlacement: string }
@@ -569,7 +584,40 @@ export function createMarketMakerRuntime(
 		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
 	): void {
 		for (const fill of ownFills) {
-			if (fill.side === "SELL") continue;
+			if (fill.side === "SELL") {
+				if (
+					isSellStrictGuard &&
+					fill.shares > 0 &&
+					Number.isFinite(fill.shares) &&
+					Number.isFinite(fill.observedAtMs)
+				) {
+					const prev = seenSellOrderTotals.get(fill.clientOrderId) ?? {
+						shares: 0,
+						costUsdc: 0,
+					};
+					const dShares = Math.max(0, fill.shares - prev.shares);
+					const nextCost =
+						Number.isFinite(fill.costUsdc) && fill.costUsdc > 0
+							? fill.costUsdc
+							: prev.costUsdc;
+					const dCost = Math.max(0, nextCost - prev.costUsdc);
+					if (dShares > 1e-9 || dCost > 1e-9) {
+						seenSellOrderTotals.set(fill.clientOrderId, {
+							shares: Math.max(prev.shares, fill.shares),
+							costUsdc: Math.max(prev.costUsdc, nextCost),
+						});
+						retiredSellSharesTotal += dShares;
+						retiredSellCostUsdcTotal += dCost;
+						if (
+							lastSellAtMsObserved === null ||
+							fill.observedAtMs > lastSellAtMsObserved
+						) {
+							lastSellAtMsObserved = fill.observedAtMs;
+						}
+					}
+				}
+				continue;
+			}
 			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
 			if (!baselineExposureKnown) {
 				const existing = preBaselineFillsByOrder.get(fill.clientOrderId);
@@ -766,6 +814,12 @@ export function createMarketMakerRuntime(
 							...(deps.assignment.config.netExposureCap !== undefined
 								? { netExposureCap: deps.assignment.config.netExposureCap }
 								: {}),
+							...(deps.assignment.config.sellStrictTpCapGuard !== undefined
+								? {
+										sellStrictTpCapGuard:
+											deps.assignment.config.sellStrictTpCapGuard,
+									}
+								: {}),
 						},
 					);
 		const fillTimestamps =
@@ -856,6 +910,13 @@ export function createMarketMakerRuntime(
 				facts.conditionId === deps.assignment.conditionId &&
 				facts.streamingFeatures !== undefined
 					? { streamingFeatures: facts.streamingFeatures }
+					: {}),
+				...(isSellStrictGuard
+					? {
+							retiredSellShares: retiredSellSharesTotal,
+							retiredSellCostUsdc: retiredSellCostUsdcTotal,
+							lastSellAtMs: lastSellAtMsObserved,
+						}
 					: {}),
 			} as MarketMakerCombinedInput,
 		};

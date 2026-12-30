@@ -2052,6 +2052,7 @@ interface HoldingState {
 	rebateUsdc: number;
 	lots: MarketMakerHoldingLot[];
 	sellProceedsUsdc: number;
+	retiredSellShares: number;
 	retiredSellCostUsdc: number;
 	realizedSellPnlUsdc: number;
 }
@@ -2118,6 +2119,7 @@ interface ArmState {
 	holdings: Map<string, HoldingState>;
 	mergesByMarket: Map<string, MarketMergeTotals>;
 	lastFillAt: Map<string, number>;
+	lastSellAtByMarket: Map<string, number>;
 	seenOrderTotals: Map<string, OrderFillTotals>;
 	fills: RawFill[];
 	refusedByReason: Record<string, number>;
@@ -2776,6 +2778,7 @@ export async function runCatalogReplay(
 			holdings: new Map(),
 			mergesByMarket: new Map(),
 			lastFillAt: new Map(),
+			lastSellAtByMarket: new Map(),
 			seenOrderTotals: new Map(),
 			fills: [],
 			refusedByReason: {},
@@ -2981,6 +2984,7 @@ export async function runCatalogReplay(
 			rebateUsdc: 0,
 			lots: [],
 			sellProceedsUsdc: 0,
+			retiredSellShares: 0,
 			retiredSellCostUsdc: 0,
 			realizedSellPnlUsdc: 0,
 		};
@@ -3006,9 +3010,17 @@ export async function runCatalogReplay(
 						? 0
 						: ret.remaining.reduce((s, l) => s + l.costUsdc, 0);
 				h.sellProceedsUsdc += addAmount;
+				h.retiredSellShares +=
+					ret.retiredShares > EPS ? ret.retiredShares : addShares;
 				h.retiredSellCostUsdc += ret.retiredCostUsdc;
 				h.realizedSellPnlUsdc += addAmount - ret.retiredCostUsdc;
 				arm.sellFillsCount += 1;
+				const prevSellTs =
+					arm.lastSellAtByMarket.get(info.market.conditionId) ??
+					Number.NEGATIVE_INFINITY;
+				if (tMs > prevSellTs) {
+					arm.lastSellAtByMarket.set(info.market.conditionId, tMs);
+				}
 				// Do NOT bump arm.lastFillAt on SELL fills (keeps BUY filled-leg pause scoped to BUYs).
 				const fillPx = addAmount > 0 ? addAmount / addShares : fallbackPrice;
 				arm.fills.push({
@@ -4463,6 +4475,30 @@ export async function runCatalogReplay(
 		};
 	};
 
+	const v3SellGuardFacts = (
+		arm: ArmState,
+		m: CatalogReplayMarketMeta,
+		v3Cfg: MarketMakerV3Config,
+	): Pick<
+		MarketMakerV3Input,
+		"retiredSellShares" | "retiredSellCostUsdc" | "lastSellAtMs"
+	> => {
+		if (v3Cfg.sellStrictTpCapGuard !== true) return {};
+		let retiredSellShares = 0;
+		let retiredSellCostUsdc = 0;
+		for (const tok of m.tokens) {
+			const h = arm.holdings.get(tok.tokenId);
+			if (!h) continue;
+			retiredSellShares += h.retiredSellShares;
+			retiredSellCostUsdc += h.retiredSellCostUsdc;
+		}
+		return {
+			retiredSellShares,
+			retiredSellCostUsdc,
+			lastSellAtMs: arm.lastSellAtByMarket.get(m.conditionId) ?? null,
+		};
+	};
+
 	const recordTakerReceiptFeePatch = (
 		arm: ArmState,
 		receipt: PaperOrderReceipt,
@@ -5300,6 +5336,7 @@ export async function runCatalogReplay(
 					externalFair,
 					endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
 					...(v3Features !== undefined ? { features: v3Features } : {}),
+					...v3SellGuardFacts(arm, m, v3Cfg),
 				};
 				const v3Plan = planV3Intelligent(v3Input, v3Cfg);
 				const rk = v3Plan.detail
@@ -6696,6 +6733,7 @@ export async function runCatalogReplay(
 									externalFair,
 									endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
 									...(v3Features !== undefined ? { features: v3Features } : {}),
+									...v3SellGuardFacts(arm, m, v3Cfg),
 								};
 								const stale = staleOwnedV3Bids(v3Input, v3Cfg);
 								const v3Plan = planV3Intelligent(v3Input, v3Cfg);
@@ -6709,9 +6747,13 @@ export async function runCatalogReplay(
 								for (const c of stale) {
 									staleIds.add(c.orderId);
 								}
-								// R2-B2 parity with live runtime.ts:1232-1243: include regime_freeze cancels.
+								// R2-B2 parity with live runtime.ts:1232-1243: include regime_freeze cancels (and adverse_freeze when strict TP guard is enabled).
 								for (const c of v3Plan.cancels) {
-									if (c.reason === "regime_freeze") {
+									if (
+										c.reason === "regime_freeze" ||
+										(v3Cfg.sellStrictTpCapGuard === true &&
+											c.reason === "adverse_freeze")
+									) {
 										staleIds.add(c.orderId);
 									}
 								}

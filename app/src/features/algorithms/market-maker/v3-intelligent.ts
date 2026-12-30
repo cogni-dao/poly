@@ -95,6 +95,9 @@ export const DEFAULT_V3_QUEUE_COST_CENTS = 0;
 export const DEFAULT_V3_ADVERSE_FREEZE_CENTS = 0;
 export const DEFAULT_V3_SELL_UNWIND_ENABLED = false;
 export const DEFAULT_NET_EXPOSURE_CAP = false;
+export const DEFAULT_SELL_STRICT_TP_CAP_GUARD = false;
+export const DEFAULT_SELL_MIN_TP_CENTS = 2;
+export const DEFAULT_POST_SELL_COOLDOWN_MS = 120_000;
 
 export const MARKET_MAKER_V3_REASONS = [
 	"external_fair_missing",
@@ -102,6 +105,7 @@ export const MARKET_MAKER_V3_REASONS = [
 	"feed_jump_cancel",
 	"adverse_freeze",
 	"regime_freeze",
+	"post_sell_cooldown",
 	"quoted_v3_normal",
 	"sell_unwind_post_only",
 ] as const;
@@ -118,6 +122,7 @@ export const MARKET_MAKER_V3_REASON_CLASSES = Object.freeze({
 	feed_jump_cancel: "acting",
 	adverse_freeze: "expected_hold",
 	regime_freeze: "expected_hold",
+	post_sell_cooldown: "expected_hold",
 	quoted_v3_normal: "acting",
 	sell_unwind_post_only: "acting",
 } as const satisfies Record<MarketMakerV3Reason, AlgorithmReasonClass>);
@@ -147,6 +152,9 @@ export type MarketMakerV3Input = Omit<MarketMakerInput, "ownOrders"> & {
 				>
 		  >
 		| undefined;
+	readonly retiredSellShares?: number | undefined;
+	readonly retiredSellCostUsdc?: number | undefined;
+	readonly lastSellAtMs?: number | null | undefined;
 };
 
 export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> &
@@ -161,6 +169,9 @@ export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> &
 		readonly sellUnwindEnabled?: boolean | undefined;
 		readonly netExposureCap?: boolean | undefined;
 		readonly regimeFreezeEnabled?: boolean | undefined;
+		readonly sellStrictTpCapGuard?: boolean | undefined;
+		readonly sellMinTpCents?: number | undefined;
+		readonly postSellCooldownMs?: number | undefined;
 	};
 
 export interface MarketMakerV3SellQuote {
@@ -217,6 +228,18 @@ export interface MarketMakerV3Diagnostics {
 	readonly sourceId: string | null;
 	readonly externalFairAgeMs: number | null;
 	readonly regimeSignal?: PricingRegimeSignal | null;
+	readonly sellGuardReason?:
+		| "adverse_freeze_hold"
+		| "basis_unknown"
+		| "pair_first_hold"
+		| "tp_floor_exceeds_grid"
+		| "strict_tp_sell"
+		| "post_sell_cooldown"
+		| null;
+	readonly sellTpFloorPrice?: number | null;
+	readonly retiredSellShares?: number;
+	readonly retiredSellCostUsdc?: number;
+	readonly postSellCooldownActive?: boolean;
 }
 
 export interface V3IntelligentPlan {
@@ -239,11 +262,14 @@ export type MarketMakerV3FactsV2 = MarketMakerRewardsFactsV2 & {
 	} | null;
 	/** Present only when any ownOrder explicitly specifies `side`. */
 	readonly ownOrderSides?: readonly ("BUY" | "SELL" | null)[];
+	readonly retiredSellShares?: number;
+	readonly retiredSellCostUsdc?: number;
 };
 
 export type MarketMakerV3RunFactsV2 = MarketMakerRewardsRunFactsV2 & {
 	readonly externalFairObservedAtMs?: number;
 	readonly features?: MarketMakerV3Input["features"];
+	readonly lastSellAtMs?: number | null;
 };
 
 const EMPTY_V3_DIAGNOSTICS: MarketMakerV3Diagnostics = Object.freeze({
@@ -474,6 +500,36 @@ function validV3Config(config: MarketMakerV3Config): boolean {
 	if (
 		config.regimeFreezeEnabled !== undefined &&
 		config.cycleMode === "logit_oscillator"
+	) {
+		return false;
+	}
+	if (
+		config.sellStrictTpCapGuard !== undefined &&
+		typeof config.sellStrictTpCapGuard !== "boolean"
+	) {
+		return false;
+	}
+	if (
+		config.sellMinTpCents !== undefined &&
+		(!Number.isFinite(config.sellMinTpCents) ||
+			config.sellMinTpCents < 0 ||
+			config.sellMinTpCents > 50)
+	) {
+		return false;
+	}
+	if (
+		config.postSellCooldownMs !== undefined &&
+		(!Number.isInteger(config.postSellCooldownMs) ||
+			config.postSellCooldownMs < 0 ||
+			config.postSellCooldownMs > 600_000)
+	) {
+		return false;
+	}
+	if (
+		config.cycleMode === "logit_oscillator" &&
+		(config.sellStrictTpCapGuard !== undefined ||
+			config.sellMinTpCents !== undefined ||
+			config.postSellCooldownMs !== undefined)
 	) {
 		return false;
 	}
@@ -1060,6 +1116,17 @@ export function planV3Intelligent(
 	config: MarketMakerV3Config,
 ): V3IntelligentPlan {
 	if (config.cycleMode === "logit_oscillator") {
+		if (
+			config.sellStrictTpCapGuard !== undefined ||
+			config.sellMinTpCents !== undefined ||
+			config.postSellCooldownMs !== undefined
+		) {
+			return blockedPlan(
+				Array.isArray(input.ownOrders) ? input.ownOrders : [],
+				"invalid_input",
+				"config",
+			);
+		}
 		return planLogitOscillatorCycle(input, config);
 	}
 	const ownOrders = Array.isArray(input.ownOrders) ? input.ownOrders : [];
@@ -1146,6 +1213,40 @@ export function planV3Intelligent(
 		sourceId: externalFair.sourceId,
 		externalFairAgeMs,
 	};
+	if (
+		input.retiredSellShares !== undefined &&
+		!finiteNonNegative(input.retiredSellShares)
+	) {
+		return blockedPlan(
+			ownOrders,
+			"invalid_input",
+			"retired_sell_shares",
+			baseFairDiag,
+		);
+	}
+	if (
+		input.retiredSellCostUsdc !== undefined &&
+		!finiteNonNegative(input.retiredSellCostUsdc)
+	) {
+		return blockedPlan(
+			ownOrders,
+			"invalid_input",
+			"retired_sell_cost_usdc",
+			baseFairDiag,
+		);
+	}
+	if (
+		input.lastSellAtMs !== undefined &&
+		input.lastSellAtMs !== null &&
+		(!Number.isFinite(input.lastSellAtMs) || input.lastSellAtMs < 0)
+	) {
+		return blockedPlan(
+			ownOrders,
+			"invalid_input",
+			"last_sell_at_ms",
+			baseFairDiag,
+		);
+	}
 
 	// Step 4: Account & foreign exposure.
 	if (input.account === null) {
@@ -1319,6 +1420,26 @@ export function planV3Intelligent(
 	const sellUnwindEnabled =
 		config.sellUnwindEnabled ?? DEFAULT_V3_SELL_UNWIND_ENABLED;
 	const netExposureCap = config.netExposureCap ?? DEFAULT_NET_EXPOSURE_CAP;
+	const sellStrictTpCapGuard =
+		config.sellStrictTpCapGuard ?? DEFAULT_SELL_STRICT_TP_CAP_GUARD;
+	const sellMinTpCents = config.sellMinTpCents ?? DEFAULT_SELL_MIN_TP_CENTS;
+	const postSellCooldownMs =
+		config.postSellCooldownMs ?? DEFAULT_POST_SELL_COOLDOWN_MS;
+	const retiredSellShares = sellStrictTpCapGuard
+		? (input.retiredSellShares ?? 0)
+		: 0;
+	const retiredSellCostUsdc = sellStrictTpCapGuard
+		? roundUsdc(input.retiredSellCostUsdc ?? 0)
+		: 0;
+	const lastSellAtMs =
+		sellStrictTpCapGuard && input.lastSellAtMs !== undefined
+			? input.lastSellAtMs
+			: null;
+	const inPostSellCooldown =
+		sellStrictTpCapGuard &&
+		postSellCooldownMs > 0 &&
+		lastSellAtMs !== null &&
+		nowMs - lastSellAtMs < postSellCooldownMs;
 	const cQueue = queueCostCents / 100;
 
 	const { sigmaB, sigmaSource } = computeSigmaB(tokenA, externalFair, nowMs);
@@ -1527,7 +1648,10 @@ export function planV3Intelligent(
 		}
 	}
 	if (heavyIdx === -1) {
-		if (commonLiftedShares > config.inventoryCapShares + CAP_DUST_SHARES) {
+		if (
+			retiredSellShares + commonLiftedShares >
+			config.inventoryCapShares + CAP_DUST_SHARES
+		) {
 			for (const idx of [0, 1] as const) {
 				if (withholdReasons[idx] === null) {
 					withholdReasons[idx] = "inventory_cap";
@@ -1536,7 +1660,7 @@ export function planV3Intelligent(
 		}
 	} else if (
 		withholdReasons[heavyIdx] === null &&
-		unmatched[heavyIdx] + commonLiftedShares >
+		unmatched[heavyIdx] + retiredSellShares + commonLiftedShares >
 			config.inventoryCapShares + CAP_DUST_SHARES
 	) {
 		withholdReasons[heavyIdx] = "inventory_cap";
@@ -1557,7 +1681,9 @@ export function planV3Intelligent(
 			if (isOpeningLeg(idx) && withholdReasons[idx] === null) {
 				const bidPrice = fromTicks(bidTicks[idx], scale);
 				if (
-					heldUnhedgedCostUsd + commonLiftedShares * bidPrice >
+					heldUnhedgedCostUsd +
+						retiredSellCostUsdc +
+						commonLiftedShares * bidPrice >
 					config.maxUnhedgedCostUsd + EPS
 				) {
 					withholdReasons[idx] = "inventory_cap";
@@ -1576,76 +1702,138 @@ export function planV3Intelligent(
 				sum + roundUsdc(commonLiftedShares * fromTicks(bidTicks[idx], scale)),
 			0,
 		);
-		if (capBasisCostUsdc + openingCost > config.marketCapUsd + EPS) {
+		const effectiveOpeningCapCostUsdc = sellStrictTpCapGuard
+			? roundUsdc(capBasisCostUsdc + retiredSellCostUsdc)
+			: capBasisCostUsdc;
+		if (effectiveOpeningCapCostUsdc + openingCost > config.marketCapUsd + EPS) {
 			for (const idx of openingEligible) {
 				withholdReasons[idx] = "market_cap";
 			}
 		}
 	}
 
-	// Step 5 (strategy): Opt-in continuous post-only Maker-SELL unwind (zero entry-price anchor).
+	// Post-sell cooldown on opening legs (including flat state) after permanent caps.
+	if (inPostSellCooldown) {
+		for (const idx of [0, 1] as const) {
+			if (isOpeningLeg(idx) && withholdReasons[idx] === null) {
+				withholdReasons[idx] = "post_sell_cooldown";
+			}
+		}
+	}
+
+	// Step 5 (strategy): Opt-in continuous post-only Maker-SELL unwind.
 	// Computed before the 2x marketCapUsd hedge check so BUY(heavyIdx) can be suppressed first.
 	const desiredSellQuotes: MarketMakerV3SellQuote[] = [];
 	let queueFloorAskTicks: number | null = null;
 	let sellAsk: number | null = null;
 	let sellTokenId: string | null = null;
+	let sellGuardReason: MarketMakerV3Diagnostics["sellGuardReason"] = null;
+	let sellTpFloorPrice: number | null = null;
 	if (sellUnwindEnabled && heavyIdx !== -1) {
-		const heavyRes = heavyIdx === 0 ? xResA : xResB;
-		const heavyPStar = pStars[heavyIdx];
-		const rawAsk = sigmoid(heavyRes + deltaLogit);
-		queueFloorAskTicks = Math.ceil((heavyPStar + cQueue) * scale - EPS);
-		const askTicks = Math.max(
-			(tops[heavyIdx] as { bid: number; ask: number }).ask,
-			Math.ceil(rawAsk * scale - TICK_EPS),
-			queueFloorAskTicks,
-		);
-		const reservedOtherSellShares = input.ownOrders.reduce(
-			(sum, order) =>
-				order.tokenId === tokens[heavyIdx].tokenId &&
-				order.side === "SELL" &&
-				order.level !== 0
-					? sum + order.shares
-					: sum,
-			0,
-		);
-		const maxSellShares = Math.max(
-			0,
-			held[heavyIdx].shares - reservedOtherSellShares,
-		);
-		const sellShares = Math.min(
-			unmatched[heavyIdx],
-			maxSellShares,
-			config.sizeShares,
-		);
-		if (
-			askTicks <= scale - 1 &&
-			sellShares > CAP_DUST_SHARES &&
-			sellShares >= metas[heavyIdx].minOrderShares - EPS
-		) {
-			const limitPrice = fromTicks(askTicks, scale);
-			const sizeUsdc = flooredSellSizeUsdc(
-				sellShares,
-				limitPrice,
-				maxSellShares,
-			);
-			if (
-				sizeUsdc > 0 &&
-				sizeUsdc / limitPrice >= metas[heavyIdx].minOrderShares - 1e-6
-			) {
-				sellAsk = limitPrice;
-				sellTokenId = tokens[heavyIdx].tokenId;
-				desiredSellQuotes.push({
-					tokenId: tokens[heavyIdx].tokenId,
-					outcome: tokens[heavyIdx].outcome,
-					level: 0,
-					limitPrice,
-					shares: Number((sizeUsdc / limitPrice).toFixed(8)),
-					sizeUsdc,
-					side: "SELL",
-					positionBranch: "v3_sell_unwind",
-				});
+		let sellBlocked = false;
+		let tpFloorTicks = 0;
+		if (sellStrictTpCapGuard) {
+			const oppIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+			if (adverseFrozenTokenId === tokens[heavyIdx].tokenId) {
+				sellGuardReason = "adverse_freeze_hold";
+				sellBlocked = true;
+			} else {
+				const heavyEntryBasis = unmatchedHeavyBasis(
+					held[heavyIdx],
+					unmatched[heavyIdx],
+				);
+				if (
+					heavyEntryBasis === null ||
+					!Number.isFinite(heavyEntryBasis) ||
+					heavyEntryBasis <= 0
+				) {
+					sellGuardReason = "basis_unknown";
+					sellBlocked = true;
+				} else {
+					const lightLegBestBid = fromTicks(
+						(tops[oppIdx] as { bid: number; ask: number }).bid,
+						scale,
+					);
+					if (lightLegBestBid + heavyEntryBasis <= config.pairSum + EPS) {
+						sellGuardReason = "pair_first_hold";
+						sellBlocked = true;
+					} else {
+						const tpFloorPrice = heavyEntryBasis + sellMinTpCents / 100;
+						sellTpFloorPrice = Number(tpFloorPrice.toFixed(6));
+						tpFloorTicks = Math.ceil(tpFloorPrice * scale - EPS);
+					}
+				}
 			}
 		}
+		if (!sellBlocked) {
+			const heavyRes = heavyIdx === 0 ? xResA : xResB;
+			const heavyPStar = pStars[heavyIdx];
+			const rawAsk = sigmoid(heavyRes + deltaLogit);
+			queueFloorAskTicks = Math.ceil((heavyPStar + cQueue) * scale - EPS);
+			const askTicks = Math.max(
+				(tops[heavyIdx] as { bid: number; ask: number }).ask,
+				Math.ceil(rawAsk * scale - TICK_EPS),
+				queueFloorAskTicks,
+				tpFloorTicks,
+			);
+			if (sellStrictTpCapGuard && askTicks > scale - 1) {
+				sellGuardReason = "tp_floor_exceeds_grid";
+			} else {
+				const reservedOtherSellShares = input.ownOrders.reduce(
+					(sum, order) =>
+						order.tokenId === tokens[heavyIdx].tokenId &&
+						order.side === "SELL" &&
+						order.level !== 0
+							? sum + order.shares
+							: sum,
+					0,
+				);
+				const maxSellShares = Math.max(
+					0,
+					held[heavyIdx].shares - reservedOtherSellShares,
+				);
+				const sellShares = Math.min(
+					unmatched[heavyIdx],
+					maxSellShares,
+					config.sizeShares,
+				);
+				if (
+					askTicks <= scale - 1 &&
+					sellShares > CAP_DUST_SHARES &&
+					sellShares >= metas[heavyIdx].minOrderShares - EPS
+				) {
+					const limitPrice = fromTicks(askTicks, scale);
+					const sizeUsdc = flooredSellSizeUsdc(
+						sellShares,
+						limitPrice,
+						maxSellShares,
+					);
+					if (
+						sizeUsdc > 0 &&
+						sizeUsdc / limitPrice >= metas[heavyIdx].minOrderShares - 1e-6
+					) {
+						sellAsk = limitPrice;
+						sellTokenId = tokens[heavyIdx].tokenId;
+						if (sellStrictTpCapGuard) {
+							sellGuardReason = "strict_tp_sell";
+						}
+						desiredSellQuotes.push({
+							tokenId: tokens[heavyIdx].tokenId,
+							outcome: tokens[heavyIdx].outcome,
+							level: 0,
+							limitPrice,
+							shares: Number((sizeUsdc / limitPrice).toFixed(8)),
+							sizeUsdc,
+							side: "SELL",
+							positionBranch: "v3_sell_unwind",
+						});
+					}
+				}
+			}
+		}
+	}
+	if (sellStrictTpCapGuard && sellGuardReason === null && inPostSellCooldown) {
+		sellGuardReason = "post_sell_cooldown";
 	}
 
 	// Determine final BUY size (common when 2 legs survive, own reqShares when 1 leg survives).
@@ -1740,7 +1928,7 @@ export function planV3Intelligent(
 		if (
 			adverseFrozenTokenId !== null &&
 			order.tokenId === adverseFrozenTokenId &&
-			side === "BUY"
+			(side === "BUY" || sellStrictTpCapGuard)
 		) {
 			cancels.push({
 				orderId: order.orderId,
@@ -1847,6 +2035,15 @@ export function planV3Intelligent(
 		sourceId: externalFair.sourceId,
 		externalFairAgeMs,
 		...(regimeEval !== null ? { regimeSignal: regimeEval.signal } : {}),
+		...(sellStrictTpCapGuard
+			? {
+					sellGuardReason,
+					sellTpFloorPrice,
+					retiredSellShares,
+					retiredSellCostUsdc,
+					postSellCooldownActive: inPostSellCooldown,
+				}
+			: {}),
 	};
 
 	if (desiredBuyQuotes.length === 0 && desiredSellQuotes.length === 0) {
@@ -1881,7 +2078,10 @@ export function planV3Intelligent(
 					: withholdReasons[0] === "inventory_cap" ||
 							withholdReasons[1] === "inventory_cap"
 						? "inventory_cap"
-						: "quoted_v3_normal";
+						: withholdReasons[0] === "post_sell_cooldown" ||
+								withholdReasons[1] === "post_sell_cooldown"
+							? "post_sell_cooldown"
+							: "quoted_v3_normal";
 
 	return {
 		status: "quoted",
@@ -1913,6 +2113,9 @@ export function splitMarketMakerV3Input(
 	const externalFair = input.externalFair;
 	const hasExternalFair = externalFair !== undefined;
 	const hasFeatures = input.features !== undefined;
+	const hasRetiredSellShares = input.retiredSellShares !== undefined;
+	const hasRetiredSellCostUsdc = input.retiredSellCostUsdc !== undefined;
+	const hasLastSellAtMs = input.lastSellAtMs !== undefined;
 	const hasAnySide = input.ownOrders.some((order) => order.side !== undefined);
 	const strippedInput: MarketMakerRewardsInput = hasAnySide
 		? {
@@ -1921,7 +2124,14 @@ export function splitMarketMakerV3Input(
 			}
 		: input;
 	const base = splitMarketMakerRewardsInput(strippedInput);
-	if (!hasExternalFair && !hasAnySide && !hasFeatures) {
+	if (
+		!hasExternalFair &&
+		!hasAnySide &&
+		!hasFeatures &&
+		!hasRetiredSellShares &&
+		!hasRetiredSellCostUsdc &&
+		!hasLastSellAtMs
+	) {
 		return base;
 	}
 	const facts: MarketMakerV3FactsV2 = {
@@ -1945,6 +2155,12 @@ export function splitMarketMakerV3Input(
 					ownOrderSides: input.ownOrders.map((order) => order.side ?? null),
 				}
 			: {}),
+		...(hasRetiredSellShares
+			? { retiredSellShares: input.retiredSellShares }
+			: {}),
+		...(hasRetiredSellCostUsdc
+			? { retiredSellCostUsdc: input.retiredSellCostUsdc }
+			: {}),
 	};
 	const runFacts: MarketMakerV3RunFactsV2 = {
 		...base.runFacts,
@@ -1952,6 +2168,7 @@ export function splitMarketMakerV3Input(
 			? { externalFairObservedAtMs: externalFair.observedAtMs }
 			: {}),
 		...(hasFeatures ? { features: input.features } : {}),
+		...(hasLastSellAtMs ? { lastSellAtMs: input.lastSellAtMs } : {}),
 	};
 	return { facts, runFacts };
 }
@@ -1965,8 +2182,15 @@ export function joinMarketMakerV3Input(
 		MarketMakerRewardsInput,
 		"rewards" | "externalSignals" | "streamingFeatures"
 	> {
-	const { externalFairFact, ownOrderSides, ...baseFacts } = facts;
-	const { externalFairObservedAtMs, features, ...baseRunFacts } = runFacts;
+	const {
+		externalFairFact,
+		ownOrderSides,
+		retiredSellShares,
+		retiredSellCostUsdc,
+		...baseFacts
+	} = facts;
+	const { externalFairObservedAtMs, features, lastSellAtMs, ...baseRunFacts } =
+		runFacts;
 	const base = joinMarketMakerRewardsInput(baseFacts, baseRunFacts);
 	if (
 		ownOrderSides !== undefined &&
@@ -2001,5 +2225,8 @@ export function joinMarketMakerV3Input(
 		ownOrders,
 		...(externalFair !== undefined ? { externalFair } : {}),
 		...(features !== undefined ? { features } : {}),
+		...(retiredSellShares !== undefined ? { retiredSellShares } : {}),
+		...(retiredSellCostUsdc !== undefined ? { retiredSellCostUsdc } : {}),
+		...(lastSellAtMs !== undefined ? { lastSellAtMs } : {}),
 	};
 }
