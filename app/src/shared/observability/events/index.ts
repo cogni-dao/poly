@@ -147,6 +147,9 @@ export const EVENT_NAMES = {
 	SERVICE_AUTH_REJECTED: "service_auth.rejected",
 	KNOWLEDGE_HISTORY_READ: "knowledge.history_read",
 	KNOWLEDGE_CONTRIBUTION_DIFF_SUCCESS: "knowledge.contribution.diff_success",
+	KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY: "knowledge.contributions.diff_parity",
+	KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY_FAILED:
+		"knowledge.contributions.diff_parity_failed",
 	// task.1791071012: a written metric spec refused at authoring; metricId, reason and issue paths only, never stored values.
 	KNOWLEDGE_CONTRIBUTIONS_METRIC_SPEC_REJECTED:
 		"knowledge.contributions.metric_spec_rejected",
