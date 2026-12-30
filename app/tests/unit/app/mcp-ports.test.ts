@@ -4,7 +4,6 @@
 import { composeAgentRoutes } from "@cogni/agent-grants";
 import {
 	COGNITION_EXCLUDED_FIELDS,
-	CORE_MCP_WRITE_TOOL_NAMES,
 	MCP_WRITE_TOOL_AUTHORITY,
 	NODE_MCP_EVENTS,
 	projectCognitionEnvelope,
@@ -29,16 +28,18 @@ describe("Poly MCP host ports & authority parity", () => {
 	it("EVENT_NAMES repeats NODE_MCP_EVENTS verbatim (keeps server SDK out of shared events)", () => {
 		expect(EVENT_NAMES.MCP_REQUEST).toBe(NODE_MCP_EVENTS.MCP_REQUEST);
 		expect(EVENT_NAMES.MCP_TOOL_CALL).toBe(NODE_MCP_EVENTS.MCP_TOOL_CALL);
+		expect(EVENT_NAMES.KNOWLEDGE_SEARCH).toBe(NODE_MCP_EVENTS.KNOWLEDGE_SEARCH);
 	});
 
-	it("every MCP write tool resolves in composeAgentRoutes() and authorityToolRecords", () => {
+	it("every scope-gated MCP write tool resolves in composeAgentRoutes() and authorityToolRecords", () => {
 		const composed = composeAgentRoutes(nodeExtensions.routes);
 		const records = new Map(
 			authorityToolRecords([]).map((record) => [record.id, record.requires]),
 		);
 
-		for (const toolName of CORE_MCP_WRITE_TOOL_NAMES) {
-			const capabilityId = MCP_WRITE_TOOL_AUTHORITY[toolName];
+		for (const [toolName, capabilityId] of Object.entries(
+			MCP_WRITE_TOOL_AUTHORITY,
+		)) {
 			const fromSameDoor = composed.sameDoorRoutes[capabilityId];
 			const fromRouteOnly = composed.routeOnlyCapabilities[capabilityId];
 			expect(
@@ -159,7 +160,10 @@ describe("Poly MCP host ports & authority parity", () => {
 				"mcp-session-id": "drop-me",
 			},
 		});
-		const ctx = { caller: { userId: "u1", via: "bearer" as const }, request: req };
+		const ctx = {
+			caller: { userId: "u1", via: "bearer" as const },
+			request: req,
+		};
 
 		const r1 = await tools[0].run(
 			{ billing_account_id: ACCOUNT_ID, interval: "1D" },
