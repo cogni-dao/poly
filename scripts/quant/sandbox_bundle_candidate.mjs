@@ -377,7 +377,9 @@ async function main() {
 						);
 					}
 					if (fromMarketFeatures) {
-						return policyError(`market-features disallowed zod import: ${spec}`);
+						return policyError(
+							`market-features disallowed zod import: ${spec}`,
+						);
 					}
 					const resolvedZod = await build.resolve(spec, {
 						resolveDir: nodeCacheReal,

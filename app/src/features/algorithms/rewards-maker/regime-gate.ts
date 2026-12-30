@@ -44,9 +44,7 @@ function isFresh(
 	);
 }
 
-function toPricingRegime(
-	sig: PricingRegimeSignal,
-): RewardsMakerPricingRegime {
+function toPricingRegime(sig: PricingRegimeSignal): RewardsMakerPricingRegime {
 	return {
 		regime: sig.regime,
 		warmedUp: sig.warmedUp,

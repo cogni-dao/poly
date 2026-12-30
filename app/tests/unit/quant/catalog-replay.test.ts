@@ -8414,7 +8414,12 @@ describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
 						if (c.op === "cancel") {
 							cancelCalls.push(c.order_id);
 							orders.delete(c.order_id);
-							return { index, op: "cancel" as const, status: 200, boot_id: "boot-1" };
+							return {
+								index,
+								op: "cancel" as const,
+								status: 200,
+								boot_id: "boot-1",
+							};
 						}
 						if (c.op === "place_maker") {
 							const oid = `o-${++seq}`;
@@ -8432,15 +8437,29 @@ describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
 								attributes: {
 									tokenId: c.request.token_id,
 									price: String(c.request.limit_price),
-									originalSize: String(c.request.size_usdc / c.request.limit_price),
+									originalSize: String(
+										c.request.size_usdc / c.request.limit_price,
+									),
 									sizeMatched: "0",
 									side: c.request.side,
 								},
 							};
 							orders.set(oid, rec);
-							return { index, op: "place_maker" as const, status: 200, boot_id: "boot-1", body: rec };
+							return {
+								index,
+								op: "place_maker" as const,
+								status: 200,
+								boot_id: "boot-1",
+								body: rec,
+							};
 						}
-						return { index, op: c.op, status: 422, boot_id: "boot-1", detail: "unsupported" };
+						return {
+							index,
+							op: c.op,
+							status: 422,
+							boot_id: "boot-1",
+							detail: "unsupported",
+						};
 					}),
 				};
 			},

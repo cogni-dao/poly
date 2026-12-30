@@ -31,10 +31,6 @@ import {
 	evaluateAlgorithm,
 } from "@/features/algorithms";
 import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureSnapshot,
-} from "@/features/market-features";
-import {
 	DEFAULT_REWARDS_MAKER_CONFIG,
 	joinRewardsMakerInput,
 	planRewardsMakerQuotes,
@@ -53,6 +49,10 @@ import {
 	startRewardsMakerLane,
 } from "@/features/algorithms/rewards-maker/runtime";
 import type { AssignmentRiskGuard } from "@/features/assignment-guards";
+import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
 import {
 	createDecisionBatchWriter,
 	type LedgerRow,
@@ -3575,14 +3575,23 @@ describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2
 	});
 
 	it("enforces ABSENT_IS_OLD, strict dual-token regimeFreezeEnabled, and Gate 5 scale parity", () => {
-		const snapFor = (mode: "chop" | "warmup" | "toxic", atMs = NOW): StreamingFeatureSnapshot => {
+		const snapFor = (
+			mode: "chop" | "warmup" | "toxic",
+			atMs = NOW,
+		): StreamingFeatureSnapshot => {
 			const eng = createStreamingFeatureEngine();
 			const n = mode === "warmup" ? 6 : 20;
 			for (let i = 0; i < n; i++) {
 				const t = atMs - (n - 1 - i) * (mode === "toxic" ? 500 : 5_000);
 				const bid = mode === "toxic" ? (i % 2 === 0 ? 0.45 : 0.5) : 0.49;
 				eng.observeBook(
-					{ observedAtMs: t, bestBid: bid, bestBidShares: 100, bestAsk: bid + 0.02, bestAskShares: 100 },
+					{
+						observedAtMs: t,
+						bestBid: bid,
+						bestBidShares: 100,
+						bestAsk: bid + 0.02,
+						bestAskShares: 100,
+					},
 					t,
 				);
 			}
@@ -3594,7 +3603,9 @@ describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2
 		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
 		const bare = baseInput();
 		const sBare = def.splitInput(bare);
-		expect("yesFeatures" in (sBare.runFacts as Record<string, unknown>)).toBe(false);
+		expect("yesFeatures" in (sBare.runFacts as Record<string, unknown>)).toBe(
+			false,
+		);
 		expect(def.joinInput(sBare.facts, sBare.runFacts)).toEqual(bare);
 
 		const chopSnap = snapFor("chop");
@@ -3630,7 +3641,14 @@ describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2
 			input: {
 				...baseInput({
 					openOrders: [
-						{ orderId: "o1", tokenId: "yes-token", side: "BUY", price: 0.48, shares: 10, placedAtMs: NOW - 1_000 },
+						{
+							orderId: "o1",
+							tokenId: "yes-token",
+							side: "BUY",
+							price: 0.48,
+							shares: 10,
+							placedAtMs: NOW - 1_000,
+						},
 					],
 				}),
 				yesFeatures: toxicSnap,
@@ -3646,11 +3664,19 @@ describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2
 
 		// Calm dual-token quotes identically at scale=100 and scale=1000 via definition seam.
 		const calm100 = def.decide(
-			{ ...baseInput({ tickSize: 0.01 }), yesFeatures: chopSnap, noFeatures: chopSnap },
+			{
+				...baseInput({ tickSize: 0.01 }),
+				yesFeatures: chopSnap,
+				noFeatures: chopSnap,
+			},
 			cfg,
 		);
 		const calm1000 = def.decide(
-			{ ...baseInput({ tickSize: 0.001 }), yesFeatures: chopSnap, noFeatures: chopSnap },
+			{
+				...baseInput({ tickSize: 0.001 }),
+				yesFeatures: chopSnap,
+				noFeatures: chopSnap,
+			},
 			cfg,
 		);
 		expect(calm100.status).toBe("ready");

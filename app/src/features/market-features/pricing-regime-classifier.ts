@@ -35,8 +35,7 @@ export type PricingRegime =
 	| "one_way_blowout";
 
 export type PricingRegimeActionPosture =
-	| "freeze_openings"
-	| "allow_if_anchored_or_ev_positive";
+	"freeze_openings" | "allow_if_anchored_or_ev_positive";
 
 export interface PricingRegimeExternalFair {
 	readonly pHat: number;
@@ -694,7 +693,9 @@ export function createPricingRegimeClassifier(
 			) {
 				regime = "one_way_blowout";
 			} else if (
-				(barsSinceJump <= 3 || absDp >= cfg.jumpThreshold || shockProb >= 0.55) &&
+				(barsSinceJump <= 3 ||
+					absDp >= cfg.jumpThreshold ||
+					shockProb >= 0.55) &&
 				(reversionScore >= cfg.reversionThreshold ||
 					(absDp >= cfg.jumpThreshold && absTrend < cfg.trendThreshold))
 			) {
@@ -829,7 +830,8 @@ export function classifyPricingRegimeFromSnapshot(
 		: null;
 	const reversionScore = clamp(
 		0.6 * (vr5 !== null ? clamp(1 - vr5, 0, 1) : 0) +
-			0.4 * (zDislocation !== null ? clamp(Math.abs(zDislocation) / 3, 0, 1) : 0),
+			0.4 *
+				(zDislocation !== null ? clamp(Math.abs(zDislocation) / 3, 0, 1) : 0),
 		0,
 		1,
 	);
@@ -866,14 +868,12 @@ export function classifyPricingRegimeFromSnapshot(
 				er >= cfg.blowoutEfficiencyThreshold)
 		) {
 			regime = "one_way_blowout";
-		} else if (
-			shockProb >= 0.55 &&
-			reversionScore >= cfg.reversionThreshold
-		) {
+		} else if (shockProb >= 0.55 && reversionScore >= cfg.reversionThreshold) {
 			regime = "post_shock_overshoot";
 		} else if (
 			Math.abs(mid - 0.5) <= SNAPSHOT_LEAD_FLIP_BAND &&
-			(shockProb >= 0.35 || (zDislocation !== null && Math.abs(zDislocation) >= 2))
+			(shockProb >= 0.35 ||
+				(zDislocation !== null && Math.abs(zDislocation) >= 2))
 		) {
 			regime = "lead_flip_inflection";
 		} else if (

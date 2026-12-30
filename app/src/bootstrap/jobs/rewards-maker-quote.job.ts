@@ -13,35 +13,19 @@
  * @internal
  */
 
-import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
 import { randomUUID } from "node:crypto";
 import type { BookTopRead, LoggerPort } from "@cogni/poly-market-provider";
-import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
 import {
 	createPolymarketTokenMetadataReader,
 	createPolymarketWsClient,
 	PolymarketClobPublicClient,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
-import {
 	createMetarWeatherFeed,
 	type MetarSlotSubscription,
 	parseWeatherMarketSpec,
 } from "@/adapters/server/market-data/metar-weather-feed";
 import type { RewardsMakerBookTop } from "@/features/algorithms/rewards-maker";
-import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
 import {
 	createRewardsMakerRuntime,
 	REWARDS_MAKER_PLANNER_DIGEST,
@@ -62,15 +46,7 @@ import {
 	type QuoteVenuePort,
 	startQuoteSession,
 } from "@/features/trading";
-import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
 import { rewardsMakerTargetId } from "@/shared/util/poly-target-id";
-import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureEngine,
-} from "@/features/market-features";
 import { fetchRestBookTop, REST_BOOK_REFRESH_MS } from "./rest-book-top";
 
 const METADATA_TTL_MS = 30_000;

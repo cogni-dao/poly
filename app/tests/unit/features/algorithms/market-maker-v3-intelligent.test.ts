@@ -42,14 +42,14 @@ import {
 	plannerDigestForPolicy,
 } from "@/features/algorithms/market-maker/runtime/planner-digest";
 import {
-	createStreamingFeatureEngine,
-	type StreamingFeatureSnapshot,
-} from "@/features/market-features";
-import {
 	computeNetExposureCapBasis,
 	DEFAULT_NET_EXPOSURE_CAP,
 	flooredSellSizeUsdc,
 } from "@/features/algorithms/market-maker/v3-intelligent";
+import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
 import { flooredSellSizeUsdc as quoteSessionFlooredSellSizeUsdc } from "@/features/trading/quote-session";
 
 const NOW_MS = 1_760_000_000_000;
@@ -214,10 +214,7 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		const expectedV3Digest = computeFlatGitTreeSha1([
 			path.join(ALGO_DIR, "market-maker/planner"),
 			path.join(ALGO_DIR, "market-maker/v3-intelligent.ts"),
-			path.join(
-				ALGO_DIR,
-				"../market-features/pricing-regime-classifier.ts",
-			),
+			path.join(ALGO_DIR, "../market-features/pricing-regime-classifier.ts"),
 			path.join(ALGO_DIR, "selectors/market-ranker/rules"),
 		]);
 		expect(MARKET_MAKER_V3_PLANNER_DIGEST).toMatch(/^[a-f0-9]{40}$/);
@@ -1963,11 +1960,18 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 		expect(joinMarketMakerV3Input(sBare.facts, sBare.runFacts)).toEqual(bare);
 
 		const snap = makeV3StreamingSnapshot(NOW_MS, "chop");
-		const withFeat = makeInput({ features: { [TOKEN_A]: snap, [TOKEN_B]: snap } });
+		const withFeat = makeInput({
+			features: { [TOKEN_A]: snap, [TOKEN_B]: snap },
+		});
 		const sFeat = splitMarketMakerV3Input(withFeat);
 		expect("features" in sFeat.facts).toBe(false);
-		expect(sFeat.runFacts.features).toEqual({ [TOKEN_A]: snap, [TOKEN_B]: snap });
-		expect(joinMarketMakerV3Input(sFeat.facts, sFeat.runFacts)).toEqual(withFeat);
+		expect(sFeat.runFacts.features).toEqual({
+			[TOKEN_A]: snap,
+			[TOKEN_B]: snap,
+		});
+		expect(joinMarketMakerV3Input(sFeat.facts, sFeat.runFacts)).toEqual(
+			withFeat,
+		);
 	});
 
 	it("rejects regimeFreezeEnabled + cycleMode=logit_oscillator in both Zod and validV3Config", () => {
@@ -1991,7 +1995,10 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 		const warmSnap = makeV3StreamingSnapshot(NOW_MS, "warmup");
 		const staleSnap = makeV3StreamingSnapshot(NOW_MS - 10_000, "chop");
 		const toxicSnap = makeV3StreamingSnapshot(NOW_MS, "toxic");
-		const cfg = makeConfig({ regimeFreezeEnabled: true, sellUnwindEnabled: true });
+		const cfg = makeConfig({
+			regimeFreezeEnabled: true,
+			sellUnwindEnabled: true,
+		});
 
 		expect(
 			planV3Intelligent(
@@ -2021,9 +2028,30 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 				observedAtMs: NOW_MS - 500,
 			},
 			ownOrders: [
-				{ orderId: "open-buy-a", tokenId: TOKEN_A, level: 0, limitPrice: 0.45, shares: 5, side: "BUY" },
-				{ orderId: "open-buy-b", tokenId: TOKEN_B, level: 0, limitPrice: 0.45, shares: 5, side: "BUY" },
-				{ orderId: "open-sell-a", tokenId: TOKEN_A, level: 0, limitPrice: 0.55, shares: 5, side: "SELL" },
+				{
+					orderId: "open-buy-a",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.45,
+					shares: 5,
+					side: "BUY",
+				},
+				{
+					orderId: "open-buy-b",
+					tokenId: TOKEN_B,
+					level: 0,
+					limitPrice: 0.45,
+					shares: 5,
+					side: "BUY",
+				},
+				{
+					orderId: "open-sell-a",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.55,
+					shares: 5,
+					side: "SELL",
+				},
 			],
 			features: { [TOKEN_A]: toxicSnap, [TOKEN_B]: chopSnap },
 		});
@@ -2048,7 +2076,9 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 			["open-buy-a", "regime_freeze"],
 		]);
 		// UNKNOWN_IS_NOT_STALE when features absent.
-		expect(staleOwnedV3Bids({ ...hedgeInp, features: undefined }, cfg)).toEqual([]);
+		expect(staleOwnedV3Bids({ ...hedgeInp, features: undefined }, cfg)).toEqual(
+			[],
+		);
 		// Unknown account cancels both BUYs (does not exempt light leg without fresh account).
 		expect(
 			staleOwnedV3Bids({ ...hedgeInp, account: undefined }, cfg).map((c) => [
@@ -2065,11 +2095,17 @@ describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.17910
 		const chopSnap = makeV3StreamingSnapshot(NOW_MS, "chop");
 		const cfg = makeConfig({ regimeFreezeEnabled: true });
 		const p100 = planV3Intelligent(
-			makeInput({ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } }, 0.01),
+			makeInput(
+				{ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } },
+				0.01,
+			),
 			cfg,
 		);
 		const p1000 = planV3Intelligent(
-			makeInput({ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } }, 0.001),
+			makeInput(
+				{ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } },
+				0.001,
+			),
 			cfg,
 		);
 		expect(p100.status).toBe("quoted");

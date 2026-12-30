@@ -316,7 +316,8 @@ export const MarketMakerRiskPolicySchema = z
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["maxMarketCostUsd"],
-				message: "maxMarketCostUsd must be less than or equal to maxEventCostUsd",
+				message:
+					"maxMarketCostUsd must be less than or equal to maxEventCostUsd",
 			});
 		}
 	});

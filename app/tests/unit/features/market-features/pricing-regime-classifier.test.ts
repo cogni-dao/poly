@@ -105,7 +105,9 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 	it("classifies all 5 regimes accurately in bar mode", () => {
 		// 1. stationary_chop
 		const chop = classifyPricingRegimeSeries(
-			makeBars(Array.from({ length: 25 }, (_, i) => (i % 2 === 0 ? 0.5 : 0.505))),
+			makeBars(
+				Array.from({ length: 25 }, (_, i) => (i % 2 === 0 ? 0.5 : 0.505)),
+			),
 		).at(-1)!;
 		expect(chop.regime).toBe("stationary_chop");
 		expect(isPricingRegimeToxic(chop)).toBe(false);
@@ -122,23 +124,21 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 			...Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? 0.5 : 0.502)),
 			0.56,
 		];
-		const overshoot = classifyPricingRegimeSeries(makeBars(shockPrices)).at(-1)!;
+		const overshoot = classifyPricingRegimeSeries(makeBars(shockPrices)).at(
+			-1,
+		)!;
 		expect(overshoot.regime).toBe("post_shock_overshoot");
 		expect(overshoot.shockProb).toBeGreaterThan(0);
 
 		// 4. lead_flip_inflection (crosses 0.50 smoothly without >= 0.03 jump)
-		const flipPrices = [
-			...Array.from({ length: 16 }, () => 0.48),
-			0.49,
-			0.51,
-		];
+		const flipPrices = [...Array.from({ length: 16 }, () => 0.48), 0.49, 0.51];
 		const flip = classifyPricingRegimeSeries(makeBars(flipPrices)).at(-1)!;
 		expect(flip.regime).toBe("lead_flip_inflection");
 
 		// 5. momentum_continuation (steady climb strictly above 0.50: trendScore ~ 0.54)
 		const momPrices = [
-			0.55, 0.56, 0.57, 0.58, 0.59, 0.6, 0.61, 0.62, 0.63, 0.64,
-			0.65, 0.66, 0.67, 0.68, 0.67, 0.66, 0.65, 0.66, 0.67, 0.68,
+			0.55, 0.56, 0.57, 0.58, 0.59, 0.6, 0.61, 0.62, 0.63, 0.64, 0.65, 0.66,
+			0.67, 0.68, 0.67, 0.66, 0.65, 0.66, 0.67, 0.68,
 		];
 		const mom = classifyPricingRegimeSeries(makeBars(momPrices)).at(-1)!;
 		expect(mom.regime).toBe("momentum_continuation");
@@ -152,14 +152,22 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 		const fresh = clf.observe({
 			observedAtMs: baseMs,
 			price: 0.5,
-			externalFair: { pHat: 0.56, sigmaModel: 0.05, observedAtMs: baseMs - 1_000 },
+			externalFair: {
+				pHat: 0.56,
+				sigmaModel: 0.05,
+				observedAtMs: baseMs - 1_000,
+			},
 		});
 		expect(fresh.externalFairBasisCents).toBeCloseTo(6, 6);
 
 		const future = clf.observe({
 			observedAtMs: baseMs + 1_000,
 			price: 0.5,
-			externalFair: { pHat: 0.56, sigmaModel: 0.05, observedAtMs: baseMs + 2_000 },
+			externalFair: {
+				pHat: 0.56,
+				sigmaModel: 0.05,
+				observedAtMs: baseMs + 2_000,
+			},
 		});
 		expect(future.externalFairBasisCents).toBeNull();
 
@@ -169,7 +177,11 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 			externalFair: {
 				pHat: 0.56,
 				sigmaModel: 0.05,
-				observedAtMs: baseMs + 40_000 - DEFAULT_PRICING_REGIME_CONFIG.maxExternalFairAgeMs - 1,
+				observedAtMs:
+					baseMs +
+					40_000 -
+					DEFAULT_PRICING_REGIME_CONFIG.maxExternalFairAgeMs -
+					1,
 			},
 		});
 		expect(stale.externalFairBasisCents).toBeNull();
@@ -180,7 +192,10 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 		let p = 0.5;
 		for (let i = 0; i < 10_000; i++) {
 			p = Math.min(0.95, Math.max(0.05, 0.5 + Math.sin(i * 0.07) * 0.25));
-			const sig = clf.observe({ observedAtMs: 1_700_000_000_000 + i * 1_000, price: p });
+			const sig = clf.observe({
+				observedAtMs: 1_700_000_000_000 + i * 1_000,
+				price: p,
+			});
 			expect(Number.isFinite(sig.trendScore)).toBe(true);
 			expect(Number.isFinite(sig.reversionScore)).toBe(true);
 			expect(Number.isFinite(sig.shockProb)).toBe(true);
@@ -193,8 +208,12 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 	it("produces bit-identical StreamingFeatureSnapshot + PricingRegimeSignal parity between live and replay feeds", () => {
 		const t0 = 1_700_000_000_000;
 		// Calm 5s-spaced sequence stays stationary_chop with L2 + trade fields populated.
-		const calmLive = createStreamingFeatureEngine({ endDateMs: t0 + 3_600_000 });
-		const calmReplay = createStreamingFeatureEngine({ endDateMs: t0 + 3_600_000 });
+		const calmLive = createStreamingFeatureEngine({
+			endDateMs: t0 + 3_600_000,
+		});
+		const calmReplay = createStreamingFeatureEngine({
+			endDateMs: t0 + 3_600_000,
+		});
 		for (let i = 0; i < 18; i++) {
 			const t = t0 + i * 5_000;
 			const bid = i % 2 === 0 ? 0.49 : 0.491;
@@ -232,8 +251,12 @@ describe("pricing-regime-classifier (task.1791071432)", () => {
 		expect(calmLiveSig.regime).toBe("stationary_chop");
 
 		// Rapid 1s flicker + trades triggers toxic parity identically across live and replay.
-		const liveEngine = createStreamingFeatureEngine({ endDateMs: t0 + 3_600_000 });
-		const replayEngine = createStreamingFeatureEngine({ endDateMs: t0 + 3_600_000 });
+		const liveEngine = createStreamingFeatureEngine({
+			endDateMs: t0 + 3_600_000,
+		});
+		const replayEngine = createStreamingFeatureEngine({
+			endDateMs: t0 + 3_600_000,
+		});
 		for (let i = 0; i < 20; i++) {
 			const t = t0 + i * 1_000;
 			const bid = i % 2 === 0 ? 0.49 : 0.5;

@@ -12,6 +12,7 @@ across a simulated `boot_start` boundary.
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -773,12 +774,12 @@ def test_catalog_mode_include_features_wire_and_resets(tmp_path: Path, monkeypat
         }
         state_obj = feed._state()
         state_obj.last_trades[sub_iid] = {"t": 10, "price": 0.5, "size": 5.0, "side": "BUY"}
-        feed._trade_frames[str(sub_iid)].append({"t": 10, "price": 0.5, "size": 5.0, "side": "BUY", "boot_id": "b"})
+        feed._trade_frames.setdefault(str(sub_iid), deque()).append({"t": 10, "price": 0.5, "size": 5.0, "side": "BUY", "boot_id": "b"})
         feed._marker(feed._active, state_obj, {"kind": "book_reset", "instrument_id": str(sub_iid), "ts_ns": t_end + 2_000_000, "detail": ""}, True)
         assert sub_iid not in state_obj.last_trades
         assert str(sub_iid) not in feed._trade_frames
         state_obj.last_trades[sub_iid] = {"t": 11, "price": 0.5, "size": 5.0, "side": "SELL"}
-        feed._trade_frames[str(sub_iid)].append({"t": 11, "price": 0.5, "size": 5.0, "side": "SELL", "boot_id": "b"})
+        feed._trade_frames.setdefault(str(sub_iid), deque()).append({"t": 11, "price": 0.5, "size": 5.0, "side": "SELL", "boot_id": "b"})
         feed._marker(feed._active, state_obj, {"kind": "gap", "instrument_id": str(sub_iid), "ts_ns": t_end + 3_000_000, "detail": '{"cause":"feed"}'}, True)
         assert sub_iid not in state_obj.last_trades
         assert str(sub_iid) not in feed._trade_frames

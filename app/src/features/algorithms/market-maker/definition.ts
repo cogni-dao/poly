@@ -273,7 +273,8 @@ export const MarketMakerConfigSchema = z
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				path: ["regimeFreezeEnabled"],
-				message: 'regimeFreezeEnabled cannot be combined with cycleMode "logit_oscillator"',
+				message:
+					'regimeFreezeEnabled cannot be combined with cycleMode "logit_oscillator"',
 			});
 		}
 		if (cfg.engineVersion === "v2" || cfg.engineVersion === "v3") {

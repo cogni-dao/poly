@@ -108,9 +108,7 @@ export const MARKET_MAKER_V3_REASONS = [
 
 export type MarketMakerV3Reason = (typeof MARKET_MAKER_V3_REASONS)[number];
 export type MarketMakerV3AllReason =
-	| MarketMakerReason
-	| MarketMakerV3Reason
-	| LogitOscillatorCycleReason;
+	MarketMakerReason | MarketMakerV3Reason | LogitOscillatorCycleReason;
 
 export const MARKET_MAKER_V3_REASON_CLASSES = Object.freeze({
 	external_fair_missing: "failure",
@@ -141,7 +139,10 @@ export type MarketMakerV3Input = Omit<MarketMakerInput, "ownOrders"> & {
 	readonly endDateMs?: number | null | undefined;
 	readonly features?:
 		| Readonly<
-				Record<string, StreamingFeatureSnapshot | LogitOscillatorFeatureSnapshot>
+				Record<
+					string,
+					StreamingFeatureSnapshot | LogitOscillatorFeatureSnapshot
+				>
 		  >
 		| undefined;
 };

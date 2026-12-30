@@ -52,9 +52,9 @@ import {
 	type MetarLockOpenOrder,
 	planMetarLockOrders,
 } from "../../app/src/features/algorithms/metar-lock/planner/plan";
-import {
-	type RewardsMakerConfig,
-	type RewardsMakerOpenOrder,
+import type {
+	RewardsMakerConfig,
+	RewardsMakerOpenOrder,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import { planRewardsMakerWithFeatures } from "../../app/src/features/algorithms/rewards-maker/regime-gate";
 import {
@@ -946,9 +946,7 @@ export function createHttpCatalogReplayClient(
 }
 
 export type CatalogAlgorithmId =
-	| "poly.market-maker.two-sided"
-	| "poly.rewards-maker"
-	| "poly.metar-lock";
+	"poly.market-maker.two-sided" | "poly.rewards-maker" | "poly.metar-lock";
 
 export interface CatalogArmSpec {
 	readonly spec: string;
@@ -3885,7 +3883,10 @@ export async function runCatalogReplay(
 						  };
 					const merged: MergedEv[] = [];
 					for (const f of dFrames ?? []) {
-						if ((bootKey && f.boot_id && f.boot_id !== bootKey) || f.t > nowMs) {
+						if (
+							(bootKey && f.boot_id && f.boot_id !== bootKey) ||
+							f.t > nowMs
+						) {
 							continue;
 						}
 						merged.push({ kind: "depth", t: f.t, f });
@@ -4002,7 +4003,9 @@ export async function runCatalogReplay(
 					if (
 						lt &&
 						lt.t <= nowMs &&
-						lt.t > (lastDrainedTradeMsByToken.get(tok.tokenId) ?? Number.NEGATIVE_INFINITY)
+						lt.t >
+							(lastDrainedTradeMsByToken.get(tok.tokenId) ??
+								Number.NEGATIVE_INFINITY)
 					) {
 						const ltKey = `${lt.t}|${lt.price}|${lt.size}|${lt.side}`;
 						if (lastObservedTradeKeyByToken.get(tok.tokenId) !== ltKey) {

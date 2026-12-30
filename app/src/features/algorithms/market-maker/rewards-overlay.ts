@@ -1174,10 +1174,7 @@ export function staleOwnedRewardsBids(
 		heavyIdx !== null &&
 		(hedgeLotsUnknown || hedgeCapTicks === null)
 	) {
-		return cancelAll(
-			input,
-			isEventOverround ? "stale_bid" : "regime_freeze",
-		);
+		return cancelAll(input, isEventOverround ? "stale_bid" : "regime_freeze");
 	}
 
 	const halfSpread = (topA.ask - topA.bid) / (2 * scale);
@@ -1197,48 +1194,44 @@ export function staleOwnedRewardsBids(
 		scale,
 	);
 
-	return input.ownOrders
-		.flatMap((order) => {
-			const idx = order.tokenId === tokenA.tokenId ? 0 : 1;
-			const top = idx === 0 ? topA : topB;
-			const mid = idx === 0 ? fairA : fairB;
-			const orderTicks = toTicks(order.limitPrice, scale);
-			if (orderTicks === null) return [];
-			const isNonRegimeStale =
-				orderTicks >= top.ask ||
-				(isEventOverround && idx !== lightIdx) ||
-				(idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) ||
-				(band.dropCancelEager === true &&
-					idx !== lightIdx &&
-					orderTicks > (idx === 0 ? baseTargetBidTicksA : baseTargetBidTicksB)) ||
-				(idx === lightIdx &&
-					hedgeCapTicks !== null &&
-					orderTicks > hedgeCapTicks);
-			if (isNonRegimeStale) {
-				return [
-					{
-						orderId: order.orderId,
-						tokenId: order.tokenId,
-						level: order.level,
-						reason: "stale_bid" as const,
-					},
-				];
-			}
-			if (isRegimeToxic && idx !== lightIdx) {
-				return [
-					{
-						orderId: order.orderId,
-						tokenId: order.tokenId,
-						level: order.level,
-						reason: "regime_freeze" as MarketMakerReason,
-					},
-				];
-			}
-			return [];
-		})
-		.sort((a, b) =>
-			a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
-		);
+	const cancels: MarketMakerCancel[] = [];
+	for (const order of input.ownOrders) {
+		const idx = order.tokenId === tokenA.tokenId ? 0 : 1;
+		const top = idx === 0 ? topA : topB;
+		const mid = idx === 0 ? fairA : fairB;
+		const orderTicks = toTicks(order.limitPrice, scale);
+		if (orderTicks === null) continue;
+		const isNonRegimeStale =
+			orderTicks >= top.ask ||
+			(isEventOverround && idx !== lightIdx) ||
+			(idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) ||
+			(band.dropCancelEager === true &&
+				idx !== lightIdx &&
+				orderTicks > (idx === 0 ? baseTargetBidTicksA : baseTargetBidTicksB)) ||
+			(idx === lightIdx &&
+				hedgeCapTicks !== null &&
+				orderTicks > hedgeCapTicks);
+		if (isNonRegimeStale) {
+			cancels.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "stale_bid",
+			});
+			continue;
+		}
+		if (isRegimeToxic && idx !== lightIdx) {
+			cancels.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "regime_freeze" as MarketMakerReason,
+			});
+		}
+	}
+	return cancels.sort((a, b) =>
+		a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+	);
 }
 
 export type MarketMakerRewardsFactsV2 = MarketMakerFactsV2 & {
