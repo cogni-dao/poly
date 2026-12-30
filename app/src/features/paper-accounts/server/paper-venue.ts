@@ -239,7 +239,8 @@ export function computePaperCarryOverPosition(
 		remainingShares += lot.shares;
 		remainingCost += lot.costUsdc;
 	}
-	if (remainingShares <= SELL_DUST_EPS) {
+	const roundedShares = Number(remainingShares.toFixed(8));
+	if (remainingShares <= SELL_DUST_EPS || roundedShares <= 0) {
 		return hasPendingPriorBootBuy ? { kind: "pending" } : { kind: "flat" };
 	}
 	const rawAvg = remainingCost / remainingShares;
@@ -249,7 +250,7 @@ export function computePaperCarryOverPosition(
 	const avgPrice = Math.min(0.9999, Math.max(0.0001, rawAvg));
 	return {
 		kind: "held",
-		shares: Number(remainingShares.toFixed(8)),
+		shares: roundedShares,
 		avgPrice: Number(avgPrice.toFixed(6)),
 	};
 }

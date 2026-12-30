@@ -121,6 +121,46 @@ describe("computePaperCarryOverPosition (bug.5372)", () => {
 			),
 		).toEqual({ kind: "flat" });
 
+		// Residual in (1e-9, 5e-9) rounds to 0 at 8 decimals -> flat/pending, never held(shares: 0).
+		expect(
+			computePaperCarryOverPosition(
+				[
+					row({ clientOrderId: "b1-buy", shares: "10", atMs: 1000 }),
+					row({
+						clientOrderId: "b1-sell",
+						side: "SELL",
+						shares: "9.999999998",
+						atMs: 2000,
+					}),
+				],
+				BOOT_2,
+			),
+		).toEqual({ kind: "flat" });
+
+		expect(
+			computePaperCarryOverPosition(
+				[
+					row({ clientOrderId: "b1-buy", shares: "10", atMs: 1000 }),
+					row({
+						clientOrderId: "b1-sell",
+						side: "SELL",
+						shares: "9.999999998",
+						atMs: 2000,
+					}),
+					row({
+						orderId: null,
+						clientOrderId: "b1-pending-dust",
+						status: "open",
+						shares: null,
+						price: null,
+						filledSizeUsdc: null,
+						atMs: 3000,
+					}),
+				],
+				BOOT_2,
+			),
+		).toEqual({ kind: "pending" });
+
 		expect(
 			computePaperCarryOverPosition(
 				[

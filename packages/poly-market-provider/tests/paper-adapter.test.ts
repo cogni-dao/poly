@@ -1081,7 +1081,7 @@ describe("PaperAdapter — restart position reconciliation (bug.5372)", () => {
 		);
 		const bootPins = new Map();
 		// Simulate an earlier GET /orders that created a pin with undefined capability.
-		bootPins.set("http://localhost:9100|acct-paper-1", {
+		bootPins.set(`http://localhost:9100|${PAPER_ACCOUNT_CONFIG.accountId}`, {
 			boot: BOOT_A,
 			segment: 0,
 		});
@@ -1269,5 +1269,153 @@ describe("PaperAdapter — restart position reconciliation (bug.5372)", () => {
 		await Promise.all([p1, p2]);
 		expect(concurrentReconciles).toBe(1);
 		expect(concurrentResolver).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not cache supportsPositionReconciliation=false on non-JSON 200 /version", async () => {
+		const resolver = vi.fn().mockResolvedValue({
+			kind: "held" as const,
+			shares: 5,
+			avgPrice: 0.4,
+		});
+		let versionCalls = 0;
+		let reconcileCalls = 0;
+		const fetchImpl = vi.fn(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith("/version")) {
+					versionCalls += 1;
+					if (versionCalls === 1) {
+						return new Response("not-json", {
+							status: 200,
+							headers: { "x-paper-boot-id": BOOT_A },
+						});
+					}
+					return bootJson(
+						{
+							makerAdmission: "exact-token-post-only-v1",
+							positionReconciliation: "reconcile-position-v1",
+						},
+						BOOT_A,
+					);
+				}
+				if (url.endsWith("/reconcile-position-v1")) {
+					reconcileCalls += 1;
+					return bootJson(
+						{
+							bootId: BOOT_A,
+							reconciled: true,
+							alreadyReconciled: false,
+							shares: 5,
+						},
+						BOOT_A,
+					);
+				}
+				const body = JSON.parse(String(init?.body));
+				return bootJson(sellReceipt(body.client_order_id, BOOT_A), BOOT_A);
+			},
+		);
+		const bootPins = new Map();
+		const adapter = new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl,
+			bootPins,
+			reconciledPositions: new Set(),
+			resolveCarryOverPosition: resolver,
+		});
+		await expect(
+			adapter.placeOrder(sellIntent({ client_order_id: "bad-ver-1" })),
+		).rejects.toMatchObject({
+			details: { error_code: "paper_sidecar_unavailable" },
+		});
+		expect(
+			bootPins.get(`http://localhost:9100|${PAPER_ACCOUNT_CONFIG.accountId}`)
+				?.supportsPositionReconciliation,
+		).toBeUndefined();
+		await adapter.placeOrder(sellIntent({ client_order_id: "ok-after-bad" }));
+		expect(versionCalls).toBe(2);
+		expect(reconcileCalls).toBe(1);
+	});
+
+	it("isolates waiter from leader abort during coalesced reconciliation", async () => {
+		const bootPins = new Map();
+		const reconciledPositions = new Set<string>();
+		const resolver = vi.fn().mockResolvedValue({
+			kind: "held" as const,
+			shares: 4,
+			avgPrice: 0.5,
+		});
+		let leaderReconcileReject!: (err: unknown) => void;
+		const leaderFetch = vi.fn(async (input: string | URL | Request) => {
+			const url = String(input);
+			if (url.endsWith("/version")) {
+				return bootJson(
+					{
+						makerAdmission: "exact-token-post-only-v1",
+						positionReconciliation: "reconcile-position-v1",
+					},
+					BOOT_A,
+				);
+			}
+			return await new Promise<Response>((_resolve, reject) => {
+				leaderReconcileReject = reject;
+			});
+		});
+		let waiterReconciles = 0;
+		const waiterFetch = vi.fn(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith("/version")) {
+					return bootJson(
+						{
+							makerAdmission: "exact-token-post-only-v1",
+							positionReconciliation: "reconcile-position-v1",
+						},
+						BOOT_A,
+					);
+				}
+				if (url.endsWith("/reconcile-position-v1")) {
+					waiterReconciles += 1;
+					return bootJson(
+						{
+							bootId: BOOT_A,
+							reconciled: true,
+							alreadyReconciled: false,
+							shares: 4,
+						},
+						BOOT_A,
+					);
+				}
+				const body = JSON.parse(String(init?.body));
+				return bootJson(sellReceipt(body.client_order_id, BOOT_A), BOOT_A);
+			},
+		);
+		const leader = new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl: leaderFetch,
+			bootPins,
+			reconciledPositions,
+			resolveCarryOverPosition: resolver,
+		});
+		const waiter = new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl: waiterFetch,
+			bootPins,
+			reconciledPositions,
+			resolveCarryOverPosition: resolver,
+		});
+		const pLeader = leader.placeOrder(
+			sellIntent({ client_order_id: "lead-1" }),
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		const pWaiter = waiter.placeOrder(
+			sellIntent({ client_order_id: "wait-1" }),
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		leaderReconcileReject(new DOMException("aborted", "AbortError"));
+		await expect(pLeader).rejects.toMatchObject({
+			details: { error_code: "paper_sidecar_unavailable" },
+		});
+		await expect(pWaiter).resolves.toMatchObject({ status: "open" });
+		expect(waiterReconciles).toBe(1);
 	});
 });

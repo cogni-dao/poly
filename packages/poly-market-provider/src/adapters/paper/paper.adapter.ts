@@ -786,11 +786,18 @@ export class PaperAdapter implements MarketProviderPort {
 		response: Response,
 		version: Record<string, unknown> | null,
 	): void {
-		if (!this.accountId || !response.ok) return;
+		if (
+			!this.accountId ||
+			!response.ok ||
+			!version ||
+			typeof version !== "object"
+		) {
+			return;
+		}
 		const pin = this.bootPins.get(this.pinKey(this.accountId));
 		if (!pin) return;
 		pin.supportsPositionReconciliation =
-			version?.positionReconciliation === "reconcile-position-v1";
+			version.positionReconciliation === "reconcile-position-v1";
 	}
 
 	private inflightReconciliations(): Map<string, Promise<void>> {
@@ -849,9 +856,12 @@ export class PaperAdapter implements MarketProviderPort {
 				string,
 				unknown
 			> | null;
-			this.recordReconciliationCapability(response, version);
-			if (!response.ok || Date.now() >= deadline) {
+			if (!response.ok || !version || typeof version !== "object") {
 				throw new Error(`version unavailable (${response.status})`);
+			}
+			this.recordReconciliationCapability(response, version);
+			if (Date.now() >= deadline) {
+				throw new Error("paper action deadline exceeded");
 			}
 			return this.bootPins.get(this.pinKey(this.accountId));
 		} catch (err) {
@@ -924,7 +934,7 @@ export class PaperAdapter implements MarketProviderPort {
 						account_id: params.account.accountId,
 						starting_balance_usdc: params.account.startingBalanceUsdc,
 						expected_boot_id: params.bootId,
-						action_deadline_at_ms: params.deadline,
+						action_deadline_at_ms: Math.floor(params.deadline),
 						market_id: params.marketId,
 						token_id: params.tokenId,
 						shares: carryOver.shares,
