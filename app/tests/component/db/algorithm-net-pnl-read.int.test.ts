@@ -3228,7 +3228,65 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					net_pnl_usdc: -3,
 				});
 
-				// Confirm planner uses indexes with zero Seq Scan on fills/outcomes.
+				// Per-family net_short isolation: REWARDS sells 12 shares while MAKER holds 10 long.
+				await seed.insert(polyCopyTradeFills).values(
+					mkFill({
+						id: "rs-short",
+						cond: condShared,
+						token: tok(3, 1),
+						algorithmId: REWARDS,
+						mode: "live",
+						side: "SELL",
+						price: "0.50",
+						shares: "12",
+					}),
+				);
+				const shortCheck = await read(ownerId, {
+					billing_account_id: accountId,
+					algorithm_id: "all",
+					mode: "live",
+					window_start: WINDOW_START,
+					window_end: WINDOW_END,
+				});
+				expect(shortCheck.status).toBe("ok");
+				if (shortCheck.status !== "ok") throw new Error("expected ok short");
+				expect(shortCheck.data.settled.net_short_tokens).toBe(1);
+				expect(shortCheck.data.settled.net_pnl_usdc).toBeNull();
+				expect(shortCheck.data.by_family?.[0]?.net_pnl_usdc).toBe(11);
+				expect(shortCheck.data.by_family?.[1]?.net_short_tokens).toBe(1);
+				expect(shortCheck.data.by_family?.[1]?.net_pnl_usdc).toBeNull();
+
+				// Seed 200 historical rows for this account and ANALYZE so PG15 picks
+				// `poly_copy_trade_fills_pnl_completeness_idx` over a 1-row unseen-UUID index.
+				await seed.execute(sql`
+					INSERT INTO poly_copy_trade_fills (
+						billing_account_id, created_by_user_id, target_id, fill_id, market_id,
+						observed_at, client_order_id, order_id, status, mode, algorithm_id,
+						algorithm_version_id, config_hash, input_snapshot_id, assignment_id,
+						correlation_id, price, shares, fees_usdc, attributes
+					)
+					SELECT
+						${accountId}::uuid, ${ownerId}, ${targetId}::uuid,
+						'pf-hist-' || ${localTag} || '-' || n,
+						'prediction-market:polymarket:' || '0x' || ${localTag} || lpad(n::text, 54, '0'),
+						${new Date(NOW - 45 * DAY).toISOString()}::timestamptz,
+						'pf-hist-cid-' || ${localTag} || '-' || n,
+						'pf-hist-oid-' || ${localTag} || '-' || n,
+						'filled', 'live', ${MAKER},
+						${hash()}, ${hash()}, ${hash()}, ${`pf-hist-assign-${localTag}`},
+						'pf-hist-corr-' || ${localTag} || '-' || n,
+						0.50, 1, 0,
+						jsonb_build_object(
+							'condition_id', '0x' || ${localTag} || lpad(n::text, 54, '0'),
+							'token_id', '8' || n::text,
+							'side', 'BUY',
+							'post_only', 'true'
+						)
+					FROM generate_series(1, 200) n
+				`);
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+				await getAppDb().execute(sql`ANALYZE poly_market_outcomes`);
+
 				const compiled = new PgDialect().sqlToQuery(
 					algorithmNetPnlSelect({
 						accountId,
@@ -3257,6 +3315,7 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 								"Node Type": string;
 								"Relation Name"?: string;
 								"Index Name"?: string;
+								"Index Cond"?: string;
 								Plans?: unknown[];
 							};
 							"Execution Time": number;
@@ -3267,16 +3326,27 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					"Node Type": string;
 					"Relation Name"?: string;
 					"Index Name"?: string;
+					"Index Cond"?: string;
 					Plans?: unknown[];
 				}): Array<{
 					"Node Type": string;
 					"Relation Name"?: string;
 					"Index Name"?: string;
+					"Index Cond"?: string;
 				}> => [
 					n,
 					...(n.Plans ?? []).flatMap((child) => walk(child as typeof n)),
 				];
 				const nodes = walk(doc.Plan);
+				console.info(
+					JSON.stringify({
+						probe: "portfolio_all_plan",
+						executionMs: doc["Execution Time"],
+						indexes: [
+							...new Set(nodes.map((n) => n["Index Name"]).filter(Boolean)),
+						],
+					}),
+				);
 				const seq = nodes.filter(
 					(n) =>
 						n["Node Type"] === "Seq Scan" &&
@@ -3288,34 +3358,6 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 					"poly_copy_trade_fills_pnl_completeness_idx",
 				);
 				expect(doc["Execution Time"]).toBeLessThan(2_500);
-
-				// Per-family net_short isolation: REWARDS sells 12 shares while MAKER holds 10 long.
-				await seed.insert(polyCopyTradeFills).values(
-					mkFill({
-						id: "rs-short",
-						cond: condShared,
-						token: tok(3, 1),
-						algorithmId: REWARDS,
-						mode: "live",
-						side: "SELL",
-						price: "0.50",
-						shares: "12",
-					}),
-				);
-				const shortCheck = await read(ownerId, {
-					billing_account_id: accountId,
-					algorithm_id: "all",
-					mode: "live",
-					window_start: WINDOW_START,
-					window_end: WINDOW_END,
-				});
-				expect(shortCheck.status).toBe("ok");
-				if (shortCheck.status !== "ok") throw new Error("expected ok short");
-				expect(shortCheck.data.settled.net_short_tokens).toBe(1);
-				expect(shortCheck.data.settled.net_pnl_usdc).toBeNull();
-				expect(shortCheck.data.by_family?.[0]?.net_pnl_usdc).toBe(11);
-				expect(shortCheck.data.by_family?.[1]?.net_short_tokens).toBe(1);
-				expect(shortCheck.data.by_family?.[1]?.net_pnl_usdc).toBeNull();
 			} finally {
 				await seed
 					.delete(polyCopyTradeFills)

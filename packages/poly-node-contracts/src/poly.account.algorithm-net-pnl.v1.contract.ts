@@ -357,7 +357,7 @@ export type PolyAccountAlgorithmNetPnlResponse = z.infer<
 export const polyAccountAlgorithmNetPnlOperation = {
 	id: "poly.account.algorithm-net-pnl.v1",
 	summary:
-		'Net P&L after fees of one algorithm (or all families via `algorithm_id="all"` with explicit `mode`) in this account over a window: settled markets from the order ledger and saved payouts, fee basis per fill, open markets, taker-order counts, and optional `by_family` breakdown',
+		'Net P&L after fees of one algorithm (or "all" with mode) over a window: settled ledger P&L, fees, open markets, taker count',
 	input: PolyAccountAlgorithmNetPnlQuerySchema,
 	output: PolyAccountAlgorithmNetPnlResponseSchema,
 } as const;

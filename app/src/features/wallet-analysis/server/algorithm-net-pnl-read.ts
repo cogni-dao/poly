@@ -903,7 +903,13 @@ export function composeFamilyBreakdown(
 				open_cost_usdc: usd(num(fam.open_cost)),
 			};
 		})
-		.sort((a, b) => a.algorithm_id.localeCompare(b.algorithm_id));
+		.sort((a, b) =>
+			a.algorithm_id < b.algorithm_id
+				? -1
+				: a.algorithm_id > b.algorithm_id
+					? 1
+					: 0,
+		);
 }
 
 /** Pure: reshape the aggregate row into the contract response. */
