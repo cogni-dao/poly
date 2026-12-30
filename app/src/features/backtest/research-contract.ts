@@ -43,12 +43,15 @@ export const MIN_RESEARCH_HEAP_MB = 256;
 export const MAX_RESEARCH_HEAP_MB = 2048;
 export const DEFAULT_RESEARCH_HEAP_MB = 1024;
 export const MAX_RESEARCH_RESULT_JSON_BYTES = 256 * 1024;
+export const MAX_RESEARCH_RESULT_GZIP_BYTES =
+	MAX_RESEARCH_RESULT_JSON_BYTES + 4096;
 export const MAX_RESEARCH_OUTPUT_BYTES = 256 * 1024;
 export const MAX_RESEARCH_LOG_TAIL_CHARS = 4096;
 export const MAX_RESEARCH_SLOTS = 2;
 
 export const RESEARCH_LAUNCH_SENTINEL = "__POLY_RESEARCH_LAUNCH__";
 export const RESEARCH_STATUS_SENTINEL = "__POLY_RESEARCH_STATUS__";
+export const RESEARCH_RESULT_SENTINEL = "__POLY_RESEARCH_RESULT__";
 export const RESEARCH_LIST_SENTINEL = "__POLY_RESEARCH_LIST__";
 export const RESEARCH_STOP_SENTINEL = "__POLY_RESEARCH_STOP__";
 export const RESEARCH_OUTPUT_SENTINEL = "__POLY_RESEARCH_OUTPUT__";
@@ -315,6 +318,17 @@ export const ResearchStartResponseSchema = z.object({
 
 export type ResearchStartResponse = z.infer<typeof ResearchStartResponseSchema>;
 
+export const ResearchResultEncodingSchema = z.enum([
+	"none",
+	"inline_json",
+	"inline_gzip",
+	"chunked_gzip",
+	"oversize",
+]);
+export type ResearchResultEncoding = z.infer<
+	typeof ResearchResultEncodingSchema
+>;
+
 export const ResearchStatusResponseSchema = z.object({
 	runId: BacktestRunIdSchema,
 	status: ResearchRunStateSchema,
@@ -335,6 +349,8 @@ export const ResearchStatusResponseSchema = z.object({
 	errorCode: ResearchErrorCodeSchema.nullable(),
 	message: z.string().nullable(),
 	resultJson: z.unknown().nullable(),
+	resultBytes: z.number().int().nonnegative().optional(),
+	resultTruncated: z.boolean().optional(),
 	stdoutTail: z.string().nullable(),
 	stderrTail: z.string().nullable(),
 	outputFull: z.string().nullable().optional(),
@@ -413,6 +429,14 @@ export const ResearchStatusFrameSchema = z.discriminatedUnion("outcome", [
 		status: z.record(z.string(), z.unknown()).nullable(),
 		summary: z.record(z.string(), z.unknown()).nullable(),
 		resultJson: z.unknown().nullable().optional(),
+		resultEncoding: ResearchResultEncodingSchema.optional(),
+		resultGzipB64: z.string().nullable().optional(),
+		resultGzipBytes: z.number().int().nonnegative().default(0),
+		resultGzipSha256: z
+			.string()
+			.regex(/^[0-9a-f]{64}$/)
+			.nullable()
+			.optional(),
 		resultBytes: z.number().int().nonnegative().default(0),
 		stdoutBytes: z.number().int().nonnegative().default(0),
 		stderrBytes: z.number().int().nonnegative().default(0),

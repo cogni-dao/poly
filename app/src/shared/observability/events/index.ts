@@ -48,6 +48,7 @@ export const EVENT_NAMES = {
 	POLY_RESEARCH_STARTED: "poly.research.started",
 	POLY_RESEARCH_FAILED: "poly.research.failed",
 	POLY_RESEARCH_STOPPED: "poly.research.stopped",
+	POLY_RESEARCH_RESULT_READ: "poly.research.result_read",
 	// Agent self-probe (`/api/v1/agent/me`) and MCP endpoint (`/api/v1/mcp`, task.1791071320).
 	// MCP event strings repeat `@cogni-dao/node-mcp`'s `NODE_MCP_EVENTS` (checked by server unit test) to keep `@modelcontextprotocol/server` out of shared observability.
 	AGENT_ME_COMPLETE: "agent.me.complete",

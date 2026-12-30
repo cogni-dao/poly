@@ -34,7 +34,10 @@ import {
 	type AssignmentGuardLimits,
 	type AssignmentRiskReading,
 	type AssignmentRiskStopReason,
+	type AssignmentScopedCapacity,
+	type AssignmentScopedCapacityTarget,
 	assignmentRiskStop,
+	scopedExposureCapacityUsd,
 	slotCapacityUsd,
 } from "./limits";
 
@@ -109,12 +112,18 @@ export interface AssignmentRiskGuard {
 		readonly night_loss_stop_usd: number;
 		readonly loss_budget_usd: number;
 		readonly max_open_cost_usd: number;
+		readonly max_market_cost_usd?: number;
+		readonly max_event_cost_usd?: number;
 		readonly e_process_alpha?: number;
 		readonly e_process_r_min?: number;
 		readonly e_process_min_settled?: number;
 	};
 	/** A new slot's per-market cost cap: its share of open-cost headroom; 0 without a reading. */
 	slotCapUsd(configuredUsd: number, targetLiveSlots: number): number;
+	/** Optional scoped admission headroom across assignment, per-market, and correlated event caps. */
+	scopedCapacityUsd?(
+		target: AssignmentScopedCapacityTarget,
+	): AssignmentScopedCapacity;
 }
 
 export interface AssignmentGuardDeps {
@@ -300,6 +309,12 @@ export function createAssignmentRiskGuard(
 				night_loss_stop_usd: limits.nightLossStopUsd,
 				loss_budget_usd: limits.lossBudgetUsd,
 				max_open_cost_usd: limits.maxOpenCostUsd,
+				...(limits.maxMarketCostUsd !== undefined
+					? { max_market_cost_usd: limits.maxMarketCostUsd }
+					: {}),
+				...(limits.maxEventCostUsd !== undefined
+					? { max_event_cost_usd: limits.maxEventCostUsd }
+					: {}),
 				...(limits.eProcess !== undefined
 					? {
 							e_process_alpha: limits.eProcess.alpha,
@@ -313,11 +328,22 @@ export function createAssignmentRiskGuard(
 		},
 		slotCapUsd(configuredUsd, targetLiveSlots) {
 			if (latestReading === null) return 0;
+			const effectiveConfiguredCap =
+				limits.maxMarketCostUsd !== undefined
+					? Math.min(configuredUsd, limits.maxMarketCostUsd)
+					: configuredUsd;
 			return slotCapacityUsd({
-				configuredMarketCapUsd: configuredUsd,
+				configuredMarketCapUsd: effectiveConfiguredCap,
 				maxOpenCostUsd: limits.maxOpenCostUsd,
 				openCostUsd: latestReading.openCostUsd,
 				targetLiveSlots,
+			});
+		},
+		scopedCapacityUsd(target) {
+			return scopedExposureCapacityUsd({
+				reading: latestReading,
+				limits,
+				...target,
 			});
 		},
 	};

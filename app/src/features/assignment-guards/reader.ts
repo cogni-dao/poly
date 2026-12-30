@@ -120,6 +120,11 @@ export function createAssignmentRiskReader(
 						(merged_realized_loss_usd === undefined ? total : []),
 				}
 			: {};
+		const scopedCapFields =
+			deps.limits.maxMarketCostUsd !== undefined ||
+			deps.limits.maxEventCostUsd !== undefined
+				? { trackScopedOpenCost: true }
+				: {};
 		const conditionIds = [
 			...new Set([
 				...total.map((row) => conditionIdOfMarketId(row.market_id)),
@@ -141,6 +146,7 @@ export function createAssignmentRiskReader(
 				marks,
 				...mergedLossFields,
 				...eProcessFields,
+				...scopedCapFields,
 			});
 		}
 
@@ -153,6 +159,7 @@ export function createAssignmentRiskReader(
 				marks,
 				...mergedLossFields,
 				...eProcessFields,
+				...scopedCapFields,
 			});
 		}
 
@@ -191,6 +198,7 @@ export function createAssignmentRiskReader(
 			marks,
 			...mergedLossFields,
 			...eProcessFields,
+			...scopedCapFields,
 			rewardsIncomeUsd,
 			nightRewardsIncomeUsd,
 		});

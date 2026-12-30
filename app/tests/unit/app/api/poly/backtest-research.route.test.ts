@@ -322,6 +322,8 @@ describe("poly backtest research routes", () => {
 				errorCode: null,
 				message: null,
 				resultJson: { ok: true },
+				resultBytes: 11,
+				resultTruncated: false,
 				stdoutTail: "done\n",
 				stderrTail: null,
 				outputFull: "done\n",
@@ -333,8 +335,53 @@ describe("poly backtest research routes", () => {
 			{ params: Promise.resolve({ runId: RUN_ID }) },
 		);
 		expect(stRes.status).toBe(200);
+		expect(await stRes.json()).toMatchObject({
+			resultJson: { ok: true },
+			resultBytes: 11,
+			resultTruncated: false,
+		});
 		expect(io.getRunStatus).toHaveBeenCalledWith(RUN_ID, {
 			includeOutput: true,
+		});
+
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "done",
+				phase: "done",
+				mode: "inline_script",
+				scriptPath: null,
+				scriptSha256: "a".repeat(64),
+				commitSha: "b".repeat(40),
+				args: [],
+				label: null,
+				slot: 2,
+				startedAt: "2026-12-29T19:00:00Z",
+				updatedAt: "2026-12-29T19:00:05Z",
+				finishedAt: "2026-12-29T19:00:05Z",
+				durationSeconds: 5,
+				exitCode: 0,
+				peakRssMb: 64,
+				errorCode: null,
+				message: "result.json (280000 bytes) exceeds 262144-byte cap",
+				resultJson: null,
+				resultBytes: 280_000,
+				resultTruncated: true,
+				stdoutTail: "done\n",
+				stderrTail: null,
+				note: RESEARCH_NOTE,
+			},
+		});
+		const truncRes = await STATUS(
+			makeBearerReq(`${BASE_URL}/${RUN_ID}`, "GET"),
+			{ params: Promise.resolve({ runId: RUN_ID }) },
+		);
+		expect(truncRes.status).toBe(200);
+		expect(await truncRes.json()).toMatchObject({
+			resultJson: null,
+			resultBytes: 280_000,
+			resultTruncated: true,
 		});
 
 		io.stopRun.mockResolvedValueOnce({
