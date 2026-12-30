@@ -270,6 +270,13 @@ export function createRewardsFactsFeed(
 			const slot = slots[i];
 			const next = results[i];
 			if (!slot || !next || slot.generation !== startGens[i]) continue;
+			const prev = slot.book;
+			const topUnchanged =
+				prev !== null &&
+				prev.bestBid === next.bestBid &&
+				prev.bestAsk === next.bestAsk &&
+				prev.bestBidShares === next.bestBidShares &&
+				prev.bestAskShares === next.bestAskShares;
 			slot.book = {
 				bestBid: next.bestBid,
 				bestBidShares: next.bestBidShares,
@@ -279,7 +286,10 @@ export function createRewardsFactsFeed(
 			};
 			slot.unavailableReason = null;
 			const engine = featureEngines.get(slot.tokenId);
-			if (engine) {
+			// R2-B1: skip idle REST fallback polls when top-of-book is unchanged so
+			// StreamingFeatureEngine does not wipe L2, emit synthetic 0 returns, decay
+			// ewmaVar, excite Hawkes, or advance sampleCount on calm markets.
+			if (engine && !topUnchanged) {
 				// REST /book fallback carries top-of-book only; fail closed on L2 fields.
 				const snap = engine.observeBook(
 					{

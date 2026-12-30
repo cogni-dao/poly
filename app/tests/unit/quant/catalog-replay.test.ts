@@ -8254,6 +8254,243 @@ describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
 		);
 		expect(openClient.placedMaker).toHaveLength(1);
 	});
+
+	it("wires includeFeatures, R2-B1 unchanged-book dedup, and R2-B2 v3 regime_freeze frameCancels (task.1791071432)", async () => {
+		const START = BASE_MS;
+		const END = BASE_MS + 10_000;
+		const advanceCalls: Array<Record<string, unknown>> = [];
+		const cancelCalls: string[] = [];
+		let curMs = START;
+		let seq = 0;
+		const orders = new Map<string, PaperOrderReceipt>();
+		const client: CatalogReplayClient = {
+			async advance(untilMs, opts) {
+				advanceCalls.push({ ...(opts ?? {}) });
+				curMs = Math.min(END, untilMs);
+				const books: Record<string, CatalogBookSnapshot> = {
+					[`${COND}-${TOK_A}.POLYMARKET`]: {
+						bid: 0.48,
+						ask: 0.52,
+						bid_size: 100,
+						ask_size: 100,
+						bid_depth_2c: 200,
+						ask_depth_2c: 180,
+						top_bids: [{ price: 0.48, size: 100 }],
+						top_asks: [{ price: 0.52, size: 100 }],
+						epoch: 1,
+					},
+					[`${COND}-${TOK_B}.POLYMARKET`]: {
+						bid: 0.48,
+						ask: 0.52,
+						bid_size: 100,
+						ask_size: 100,
+						bid_depth_2c: 200,
+						ask_depth_2c: 180,
+						top_bids: [{ price: 0.48, size: 100 }],
+						top_asks: [{ price: 0.52, size: 100 }],
+						epoch: 1,
+					},
+				};
+				// Emit 16 toxic rapid depth frames on second advance so v3 regimeFreeze triggers.
+				const depthFrames =
+					advanceCalls.length === 1
+						? {
+								[`${COND}-${TOK_A}.POLYMARKET`]: Array.from(
+									{ length: 16 },
+									(_, i) => ({
+										t: START + i * 250,
+										bid: i % 2 === 0 ? 0.44 : 0.5,
+										ask: i % 2 === 0 ? 0.46 : 0.52,
+										bid_size: 100,
+										ask_size: 100,
+										bid_depth_2c: 100,
+										ask_depth_2c: 100,
+										top_bids: [{ price: i % 2 === 0 ? 0.44 : 0.5, size: 100 }],
+										top_asks: [{ price: i % 2 === 0 ? 0.46 : 0.52, size: 100 }],
+										epoch: 1,
+										boot_id: "boot-1",
+									}),
+								),
+							}
+						: {};
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "boot-1",
+					exhausted: curMs >= END,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books,
+					depth_frames: depthFrames,
+					trade_frames: {},
+					open_orders: {
+						"arm-0": { status: 200, orders: [...orders.values()] },
+					},
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state() {
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "boot-1",
+					exhausted: false,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: 200,
+							ask_depth_2c: 180,
+							top_bids: [{ price: 0.48, size: 100 }],
+							top_asks: [{ price: 0.52, size: 100 }],
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 100,
+							ask_size: 100,
+							bid_depth_2c: 200,
+							ask_depth_2c: 180,
+							top_bids: [{ price: 0.48, size: 100 }],
+							top_asks: [{ price: 0.52, size: 100 }],
+							epoch: 1,
+						},
+					},
+				};
+			},
+			async placeMaker(req) {
+				const oid = `o-${++seq}`;
+				const rec: PaperOrderReceipt = {
+					order_id: oid,
+					client_order_id: req.client_order_id,
+					market_id: req.market_id,
+					token_id: req.token_id,
+					status: "accepted",
+					avg_price: null,
+					filled_shares: 0,
+					total_shares: req.size_usdc / req.limit_price,
+					fees_usdc: 0,
+					bootId: "boot-1",
+					attributes: {
+						tokenId: req.token_id,
+						price: String(req.limit_price),
+						originalSize: String(req.size_usdc / req.limit_price),
+						sizeMatched: "0",
+						side: req.side,
+					},
+				};
+				orders.set(oid, rec);
+				return rec;
+			},
+			async cancel(_acct, oid) {
+				cancelCalls.push(oid);
+				orders.delete(oid);
+				return true;
+			},
+			async orders() {
+				return [...orders.values()];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return null;
+			},
+			async commandsBatch(cmds) {
+				return {
+					boot_id: "boot-1",
+					results: cmds.map((c, index) => {
+						if (c.op === "cancel") {
+							cancelCalls.push(c.order_id);
+							orders.delete(c.order_id);
+							return { index, op: "cancel" as const, status: 200, boot_id: "boot-1" };
+						}
+						if (c.op === "place_maker") {
+							const oid = `o-${++seq}`;
+							const rec: PaperOrderReceipt = {
+								order_id: oid,
+								client_order_id: c.request.client_order_id,
+								market_id: c.request.market_id,
+								token_id: c.request.token_id,
+								status: "accepted",
+								avg_price: null,
+								filled_shares: 0,
+								total_shares: c.request.size_usdc / c.request.limit_price,
+								fees_usdc: 0,
+								bootId: "boot-1",
+								attributes: {
+									tokenId: c.request.token_id,
+									price: String(c.request.limit_price),
+									originalSize: String(c.request.size_usdc / c.request.limit_price),
+									sizeMatched: "0",
+									side: c.request.side,
+								},
+							};
+							orders.set(oid, rec);
+							return { index, op: "place_maker" as const, status: 200, boot_id: "boot-1", body: rec };
+						}
+						return { index, op: c.op, status: 422, boot_id: "boot-1", detail: "unsupported" };
+					}),
+				};
+			},
+		};
+		const v3Cfg = {
+			...resolveReplayConfig("poly-maker-intelligent").config,
+			regimeFreezeEnabled: true,
+		};
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			startMs: START,
+			endMs: END,
+			externalSignals: {
+				[KALSHI_ORDERBOOK_STREAM_KEY]: {
+					[COND]: [START, START + 5_000, START + 10_000].map((t) => ({
+						atMs: t,
+						obsTimeMs: t,
+						payload: {
+							micro_price: 0.49,
+							best_bid: 0.48,
+							best_ask: 0.5,
+							inverted: false,
+						},
+					})),
+				},
+			},
+		};
+		const rep = await runCatalogReplay(
+			client,
+			meta,
+			[{ spec: "v3-rf", hash: "hv3rf", config: v3Cfg }],
+			{ plan: planTwoSidedQuotes, gameStateKey: marketMakerGameStateKey },
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 500,
+			},
+		);
+		expect(advanceCalls.length).toBeGreaterThan(0);
+		expect(advanceCalls[0]?.includeFeatures).toBe(true);
+		expect(advanceCalls[0]?.depthSampleMs).toBe(500);
+		expect(
+			Object.keys(rep.arms[0]?.result.refusedByReason ?? {}).some((k) =>
+				k.startsWith("regime_freeze"),
+			),
+		).toBe(true);
+	});
 });
 
 describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434)", () => {

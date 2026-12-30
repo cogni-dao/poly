@@ -38,6 +38,7 @@ export interface RewardsMakerRunFacts {
 	readonly accountObservedAtMs: number | null;
 	readonly weatherObservedAtMs: number | null;
 	readonly openOrderPlacedAtMs: readonly number[];
+	readonly pricingRegime?: RewardsMakerInput["pricingRegime"];
 }
 
 export function splitRewardsMakerInput(input: RewardsMakerInput): {
@@ -76,6 +77,9 @@ export function splitRewardsMakerInput(input: RewardsMakerInput): {
 			accountObservedAtMs: input.accountObservedAtMs,
 			weatherObservedAtMs: input.weatherObservedAtMs,
 			openOrderPlacedAtMs: input.openOrders.map((o) => o.placedAtMs),
+			...(input.pricingRegime !== undefined
+				? { pricingRegime: input.pricingRegime }
+				: {}),
 		},
 	};
 }
@@ -107,5 +111,8 @@ export function joinRewardsMakerInput(
 		metadataObservedAtMs: runFacts.metadataObservedAtMs,
 		accountObservedAtMs: runFacts.accountObservedAtMs,
 		weatherObservedAtMs: runFacts.weatherObservedAtMs,
+		...(runFacts.pricingRegime !== undefined
+			? { pricingRegime: runFacts.pricingRegime }
+			: {}),
 	};
 }

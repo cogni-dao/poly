@@ -25,11 +25,27 @@ export const REWARDS_MAKER_REASONS = [
 	"near_expiry",
 	"market_cap_reached",
 	"below_min_notional",
+	"regime_freeze",
 	"stale_facts",
 	"invalid_input",
 ] as const;
 
 export type RewardsMakerReason = (typeof REWARDS_MAKER_REASONS)[number];
+
+export interface RewardsMakerPricingRegime {
+	readonly regime:
+		| "stationary_chop"
+		| "post_shock_overshoot"
+		| "momentum_continuation"
+		| "lead_flip_inflection"
+		| "one_way_blowout";
+	readonly warmedUp: boolean;
+	readonly trendScore?: number;
+	readonly reversionScore?: number;
+	readonly shockProb?: number;
+	readonly confidence?: number;
+	readonly externalFairBasisCents?: number | null;
+}
 
 export interface RewardsMakerConfig {
 	readonly quoteOffsetFraction: number;
@@ -42,6 +58,7 @@ export interface RewardsMakerConfig {
 	readonly minMid: number;
 	readonly maxMid: number;
 	readonly minHoursToExpiry: number;
+	readonly regimeFreezeEnabled?: boolean | undefined;
 }
 
 export const DEFAULT_REWARDS_MAKER_CONFIG: RewardsMakerConfig = Object.freeze({
@@ -103,6 +120,7 @@ export interface RewardsMakerInput {
 	readonly metadataObservedAtMs: number | null;
 	readonly accountObservedAtMs: number | null;
 	readonly weatherObservedAtMs: number | null;
+	readonly pricingRegime?: RewardsMakerPricingRegime | null | undefined;
 }
 
 export interface RewardsMakerDesiredOrder {
@@ -287,6 +305,19 @@ export function planRewardsMakerQuotes(args: {
 			cancellations: cancelAllOpen(input.openOrders, "invalid_input"),
 			diagnostics: { reason: "book_unavailable_or_crossed" },
 		};
+	}
+
+	if (config.regimeFreezeEnabled === true) {
+		const pr = input.pricingRegime;
+		if (!pr || !pr.warmedUp || pr.regime !== "stationary_chop") {
+			return {
+				status: "skipped",
+				reason: "regime_freeze",
+				orders: [],
+				cancellations: cancelAllOpen(input.openOrders, "regime_freeze"),
+				diagnostics: { pricingRegime: pr ?? null },
+			};
+		}
 	}
 
 	let yesShares = 0;

@@ -3007,6 +3007,95 @@ class TestRunSandboxBacktest(unittest.TestCase):
                     self.assertEqual(summary["catalogArms"][0]["frameCancelsSent"], 4)
                     self.assertEqual(summary["catalogArms"][0]["frameCancelsRaced"], 1)
 
+    def test_sandbox_bundle_candidate_market_features_boundaries(self) -> None:
+        node_bin = shutil.which("node")
+        tsx_bin = shutil.which("tsx")
+        repo_root = Path(__file__).resolve().parents[2]
+        if node_bin is None or not (repo_root / "app" / "node_modules" / "zod").exists():
+            self.skipTest("node or zod unavailable for market-features bundler test")
+        bundler = Path(__file__).resolve().parent / "sandbox_bundle_candidate.mjs"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            node_cache = tmp / "node_cache"
+            (node_cache / "node_modules").mkdir(parents=True)
+            for mod_name in ("zod", "esbuild"):
+                cand = repo_root / "app" / "node_modules" / mod_name
+                if not cand.exists():
+                    cand = repo_root / "node_modules" / mod_name
+                if not cand.exists():
+                    self.skipTest(f"{mod_name} unavailable for market-features bundler test")
+                (node_cache / "node_modules" / mod_name).symlink_to(cand)
+
+            def make_mf_repo(name: str, mf_code: str, mm_code: str, rm_code: str) -> Path:
+                fake_repo = tmp / name
+                mm_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "market-maker"
+                rm_dir = fake_repo / "app" / "src" / "features" / "algorithms" / "rewards-maker"
+                mf_dir = fake_repo / "app" / "src" / "features" / "market-features"
+                (fake_repo / "scripts" / "quant").mkdir(parents=True)
+                mm_dir.mkdir(parents=True)
+                rm_dir.mkdir(parents=True)
+                mf_dir.mkdir(parents=True)
+                (mf_dir / "index.ts").write_text(mf_code)
+                (mm_dir / "v3.ts").write_text(mm_code)
+                (rm_dir / "gate.ts").write_text(rm_code)
+                (fake_repo / "scripts" / "quant" / "catalog-replay.ts").write_text(
+                    'import { MM_OK } from "../../app/src/features/algorithms/market-maker/v3";\n'
+                    'import { RM_OK } from "../../app/src/features/algorithms/rewards-maker/gate";\n'
+                    "console.log(JSON.stringify({ mm: MM_OK, rm: RM_OK }));\n"
+                )
+                return fake_repo
+
+            def run_bundle(repo_dir: Path, out_name: str) -> subprocess.CompletedProcess[str]:
+                out_file = tmp / out_name
+                return subprocess.run(
+                    [
+                        node_bin,
+                        str(bundler),
+                        "--repo",
+                        str(repo_dir),
+                        "--entry",
+                        str(repo_dir / "scripts" / "quant" / "catalog-replay.ts"),
+                        "--node-cache",
+                        str(node_cache),
+                        "--out",
+                        str(out_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            ok = run_bundle(
+                make_mf_repo(
+                    "mf_ok",
+                    "export const MF_SCORE = 42;\n",
+                    'import { MF_SCORE } from "../../market-features";\nexport const MM_OK = MF_SCORE;\n',
+                    'import { MF_SCORE } from "../../market-features";\nexport const RM_OK = MF_SCORE + 1;\n',
+                ),
+                "mf_ok.mjs",
+            )
+            self.assertEqual(ok.returncode, 0, msg=f"expected ok bundle, got stderr={ok.stderr}")
+
+            bad_cases = [
+                ("mf_zod", 'import { z } from "zod";\nexport const MF_SCORE = z.number().parse(1);\n', "market-features disallowed zod import"),
+                ("mf_fs", 'import fs from "node:fs";\nexport const MF_SCORE = fs ? 1 : 0;\n', "market-features disallowed builtin import"),
+                ("mf_escape", 'import { MM_OK } from "../algorithms/market-maker/v3";\nexport const MF_SCORE = MM_OK;\n', "market-features import escapes allowlist"),
+            ]
+            for label, mf_code, expected_msg in bad_cases:
+                res = run_bundle(
+                    make_mf_repo(
+                        label,
+                        mf_code,
+                        'import { MF_SCORE } from "../../market-features";\nexport const MM_OK = MF_SCORE;\n',
+                        'import { MF_SCORE } from "../../market-features";\nexport const RM_OK = MF_SCORE;\n',
+                    ),
+                    f"{label}.mjs",
+                )
+                self.assertEqual(res.returncode, 10, msg=f"{label}: rc={res.returncode} stderr={res.stderr}")
+                err_obj = json.loads(res.stderr.strip())
+                self.assertEqual(err_obj["errorCode"], "patch_outside_allowlist", msg=label)
+                self.assertIn(expected_msg, err_obj["message"], msg=label)
+        _ = tsx_bin
+
 
 if __name__ == "__main__":
     unittest.main()

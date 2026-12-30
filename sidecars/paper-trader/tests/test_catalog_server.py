@@ -662,3 +662,127 @@ def test_catalog_mode_post_only_sell_on_cash_netting_account(tmp_path: Path, mon
         assert sell_receipt["attributes"]["liquidity"] == ["MAKER"]
         acct = client.app.state.venue.get(ACCOUNT["account_id"])
         assert acct.portfolio() == []
+
+
+def test_catalog_mode_include_features_wire_and_resets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from collections import defaultdict
+    from catalog_feed import CatalogFeed, ask_depth_within_2c, top_book_levels
+    from nautilus_trader.model.enums import AggressorSide
+
+    class _Px:
+        def __init__(self, val: float) -> None:
+            self._val = val
+
+        def as_double(self) -> float:
+            return self._val
+
+    class _Lvl:
+        def __init__(self, px: float, sz: float) -> None:
+            self.price = _Px(px)
+            self._sz = sz
+
+        def size(self) -> float:
+            return self._sz
+
+    class _Book:
+        def __init__(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+            self._bids = [_Lvl(p, s) for p, s in bids]
+            self._asks = [_Lvl(p, s) for p, s in asks]
+
+        def bids(self):
+            return self._bids
+
+        def asks(self):
+            return self._asks
+
+    sample_book = _Book(
+        [(0.49, 10.0), (0.48, 20.0), (0.47, 30.0), (0.46, 40.0), (0.45, 50.0), (0.44, 60.0), (0.0, 1.0)],
+        [(0.51, 15.0), (float("nan"), 9.0), (0.52, 25.0), (0.53, 35.0), (0.54, 45.0), (0.55, 55.0), (0.56, 65.0)],
+    )
+    assert ask_depth_within_2c(sample_book, 0.51) == pytest.approx(75.0)
+    top_b, top_a = top_book_levels(sample_book, 5)
+    assert len(top_b) == 5 and top_b[0]["price"] == 0.49 and top_b[-1]["price"] == 0.45
+    assert len(top_a) == 5 and top_a[0]["price"] == 0.51 and top_a[-1]["price"] == 0.55
+
+    root, _cond, _tokens, t0, t_end = _record_tape(tmp_path / "tape_features")
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    monkeypatch.delenv("PAPER_CATALOG_MAX_ACCOUNTS", raising=False)
+    with TestClient(server.create_app()) as client:
+        # Legacy default stays exact 6-key snapshot without trade_frames.
+        adv_plain = client.post(
+            "/replay/advance-v1",
+            json={"until_ns": t0 + 90 * 1_000_000_000, "include_state": True, "depth_sample_ms": 500},
+        )
+        assert adv_plain.status_code == 200, adv_plain.text
+        plain_body = adv_plain.json()
+        assert "trade_frames" not in plain_body
+        for snap in plain_body["books"].values():
+            assert set(snap) == {"bid", "ask", "bid_size", "ask_size", "bid_depth_2c", "epoch"}
+
+        # Opt-in include_features=True exposes L2 depth/top-5 + last_trade + trade_frames.
+        adv_feat = client.post(
+            "/replay/advance-v1",
+            json={
+                "until_ns": t_end,
+                "include_state": True,
+                "depth_sample_ms": 500,
+                "include_features": True,
+            },
+        )
+        assert adv_feat.status_code == 200, adv_feat.text
+        feat_body = adv_feat.json()
+        assert "trade_frames" in feat_body
+        for snap in feat_body["books"].values():
+            assert {"ask_depth_2c", "top_bids", "top_asks", "last_trade"}.issubset(set(snap))
+            assert isinstance(snap["top_bids"], list) and isinstance(snap["top_asks"], list)
+
+        st_feat = client.get("/replay/state-v1?include_features=true").json()
+        for snap in st_feat["books"].values():
+            assert {"ask_depth_2c", "top_bids", "top_asks", "last_trade"}.issubset(set(snap))
+
+        # Verify _invalidate_depth includes the 5 new keys as None when include_features=True.
+        feed = client.app.state.venue.feed
+        sub_iid = next(iter(feed._state().subscribed))
+        feed._invalidate_depth(sub_iid, t_end + 1_000_000)
+        inv_frames, _inv_ids = feed.drain_depth_frames()
+        inv_entry = inv_frames[str(sub_iid)][-1]
+        assert inv_entry["invalid"] is True
+        for k in ("bid_size", "ask_size", "ask_depth_2c", "top_bids", "top_asks"):
+            assert k in inv_entry and inv_entry[k] is None
+
+        # Verify NO_AGGRESSOR trade is dropped and markers clear last_trades + _trade_frames.
+        from catalog_feed import _format_trade_tick
+        class _FakeQty:
+            def __init__(self, v: float) -> None:
+                self._v = v
+            def as_double(self) -> float:
+                return self._v
+        class _FakeTrade:
+            def __init__(self, side: Any, px: float, sz: float) -> None:
+                self.aggressor_side = side
+                self.price = _Px(px)
+                self.size = _FakeQty(sz)
+        assert _format_trade_tick(_FakeTrade(AggressorSide.NO_AGGRESSOR, 0.5, 5.0), 10_000_000) is None
+        assert _format_trade_tick(_FakeTrade(AggressorSide.BUYER, 0.5, 5.0), 10_000_000) == {
+            "t": 10,
+            "price": 0.5,
+            "size": 5.0,
+            "side": "BUY",
+        }
+        state_obj = feed._state()
+        state_obj.last_trades[sub_iid] = {"t": 10, "price": 0.5, "size": 5.0, "side": "BUY"}
+        feed._trade_frames[str(sub_iid)].append({"t": 10, "price": 0.5, "size": 5.0, "side": "BUY", "boot_id": "b"})
+        feed._marker(feed._active, state_obj, {"kind": "book_reset", "instrument_id": str(sub_iid), "ts_ns": t_end + 2_000_000, "detail": ""}, True)
+        assert sub_iid not in state_obj.last_trades
+        assert str(sub_iid) not in feed._trade_frames
+        state_obj.last_trades[sub_iid] = {"t": 11, "price": 0.5, "size": 5.0, "side": "SELL"}
+        feed._trade_frames[str(sub_iid)].append({"t": 11, "price": 0.5, "size": 5.0, "side": "SELL", "boot_id": "b"})
+        feed._marker(feed._active, state_obj, {"kind": "gap", "instrument_id": str(sub_iid), "ts_ns": t_end + 3_000_000, "detail": '{"cause":"feed"}'}, True)
+        assert sub_iid not in state_obj.last_trades
+        assert str(sub_iid) not in feed._trade_frames
+        feed.configure_trade_capture(False)
+        assert feed._trade_frames == {}
+        assert isinstance(state_obj.epochs, defaultdict)
+        assert isinstance(feed, CatalogFeed)

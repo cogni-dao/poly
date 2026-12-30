@@ -196,6 +196,7 @@ class ReplayAdvanceRequest(BaseModel):
     checkpoint_start_ns: Optional[StrictInt] = Field(None, ge=0)
     checkpoint_step_ns: Optional[StrictInt] = Field(None, ge=1_000_000, le=60_000_000_000)
     watch_fill_accounts: Optional[list[str]] = Field(None, max_length=64)
+    include_features: StrictBool = False
 
     @field_validator("include_l2_band_cents", mode="before")
     @classmethod
@@ -545,6 +546,7 @@ def _snapshot_books(
     the_feed: Any,
     include_l2_band_cents: Optional[float] = None,
     include_bid_depth_2c: bool = True,
+    include_features: bool = False,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     has_iid_str = hasattr(the_feed, "iid_str")
     subscribed = sorted(the_feed._state().subscribed, key=(the_feed.iid_str if has_iid_str else str))
@@ -552,6 +554,9 @@ def _snapshot_books(
     include_l2 = include_l2_band_cents is not None
     if include_l2:
         from catalog_feed import book_levels_within_band
+    if include_features:
+        from catalog_feed import ask_depth_within_2c as _ask_depth_within_2c
+        from catalog_feed import top_book_levels as _top_book_levels
     for iid in subscribed:
         if not the_feed.book_ready(iid):
             continue
@@ -563,9 +568,10 @@ def _snapshot_books(
         bid_sz = book.best_bid_size()
         ask_sz = book.best_ask_size()
         bid_val = bid_px.as_double() if bid_px is not None else None
+        ask_val = ask_px.as_double() if ask_px is not None else None
         entry: dict[str, Any] = {
             "bid": bid_val,
-            "ask": ask_px.as_double() if ask_px is not None else None,
+            "ask": ask_val,
             "bid_size": bid_sz.as_double() if bid_sz is not None else None,
             "ask_size": ask_sz.as_double() if ask_sz is not None else None,
             "bid_depth_2c": _bid_depth_within_2c(book, bid_val) if include_bid_depth_2c else None,
@@ -575,7 +581,14 @@ def _snapshot_books(
             l2_bids, l2_asks = book_levels_within_band(book, float(include_l2_band_cents))
             entry["l2_bids"] = l2_bids
             entry["l2_asks"] = l2_asks
-        books[the_feed.iid_str(iid) if has_iid_str else str(iid)] = entry
+        if include_features:
+            top_bids, top_asks = _top_book_levels(book, 5)
+            entry["ask_depth_2c"] = _ask_depth_within_2c(book, ask_val)
+            entry["top_bids"] = top_bids
+            entry["top_asks"] = top_asks
+            entry["last_trade"] = the_feed.last_trade(iid) if hasattr(the_feed, "last_trade") else None
+        key = the_feed.iid_str(iid) if has_iid_str else str(iid)
+        books[key] = entry
     return [the_feed.iid_str(iid) if has_iid_str else str(iid) for iid in subscribed], books
 
 
@@ -922,7 +935,13 @@ def create_app(
             if cp_requested and req.checkpoint_start_ns < the_feed.now_ns():
                 raise HTTPException(status_code=400, detail="checkpoint_start_cannot_precede_clock")
             if hasattr(the_feed, "configure_depth_sampling"):
-                the_feed.configure_depth_sampling(req.depth_sample_ms, req.max_depth_samples_per_token)
+                the_feed.configure_depth_sampling(
+                    req.depth_sample_ms,
+                    req.max_depth_samples_per_token,
+                    include_features=req.include_features,
+                )
+            if hasattr(the_feed, "configure_trade_capture"):
+                the_feed.configure_trade_capture(req.include_features)
             cp_result: Optional[tuple[int, list[str], bool, list[int]]] = None
             if cp_requested and hasattr(the_feed, "play_until_checkpoint"):
                 watch_objs: Optional[list[Any]] = None
@@ -967,6 +986,7 @@ def create_app(
                     the_feed,
                     include_l2_band_cents=req.include_l2_band_cents,
                     include_bid_depth_2c=req.include_bid_depth_2c,
+                    include_features=req.include_features,
                 )
                 app.state.replay_prof["snapshot_s"] += time.perf_counter() - snap_t0
                 out["subscribed"] = subscribed
@@ -975,6 +995,8 @@ def create_app(
                 depth_frames, depth_invalidated = the_feed.drain_depth_frames()
                 out["depth_frames"] = depth_frames
                 out["depth_invalidated"] = depth_invalidated
+            if req.include_features and hasattr(the_feed, "drain_trade_frames"):
+                out["trade_frames"] = the_feed.drain_trade_frames()
             if req.open_orders_accounts is not None:
                 oo_t0 = time.perf_counter()
                 active_boot = _active_boot_id()
@@ -1018,6 +1040,7 @@ def create_app(
     @app.get("/replay/state-v1")
     async def replay_state(
         include_l2_band_cents: Optional[float] = Query(None, gt=0, le=25.0, allow_inf_nan=False),
+        include_features: bool = Query(False),
     ) -> dict[str, Any]:
         if app.state.feed_mode != "catalog":
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
@@ -1027,7 +1050,11 @@ def create_app(
             raise HTTPException(status_code=422, detail="invalid_include_l2_band_cents")
         async with _replay_guard():
             the_feed = venue_of().feed
-            subscribed, books = _snapshot_books(the_feed, include_l2_band_cents=include_l2_band_cents)
+            subscribed, books = _snapshot_books(
+                the_feed,
+                include_l2_band_cents=include_l2_band_cents,
+                include_features=include_features,
+            )
             return {
                 "now_ns": the_feed.now_ns(),
                 "boot_id": the_feed.active_boot,

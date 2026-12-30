@@ -407,18 +407,23 @@ function computeSha256ContentDigest(
 }
 
 function readFlatDirBuffers(
-	dirs: readonly string[],
+	paths: readonly string[],
 ): Array<{ name: string; data: Buffer }> {
-	return dirs.flatMap((dir) =>
-		readdirSync(dir).map((name) => {
-			const file = path.join(dir, name);
+	return paths.flatMap((entryPath) => {
+		if (statSync(entryPath).isFile()) {
+			return [
+				{ name: path.basename(entryPath), data: readFileSync(entryPath) },
+			];
+		}
+		return readdirSync(entryPath).map((name) => {
+			const file = path.join(entryPath, name);
 			const stat = statSync(file);
 			if (!stat.isFile()) {
 				throw new Error(`digest dir must stay flat: ${file}`);
 			}
 			return { name, data: readFileSync(file) };
-		}),
-	);
+		});
+	});
 }
 
 function extractExportedPlannerDigests(
@@ -989,11 +994,15 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						ALGORITHMS_DIR,
 						"market-maker/runtime/planner-digest.ts",
 					),
-					// 40-char flat git tree SHA-1 over planner, rewards overlay, and rewards-ranker rules.
+					// 40-char flat git tree SHA-1 over planner, rewards overlay, pricing-regime-classifier.ts, and rewards-ranker rules.
 					compute: () =>
 						computeGitTreeSha1Digest([
 							path.join(ALGORITHMS_DIR, "market-maker/planner"),
 							path.join(ALGORITHMS_DIR, "market-maker/rewards-overlay.ts"),
+							path.join(
+								APP_ROOT,
+								"src/features/market-features/pricing-regime-classifier.ts",
+							),
 							path.join(SELECTORS_DIR, "rewards-ranker/rules"),
 						]),
 					pattern: /^[a-f0-9]{40}$/,
@@ -1004,11 +1013,15 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						ALGORITHMS_DIR,
 						"market-maker/runtime/planner-digest.ts",
 					),
-					// 40-char flat git tree SHA-1 over planner, v3-intelligent.ts, and market-ranker rules.
+					// 40-char flat git tree SHA-1 over planner, v3-intelligent.ts, pricing-regime-classifier.ts, and market-ranker rules.
 					compute: () =>
 						computeGitTreeSha1Digest([
 							path.join(ALGORITHMS_DIR, "market-maker/planner"),
 							path.join(ALGORITHMS_DIR, "market-maker/v3-intelligent.ts"),
+							path.join(
+								APP_ROOT,
+								"src/features/market-features/pricing-regime-classifier.ts",
+							),
 							path.join(SELECTORS_DIR, "market-ranker/rules"),
 						]),
 					pattern: /^[a-f0-9]{40}$/,
@@ -1019,7 +1032,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						ALGORITHMS_DIR,
 						"market-maker/runtime/planner-digest.ts",
 					),
-					// 40-char flat git tree SHA-1 over planner, v3-intelligent.ts, logit-oscillator-cycle-maker.ts, and market-ranker rules.
+					// 40-char flat git tree SHA-1 over planner, v3-intelligent.ts, logit-oscillator-cycle-maker.ts, pricing-regime-classifier.ts, and market-ranker rules.
 					compute: () =>
 						computeGitTreeSha1Digest([
 							path.join(ALGORITHMS_DIR, "market-maker/planner"),
@@ -1027,6 +1040,10 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 							path.join(
 								ALGORITHMS_DIR,
 								"market-maker/logit-oscillator-cycle-maker.ts",
+							),
+							path.join(
+								APP_ROOT,
+								"src/features/market-features/pricing-regime-classifier.ts",
 							),
 							path.join(SELECTORS_DIR, "market-ranker/rules"),
 						]),
@@ -1044,6 +1061,11 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						computeSha256ContentDigest(
 							readFlatDirBuffers([
 								path.join(ALGORITHMS_DIR, "rewards-maker/planner"),
+								path.join(ALGORITHMS_DIR, "rewards-maker/regime-gate.ts"),
+								path.join(
+									APP_ROOT,
+									"src/features/market-features/pricing-regime-classifier.ts",
+								),
 								path.join(SELECTORS_DIR, "rewards-ranker/rules"),
 							]),
 						),

@@ -9,6 +9,21 @@
  */
 
 export {
+	classifyPricingRegimeFromSnapshot,
+	classifyPricingRegimeSeries,
+	createPricingRegimeClassifier,
+	DEFAULT_PRICING_REGIME_CONFIG,
+	isPricingRegimeToxic,
+	type PricingRegime,
+	type PricingRegimeActionPosture,
+	type PricingRegimeBarObservation,
+	type PricingRegimeClassifier,
+	type PricingRegimeConfig,
+	type PricingRegimeExternalFair,
+	type PricingRegimeSignal,
+	pricingRegimeActionPosture,
+} from "./pricing-regime-classifier";
+export {
 	createStreamingFeatureEngine,
 	type StreamingBookLevel,
 	type StreamingBookObservation,

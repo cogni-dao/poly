@@ -22,6 +22,7 @@ export const REWARDS_MAKER_REASON_CLASSES = Object.freeze({
 	near_expiry: "expected_hold",
 	market_cap_reached: "expected_hold",
 	below_min_notional: "expected_hold",
+	regime_freeze: "expected_hold",
 	stale_facts: "failure",
 	invalid_input: "failure",
 } as const satisfies Record<RewardsMakerReason, AlgorithmReasonClass>);

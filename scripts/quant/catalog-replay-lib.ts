@@ -53,10 +53,10 @@ import {
 	planMetarLockOrders,
 } from "../../app/src/features/algorithms/metar-lock/planner/plan";
 import {
-	planRewardsMakerQuotes,
 	type RewardsMakerConfig,
 	type RewardsMakerOpenOrder,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
+import { planRewardsMakerWithFeatures } from "../../app/src/features/algorithms/rewards-maker/regime-gate";
 import {
 	classifyMarket,
 	type MetarWeatherCandidateInput,
@@ -138,10 +138,11 @@ export interface CatalogStreamingFeatureTracker {
 }
 
 /**
- * Shared replay wrapper over `createStreamingFeatureEngine()` (story.5071 / task.1791071413).
- * Uses the exact same pure engine as live `facts-feed.ts`; fields absent from
- * `/replay/advance-v1` (`askDepthWithin2c`, `topBids`/`topAsks` -> `obiL5`,
- * `depthImbalance2c`, `lastTrade*`) emit fail-closed `null`.
+ * Shared replay wrapper over `createStreamingFeatureEngine()` (story.5071 / task.1791071432).
+ * Uses the exact same pure engine as live `facts-feed.ts` and `rewards-maker-quote.job.ts`;
+ * when `include_features: true` is passed to `/replay/advance-v1` / `/replay/state-v1`,
+ * `askDepthWithin2c`, `topBids`/`topAsks` (`obiL5`), `depthImbalance2c`, and `lastTrade*`
+ * flow identically from recorded tapes; absent fields fail closed to `null`.
  */
 export function createCatalogStreamingFeatureTracker(
 	config: StreamingFeatureEngineConfig = {},
@@ -353,6 +354,21 @@ export interface CatalogReplayMeta {
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
+export interface CatalogTradeFrame {
+	readonly t: number;
+	readonly price: number;
+	readonly size: number;
+	readonly side: "BUY" | "SELL";
+	readonly boot_id: string;
+}
+
+export interface CatalogBookLastTrade {
+	readonly t: number;
+	readonly price: number;
+	readonly size: number;
+	readonly side: "BUY" | "SELL";
+}
+
 export interface CatalogDepthFrame {
 	readonly t: number;
 	readonly bid: number | null;
@@ -361,6 +377,11 @@ export interface CatalogDepthFrame {
 	readonly epoch: number;
 	readonly boot_id: string;
 	readonly invalid?: boolean;
+	readonly bid_size?: number | null;
+	readonly ask_size?: number | null;
+	readonly ask_depth_2c?: number | null;
+	readonly top_bids?: readonly RewardsBookLevel[] | null;
+	readonly top_asks?: readonly RewardsBookLevel[] | null;
 }
 
 export interface CatalogFillEvent {
@@ -406,6 +427,7 @@ export interface CatalogAdvanceOptions {
 	readonly checkpointStartNsStr?: string;
 	readonly checkpointStepMs?: number;
 	readonly watchFillAccounts?: readonly string[];
+	readonly includeFeatures?: boolean;
 }
 
 export interface CatalogAdvanceResponse {
@@ -424,6 +446,9 @@ export interface CatalogAdvanceResponse {
 		Record<string, readonly CatalogDepthFrame[]>
 	>;
 	readonly depth_invalidated?: readonly string[];
+	readonly trade_frames?: Readonly<
+		Record<string, readonly CatalogTradeFrame[]>
+	>;
 	readonly open_orders?: Readonly<Record<string, CatalogOpenOrdersEntry>>;
 	readonly fills?: Readonly<Record<string, CatalogFillsEntry>>;
 	readonly checkpoint_scanned?: boolean;
@@ -473,6 +498,10 @@ export interface CatalogBookSnapshot {
 	readonly bid_size: number | null;
 	readonly ask_size: number | null;
 	readonly bid_depth_2c?: number | null;
+	readonly ask_depth_2c?: number | null;
+	readonly top_bids?: readonly RewardsBookLevel[] | null;
+	readonly top_asks?: readonly RewardsBookLevel[] | null;
+	readonly last_trade?: CatalogBookLastTrade | null;
 	readonly epoch: number;
 	readonly l2_bids?: readonly RewardsBookLevel[];
 	readonly l2_asks?: readonly RewardsBookLevel[];
@@ -594,7 +623,10 @@ export interface CatalogReplayClient {
 		untilMs: number,
 		opts?: CatalogAdvanceOptions,
 	): Promise<CatalogAdvanceResponse>;
-	state(includeL2BandCents?: number | null): Promise<CatalogStateResponse>;
+	state(
+		includeL2BandCents?: number | null,
+		includeFeatures?: boolean,
+	): Promise<CatalogStateResponse>;
 	placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt>;
 	placeTakerFok?(req: PlaceTakerFokRequest): Promise<PaperOrderReceipt>;
 	cancel(accountId: string, orderId: string): Promise<boolean>;
@@ -732,6 +764,9 @@ export function createHttpCatalogReplayClient(
 			if (opts?.watchTopIids !== undefined) {
 				extra.watch_top_iids = opts.watchTopIids;
 			}
+			if (opts?.includeFeatures === true) {
+				extra.include_features = true;
+			}
 			if (opts?.checkpointStepMs !== undefined) {
 				extra.checkpoint_step_ns =
 					Math.floor(opts.checkpointStepMs) * 1_000_000;
@@ -788,11 +823,18 @@ export function createHttpCatalogReplayClient(
 		},
 		async state(
 			includeL2BandCents?: number | null,
+			includeFeatures?: boolean,
 		): Promise<CatalogStateResponse> {
-			const qs =
-				includeL2BandCents !== undefined && includeL2BandCents !== null
-					? `?include_l2_band_cents=${encodeURIComponent(String(includeL2BandCents))}`
-					: "";
+			const params: string[] = [];
+			if (includeL2BandCents !== undefined && includeL2BandCents !== null) {
+				params.push(
+					`include_l2_band_cents=${encodeURIComponent(String(includeL2BandCents))}`,
+				);
+			}
+			if (includeFeatures === true) {
+				params.push("include_features=true");
+			}
+			const qs = params.length > 0 ? `?${params.join("&")}` : "";
 			const { body, paperBootId, nowNsStr } =
 				await requestJson<CatalogStateResponse>(`/replay/state-v1${qs}`);
 			return {
@@ -2723,6 +2765,28 @@ export async function runCatalogReplay(
 	>();
 	const lastEpochByToken = new Map<string, number>();
 	const historyByToken = new Map<string, MarketMakerBookFrame[]>();
+	const lastObservedBookSigByToken = new Map<string, string>();
+	const lastDrainedTradeMsByToken = new Map<string, number>();
+	const lastObservedTradeKeyByToken = new Map<string, string>();
+	const needsStreamingFeatures = arms.some((arm) => {
+		const cfg = arm.config as Record<string, unknown>;
+		if (isRewardsMaker) return cfg.regimeFreezeEnabled === true;
+		if (isMetarLock) return false;
+		if (
+			isV3Arm(cfg) &&
+			(cfg.regimeFreezeEnabled === true || cfg.cycleMode === "logit_oscillator")
+		) {
+			return true;
+		}
+		const rb = cfg.rewardsBand;
+		return (
+			rb !== null &&
+			typeof rb === "object" &&
+			(rb as { regimeFreezeEnabled?: unknown }).regimeFreezeEnabled === true
+		);
+	});
+	const featureTracker: CatalogStreamingFeatureTracker | null =
+		needsStreamingFeatures ? createCatalogStreamingFeatureTracker() : null;
 	const placementQueueByOrder = new Map<string, number>();
 	const prof = {
 		advanceCalls: 0,
@@ -2786,6 +2850,9 @@ export async function runCatalogReplay(
 				const hist = historyByToken.get(tokId);
 				if (hist) hist.length = 0;
 				lastEpochByToken.delete(tokId);
+				lastObservedBookSigByToken.delete(tokId);
+				lastDrainedTradeMsByToken.delete(tokId);
+				lastObservedTradeKeyByToken.delete(tokId);
 				const series = midsByToken.get(tokId);
 				if (
 					series &&
@@ -2795,6 +2862,7 @@ export async function runCatalogReplay(
 					series.push({ t: tMs, m: null });
 				}
 			}
+			featureTracker?.reset();
 			for (const liveHist of liveMinuteHistoryByCond.values()) {
 				liveHist.length = 0;
 			}
@@ -2927,7 +2995,9 @@ export async function runCatalogReplay(
 	const depthSampleMs =
 		options.depthSampleMs !== undefined && options.depthSampleMs !== null
 			? options.depthSampleMs
-			: null;
+			: needsStreamingFeatures
+				? 500
+				: null;
 	const maxDepthSamples = options.maxDepthSamplesPerToken ?? 16;
 	const COMMAND_BATCH_MAX = 2048;
 
@@ -3405,6 +3475,7 @@ export async function runCatalogReplay(
 		);
 	const needsBidDepth2c =
 		depthSampleMs !== null ||
+		needsStreamingFeatures ||
 		(!isRewardsMaker &&
 			!isMetarLock &&
 			arms.some(
@@ -3415,6 +3486,7 @@ export async function runCatalogReplay(
 		useBatched &&
 		client.supportsCheckpointAdvance === true &&
 		depthSampleMs === null &&
+		!needsStreamingFeatures &&
 		!isMetarLock &&
 		!anyLogitOscillator &&
 		!anyLightLegTake;
@@ -3661,6 +3733,43 @@ export async function runCatalogReplay(
 		}
 	};
 
+	const bookFeatureSig = (b: {
+		readonly epoch: number;
+		readonly bid: number | null;
+		readonly ask: number | null;
+		readonly bid_size?: number | null;
+		readonly ask_size?: number | null;
+		readonly bid_depth_2c?: number | null;
+		readonly ask_depth_2c?: number | null;
+		readonly top_bids?: readonly RewardsBookLevel[] | null;
+		readonly top_asks?: readonly RewardsBookLevel[] | null;
+	}): string =>
+		`${b.epoch}|${b.bid}|${b.ask}|${b.bid_size ?? null}|${b.ask_size ?? null}|${b.bid_depth_2c ?? null}|${b.ask_depth_2c ?? null}|${JSON.stringify(b.top_bids ?? null)}|${JSON.stringify(b.top_asks ?? null)}`;
+
+	const featuresForMarket = (
+		m: CatalogReplayMarketMeta,
+		nowMs: number,
+		externalFair: MarketMakerExternalFairFact | null = null,
+	): Readonly<Record<string, StreamingFeatureSnapshot>> | undefined => {
+		if (!featureTracker) return undefined;
+		const endDateMs = parseStartMs(m.endDateIso);
+		const out: Record<string, StreamingFeatureSnapshot> = {};
+		for (let i = 0; i < m.tokens.length; i += 1) {
+			const tokId = (m.tokens[i] as { readonly tokenId: string }).tokenId;
+			featureTracker.setEndDateMs(tokId, endDateMs);
+			if (externalFair !== null) {
+				featureTracker.observeExternalFair(tokId, {
+					observedAtMs: externalFair.observedAtMs,
+					pStar: i === 0 ? externalFair.pStar : 1 - externalFair.pStar,
+				});
+			} else {
+				featureTracker.observeExternalFair(tokId, null);
+			}
+			out[tokId] = featureTracker.snapshot(tokId, nowMs);
+		}
+		return out;
+	};
+
 	const recordBooksAt = (
 		adv: CatalogAdvanceResponse,
 		snap: CatalogStateResponse,
@@ -3707,11 +3816,18 @@ export async function runCatalogReplay(
 					});
 					hist.length = 0;
 					lastEpochByToken.delete(tok.tokenId);
+					if (featureTracker) {
+						featureTracker.observeBook(tok.tokenId, null, nowMs);
+						lastObservedBookSigByToken.delete(tok.tokenId);
+						lastDrainedTradeMsByToken.delete(tok.tokenId);
+						lastObservedTradeKeyByToken.delete(tok.tokenId);
+					}
 					const prev =
 						series.length > 0 ? series[series.length - 1]?.m : undefined;
 					if (prev !== null) series.push({ t: nowMs, m: null });
 					continue;
 				}
+				const prevFeatureEpoch = lastEpochByToken.get(tok.tokenId);
 				if (useBatched && depthSampleMs !== null) {
 					applySubCycleDepth(
 						adv,
@@ -3728,9 +3844,177 @@ export async function runCatalogReplay(
 					bid: b.bid,
 					ask: b.ask,
 				});
-				const prevEpoch = lastEpochByToken.get(tok.tokenId);
-				if (prevEpoch !== undefined && prevEpoch !== b.epoch) {
+				if (prevFeatureEpoch !== undefined && prevFeatureEpoch !== b.epoch) {
 					hist.length = 0;
+				}
+				if (featureTracker) {
+					let curFeatEpoch = prevFeatureEpoch;
+					const resetFeatureToken = () => {
+						featureTracker.reset(tok.tokenId);
+						lastObservedBookSigByToken.delete(tok.tokenId);
+						lastDrainedTradeMsByToken.delete(tok.tokenId);
+						lastObservedTradeKeyByToken.delete(tok.tokenId);
+					};
+					const dFrames =
+						adv.depth_frames?.[tokKey] ??
+						Object.entries(adv.depth_frames ?? {}).find(
+							([k]) => k.toLowerCase() === tokKey.toLowerCase(),
+						)?.[1];
+					const tFrames =
+						adv.trade_frames?.[tokKey] ??
+						Object.entries(adv.trade_frames ?? {}).find(
+							([k]) => k.toLowerCase() === tokKey.toLowerCase(),
+						)?.[1];
+					const isInvalidated = adv.depth_invalidated?.some(
+						(k) => k.toLowerCase() === tokKey.toLowerCase(),
+					);
+					if (isInvalidated && !dFrames?.some((f) => f.invalid)) {
+						featureTracker.observeBook(tok.tokenId, null, nowMs);
+						lastObservedBookSigByToken.delete(tok.tokenId);
+					}
+					type MergedEv =
+						| {
+								readonly kind: "depth";
+								readonly t: number;
+								readonly f: CatalogDepthFrame;
+						  }
+						| {
+								readonly kind: "trade";
+								readonly t: number;
+								readonly tr: CatalogTradeFrame;
+						  };
+					const merged: MergedEv[] = [];
+					for (const f of dFrames ?? []) {
+						if ((bootKey && f.boot_id && f.boot_id !== bootKey) || f.t > nowMs) {
+							continue;
+						}
+						merged.push({ kind: "depth", t: f.t, f });
+					}
+					for (const tr of tFrames ?? []) {
+						if (
+							(bootKey && tr.boot_id && tr.boot_id !== bootKey) ||
+							tr.t > nowMs
+						) {
+							continue;
+						}
+						merged.push({ kind: "trade", t: tr.t, tr });
+					}
+					merged.sort((a, z) =>
+						a.t !== z.t
+							? a.t - z.t
+							: a.kind === "depth"
+								? -1
+								: z.kind === "depth"
+									? 1
+									: 0,
+					);
+					for (const ev of merged) {
+						if (ev.kind === "depth") {
+							const f = ev.f;
+							if (curFeatEpoch !== undefined && curFeatEpoch !== f.epoch) {
+								resetFeatureToken();
+							}
+							curFeatEpoch = f.epoch;
+							if (
+								f.invalid ||
+								f.bid === null ||
+								f.ask === null ||
+								!Number.isFinite(f.bid) ||
+								!Number.isFinite(f.ask) ||
+								f.ask <= f.bid
+							) {
+								featureTracker.observeBook(tok.tokenId, null, f.t);
+								lastObservedBookSigByToken.delete(tok.tokenId);
+								continue;
+							}
+							const sig = bookFeatureSig(f);
+							featureTracker.observeBook(
+								tok.tokenId,
+								{
+									observedAtMs: f.t,
+									bestBid: f.bid,
+									bestBidShares: f.bid_size ?? 0,
+									bestAsk: f.ask,
+									bestAskShares: f.ask_size ?? 0,
+									bidDepthWithin2c: f.bid_depth_2c ?? null,
+									askDepthWithin2c: f.ask_depth_2c ?? null,
+									topBids: f.top_bids ?? null,
+									topAsks: f.top_asks ?? null,
+								},
+								f.t,
+							);
+							lastObservedBookSigByToken.set(tok.tokenId, sig);
+						} else {
+							const tr = ev.tr;
+							featureTracker.observeTrade(tok.tokenId, {
+								observedAtMs: tr.t,
+								price: tr.price,
+								size: tr.size,
+								side: tr.side,
+							});
+							const prevMs =
+								lastDrainedTradeMsByToken.get(tok.tokenId) ??
+								Number.NEGATIVE_INFINITY;
+							if (tr.t > prevMs)
+								lastDrainedTradeMsByToken.set(tok.tokenId, tr.t);
+							lastObservedTradeKeyByToken.set(
+								tok.tokenId,
+								`${tr.t}|${tr.price}|${tr.size}|${tr.side}`,
+							);
+						}
+					}
+					if (curFeatEpoch !== undefined && curFeatEpoch !== b.epoch) {
+						resetFeatureToken();
+					}
+					const snapSig = bookFeatureSig(b);
+					// R2-B1 replay parity: skip unchanged end-of-cycle books so quiet cycles
+					// never inject synthetic 0 logit returns or advance sampleCount.
+					if (lastObservedBookSigByToken.get(tok.tokenId) !== snapSig) {
+						if (
+							b.bid !== null &&
+							b.ask !== null &&
+							Number.isFinite(b.bid) &&
+							Number.isFinite(b.ask) &&
+							b.ask > b.bid
+						) {
+							featureTracker.observeBook(
+								tok.tokenId,
+								{
+									observedAtMs: nowMs,
+									bestBid: b.bid,
+									bestBidShares: b.bid_size ?? 0,
+									bestAsk: b.ask,
+									bestAskShares: b.ask_size ?? 0,
+									bidDepthWithin2c: b.bid_depth_2c ?? null,
+									askDepthWithin2c: b.ask_depth_2c ?? null,
+									topBids: b.top_bids ?? null,
+									topAsks: b.top_asks ?? null,
+								},
+								nowMs,
+							);
+							lastObservedBookSigByToken.set(tok.tokenId, snapSig);
+						} else {
+							featureTracker.observeBook(tok.tokenId, null, nowMs);
+							lastObservedBookSigByToken.delete(tok.tokenId);
+						}
+					}
+					const lt = b.last_trade;
+					if (
+						lt &&
+						lt.t <= nowMs &&
+						lt.t > (lastDrainedTradeMsByToken.get(tok.tokenId) ?? Number.NEGATIVE_INFINITY)
+					) {
+						const ltKey = `${lt.t}|${lt.price}|${lt.size}|${lt.side}`;
+						if (lastObservedTradeKeyByToken.get(tok.tokenId) !== ltKey) {
+							featureTracker.observeTrade(tok.tokenId, {
+								observedAtMs: lt.t,
+								price: lt.price,
+								size: lt.size,
+								side: lt.side,
+							});
+							lastObservedTradeKeyByToken.set(tok.tokenId, ltKey);
+						}
+					}
 				}
 				lastEpochByToken.set(tok.tokenId, b.epoch);
 				if (b.bid !== null && Number.isFinite(b.bid)) {
@@ -3813,6 +4097,7 @@ export async function runCatalogReplay(
 					includeState: true,
 					includeBidDepth2c: needsBidDepth2c,
 					...(wantL2Band ? { includeL2BandCents: 25 } : {}),
+					...(needsStreamingFeatures ? { includeFeatures: true } : {}),
 					...(depthSampleMs !== null
 						? {
 								depthSampleMs,
@@ -3834,7 +4119,15 @@ export async function runCatalogReplay(
 						? { watchFillAccounts: opts.watchFillAccounts }
 						: {}),
 				})
-			: await client.advance(targetMs);
+			: await client.advance(targetMs, {
+					...(needsStreamingFeatures ? { includeFeatures: true } : {}),
+					...(needsStreamingFeatures && depthSampleMs !== null
+						? {
+								depthSampleMs,
+								maxDepthSamplesPerToken: maxDepthSamples,
+							}
+						: {}),
+				});
 		prof.advanceCalls += 1;
 		prof.advanceHttpMs += performance.now() - advT0;
 		lastNowNsBig =
@@ -3872,7 +4165,10 @@ export async function runCatalogReplay(
 				paperBootId: adv.paperBootId,
 			};
 		} else {
-			snap = await client.state(wantL2Band || scoreThisCycle ? 25 : undefined);
+			snap = await client.state(
+				wantL2Band || scoreThisCycle ? 25 : undefined,
+				needsStreamingFeatures,
+			);
 			handleBootTransition(snap.paperBootId || snap.boot_id || null, nowMs);
 		}
 		const bootChanged =
@@ -4476,7 +4772,12 @@ export async function runCatalogReplay(
 						weatherSpec && metarTimeline
 							? metarTimeline.at(weatherSpec, nowMs)
 							: null;
-					const rmPlan = planRewardsMakerQuotes({
+					const rmCfg = arm.config as RewardsMakerConfig;
+					const rmFeatures =
+						rmCfg.regimeFreezeEnabled === true
+							? featuresForMarket(m, nowMs, null)
+							: undefined;
+					const rmPlan = planRewardsMakerWithFeatures({
 						input: {
 							conditionId: m.conditionId,
 							yesTokenId: m.tokens[0].tokenId,
@@ -4520,8 +4821,14 @@ export async function runCatalogReplay(
 							metadataObservedAtMs: pit.hasParams ? nowMs : null,
 							accountObservedAtMs: nowMs,
 							weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+							...(rmFeatures !== undefined
+								? {
+										yesFeatures: rmFeatures[m.tokens[0].tokenId] ?? null,
+										noFeatures: rmFeatures[m.tokens[1].tokenId] ?? null,
+									}
+								: {}),
 						},
-						config: arm.config as RewardsMakerConfig,
+						config: rmCfg,
 					});
 					arm.refusedByReason[rmPlan.reason] =
 						(arm.refusedByReason[rmPlan.reason] ?? 0) + 1;
@@ -4574,6 +4881,10 @@ export async function runCatalogReplay(
 					fairA = null;
 					gameKey = "rewards";
 				} else {
+					const rewardsStreamingFeatures =
+						mmCfg.rewardsBand?.regimeFreezeEnabled === true
+							? featuresForMarket(m, nowMs, null)
+							: undefined;
 					const plan = planRewardsOverlay(
 						{
 							nowMs,
@@ -4594,6 +4905,9 @@ export async function runCatalogReplay(
 									: null,
 								weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 							},
+							...(rewardsStreamingFeatures !== undefined
+								? { streamingFeatures: rewardsStreamingFeatures }
+								: {}),
 						},
 						mmCfg,
 					);
@@ -4615,6 +4929,12 @@ export async function runCatalogReplay(
 					startByCond.get(m.conditionId) ?? null,
 					nowMs,
 				);
+				const v3Cfg = mmCfg as unknown as MarketMakerV3Config;
+				const v3Features =
+					v3Cfg.regimeFreezeEnabled === true ||
+					v3Cfg.cycleMode === "logit_oscillator"
+						? featuresForMarket(m, nowMs, externalFair)
+						: undefined;
 				const v3Input: MarketMakerV3Input = {
 					nowMs,
 					conditionId: m.conditionId,
@@ -4624,11 +4944,9 @@ export async function runCatalogReplay(
 					ownOrders,
 					externalFair,
 					endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
+					...(v3Features !== undefined ? { features: v3Features } : {}),
 				};
-				const v3Plan = planV3Intelligent(
-					v3Input,
-					mmCfg as unknown as MarketMakerV3Config,
-				);
+				const v3Plan = planV3Intelligent(v3Input, v3Cfg);
 				const rk = v3Plan.detail
 					? `${v3Plan.reason}:${v3Plan.detail}`
 					: v3Plan.reason;
@@ -5988,6 +6306,12 @@ export async function runCatalogReplay(
 									startByCond.get(m.conditionId) ?? null,
 									curNowMs,
 								);
+								const v3Cfg = mmCfg as unknown as MarketMakerV3Config;
+								const v3Features =
+									v3Cfg.regimeFreezeEnabled === true ||
+									v3Cfg.cycleMode === "logit_oscillator"
+										? featuresForMarket(m, curNowMs, externalFair)
+										: undefined;
 								const v3Input: MarketMakerV3Input = {
 									nowMs: curNowMs,
 									conditionId: m.conditionId,
@@ -5997,12 +6321,12 @@ export async function runCatalogReplay(
 									ownOrders,
 									externalFair,
 									endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
+									...(v3Features !== undefined ? { features: v3Features } : {}),
 								};
-								const v3Cfg = mmCfg as unknown as MarketMakerV3Config;
 								const stale = staleOwnedV3Bids(v3Input, v3Cfg);
-								if (stale.length === 0) continue;
 								const v3Plan = planV3Intelligent(v3Input, v3Cfg);
 								if (
+									stale.length === 0 &&
 									v3Plan.status !== "blocked" &&
 									v3Plan.cancels.length === 0
 								) {
@@ -6011,7 +6335,17 @@ export async function runCatalogReplay(
 								for (const c of stale) {
 									staleIds.add(c.orderId);
 								}
+								// R2-B2 parity with live runtime.ts:1232-1243: include regime_freeze cancels.
+								for (const c of v3Plan.cancels) {
+									if (c.reason === "regime_freeze") {
+										staleIds.add(c.orderId);
+									}
+								}
 							} else if (hasRewardsBand) {
+								const rewardsStreamingFeatures =
+									mmCfg.rewardsBand?.regimeFreezeEnabled === true
+										? featuresForMarket(m, curNowMs, null)
+										: undefined;
 								const rewardsInput = {
 									nowMs: curNowMs,
 									conditionId: m.conditionId,
@@ -6031,6 +6365,9 @@ export async function runCatalogReplay(
 											: null,
 										weatherObservedAtMs: weatherState?.observedAtMs ?? null,
 									},
+									...(rewardsStreamingFeatures !== undefined
+										? { streamingFeatures: rewardsStreamingFeatures }
+										: {}),
 								};
 								const stale = staleOwnedRewardsBids(rewardsInput, mmCfg);
 								if (stale.length === 0) continue;
@@ -6043,6 +6380,11 @@ export async function runCatalogReplay(
 								}
 								for (const c of stale) {
 									staleIds.add(c.orderId);
+								}
+								for (const c of rewardsPlan.cancels) {
+									if (c.reason === "regime_freeze") {
+										staleIds.add(c.orderId);
+									}
 								}
 							} else {
 								const game = gameStateAt(

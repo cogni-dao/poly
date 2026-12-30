@@ -43,6 +43,7 @@ export const MarketMakerRewardsBandSchema = z
 		skewEnabled: z.boolean().optional(),
 		dropCancelEager: z.boolean().optional(),
 		maxEventSumProb: z.number().gt(0).lte(2).optional(),
+		regimeFreezeEnabled: z.boolean().optional(),
 	})
 	.strict();
 
@@ -110,6 +111,8 @@ export const MarketMakerPlannerConfigSchema = z
 		sellUnwindEnabled: z.boolean().optional(),
 		// Opt-in FIFO matched-pair decoupling for marketCapUsd (task.1791071408); no Zod default (ABSENT_IS_OLD).
 		netExposureCap: z.boolean().optional(),
+		// Opt-in Layer 2 pricing-regime defensive freeze (task.1791071432); no Zod default (ABSENT_IS_OLD).
+		regimeFreezeEnabled: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -121,6 +124,7 @@ export const MarketMakerPlannerConfigSchema = z
 			"adverseFreezeCents",
 			"sellUnwindEnabled",
 			"netExposureCap",
+			"regimeFreezeEnabled",
 		] as const;
 		if (cfg.engineVersion !== "v3") {
 			for (const key of v3OnlyKeys) {
@@ -376,6 +380,7 @@ export const RewardsMakerPlannerConfigSchema = z
 		minMid: z.number().gt(0).lt(0.5).default(0.1),
 		maxMid: z.number().gt(0.5).lt(1).default(0.9),
 		minHoursToExpiry: z.number().positive().max(72).default(1.5),
+		regimeFreezeEnabled: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {

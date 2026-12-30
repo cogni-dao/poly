@@ -20,4 +20,4 @@
  */
 
 export const REWARDS_MAKER_PLANNER_DIGEST =
-	"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe";
+	"sha256:c0bc14f2d9f0eb3f98b28df66dc3ff10f92548d66b99bbcd363a3c24f3d0e013";

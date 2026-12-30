@@ -35,7 +35,12 @@ export {
 	type RewardsMakerInput,
 	type RewardsMakerOpenOrder,
 	type RewardsMakerPlan,
+	type RewardsMakerPricingRegime,
 	type RewardsMakerReason,
 	type RewardsMakerWeatherFloor,
 } from "./planner/plan";
 export { REWARDS_MAKER_REASON_CLASSES } from "./reason-classes";
+export {
+	planRewardsMakerWithFeatures,
+	type RewardsMakerFeatureInput,
+} from "./regime-gate";

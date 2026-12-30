@@ -290,7 +290,7 @@ describe("metar-weather-ranker/v1", () => {
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
-			"sha256:14314672a4ae43a8deb428ddc4875adb89b723b648b4d6e14b5689295fc9fcfe",
+			"sha256:c0bc14f2d9f0eb3f98b28df66dc3ff10f92548d66b99bbcd363a3c24f3d0e013",
 		);
 	});
 });

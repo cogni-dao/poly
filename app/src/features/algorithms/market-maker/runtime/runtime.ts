@@ -83,18 +83,20 @@ import {
 	planRewardsOverlay,
 	staleOwnedRewardsBids,
 } from "../rewards-overlay";
-import {
-	type MarketMakerExternalFairFact,
-	type MarketMakerV3Config,
-	type MarketMakerV3OwnOrder,
-	planV3Intelligent,
-	staleOwnedV3Bids,
-	type V3IntelligentPlan,
+import type {
+	MarketMakerExternalFairFact,
+	MarketMakerV3Config,
+	MarketMakerV3Input,
+	MarketMakerV3OwnOrder,
+	V3IntelligentPlan,
 } from "../v3-intelligent";
+import { planV3Intelligent, staleOwnedV3Bids } from "../v3-intelligent";
 
 type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
+	readonly features?: MarketMakerV3Input["features"];
+	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -111,6 +113,8 @@ type MarketMakerCombinedConfig = Omit<
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
 		| "netExposureCap"
+		| "regimeFreezeEnabled"
+		| "cycleMode"
 	>;
 
 export type { MarketMakerExternalFairFact };
@@ -837,6 +841,21 @@ export function createMarketMakerRuntime(
 				facts.conditionId === deps.assignment.conditionId &&
 				facts.externalFair !== undefined
 					? { externalFair: facts.externalFair }
+					: {}),
+				...(isV3 &&
+				(deps.assignment.config.regimeFreezeEnabled === true ||
+					deps.assignment.config.cycleMode === "logit_oscillator") &&
+				facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.streamingFeatures !== undefined
+					? { features: facts.streamingFeatures }
+					: {}),
+				...(isRewardsBand &&
+				deps.assignment.config.rewardsBand?.regimeFreezeEnabled === true &&
+				facts !== null &&
+				facts.conditionId === deps.assignment.conditionId &&
+				facts.streamingFeatures !== undefined
+					? { streamingFeatures: facts.streamingFeatures }
 					: {}),
 			} as MarketMakerCombinedInput,
 		};

@@ -52,7 +52,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from nautilus_trader.model.book import OrderBook
 from nautilus_trader.model.data import OrderBookDelta, OrderBookDeltas, TradeTick
-from nautilus_trader.model.enums import BookType, RecordFlag
+from nautilus_trader.model.enums import AggressorSide, BookType, RecordFlag
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.instruments import BinaryOption
 
@@ -286,6 +286,82 @@ class TapeRoot:
         self.end_ns = max(ends) if ends else (max(seen) if seen else 0)
 
 
+def ask_depth_within_2c(book: Any, ask_val: float | None) -> float | None:
+    """Sum positive finite ask liquidity within 2 cents of `ask_val`.
+
+    Mirrors `polymarket.book-tracker.ts:210-218`: skips non-finite prices
+    before checking the early-break cutoff so NaN/+inf never stop scanning.
+    """
+    if ask_val is None or not math.isfinite(ask_val):
+        return None
+    cutoff = ask_val + 0.02 + 1e-9
+    total = 0.0
+    for lvl in book.asks():
+        px = lvl.price.as_double()
+        if not math.isfinite(px):
+            continue
+        if px > cutoff:
+            break
+        sz = float(lvl.size())
+        if math.isfinite(sz) and sz > 0:
+            total += sz
+    return float(total)
+
+
+def top_book_levels(
+    book: Any,
+    max_levels: int = 5,
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Return up to `max_levels` valid `(bids, asks)` with `0 < px < 1, sz > 0`.
+
+    Mirrors `polymarket.book-tracker.ts:345-356`: bids descending, asks ascending.
+    """
+    cap = max(0, int(max_levels))
+    if cap == 0:
+        return ([], [])
+    bids: list[dict[str, float]] = []
+    for lvl in book.bids():
+        px = lvl.price.as_double()
+        if not math.isfinite(px) or px <= 0 or px >= 1:
+            continue
+        sz = float(lvl.size())
+        if math.isfinite(sz) and sz > 0:
+            bids.append({"price": float(px), "size": sz})
+            if len(bids) >= cap:
+                break
+    asks: list[dict[str, float]] = []
+    for lvl in book.asks():
+        px = lvl.price.as_double()
+        if not math.isfinite(px) or px <= 0 or px >= 1:
+            continue
+        sz = float(lvl.size())
+        if math.isfinite(sz) and sz > 0:
+            asks.append({"price": float(px), "size": sz})
+            if len(asks) >= cap:
+                break
+    return (bids, asks)
+
+
+def _format_trade_tick(obj: Any, ts_ns: int) -> Optional[dict[str, Any]]:
+    """Map `TradeTick` aggressor side to live `WsTradeEvent` side; drop `NO_AGGRESSOR`."""
+    if obj.aggressor_side == AggressorSide.BUYER:
+        side = "BUY"
+    elif obj.aggressor_side == AggressorSide.SELLER:
+        side = "SELL"
+    else:
+        return None
+    px = obj.price.as_double()
+    sz = obj.size.as_double()
+    if not math.isfinite(px) or px <= 0 or px >= 1 or not math.isfinite(sz) or sz <= 0:
+        return None
+    return {
+        "t": ts_ns // 1_000_000,
+        "price": float(px),
+        "size": float(sz),
+        "side": side,
+    }
+
+
 def bid_depth_within_2c(book: Any, bid_val: float | None) -> float | None:
     """Sum positive finite bid liquidity within 2 cents of `bid_val`.
 
@@ -387,6 +463,7 @@ class _BootState:
         self.raw: set[Any] = set()
         self.epochs: dict[Any, int] = defaultdict(int)
         self.book_seq: dict[Any, int] = defaultdict(int)
+        self.last_trades: dict[Any, dict[str, Any]] = {}
 
 
 class CatalogFeed:
@@ -427,6 +504,10 @@ class CatalogFeed:
         self._depth_frames: dict[str, deque[dict[str, Any]]] = {}
         self._depth_invalidated: set[str] = set()
         self._last_depth_ms: dict[str, int] = {}
+        self._include_feature_fields = False
+        self._capture_trades = False
+        self._max_trade_samples = 64
+        self._trade_frames: dict[str, deque[dict[str, Any]]] = {}
         self.start_ns = min((r.start_ns for r in self.roots), default=0)
         self.end_ns = max((r.end_ns for r in self.roots), default=0)
         self._now = self.start_ns
@@ -592,13 +673,39 @@ class CatalogFeed:
             return self._boot_id_fn()
         return self.active_boot
 
-    def configure_depth_sampling(self, depth_sample_ms: Optional[int], max_samples: int = 16) -> None:
-        if self._depth_sample_ms != depth_sample_ms or self._max_depth_samples != max_samples:
+    def configure_depth_sampling(
+        self,
+        depth_sample_ms: Optional[int],
+        max_samples: int = 16,
+        *,
+        include_features: bool = False,
+    ) -> None:
+        if (
+            self._depth_sample_ms != depth_sample_ms
+            or self._max_depth_samples != max_samples
+            or self._include_feature_fields != include_features
+        ):
             self._depth_sample_ms = depth_sample_ms
             self._max_depth_samples = max_samples
+            self._include_feature_fields = include_features
             self._depth_frames.clear()
             self._depth_invalidated.clear()
             self._last_depth_ms.clear()
+
+    def configure_trade_capture(self, enabled: bool, max_samples: int = 64) -> None:
+        if self._capture_trades != enabled or self._max_trade_samples != max_samples:
+            self._capture_trades = enabled
+            self._max_trade_samples = max_samples
+            self._trade_frames.clear()
+
+    def drain_trade_frames(self) -> dict[str, list[dict[str, Any]]]:
+        frames = {key: list(dq) for key, dq in sorted(self._trade_frames.items()) if dq}
+        self._trade_frames.clear()
+        return frames
+
+    def last_trade(self, iid: Any) -> Optional[dict[str, Any]]:
+        trade = self._state().last_trades.get(iid)
+        return dict(trade) if trade is not None else None
 
     def drain_depth_frames(self) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
         frames = {key: list(dq) for key, dq in sorted(self._depth_frames.items()) if dq}
@@ -620,17 +727,22 @@ class CatalogFeed:
         else:
             # Clear prior buffered samples so no stale pre-invalid frame survives.
             dq.clear()
-        dq.append(
-            {
-                "t": ts_ns // 1_000_000,
-                "bid": None,
-                "ask": None,
-                "bid_depth_2c": None,
-                "epoch": self.epoch(iid),
-                "boot_id": self._current_boot_id(),
-                "invalid": True,
-            }
-        )
+        frame: dict[str, Any] = {
+            "t": ts_ns // 1_000_000,
+            "bid": None,
+            "ask": None,
+            "bid_depth_2c": None,
+            "epoch": self.epoch(iid),
+            "boot_id": self._current_boot_id(),
+            "invalid": True,
+        }
+        if self._include_feature_fields:
+            frame["bid_size"] = None
+            frame["ask_size"] = None
+            frame["ask_depth_2c"] = None
+            frame["top_bids"] = None
+            frame["top_asks"] = None
+        dq.append(frame)
 
     def _maybe_sample_depth(self, iid: InstrumentId, book: OrderBook, ts_ns: int) -> None:
         if self._depth_sample_ms is None or not self.book_ready(iid):
@@ -662,16 +774,24 @@ class CatalogFeed:
         if dq is None:
             dq = deque(maxlen=self._max_depth_samples)
             self._depth_frames[key] = dq
-        dq.append(
-            {
-                "t": ev_ms,
-                "bid": bid_val,
-                "ask": ask_val,
-                "bid_depth_2c": depth,
-                "epoch": self.epoch(iid),
-                "boot_id": self._current_boot_id(),
-            }
-        )
+        frame: dict[str, Any] = {
+            "t": ev_ms,
+            "bid": bid_val,
+            "ask": ask_val,
+            "bid_depth_2c": depth,
+            "epoch": self.epoch(iid),
+            "boot_id": self._current_boot_id(),
+        }
+        if self._include_feature_fields:
+            bid_sz = book.best_bid_size()
+            ask_sz = book.best_ask_size()
+            top_bids, top_asks = top_book_levels(book, 5)
+            frame["bid_size"] = bid_sz.as_double() if bid_sz is not None else None
+            frame["ask_size"] = ask_sz.as_double() if ask_sz is not None else None
+            frame["ask_depth_2c"] = ask_depth_within_2c(book, ask_val)
+            frame["top_bids"] = top_bids
+            frame["top_asks"] = top_asks
+        dq.append(frame)
 
     def _flush_venue(self) -> None:
         if self.venue is not None and hasattr(self.venue, "flush_replay_batch"):
@@ -921,6 +1041,7 @@ class CatalogFeed:
         self._depth_frames.clear()
         self._depth_invalidated.clear()
         self._last_depth_ms.clear()
+        self._trade_frames.clear()
         old = self._active
         self.boot_changes.append(
             {
@@ -973,8 +1094,20 @@ class CatalogFeed:
             if live:
                 self._maybe_sample_depth(iid, book, ts_ns)
                 self.venue.on_deltas(obj)
-        elif live:
-            self.venue.on_trade(obj)
+        elif kind == "trade":
+            iid = obj.instrument_id
+            formatted = _format_trade_tick(obj, ts_ns)
+            if formatted is not None:
+                state.last_trades[iid] = formatted
+                if live and self._capture_trades:
+                    key = str(iid)
+                    dq = self._trade_frames.get(key)
+                    if dq is None:
+                        dq = deque(maxlen=self._max_trade_samples)
+                        self._trade_frames[key] = dq
+                    dq.append({**formatted, "boot_id": self._current_boot_id()})
+            if live:
+                self.venue.on_trade(obj)
 
     def _marker(self, idx: int, state: _BootState, m: dict[str, Any], live: bool) -> None:
         kind = m["kind"]
@@ -994,6 +1127,8 @@ class CatalogFeed:
             if live:
                 self._flush_venue()
                 self._invalidate_depth(iid, m["ts_ns"])
+                self._trade_frames.pop(str(iid), None)
+            state.last_trades.pop(iid, None)
             state.subscribed.add(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
@@ -1002,8 +1137,10 @@ class CatalogFeed:
             if live:
                 self._flush_venue()
                 self._invalidate_depth(iid, m["ts_ns"])
+                self._trade_frames.pop(str(iid), None)
                 if hasattr(self.venue, "on_unsubscribe"):
                     self.venue.on_unsubscribe(iid, m["ts_ns"])
+            state.last_trades.pop(iid, None)
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
@@ -1018,6 +1155,8 @@ class CatalogFeed:
             if live:
                 self._flush_venue()
                 self._invalidate_depth(iid, m["ts_ns"])
+                self._trade_frames.pop(str(iid), None)
+            state.last_trades.pop(iid, None)
             # NautilusTrader drops its local book on a tick-size change and the
             # next raw snapshot starts it afresh, at the new price precision.
             state.raw.discard(iid)
@@ -1031,6 +1170,8 @@ class CatalogFeed:
                 if live:
                     self._flush_venue()
                     self._invalidate_depth(iid, m["ts_ns"])
+                    self._trade_frames.pop(str(iid), None)
+                state.last_trades.pop(iid, None)
                 state.raw.discard(iid)
                 state.epochs[iid] += 1
                 state.book_seq[iid] += 1

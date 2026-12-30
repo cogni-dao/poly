@@ -37,6 +37,10 @@ import {
 } from "@/features/algorithms/selectors";
 import { measureAssignmentRisk } from "@/features/assignment-guards/limits";
 import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
+import {
 	ALLOWED_QUOTE_POSITION_BRANCHES,
 	ISO_TIMESTAMPTZ_SQL_RE,
 	SELF_MANAGED_REWARDS_SWEEP_AFTER_MINUTES,
@@ -200,6 +204,10 @@ describe("P2 rewards convergence digests & schemas (task.1791071363)", () => {
 		const computed = logicalTreeHashFromPaths([
 			...listFlatFiles(PLANNER_DIR),
 			OVERLAY_FILE,
+			path.resolve(
+				PLANNER_DIR,
+				"../../../market-features/pricing-regime-classifier.ts",
+			),
 			...listFlatFiles(REWARDS_RANKER_RULES_DIR),
 		]);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(computed);
@@ -1423,5 +1431,191 @@ describe("task.1791071401 MarketMakerControlPolicySchema rewards/expiry selector
 				config: DEFAULT_MARKET_MAKER_CONFIG,
 			}).success,
 		).toBe(true);
+	});
+});
+
+function makeRewardsStreamingSnapshot(
+	nowMs: number,
+	mode: "chop" | "warmup" | "toxic",
+): StreamingFeatureSnapshot {
+	const eng = createStreamingFeatureEngine();
+	const count = mode === "warmup" ? 6 : 20;
+	for (let i = 0; i < count; i++) {
+		const t = nowMs - (count - 1 - i) * (mode === "toxic" ? 500 : 5_000);
+		const bid = mode === "toxic" ? (i % 2 === 0 ? 0.45 : 0.5) : i % 2 === 0 ? 0.49 : 0.491;
+		eng.observeBook(
+			{
+				observedAtMs: t,
+				bestBid: bid,
+				bestBidShares: 100,
+				bestAsk: bid + 0.02,
+				bestAskShares: 100,
+			},
+			t,
+		);
+	}
+	return eng.snapshot(nowMs);
+}
+
+describe("rewards-overlay Layer 2 regimeFreezeEnabled & Gate 5 parity (task.1791071432)", () => {
+	it("preserves ABSENT_IS_OLD split/join and stores streamingFeatures strictly in runFacts", () => {
+		const bare = baseRewardsInput();
+		const sBare = splitMarketMakerRewardsInput(bare);
+		expect("streamingFeatures" in sBare.facts).toBe(false);
+		expect("streamingFeatures" in sBare.runFacts).toBe(false);
+		expect(joinMarketMakerRewardsInput(sBare.facts, sBare.runFacts)).toEqual(bare);
+
+		const snap = makeRewardsStreamingSnapshot(NOW, "chop");
+		const withFeat = baseRewardsInput({
+			streamingFeatures: { "yes-1": snap, "no-1": snap },
+		});
+		const sFeat = splitMarketMakerRewardsInput(withFeat);
+		expect("streamingFeatures" in sFeat.facts).toBe(false);
+		expect(sFeat.runFacts.streamingFeatures).toEqual({ "yes-1": snap, "no-1": snap });
+		expect(joinMarketMakerRewardsInput(sFeat.facts, sFeat.runFacts)).toEqual(withFeat);
+	});
+
+	it("refuses flat openings on missing/stale/warming/toxic and preserves hedge-only + deterministic precedence", () => {
+		const cfg = baseRewardsConfig({
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				regimeFreezeEnabled: true,
+			},
+		});
+		const missing = planRewardsOverlay(baseRewardsInput(), cfg);
+		expect(missing.status).toBe("refused");
+		expect(missing.reason).toBe("regime_freeze");
+		expect(missing.detail).toBe("streaming_features_missing");
+
+		const staleSnap = makeRewardsStreamingSnapshot(NOW - 60_000, "chop");
+		const stale = planRewardsOverlay(
+			baseRewardsInput({
+				streamingFeatures: { "yes-1": staleSnap, "no-1": staleSnap },
+			}),
+			cfg,
+		);
+		expect(stale.reason).toBe("regime_freeze");
+		expect(stale.detail).toBe("streaming_features_stale");
+
+		const warmSnap = makeRewardsStreamingSnapshot(NOW, "warmup");
+		const warming = planRewardsOverlay(
+			baseRewardsInput({
+				streamingFeatures: { "yes-1": warmSnap, "no-1": warmSnap },
+			}),
+			cfg,
+		);
+		expect(warming.reason).toBe("regime_freeze");
+		expect(warming.detail).toBe("regime_warming_up");
+
+		const toxicSnap = makeRewardsStreamingSnapshot(NOW, "toxic");
+		const toxicFlat = planRewardsOverlay(
+			baseRewardsInput({
+				streamingFeatures: { "yes-1": toxicSnap, "no-1": toxicSnap },
+			}),
+			cfg,
+		);
+		expect(toxicFlat.status).toBe("refused");
+		expect(toxicFlat.reason).toBe("regime_freeze");
+
+		// Heavy YES holding keeps FIFO-capped NO hedge live with regime_freeze_hedge_only.
+		const hedgeInp = baseRewardsInput({
+			account: {
+				holdings: [
+					{
+						tokenId: "yes-1",
+						shares: 10,
+						costUsdc: 4.9,
+						lots: [{ shares: 10, costUsdc: 4.9 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW - 1_000,
+			},
+			streamingFeatures: { "yes-1": toxicSnap, "no-1": toxicSnap },
+		});
+		const hedgePlan = planRewardsOverlay(hedgeInp, cfg);
+		expect(hedgePlan.status).toBe("quoted");
+		expect(hedgePlan.detail).toBe("regime_freeze_hedge_only");
+		expect(hedgePlan.intents.map((i) => i.tokenId)).toEqual(["no-1"]);
+
+		// Precedence: extreme_odds beats regime_freeze when both apply.
+		const extremeInp = baseRewardsInput({
+			tokens: [
+				{
+					...baseRewardsInput().tokens[0]!,
+					book: { bestBid: 0.1, bestAsk: 0.12, bestBidShares: 100, bestAskShares: 100, observedAtMs: NOW - 1_000 },
+				},
+				{
+					...baseRewardsInput().tokens[1]!,
+					book: { bestBid: 0.88, bestAsk: 0.9, bestBidShares: 100, bestAskShares: 100, observedAtMs: NOW - 1_000 },
+				},
+			],
+			streamingFeatures: { "yes-1": toxicSnap, "no-1": toxicSnap },
+		});
+		expect(planRewardsOverlay(extremeInp, cfg).reason).toBe("extreme_odds");
+	});
+
+	it("preserves Gate 5 hedgeOnly clamp and staleOwnedRewardsBids parity at scale=100 and scale=1000", () => {
+		const toxicSnap = makeRewardsStreamingSnapshot(NOW, "toxic");
+		const cfg = baseRewardsConfig({
+			rewardsBand: {
+				quoteOffsetFraction: 0.35,
+				maxQuoteOffsetCents: 1.5,
+				staleBookMs: 45_000,
+				requoteTicks: 2,
+				minHoursToExpiry: 2,
+				regimeFreezeEnabled: true,
+			},
+		});
+		const run = (tickSize: number) => {
+			const inp = baseRewardsInput({
+				tokens: [
+					{
+						...baseRewardsInput().tokens[0]!,
+						metadata: { ...baseRewardsInput().tokens[0]!.metadata!, tickSize },
+					},
+					{
+						...baseRewardsInput().tokens[1]!,
+						metadata: { ...baseRewardsInput().tokens[1]!.metadata!, tickSize },
+					},
+				],
+				account: {
+					holdings: [
+						{
+							tokenId: "yes-1",
+							shares: 10,
+							costUsdc: 5.0,
+							lots: [{ shares: 10, costUsdc: 5.0 }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW - 1_000,
+				},
+				ownOrders: [
+					{ orderId: "heavy-open", tokenId: "yes-1", level: 1, limitPrice: 0.49, shares: 10, placedAtMs: NOW - 1_000 },
+					{ orderId: "light-ok", tokenId: "no-1", level: 1, limitPrice: 0.48, shares: 10, placedAtMs: NOW - 1_000 },
+				],
+				streamingFeatures: { "yes-1": toxicSnap, "no-1": toxicSnap },
+			});
+			return {
+				plan: planRewardsOverlay(inp, cfg),
+				stale: staleOwnedRewardsBids(inp, cfg),
+				unknownStale: staleOwnedRewardsBids({ ...inp, streamingFeatures: undefined }, cfg),
+			};
+		};
+		const r100 = run(0.01);
+		const r1000 = run(0.001);
+		// Heavy basis=0.50, maxHedgePairSum=0.98 => hedgeCap=0.48 (< topB.bid 0.49).
+		expect(r100.plan.quotes.find((q) => q.tokenId === "no-1")?.limitPrice).toBe(0.48);
+		expect(r1000.plan.quotes.find((q) => q.tokenId === "no-1")?.limitPrice).toBe(0.48);
+		expect(r100.stale.map((c) => [c.orderId, c.reason])).toEqual([["heavy-open", "regime_freeze"]]);
+		expect(r1000.stale.map((c) => [c.orderId, c.reason])).toEqual([["heavy-open", "regime_freeze"]]);
+		// UNKNOWN_IS_NOT_STALE when streamingFeatures are absent.
+		expect(r100.unknownStale).toEqual([]);
+		expect(r1000.unknownStale).toEqual([]);
 	});
 });

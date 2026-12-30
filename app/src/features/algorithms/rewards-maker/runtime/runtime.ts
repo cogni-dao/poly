@@ -14,6 +14,7 @@
  * @public
  */
 
+import type { StreamingFeatureSnapshot } from "@/features/market-features";
 import type {
 	MarketExposureRow,
 	QuoteDecision,
@@ -64,6 +65,8 @@ export interface RewardsMakerMarketFacts {
 	readonly bookObservedAtMs: number | null;
 	readonly metadataObservedAtMs: number | null;
 	readonly weatherObservedAtMs: number | null;
+	readonly yesFeatures?: StreamingFeatureSnapshot | null | undefined;
+	readonly noFeatures?: StreamingFeatureSnapshot | null | undefined;
 }
 
 export interface RewardsMakerRewardParamsUpdate {
@@ -257,7 +260,10 @@ export function createRewardsMakerRuntime(
 			}),
 		);
 
-		const rawInput: RewardsMakerInput = {
+		const rawInput: RewardsMakerInput & {
+			readonly yesFeatures?: StreamingFeatureSnapshot | null | undefined;
+			readonly noFeatures?: StreamingFeatureSnapshot | null | undefined;
+		} = {
 			conditionId: facts.conditionId,
 			yesTokenId: facts.yesTokenId,
 			noTokenId: facts.noTokenId,
@@ -277,6 +283,16 @@ export function createRewardsMakerRuntime(
 			metadataObservedAtMs: facts.metadataObservedAtMs,
 			accountObservedAtMs: exposureObservedAtMs,
 			weatherObservedAtMs: facts.weatherObservedAtMs,
+			...(deps.assignment.config.regimeFreezeEnabled === true
+				? {
+						...(facts.yesFeatures !== undefined
+							? { yesFeatures: facts.yesFeatures }
+							: {}),
+						...(facts.noFeatures !== undefined
+							? { noFeatures: facts.noFeatures }
+							: {}),
+					}
+				: {}),
 		};
 
 		if (!ids.revisionValid || !ids.parsedConfig.success) {

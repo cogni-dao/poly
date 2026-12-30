@@ -31,9 +31,14 @@ import {
 	evaluateAlgorithm,
 } from "@/features/algorithms";
 import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
+import {
 	DEFAULT_REWARDS_MAKER_CONFIG,
 	joinRewardsMakerInput,
 	planRewardsMakerQuotes,
+	planRewardsMakerWithFeatures,
 	REWARDS_MAKER_ALGORITHM_ID,
 	REWARDS_MAKER_REASON_CLASSES,
 	type RewardsMakerConfig,
@@ -3566,6 +3571,92 @@ describe("Wave 6 — bounded Avellaneda-Stoikov inventory skew (rewards-maker/v2
 		expect(def.codeVersion).toBe("rewards-maker/v2");
 		expect(REWARDS_MAKER_PLANNER_DIGEST).not.toBe(
 			"sha256:6f067465f30e7e6de70143a5c9362b52759dc4dcb473175022b911edfdc10a87",
+		);
+	});
+
+	it("enforces ABSENT_IS_OLD, strict dual-token regimeFreezeEnabled, and Gate 5 scale parity", () => {
+		const snapFor = (mode: "chop" | "warmup" | "toxic", atMs = NOW): StreamingFeatureSnapshot => {
+			const eng = createStreamingFeatureEngine();
+			const n = mode === "warmup" ? 6 : 20;
+			for (let i = 0; i < n; i++) {
+				const t = atMs - (n - 1 - i) * (mode === "toxic" ? 500 : 5_000);
+				const bid = mode === "toxic" ? (i % 2 === 0 ? 0.45 : 0.5) : 0.49;
+				eng.observeBook(
+					{ observedAtMs: t, bestBid: bid, bestBidShares: 100, bestAsk: bid + 0.02, bestAskShares: 100 },
+					t,
+				);
+			}
+			return eng.snapshot(atMs);
+		};
+
+		// ABSENT_IS_OLD: default config omits regimeFreezeEnabled; split/join round-trips cleanly.
+		expect(DEFAULT_REWARDS_MAKER_CONFIG.regimeFreezeEnabled).toBeUndefined();
+		const def = ALGORITHM_DEFINITIONS[REWARDS_MAKER_ALGORITHM_ID];
+		const bare = baseInput();
+		const sBare = def.splitInput(bare);
+		expect("yesFeatures" in (sBare.runFacts as Record<string, unknown>)).toBe(false);
+		expect(def.joinInput(sBare.facts, sBare.runFacts)).toEqual(bare);
+
+		const chopSnap = snapFor("chop");
+		const warmSnap = snapFor("warmup");
+		const toxicSnap = snapFor("toxic");
+		const staleSnap = snapFor("chop", NOW - 60_000);
+
+		const cfg = baseConfig({ regimeFreezeEnabled: true });
+		// Strict dual-token: missing noFeatures fails closed.
+		const oneToken = planRewardsMakerWithFeatures({
+			input: { ...baseInput(), yesFeatures: chopSnap, noFeatures: null },
+			config: cfg,
+		});
+		expect(oneToken.status).toBe("skipped");
+		expect(oneToken.reason).toBe("regime_freeze");
+
+		// Stale second token fails closed.
+		const staleSecond = planRewardsMakerWithFeatures({
+			input: { ...baseInput(), yesFeatures: chopSnap, noFeatures: staleSnap },
+			config: cfg,
+		});
+		expect(staleSecond.reason).toBe("regime_freeze");
+
+		// Warmup abstains.
+		const warming = planRewardsMakerWithFeatures({
+			input: { ...baseInput(), yesFeatures: chopSnap, noFeatures: warmSnap },
+			config: cfg,
+		});
+		expect(warming.reason).toBe("regime_freeze");
+
+		// Toxic regime cancels open orders with regime_freeze.
+		const toxic = planRewardsMakerWithFeatures({
+			input: {
+				...baseInput({
+					openOrders: [
+						{ orderId: "o1", tokenId: "yes-token", side: "BUY", price: 0.48, shares: 10, placedAtMs: NOW - 1_000 },
+					],
+				}),
+				yesFeatures: toxicSnap,
+				noFeatures: chopSnap,
+			},
+			config: cfg,
+		});
+		expect(toxic.status).toBe("skipped");
+		expect(toxic.reason).toBe("regime_freeze");
+		expect(toxic.cancellations).toEqual([
+			{ orderId: "o1", tokenId: "yes-token", reason: "regime_freeze" },
+		]);
+
+		// Calm dual-token quotes identically at scale=100 and scale=1000 via definition seam.
+		const calm100 = def.decide(
+			{ ...baseInput({ tickSize: 0.01 }), yesFeatures: chopSnap, noFeatures: chopSnap },
+			cfg,
+		);
+		const calm1000 = def.decide(
+			{ ...baseInput({ tickSize: 0.001 }), yesFeatures: chopSnap, noFeatures: chopSnap },
+			cfg,
+		);
+		expect(calm100.status).toBe("ready");
+		expect(calm1000.status).toBe("ready");
+		expect(calm100.orders.map((o) => o.limit_price)).toEqual(
+			calm1000.orders.map((o) => o.limit_price),
 		);
 	});
 });
