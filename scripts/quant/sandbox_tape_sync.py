@@ -145,6 +145,7 @@ RETRYABLE_S3_CODES = frozenset({
     "ThrottlingException",
 })
 RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 412, 416})
 
 
 def _is_retryable_download_error(exc: BaseException) -> bool:
@@ -154,22 +155,32 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
         if isinstance(err, Mapping) and str(err.get("Code") or "") in RETRYABLE_S3_CODES:
             return True
         meta = response.get("ResponseMetadata") or {}
-        if isinstance(meta, Mapping) and meta.get("HTTPStatusCode") in RETRYABLE_HTTP_STATUSES:
+        status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
+        if status in RETRYABLE_HTTP_STATUSES:
             return True
+        if status in NON_RETRYABLE_HTTP_STATUSES:
+            return False
     msg = str(exc)
     exc_name = type(exc).__name__
     retryable_names = (
         "ReadTimeoutError",
         "ConnectTimeoutError",
         "IncompleteRead",
+        "IncompleteReadError",
         "ConnectionClosedError",
         "EndpointConnectionError",
         "ResponseStreamingError",
         "ChunkedEncodingError",
+        "ProtocolError",
+        "RemoteDisconnected",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
         "TimeoutError",
         "ConnectionResetError",
     )
-    if exc_name in retryable_names or isinstance(exc, (TimeoutError, ConnectionResetError)):
+    if exc_name in retryable_names or isinstance(
+        exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+    ):
         return True
     return any(
         token in msg

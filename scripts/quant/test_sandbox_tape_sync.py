@@ -655,6 +655,17 @@ class TestSandboxTapeSync(unittest.TestCase):
             def close(self) -> None:
                 self.closed = True
 
+        class IncompleteReadError(Exception):
+            pass
+
+        class ClientError404(Exception):
+            def __init__(self, msg: str) -> None:
+                super().__init__(msg)
+                self.response = {
+                    "Error": {"Code": "NoSuchKey"},
+                    "ResponseMetadata": {"HTTPStatusCode": 404},
+                }
+
         bodies: list[FakeBody] = []
 
         class GetObjectClient:
@@ -667,6 +678,11 @@ class TestSandboxTapeSync(unittest.TestCase):
                 if self.get_calls == 1:
                     body = FakeBody([b"ab"])  # truncated: expected 5 bytes
                 elif self.get_calls == 2:
+                    body = FakeBody(
+                        [b"abc"],
+                        raise_exc=IncompleteReadError("3 read, but total bytes expected is 5."),
+                    )
+                elif self.get_calls == 3:
                     body = FakeBody([b"abc"], raise_exc=ConnectionResetError("reset"))
                 else:
                     body = FakeBody([b"abc", b"de"])
@@ -687,16 +703,40 @@ class TestSandboxTapeSync(unittest.TestCase):
                 "preview/b1/data/a.parquet",
                 tmp_path,
                 expected_size=5,
-                max_attempts=4,
+                max_attempts=5,
                 base_delay_s=0.1,
                 sleep_fn=sleeps.append,
                 jitter_fn=lambda: 0.0,
             )
-            self.assertEqual(client.get_calls, 3)
+            self.assertEqual(client.get_calls, 4)
             self.assertEqual(client.download_calls, 0)
             self.assertTrue(all(b.closed for b in bodies))
             self.assertEqual(tmp_path.read_bytes(), b"abcde")
-            self.assertEqual(len(sleeps), 2)
+            self.assertEqual(len(sleeps), 3)
+
+            # Non-retryable HTTP 404 must fail immediately even if message echoes a retry token.
+            class MissingClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def get_object(self, **_kwargs) -> dict:
+                    self.calls += 1
+                    raise ClientError404("NoSuchKey: preview/SlowDown/missing.parquet")
+
+            missing_client = MissingClient()
+            missing_path = Path(tmp) / ".missing.parquet.part"
+            with self.assertRaises(ClientError404):
+                sync.download_object_with_retry(
+                    missing_client,
+                    "tape-bucket",
+                    "preview/SlowDown/missing.parquet",
+                    missing_path,
+                    expected_size=5,
+                    max_attempts=3,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(missing_client.calls, 1)
+            self.assertFalse(missing_path.exists())
 
             # Truncation exhausting max_attempts deletes .part and raises OSError.
             always_short = FakeBody([b"x"])
