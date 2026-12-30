@@ -531,7 +531,9 @@ export function withSessionFills(
 	fills: readonly QuoteSessionFill[],
 	targetId: string,
 	readStartedAtMs: number,
+	options?: { readonly trackSellRetirements?: boolean },
 ): MarketExposureRow[] {
+	const trackSellRetirements = options?.trackSellRetirements === true;
 	const out = rows.map((row) => ({
 		...row,
 		...(row.lots !== undefined ? { lots: [...row.lots] } : {}),
@@ -557,14 +559,47 @@ export function withSessionFills(
 				candidate.target_id === targetId && candidate.token_id === fill.tokenId,
 		);
 		if (fill.side === "SELL") {
-			if (!row || !(row.executed_shares > 0)) continue;
-			if (row.applied_sell_client_order_ids?.includes(fill.clientOrderId)) {
+			if (row?.applied_sell_client_order_ids?.includes(fill.clientOrderId)) {
+				continue;
+			}
+			if (!row || !(row.executed_shares > 0)) {
+				if (trackSellRetirements) {
+					if (row) {
+						row.retired_sell_shares =
+							(row.retired_sell_shares ?? 0) + fill.shares;
+						if (Number.isFinite(fill.observedAtMs)) {
+							row.last_sell_at_ms =
+								row.last_sell_at_ms === undefined
+									? fill.observedAtMs
+									: Math.max(row.last_sell_at_ms, fill.observedAtMs);
+						}
+					} else {
+						out.push({
+							target_id: targetId,
+							algorithm_id: null,
+							token_id: fill.tokenId,
+							executed_shares: 0,
+							executed_usdc: 0,
+							open_orders: 0,
+							retired_sell_shares: fill.shares,
+							retired_sell_cost_usdc: 0,
+							...(Number.isFinite(fill.observedAtMs)
+								? { last_sell_at_ms: fill.observedAtMs }
+								: {}),
+						});
+					}
+				}
 				continue;
 			}
 			const retireQty = Math.min(fill.shares, row.executed_shares);
+			let retiredSharesDelta: number;
+			let retiredCostDelta: number;
 			if (row.lots !== undefined) {
 				const ret = retireMergedLotsFifo(row.lots, retireQty);
 				row.lots = ret.remaining;
+				retiredSharesDelta =
+					ret.retiredShares > SELL_SHARE_EPS ? ret.retiredShares : fill.shares;
+				retiredCostDelta = ret.retiredCostUsdc;
 				let remShares = 0;
 				let remCost = 0;
 				for (const lot of ret.remaining) {
@@ -575,15 +610,29 @@ export function withSessionFills(
 				row.executed_usdc =
 					row.executed_shares === 0 || remCost <= SELL_SHARE_EPS ? 0 : remCost;
 			} else {
-				const nextShares = row.executed_shares - retireQty;
-				const nextCost =
-					row.executed_usdc -
+				const retiredCost =
 					row.executed_usdc * (retireQty / row.executed_shares);
+				retiredSharesDelta = retireQty;
+				retiredCostDelta = retiredCost;
+				const nextShares = row.executed_shares - retireQty;
+				const nextCost = row.executed_usdc - retiredCost;
 				row.executed_shares = nextShares <= SELL_SHARE_EPS ? 0 : nextShares;
 				row.executed_usdc =
 					row.executed_shares === 0 || nextCost <= SELL_SHARE_EPS
 						? 0
 						: nextCost;
+			}
+			if (trackSellRetirements) {
+				row.retired_sell_shares =
+					(row.retired_sell_shares ?? 0) + retiredSharesDelta;
+				row.retired_sell_cost_usdc =
+					(row.retired_sell_cost_usdc ?? 0) + retiredCostDelta;
+				if (Number.isFinite(fill.observedAtMs)) {
+					row.last_sell_at_ms =
+						row.last_sell_at_ms === undefined
+							? fill.observedAtMs
+							: Math.max(row.last_sell_at_ms, fill.observedAtMs);
+				}
 			}
 			continue;
 		}

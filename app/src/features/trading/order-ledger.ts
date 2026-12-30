@@ -535,9 +535,24 @@ type ExposureGroupRow = {
 	lastIncrease: string | null;
 	lots?: Array<{ s: string; u: string; a: string; c: string }> | null;
 	appliedSellClientOrderIds?: readonly string[] | null;
+	retiredSellShares?: string | null;
+	retiredSellCostUsdc?: string | null;
+	lastSellAtMs?: string | null;
 };
 
 function exposureRowOf(row: ExposureGroupRow): MarketExposureRow {
+	const retiredSellShares =
+		row.retiredSellShares !== undefined && row.retiredSellShares !== null
+			? Number(row.retiredSellShares)
+			: Number.NaN;
+	const retiredSellCostUsdc =
+		row.retiredSellCostUsdc !== undefined && row.retiredSellCostUsdc !== null
+			? Number(row.retiredSellCostUsdc)
+			: Number.NaN;
+	const lastSellAtMs =
+		row.lastSellAtMs !== undefined && row.lastSellAtMs !== null
+			? Number(row.lastSellAtMs)
+			: Number.NaN;
 	return {
 		target_id: row.targetId,
 		algorithm_id: row.algorithmId,
@@ -561,6 +576,17 @@ function exposureRowOf(row: ExposureGroupRow): MarketExposureRow {
 		...(row.appliedSellClientOrderIds &&
 		row.appliedSellClientOrderIds.length > 0
 			? { applied_sell_client_order_ids: row.appliedSellClientOrderIds }
+			: {}),
+		...(Number.isFinite(retiredSellShares) && retiredSellShares > 0
+			? { retired_sell_shares: retiredSellShares }
+			: {}),
+		...(Number.isFinite(retiredSellCostUsdc) && retiredSellCostUsdc > 0
+			? { retired_sell_cost_usdc: retiredSellCostUsdc }
+			: {}),
+		...(row.lastSellAtMs !== undefined &&
+		row.lastSellAtMs !== null &&
+		Number.isFinite(lastSellAtMs)
+			? { last_sell_at_ms: lastSellAtMs }
 			: {}),
 	};
 }
@@ -620,7 +646,12 @@ interface AccountReadRow {
 }
 
 type AccountReadWant =
-	| { kind: "exposure"; marketId: string; withLots: boolean }
+	| {
+			kind: "exposure";
+			marketId: string;
+			withLots: boolean;
+			withSellRetirements?: boolean;
+	  }
 	| {
 			kind: "open";
 			algorithmId: string;
@@ -707,6 +738,9 @@ function retireSellFillsChronologically(
 	remainingByToken: Map<string, SellRetirementLot[]>;
 	appliedSellIdsByToken: Map<string, string[]>;
 	sellEvents: RetiredSellEvent[];
+	retiredSharesByToken: Map<string, number>;
+	retiredCostUsdcByToken: Map<string, number>;
+	lastSellAtMsByToken: Map<string, number>;
 } {
 	const ordered = [...rows].sort((a, b) => {
 		const aMs = lotAtMsOf(a);
@@ -723,6 +757,9 @@ function retireSellFillsChronologically(
 	const remainingByToken = new Map<string, SellRetirementLot[]>();
 	const appliedSellIdsByToken = new Map<string, string[]>();
 	const sellEvents: RetiredSellEvent[] = [];
+	const retiredSharesByToken = new Map<string, number>();
+	const retiredCostUsdcByToken = new Map<string, number>();
+	const lastSellAtMsByToken = new Map<string, number>();
 	for (const r of ordered) {
 		if (!r.tokenId) continue;
 		const s = Number(r.shares ?? 0);
@@ -733,11 +770,30 @@ function retireSellFillsChronologically(
 			const ids = appliedSellIdsByToken.get(r.tokenId) ?? [];
 			ids.push(r.clientOrderId);
 			appliedSellIdsByToken.set(r.tokenId, ids);
+			const prevTs = lastSellAtMsByToken.get(r.tokenId);
+			if (prevTs === undefined || atMs > prevTs) {
+				lastSellAtMsByToken.set(r.tokenId, atMs);
+			}
 			const lots = remainingByToken.get(r.tokenId) ?? [];
 			const sellQty = Math.min(s, sumMergeableShares(lots));
-			if (!(sellQty > MERGE_LOT_DUST_EPS)) continue;
+			if (!(sellQty > MERGE_LOT_DUST_EPS)) {
+				retiredSharesByToken.set(
+					r.tokenId,
+					(retiredSharesByToken.get(r.tokenId) ?? 0) + s,
+				);
+				continue;
+			}
 			const ret = retireMergedLotsFifo(lots, sellQty);
 			remainingByToken.set(r.tokenId, ret.remaining);
+			retiredSharesByToken.set(
+				r.tokenId,
+				(retiredSharesByToken.get(r.tokenId) ?? 0) +
+					(ret.retiredShares > MERGE_LOT_DUST_EPS ? ret.retiredShares : s),
+			);
+			retiredCostUsdcByToken.set(
+				r.tokenId,
+				(retiredCostUsdcByToken.get(r.tokenId) ?? 0) + ret.retiredCostUsdc,
+			);
 			const validProceeds = Number.isFinite(u) && u > 0;
 			sellEvents.push({
 				tokenId: r.tokenId,
@@ -763,7 +819,14 @@ function retireSellFillsChronologically(
 			remainingByToken.set(r.tokenId, lots);
 		}
 	}
-	return { remainingByToken, appliedSellIdsByToken, sellEvents };
+	return {
+		remainingByToken,
+		appliedSellIdsByToken,
+		sellEvents,
+		retiredSharesByToken,
+		retiredCostUsdcByToken,
+		lastSellAtMsByToken,
+	};
 }
 
 async function readConfirmedMergeJobsByCondition(
@@ -1139,17 +1202,24 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 										const withLots = members.some(
 											(m) => m.want.kind === "exposure" && m.want.withLots,
 										);
+										const withSellRetirements = members.some(
+											(m) =>
+												m.want.kind === "exposure" &&
+												m.want.withSellRetirements === true,
+										);
 										rows = await applySellRetirementsToAccountReadRows(
 											deps.readDb,
 											billingAccountId,
 											rows,
 											withLots,
+											withSellRetirements,
 										);
 										rows = await applyConfirmedMergesToAccountReadRows(
 											deps.readDb,
 											billingAccountId,
 											rows,
 											withLots,
+											withSellRetirements,
 										);
 									}
 								} catch (err) {
@@ -1351,6 +1421,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						ctx.billing_account_id,
 						market_id,
 						options?.with_lots === true,
+						options?.with_sell_retirements === true,
 					),
 				),
 			algorithmExposureWindows: (args) =>
@@ -2124,6 +2195,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				postSellUsdc: number;
 				remainingLots: TimedMergeableLot[];
 				appliedSellClientOrderIds: string[];
+				retiredSellShares: number;
+				retiredSellCostUsdc: number;
+				lastSellAtMs: number | null;
 			}
 		>
 	> {
@@ -2135,6 +2209,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				postSellUsdc: number;
 				remainingLots: TimedMergeableLot[];
 				appliedSellClientOrderIds: string[];
+				retiredSellShares: number;
+				retiredSellCostUsdc: number;
+				lastSellAtMs: number | null;
 			}
 		>();
 		if (uniqueMarkets.length === 0) return out;
@@ -2192,6 +2269,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				postSellUsdc: 0,
 				remainingLots: [],
 				appliedSellClientOrderIds: [],
+				retiredSellShares: 0,
+				retiredSellCostUsdc: 0,
+				lastSellAtMs: null,
 			};
 			for (const lots of res.remainingByToken.values()) {
 				for (const lot of lots) {
@@ -2208,6 +2288,18 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			}
 			for (const ids of res.appliedSellIdsByToken.values()) {
 				existing.appliedSellClientOrderIds.push(...ids);
+			}
+			for (const shares of res.retiredSharesByToken.values()) {
+				existing.retiredSellShares += shares;
+			}
+			for (const cost of res.retiredCostUsdcByToken.values()) {
+				existing.retiredSellCostUsdc += cost;
+			}
+			for (const atMs of res.lastSellAtMsByToken.values()) {
+				existing.lastSellAtMs =
+					existing.lastSellAtMs === null
+						? atMs
+						: Math.max(existing.lastSellAtMs, atMs);
 			}
 			out.set(part.groupKey, existing);
 		}
@@ -2231,6 +2323,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		billingAccountId: string,
 		rows: AccountReadRow[],
 		withLots: boolean,
+		withSellRetirements = false,
 	): Promise<AccountReadRow[]> {
 		const sellMarketIds = rows
 			.filter((r) => r.k === "e" && r.mk !== null && Number(r.a[6] ?? "0") > 0)
@@ -2257,7 +2350,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			const openOrders = Number(row.a[3] ?? "0");
 			const nextShares = adj.postSellShares;
 			const nextUsdc = nextShares === 0 ? 0 : Math.max(0, adj.postSellUsdc);
-			if (nextShares <= 0 && openOrders <= 0) continue;
+			const hasSellRetirement =
+				adj.retiredSellShares > MERGE_LOT_DUST_EPS || adj.lastSellAtMs !== null;
+			if (
+				nextShares <= 0 &&
+				openOrders <= 0 &&
+				!(withSellRetirements && hasSellRetirement)
+			)
+				continue;
 			const nextLots: string | null = withLots
 				? adj.remainingLots.length > 0
 					? JSON.stringify(
@@ -2285,9 +2385,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					nextLots,
 					row.a[6] ?? null,
 					appliedSellJson,
-					row.a[8] ?? null,
-					row.a[9] ?? null,
-					row.a[10] ?? null,
+					withSellRetirements && adj.retiredSellShares > MERGE_LOT_DUST_EPS
+						? String(adj.retiredSellShares)
+						: (row.a[8] ?? null),
+					withSellRetirements && adj.retiredSellCostUsdc > MERGE_LOT_DUST_EPS
+						? String(adj.retiredSellCostUsdc)
+						: (row.a[9] ?? null),
+					withSellRetirements && adj.lastSellAtMs !== null
+						? String(adj.lastSellAtMs)
+						: (row.a[10] ?? null),
 				],
 			});
 		}
@@ -2299,6 +2405,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		billingAccountId: string,
 		rows: AccountReadRow[],
 		withLots: boolean,
+		withSellRetirements = false,
 	): Promise<AccountReadRow[]> {
 		const conditionIds = rows
 			.filter((r) => r.k === "e" && r.mk !== null)
@@ -2338,7 +2445,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				rawNextShares <= MERGE_LOT_DUST_EPS ? 0 : rawNextShares;
 			const nextUsdc =
 				nextShares === 0 ? 0 : Math.max(0, origUsdc - retiredCost);
-			if (nextShares <= 0 && openOrders <= 0) continue;
+			const hasSellRetirement =
+				Number(row.a[8] ?? "0") > MERGE_LOT_DUST_EPS || row.a[10] !== null;
+			if (
+				nextShares <= 0 &&
+				openOrders <= 0 &&
+				!(withSellRetirements && hasSellRetirement)
+			)
+				continue;
 
 			const liveOrig = adj.liveOrigSharesByToken.get(row.tk) ?? 0;
 			let nextLots: string | null = row.a[5] ?? null;
@@ -2385,6 +2499,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		billingAccountId: string,
 		marketId: string,
 		withLots = false,
+		withSellRetirements = false,
 	): Promise<MarketExposureRow[]> {
 		const {
 			executedUsdc,
@@ -2445,7 +2560,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						postSell.push(row);
 						continue;
 					}
-					if (adj.postSellShares <= 0 && row.open_orders <= 0) continue;
+					const hasSellRetirement =
+						adj.retiredSellShares > MERGE_LOT_DUST_EPS ||
+						adj.lastSellAtMs !== null;
+					if (
+						adj.postSellShares <= 0 &&
+						row.open_orders <= 0 &&
+						!(withSellRetirements && hasSellRetirement)
+					)
+						continue;
 					const { lots: _droppedLots, ...rowWithoutLots } = row;
 					postSell.push({
 						...rowWithoutLots,
@@ -2465,6 +2588,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 							? {
 									applied_sell_client_order_ids: adj.appliedSellClientOrderIds,
 								}
+							: {}),
+						...(withSellRetirements &&
+						adj.retiredSellShares > MERGE_LOT_DUST_EPS
+							? { retired_sell_shares: adj.retiredSellShares }
+							: {}),
+						...(withSellRetirements &&
+						adj.retiredSellCostUsdc > MERGE_LOT_DUST_EPS
+							? { retired_sell_cost_usdc: adj.retiredSellCostUsdc }
+							: {}),
+						...(withSellRetirements && adj.lastSellAtMs !== null
+							? { last_sell_at_ms: adj.lastSellAtMs }
 							: {}),
 					});
 				}
@@ -2498,7 +2632,15 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				rawNextShares <= MERGE_LOT_DUST_EPS ? 0 : rawNextShares;
 			const nextUsdc =
 				nextShares === 0 ? 0 : Math.max(0, row.executed_usdc - retiredCost);
-			if (nextShares <= 0 && row.open_orders <= 0) continue;
+			const hasSellRetirement =
+				(row.retired_sell_shares ?? 0) > MERGE_LOT_DUST_EPS ||
+				row.last_sell_at_ms !== undefined;
+			if (
+				nextShares <= 0 &&
+				row.open_orders <= 0 &&
+				!(withSellRetirements && hasSellRetirement)
+			)
+				continue;
 
 			const liveOrig = adj.liveOrigSharesByToken.get(row.token_id) ?? 0;
 			const isPureLive = Math.abs(row.executed_shares - liveOrig) <= 1e-6;
@@ -4624,21 +4766,31 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			created_by_user_id: string;
 			market_id: string;
 			with_lots?: boolean;
+			with_sell_retirements?: boolean;
 		}): Promise<MarketExposureRow[]> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
 			const { billing_account_id, market_id } = args;
+			const withSellRetirements = args.with_sell_retirements === true;
 			return joinAccountRead(
 				billing_account_id,
 				{
 					kind: "exposure",
 					marketId: market_id,
 					withLots: args.with_lots === true,
+					...(withSellRetirements ? { withSellRetirements: true } : {}),
 				},
 				(rows) =>
 					rows
-						.filter((r) => r.k === "e" && r.mk === market_id)
+						.filter(
+							(r) =>
+								r.k === "e" &&
+								r.mk === market_id &&
+								(withSellRetirements ||
+									Number(r.a[1] ?? "0") > 0 ||
+									Number(r.a[3] ?? "0") > 0),
+						)
 						.map((r) =>
 							exposureRowOf({
 								targetId: r.tg ?? "",
@@ -4656,6 +4808,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									r.a[7] !== null && r.a[7] !== undefined
 										? (JSON.parse(r.a[7]) as string[])
 										: null,
+								retiredSellShares: withSellRetirements
+									? (r.a[8] ?? null)
+									: null,
+								retiredSellCostUsdc: withSellRetirements
+									? (r.a[9] ?? null)
+									: null,
+								lastSellAtMs: withSellRetirements ? (r.a[10] ?? null) : null,
 							}),
 						),
 			);

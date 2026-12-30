@@ -1746,4 +1746,183 @@ describe("order-ledger mode-agnostic SELL FIFO retirement (task.1791071408 Slice
 			],
 		});
 	});
+
+	it("preserves flat post-SELL rows with FIFO BUY retired cost only for with_sell_retirements callers (story.5069)", async () => {
+		const marketId = "prediction-market:polymarket:0xcond6";
+		const fillRows = [
+			{
+				marketId,
+				targetId: "tgt-1",
+				algorithmId: "poly.market-maker.two-sided",
+				tokenId: "101",
+				mode: "live",
+				side: "BUY",
+				clientOrderId: "c-b",
+				shares: "5",
+				lotUsdc: "2.0",
+				lotAt: "1000",
+				createdAt: new Date(1000),
+			},
+			{
+				marketId,
+				targetId: "tgt-1",
+				algorithmId: "poly.market-maker.two-sided",
+				tokenId: "101",
+				mode: "live",
+				side: "SELL",
+				clientOrderId: "c-s",
+				shares: "5",
+				lotUsdc: "3.0", // SELL proceeds, NOT FIFO BUY cost basis (2.0)
+				lotAt: "2000",
+				createdAt: new Date(2000),
+			},
+		];
+
+		// 1. Batched readMakerMarketExposure: strict caller receives flat retired row;
+		//    non-strict caller in the exact same batch drops it (ABSENT_IS_OLD).
+		const batchDb = sequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: marketId,
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.0",
+					a4: "0",
+					a5: "1000",
+					a6: JSON.stringify([{ s: "5", u: "2.0", a: "1000", c: "c-b" }]),
+					a7: "5",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+				},
+			],
+			fillRows,
+			[],
+		]);
+		const batchLedger = createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: batchDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		});
+		let releaseBlocker!: () => void;
+		const blocker = new Promise<unknown[]>((resolve) => {
+			releaseBlocker = () => resolve([]);
+		});
+		const origSelect = batchDb.select;
+		let firstCall = true;
+		(batchDb as unknown as { select: typeof batchDb.select }).select = () => {
+			if (firstCall) {
+				firstCall = false;
+				const held: unknown = new Proxy(() => {}, {
+					get: (_target, key) =>
+						key === "then"
+							? (
+									ok: (value: unknown) => unknown,
+									bad: (error: unknown) => unknown,
+								) => blocker.then(ok, bad)
+							: () => held,
+					apply: () => held,
+				});
+				return held as ReturnType<typeof origSelect>;
+			}
+			return origSelect();
+		};
+		const hold = batchLedger.readMakerMarketExposure?.({
+			billing_account_id: "acct-other",
+			created_by_user_id: "user-other",
+			market_id: "prediction-market:polymarket:0xother6",
+		});
+		const batched = Promise.all([
+			batchLedger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: marketId,
+				with_lots: true,
+				with_sell_retirements: true,
+			}),
+			batchLedger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: marketId,
+				with_lots: true,
+			}),
+		]);
+		releaseBlocker();
+		await hold;
+		const [strictRows, plainRows] = await batched;
+		expect(strictRows).toHaveLength(1);
+		expect(strictRows?.[0]).toMatchObject({
+			token_id: "101",
+			executed_shares: 0,
+			executed_usdc: 0,
+			applied_sell_client_order_ids: ["c-s"],
+			retired_sell_shares: 5,
+			retired_sell_cost_usdc: 2.0,
+			last_sell_at_ms: 2000,
+		});
+		expect(plainRows).toEqual([]);
+
+		// 2. Direct forTenant().marketExposure(): strict preserves flat row, plain drops it.
+		const makeDirectLedger = () => {
+			const directDb = sequentialSelectDb([
+				[
+					{
+						targetId: "tgt-1",
+						algorithmId: "poly.market-maker.two-sided",
+						tokenId: "101",
+						executedShares: "5",
+						executedUsdc: "2.0",
+						sellShares: "5",
+						openOrders: "0",
+						lastIncrease: "1000",
+						lots: [{ s: "5", u: "2.0", a: "1000", c: "c-b" }],
+					},
+				],
+				fillRows,
+				[],
+			]);
+			const appDb = {
+				transaction: async <T>(fn: (tx: typeof directDb) => Promise<T>) =>
+					fn(directDb),
+			} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+			return createOrderLedger({
+				db: {} as PostgresJsDatabase<Record<string, unknown>>,
+				hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+				readDb: directDb,
+				appDb,
+				makerReadConcurrency: 1,
+				logger: silentLogger(),
+				resolveExecutionMode: async () => "live",
+			}).forTenant({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "00000000-0000-4000-8000-000000000001",
+			});
+		};
+
+		const directStrict = await makeDirectLedger().marketExposure(marketId, {
+			with_lots: true,
+			with_sell_retirements: true,
+		});
+		expect(directStrict).toHaveLength(1);
+		expect(directStrict[0]).toMatchObject({
+			token_id: "101",
+			executed_shares: 0,
+			executed_usdc: 0,
+			applied_sell_client_order_ids: ["c-s"],
+			retired_sell_shares: 5,
+			retired_sell_cost_usdc: 2.0,
+			last_sell_at_ms: 2000,
+		});
+		const directPlain = await makeDirectLedger().marketExposure(marketId, {
+			with_lots: true,
+		});
+		expect(directPlain).toEqual([]);
+	});
 });

@@ -164,11 +164,15 @@ export function startMarketMakerQuoteJob(
 		plannerDigest: deps.plannerDigest,
 		facts: deps.facts,
 		readMarketExposure: () => {
-			// bug.5273 / task.1791071408: per-order lots ride the same grouped read
-			// when `hedgeCapBasis` or `netExposureCap` needs FIFO lots; otherwise unchanged.
+			// bug.5273 / task.1791071408 / story.5069: per-order lots ride the same grouped read
+			// when `hedgeCapBasis`, `netExposureCap`, or `sellStrictTpCapGuard` needs FIFO lots;
+			// `with_sell_retirements` preserves flat post-SELL rows with retired FIFO BUY cost/shares and timestamp.
+			const withSellRetirements =
+				assignment.config.sellStrictTpCapGuard === true;
 			const withLots =
 				assignment.config.hedgeCapBasis === "unmatched" ||
-				assignment.config.netExposureCap === true;
+				assignment.config.netExposureCap === true ||
+				withSellRetirements;
 			const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
 			return deps.ledger.readMakerMarketExposure
 				? deps.ledger.readMakerMarketExposure({
@@ -176,11 +180,13 @@ export function startMarketMakerQuoteJob(
 						created_by_user_id: tenant.created_by_user_id,
 						market_id: marketId,
 						...(withLots ? { with_lots: true } : {}),
+						...(withSellRetirements ? { with_sell_retirements: true } : {}),
 					})
-				: withLots
-					? deps.ledger
-							.forTenant(tenant)
-							.marketExposure(marketId, { with_lots: true })
+				: withLots || withSellRetirements
+					? deps.ledger.forTenant(tenant).marketExposure(marketId, {
+							...(withLots ? { with_lots: true } : {}),
+							...(withSellRetirements ? { with_sell_retirements: true } : {}),
+						})
 					: deps.ledger.forTenant(tenant).marketExposure(marketId);
 		},
 		now,

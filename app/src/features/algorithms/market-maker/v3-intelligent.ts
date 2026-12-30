@@ -24,8 +24,10 @@
  *     emitted quotes never trigger `staleOwnedV3Bids`.
  *   - NEVER_CROSS — BUY `<= top.bid < top.ask`; SELL `>= top.ask > top.bid`.
  *   - NEVER_SHORT — post-only SELL unwind is capped at
- *     `min(uHeavy, held.shares, config.sizeShares)` and never anchored on entry
- *     price / `unmatchedHeavyBasis`.
+ *     `min(uHeavy, held.shares, config.sizeShares)`. When `sellStrictTpCapGuard`
+ *     is absent/false, pricing stays unanchored on entry basis (`ABSENT_IS_OLD`);
+ *     when `true`, SELL requires FIFO `unmatchedHeavyBasis` and enforces pair-first
+ *     hold, strict TP floor, adverse-freeze hold/cancel, and cumulative caps/cooldown.
  * Side-effects: none
  * Links: work/items/task.1791071405,
  *   https://poly.cognidao.org/knowledge/informed-volatility-mm-design,

@@ -4475,7 +4475,7 @@ export async function runCatalogReplay(
 		};
 	};
 
-	const v3SellGuardFacts = (
+	const sellGuardFactsFor = (
 		arm: ArmState,
 		m: CatalogReplayMarketMeta,
 		v3Cfg: MarketMakerV3Config,
@@ -5336,7 +5336,7 @@ export async function runCatalogReplay(
 					externalFair,
 					endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
 					...(v3Features !== undefined ? { features: v3Features } : {}),
-					...v3SellGuardFacts(arm, m, v3Cfg),
+					...sellGuardFactsFor(arm, m, v3Cfg),
 				};
 				const v3Plan = planV3Intelligent(v3Input, v3Cfg);
 				const rk = v3Plan.detail
@@ -6733,7 +6733,7 @@ export async function runCatalogReplay(
 									externalFair,
 									endDateMs: endDateMsByCond.get(m.conditionId) ?? null,
 									...(v3Features !== undefined ? { features: v3Features } : {}),
-									...v3SellGuardFacts(arm, m, v3Cfg),
+									...sellGuardFactsFor(arm, m, v3Cfg),
 								};
 								const stale = staleOwnedV3Bids(v3Input, v3Cfg);
 								const v3Plan = planV3Intelligent(v3Input, v3Cfg);
@@ -6747,12 +6747,22 @@ export async function runCatalogReplay(
 								for (const c of stale) {
 									staleIds.add(c.orderId);
 								}
-								// R2-B2 parity with live runtime.ts:1232-1243: include regime_freeze cancels (and adverse_freeze when strict TP guard is enabled).
+								// R2-B2 parity with live runtime.ts:1312-1322: include regime_freeze cancels and,
+								// when strict TP guard is enabled, adverse_freeze plus any resting SELL cancels.
+								const restingSellOrderIds =
+									v3Cfg.sellStrictTpCapGuard === true
+										? new Set(
+												ownOrders
+													.filter((o) => o.side === "SELL")
+													.map((o) => o.orderId),
+											)
+										: null;
 								for (const c of v3Plan.cancels) {
 									if (
 										c.reason === "regime_freeze" ||
-										(v3Cfg.sellStrictTpCapGuard === true &&
-											c.reason === "adverse_freeze")
+										(restingSellOrderIds !== null &&
+											(c.reason === "adverse_freeze" ||
+												restingSellOrderIds.has(c.orderId)))
 									) {
 										staleIds.add(c.orderId);
 									}

@@ -97,6 +97,9 @@ type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly features?: MarketMakerV3Input["features"];
 	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
+	readonly retiredSellShares?: number | undefined;
+	readonly retiredSellCostUsdc?: number | undefined;
+	readonly lastSellAtMs?: number | null | undefined;
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -254,7 +257,11 @@ export function marketMakerAccountFacts(
 					}))
 					.sort(byToken);
 	const foreignExposure = rows
-		.filter((row) => row.target_id !== ownTargetId)
+		.filter(
+			(row) =>
+				row.target_id !== ownTargetId &&
+				(row.executed_shares > 0 || row.open_orders > 0),
+		)
 		.map((row) => ({
 			tokenId: row.token_id,
 			algorithmId: row.algorithm_id,
@@ -433,13 +440,6 @@ export function createMarketMakerRuntime(
 	const latestOwnOrderIdsByToken = new Map<string, Set<string>>();
 	const latestOrderPlacedAtMsByCoid = new Map<string, number>();
 	const lastFillAtByToken = new Map<string, number>();
-	const seenSellOrderTotals = new Map<
-		string,
-		{ shares: number; costUsdc: number }
-	>();
-	let retiredSellSharesTotal = 0;
-	let retiredSellCostUsdcTotal = 0;
-	let lastSellAtMsObserved: number | null = null;
 	const orderMetaByOrderId = new Map<
 		string,
 		{ fairAtPlacement: number; gameStateKeyAtPlacement: string }
@@ -584,40 +584,7 @@ export function createMarketMakerRuntime(
 		ownFills: NonNullable<QuoteDecisionInput["ownFills"]>,
 	): void {
 		for (const fill of ownFills) {
-			if (fill.side === "SELL") {
-				if (
-					isSellStrictGuard &&
-					fill.shares > 0 &&
-					Number.isFinite(fill.shares) &&
-					Number.isFinite(fill.observedAtMs)
-				) {
-					const prev = seenSellOrderTotals.get(fill.clientOrderId) ?? {
-						shares: 0,
-						costUsdc: 0,
-					};
-					const dShares = Math.max(0, fill.shares - prev.shares);
-					const nextCost =
-						Number.isFinite(fill.costUsdc) && fill.costUsdc > 0
-							? fill.costUsdc
-							: prev.costUsdc;
-					const dCost = Math.max(0, nextCost - prev.costUsdc);
-					if (dShares > 1e-9 || dCost > 1e-9) {
-						seenSellOrderTotals.set(fill.clientOrderId, {
-							shares: Math.max(prev.shares, fill.shares),
-							costUsdc: Math.max(prev.costUsdc, nextCost),
-						});
-						retiredSellSharesTotal += dShares;
-						retiredSellCostUsdcTotal += dCost;
-						if (
-							lastSellAtMsObserved === null ||
-							fill.observedAtMs > lastSellAtMsObserved
-						) {
-							lastSellAtMsObserved = fill.observedAtMs;
-						}
-					}
-				}
-				continue;
-			}
+			if (fill.side === "SELL") continue;
 			if (!(fill.shares > 0) || !Number.isFinite(fill.observedAtMs)) continue;
 			if (!baselineExposureKnown) {
 				const existing = preBaselineFillsByOrder.get(fill.clientOrderId);
@@ -784,6 +751,57 @@ export function createMarketMakerRuntime(
 	 * 208 of 211 candidate-a plans `stale_facts` (2026-12-13 02:02–02:19Z,
 	 * `book age_ms=-8859/-8859`).
 	 */
+	function summarizeOwnSellRetirements(
+		rows: readonly MarketExposureRow[] | null,
+		ownTargetId: string,
+	): {
+		retiredSellShares: number;
+		retiredSellCostUsdc: number;
+		lastSellAtMs: number | null;
+	} {
+		let retiredSellShares = 0;
+		let retiredSellCostUsdc = 0;
+		let lastSellAtMs: number | null = null;
+		let invalidLastSellAtMs: number | null = null;
+		if (rows !== null) {
+			for (const row of rows) {
+				if (row.target_id !== ownTargetId) continue;
+				if (
+					row.retired_sell_shares !== undefined &&
+					Number.isFinite(row.retired_sell_shares) &&
+					row.retired_sell_shares > 0
+				) {
+					retiredSellShares += row.retired_sell_shares;
+				}
+				if (
+					row.retired_sell_cost_usdc !== undefined &&
+					Number.isFinite(row.retired_sell_cost_usdc) &&
+					row.retired_sell_cost_usdc > 0
+				) {
+					retiredSellCostUsdc += row.retired_sell_cost_usdc;
+				}
+				if (row.last_sell_at_ms !== undefined) {
+					if (
+						!Number.isFinite(row.last_sell_at_ms) ||
+						row.last_sell_at_ms < 0
+					) {
+						invalidLastSellAtMs = row.last_sell_at_ms;
+					} else if (
+						lastSellAtMs === null ||
+						row.last_sell_at_ms > lastSellAtMs
+					) {
+						lastSellAtMs = row.last_sell_at_ms;
+					}
+				}
+			}
+		}
+		return {
+			retiredSellShares,
+			retiredSellCostUsdc,
+			lastSellAtMs: invalidLastSellAtMs ?? lastSellAtMs,
+		};
+	}
+
 	function plannerInputFor(
 		input: QuoteDecisionInput,
 		pruneOrderMeta: boolean,
@@ -801,7 +819,11 @@ export function createMarketMakerRuntime(
 						input.ownFills ?? [],
 						deps.targetId,
 						exposure.startedAtMs,
+						isSellStrictGuard ? { trackSellRetirements: true } : undefined,
 					);
+		const sellRetirements = isSellStrictGuard
+			? summarizeOwnSellRetirements(mergedRows, deps.targetId)
+			: null;
 		const baseAccount: MarketMakerAccountFacts | null =
 			exposure === null || mergedRows === null
 				? null
@@ -911,13 +933,7 @@ export function createMarketMakerRuntime(
 				facts.streamingFeatures !== undefined
 					? { streamingFeatures: facts.streamingFeatures }
 					: {}),
-				...(isSellStrictGuard
-					? {
-							retiredSellShares: retiredSellSharesTotal,
-							retiredSellCostUsdc: retiredSellCostUsdcTotal,
-							lastSellAtMs: lastSellAtMsObserved,
-						}
-					: {}),
+				...(sellRetirements !== null ? sellRetirements : {}),
 			} as MarketMakerCombinedInput,
 		};
 	}

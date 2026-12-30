@@ -6406,6 +6406,98 @@ describe("post-only SELL execution (task.1791071408 Slice A)", () => {
 		expect(noLots[0]?.executed_shares).toBeCloseTo(6, 9);
 		expect(noLots[0]?.executed_usdc).toBeCloseTo(2.4, 9);
 		expect(noLots[0]).not.toHaveProperty("lots");
+		// ABSENT_IS_OLD: without trackSellRetirements, no retirement metadata is emitted.
+		expect(out[0]).not.toHaveProperty("retired_sell_shares");
+		expect(out[0]).not.toHaveProperty("retired_sell_cost_usdc");
+		expect(out[0]).not.toHaveProperty("last_sell_at_ms");
+
+		// trackSellRetirements: true emits exact FIFO BUY cost basis (never SELL proceeds),
+		// works when provisional costUsdc is 0, and dedupes applied_sell_client_order_ids on 0-share rows.
+		const tracked = withSessionFills(
+			[baseRow],
+			[
+				{
+					clientOrderId: "s-already-applied",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 3.5,
+					observedAtMs: 1_200,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+				{
+					clientOrderId: "s-tp-proceeds",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 4.9, // SELL proceeds, NOT FIFO BUY cost basis (4*0.40 + 1*0.60 = 2.20)
+					observedAtMs: 1_500,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+			{ trackSellRetirements: true },
+		);
+		expect(tracked[0]?.retired_sell_shares).toBeCloseTo(5, 9);
+		expect(tracked[0]?.retired_sell_cost_usdc).toBeCloseTo(2.2, 9);
+		expect(tracked[0]?.last_sell_at_ms).toBe(1_500);
+
+		const provisionalZeroCost = withSessionFills(
+			[baseRow],
+			[
+				{
+					clientOrderId: "s-provisional",
+					tokenId: A,
+					shares: 4,
+					costUsdc: 0,
+					observedAtMs: 1_600,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+			{ trackSellRetirements: true },
+		);
+		expect(provisionalZeroCost[0]?.retired_sell_shares).toBeCloseTo(4, 9);
+		expect(provisionalZeroCost[0]?.retired_sell_cost_usdc).toBeCloseTo(1.6, 9);
+		expect(provisionalZeroCost[0]?.last_sell_at_ms).toBe(1_600);
+
+		// Already-flattened ledger row dedupes applied_sell_client_order_ids BEFORE checking executed_shares > 0.
+		const flatDeduped = withSessionFills(
+			[
+				{
+					target_id: TARGET,
+					algorithm_id: "poly.market-maker.two-sided",
+					token_id: A,
+					executed_shares: 0,
+					executed_usdc: 0,
+					open_orders: 0,
+					applied_sell_client_order_ids: ["s-flat-done"],
+					retired_sell_shares: 5,
+					retired_sell_cost_usdc: 2.0,
+					last_sell_at_ms: 1_400,
+				},
+			],
+			[
+				{
+					clientOrderId: "s-flat-done",
+					tokenId: A,
+					shares: 5,
+					costUsdc: 3.0,
+					observedAtMs: 1_450,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+			TARGET,
+			1_000,
+			{ trackSellRetirements: true },
+		);
+		expect(flatDeduped[0]?.retired_sell_shares).toBeCloseTo(5, 9);
+		expect(flatDeduped[0]?.retired_sell_cost_usdc).toBeCloseTo(2.0, 9);
+		expect(flatDeduped[0]?.last_sell_at_ms).toBe(1_400);
 	});
 
 	it("placeCounted sends post-only GTC SELL with floored size_usdc, matching resting shares, and logs floored size on failure", async () => {

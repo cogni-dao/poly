@@ -2501,7 +2501,8 @@ describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
 		expect(exceeds.sellIntents).toHaveLength(0);
 		expect(exceeds.diagnostics.sellGuardReason).toBe("tp_floor_exceeds_grid");
 
-		// Gate 5 parity at scale=100 (0.01) and scale=1000 (0.001).
+		// Gate 5 parity at scale=100 (0.01) and scale=1000 (0.001):
+		// exact-cent, sub-cent heavyEntryBasis, TOKEN_B symmetry, tp_floor_exceeds_grid, and SAME_RULE_NO_CHURN.
 		const p100 = planV3Intelligent(makeBooks(0.49, 0.51, 0.01), cfg);
 		const p1000 = planV3Intelligent(makeBooks(0.49, 0.51, 0.001), cfg);
 		expect(p100.sellIntents[0]?.limitPrice).toBe(
@@ -2510,6 +2511,130 @@ describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
 		expect(p100.diagnostics.sellGuardReason).toBe(
 			p1000.diagnostics.sellGuardReason,
 		);
+
+		const makeSubCentInput = (
+			heavyToken: string,
+			heavyBasis: number,
+			bid: number,
+			ask: number,
+			tickSize: number,
+			pStarA: number,
+		) => {
+			const isA = heavyToken === TOKEN_A;
+			return makeInput({
+				externalFair: makeFair({ pStar: pStarA }),
+				account: {
+					holdings: [
+						{
+							tokenId: heavyToken,
+							shares: 10,
+							costUsdc: 10 * heavyBasis,
+							lots: [{ shares: 10, costUsdc: 10 * heavyBasis }],
+						},
+					],
+					foreignExposure: [],
+					observedAtMs: NOW_MS - 500,
+				},
+				tokens: [
+					{
+						...makeInput().tokens[0]!,
+						metadata: { ...makeInput().tokens[0]!.metadata!, tickSize },
+						book: {
+							bestBid: isA ? bid : Number((1 - ask).toFixed(4)),
+							bestBidShares: 100,
+							bestAsk: isA ? ask : Number((1 - bid).toFixed(4)),
+							bestAskShares: 100,
+							observedAtMs: NOW_MS - 200,
+						},
+					},
+					{
+						...makeInput().tokens[1]!,
+						metadata: { ...makeInput().tokens[1]!.metadata!, tickSize },
+						book: {
+							bestBid: isA ? Number((1 - ask).toFixed(4)) : bid,
+							bestBidShares: 100,
+							bestAsk: isA ? Number((1 - bid).toFixed(4)) : ask,
+							bestAskShares: 100,
+							observedAtMs: NOW_MS - 200,
+						},
+					},
+				],
+			});
+		};
+
+		// Sub-cent basis 0.503 + 2¢ TP = 0.523 -> ceil to 0.53 at scale=100, exact 0.523 at scale=1000.
+		const subA100 = makeSubCentInput(TOKEN_A, 0.503, 0.49, 0.51, 0.01, 0.5);
+		const subA1000 = makeSubCentInput(TOKEN_A, 0.503, 0.49, 0.51, 0.001, 0.5);
+		const subAPlan100 = planV3Intelligent(subA100, cfg);
+		const subAPlan1000 = planV3Intelligent(subA1000, cfg);
+		expect(subAPlan100.sellIntents[0]?.limitPrice).toBe(0.53);
+		expect(subAPlan1000.sellIntents[0]?.limitPrice).toBe(0.523);
+		expect(
+			staleOwnedV3Bids(
+				{
+					...subA100,
+					ownOrders: [
+						{
+							orderId: "s-sub-100",
+							tokenId: TOKEN_A,
+							level: 0,
+							limitPrice: 0.53,
+							shares: subAPlan100.sellIntents[0]!.shares,
+							side: "SELL",
+						},
+					],
+				},
+				cfg,
+			),
+		).toEqual([]);
+		expect(
+			staleOwnedV3Bids(
+				{
+					...subA1000,
+					ownOrders: [
+						{
+							orderId: "s-sub-1000",
+							tokenId: TOKEN_A,
+							level: 0,
+							limitPrice: 0.523,
+							shares: subAPlan1000.sellIntents[0]!.shares,
+							side: "SELL",
+						},
+					],
+				},
+				cfg,
+			),
+		).toEqual([]);
+
+		// TOKEN_B heavy symmetry at both scales.
+		const subB100 = makeSubCentInput(TOKEN_B, 0.503, 0.49, 0.51, 0.01, 0.5);
+		const subB1000 = makeSubCentInput(TOKEN_B, 0.503, 0.49, 0.51, 0.001, 0.5);
+		expect(planV3Intelligent(subB100, cfg).sellIntents[0]?.limitPrice).toBe(
+			0.53,
+		);
+		expect(planV3Intelligent(subB1000, cfg).sellIntents[0]?.limitPrice).toBe(
+			0.523,
+		);
+		expect(planV3Intelligent(subB100, cfg).sellIntents[0]?.tokenId).toBe(
+			TOKEN_B,
+		);
+		expect(planV3Intelligent(subB1000, cfg).sellIntents[0]?.tokenId).toBe(
+			TOKEN_B,
+		);
+
+		// Grid ceiling: 0.975 + 2¢ = 0.995 -> exceeds 0.99 grid at scale=100, valid 0.995 at scale=1000.
+		const grid100 = planV3Intelligent(
+			makeSubCentInput(TOKEN_A, 0.975, 0.96, 0.98, 0.01, 0.97),
+			cfg,
+		);
+		const grid1000 = planV3Intelligent(
+			makeSubCentInput(TOKEN_A, 0.975, 0.96, 0.98, 0.001, 0.97),
+			cfg,
+		);
+		expect(grid100.sellIntents).toHaveLength(0);
+		expect(grid100.diagnostics.sellGuardReason).toBe("tp_floor_exceeds_grid");
+		expect(grid1000.sellIntents[0]?.limitPrice).toBe(0.995);
+		expect(grid1000.diagnostics.sellGuardReason).toBe("strict_tp_sell");
 	});
 
 	it("preserves cumulative caps (shares + cost) and enforces flat-state post_sell_cooldown", () => {
@@ -2604,7 +2729,7 @@ describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
 		expect(afterCooldown.diagnostics.postSellCooldownActive).toBe(false);
 	});
 
-	it("tracks in-session SELL ownFills in createMarketMakerRuntime when guard is on", async () => {
+	it("computes FIFO BUY retired cost (never proceeds), hydrates flat ledger rows across restarts, and ignores flat foreign SELL rows", async () => {
 		const facts: MarketMakerMarketFacts = {
 			conditionId: CONDITION_ID,
 			tokens: makeInput().tokens,
@@ -2621,10 +2746,33 @@ describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
 				{ tokenId: TOKEN_B, outcome: "No" },
 			],
 		};
+		// 1. Unrecorded in-session SELL uses FIFO BUY cost basis ($4.00, NOT $6.00 proceeds or $0 provisional).
+		const heldBuyRows = [
+			{
+				target_id: "tgt-strict",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: TOKEN_A,
+				executed_shares: 10,
+				executed_usdc: 4.0,
+				open_orders: 0,
+				lots: [
+					{
+						shares: 10,
+						costUsdc: 4.0,
+						atMs: NOW_MS - 60_000,
+						clientOrderId: "buy-1",
+					},
+				],
+			},
+		];
 		const rtOn = createMarketMakerRuntime({
 			assignment: {
 				...baseAssignment,
 				config: makeConfig({
+					inventoryCapShares: 15,
+					marketCapUsd: 6,
+					maxUnhedgedCostUsd: 5,
+					sizeShares: 5,
 					sellUnwindEnabled: true,
 					sellStrictTpCapGuard: true,
 					postSellCooldownMs: 120_000,
@@ -2638,31 +2786,136 @@ describe("v3-intelligent strict_tp_cap_guard (story.5069)", () => {
 				subscribe: () => () => {},
 				stop: () => {},
 			},
-			readMarketExposure: async () => [],
+			readMarketExposure: async () => heldBuyRows,
 			now: () => NOW_MS,
 		});
 		await rtOn.refreshAccount();
-		const decOn = await rtOn.decide({
+		const decProceeds = await rtOn.decide({
 			nowMs: NOW_MS,
-			correlationId: "corr-on",
+			correlationId: "corr-proceeds",
 			trigger: { reason: "book_change", observedAtMs: NOW_MS },
 			ownOrders: [],
 			ownFills: [
 				{
-					clientOrderId: "sell-1",
+					clientOrderId: "sell-tp",
 					tokenId: TOKEN_A,
-					shares: 5,
-					costUsdc: 2.75,
-					observedAtMs: NOW_MS - 10_000,
-					recordedAtMs: NOW_MS - 9_000,
+					shares: 10,
+					costUsdc: 6.0, // proceeds, must NOT be used as retiredSellCostUsdc
+					observedAtMs: NOW_MS - 180_000,
+					recordedAtMs: null,
 					side: "SELL",
 				},
 			],
 		});
-		expect(decOn.status).toBe("skipped");
-		expect(decOn.reason).toBe("post_sell_cooldown");
+		const diagProceeds = (
+			decProceeds.record.plan as { diagnostics: Record<string, unknown> }
+		).diagnostics;
+		expect(diagProceeds.retiredSellShares).toBeCloseTo(10, 9);
+		expect(diagProceeds.retiredSellCostUsdc).toBeCloseTo(4.0, 9);
+		expect(decProceeds.status).toBe("skipped");
+		expect(decProceeds.reason).toBe("inventory_cap");
 
-		// Off-mode runtime ignores SELL ownFills completely (ABSENT_IS_OLD).
+		const decProvisional = await rtOn.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-provisional",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "sell-prov",
+					tokenId: TOKEN_A,
+					shares: 10,
+					costUsdc: 0, // provisional limit-less SELL receipt
+					observedAtMs: NOW_MS - 180_000,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+		});
+		const diagProvisional = (
+			decProvisional.record.plan as { diagnostics: Record<string, unknown> }
+		).diagnostics;
+		expect(diagProvisional.retiredSellShares).toBeCloseTo(10, 9);
+		expect(diagProvisional.retiredSellCostUsdc).toBeCloseTo(4.0, 9);
+
+		// 2. Restart / fresh runtime with ownFills: [] hydrates flat ledger retirement row
+		//    and dedupes if the same clientOrderId reappears in ownFills.
+		const hydratedRt = createMarketMakerRuntime({
+			assignment: {
+				...baseAssignment,
+				config: makeConfig({
+					inventoryCapShares: 50,
+					marketCapUsd: 60,
+					maxUnhedgedCostUsd: 20,
+					sizeShares: 5,
+					sellUnwindEnabled: true,
+					sellStrictTpCapGuard: true,
+					postSellCooldownMs: 120_000,
+				}),
+			},
+			targetId: "tgt-strict",
+			implementationRevision: "0123456789abcdef0123456789abcdef01234567",
+			plannerDigest: MARKET_MAKER_V3_PLANNER_DIGEST,
+			facts: {
+				current: () => facts,
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => [
+				{
+					target_id: "tgt-strict",
+					algorithm_id: "poly.market-maker.two-sided",
+					token_id: TOKEN_A,
+					executed_shares: 0,
+					executed_usdc: 0,
+					open_orders: 0,
+					applied_sell_client_order_ids: ["sell-ledger-1"],
+					retired_sell_shares: 5,
+					retired_sell_cost_usdc: 2.1,
+					last_sell_at_ms: NOW_MS - 10_000,
+				},
+				// Flat foreign post-SELL row must NOT trigger foreign_position.
+				{
+					target_id: "tgt-foreign",
+					algorithm_id: "poly.late-settle",
+					token_id: TOKEN_B,
+					executed_shares: 0,
+					executed_usdc: 0,
+					open_orders: 0,
+					retired_sell_shares: 10,
+					retired_sell_cost_usdc: 5.0,
+					last_sell_at_ms: NOW_MS - 5_000,
+				},
+			],
+			now: () => NOW_MS,
+		});
+		await hydratedRt.refreshAccount();
+		const decHydrated = await hydratedRt.decide({
+			nowMs: NOW_MS,
+			correlationId: "corr-hydrated",
+			trigger: { reason: "book_change", observedAtMs: NOW_MS },
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "sell-ledger-1",
+					tokenId: TOKEN_A,
+					shares: 5,
+					costUsdc: 2.75,
+					observedAtMs: NOW_MS - 10_000,
+					recordedAtMs: null,
+					side: "SELL",
+				},
+			],
+		});
+		const diagHydrated = (
+			decHydrated.record.plan as { diagnostics: Record<string, unknown> }
+		).diagnostics;
+		expect(decHydrated.status).toBe("skipped");
+		expect(decHydrated.reason).toBe("post_sell_cooldown");
+		expect(diagHydrated.retiredSellShares).toBeCloseTo(5, 9);
+		expect(diagHydrated.retiredSellCostUsdc).toBeCloseTo(2.1, 9);
+
+		// 3. Off-mode runtime ignores SELL ownFills completely (ABSENT_IS_OLD).
 		const rtOff = createMarketMakerRuntime({
 			assignment: {
 				...baseAssignment,

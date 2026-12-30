@@ -256,6 +256,12 @@ export interface MarketExposureRow {
 	lots?: MarketExposureLot[];
 	/** Ledger `client_order_id`s of SELL fills already retired from this exposure read. */
 	applied_sell_client_order_ids?: readonly string[];
+	/** Cumulative shares retired by SELL fills on this group (when `with_sell_retirements` is requested or overlaid). */
+	retired_sell_shares?: number;
+	/** Cumulative FIFO BUY cost basis (USDC) retired by SELL fills on this group (never SELL proceeds). */
+	retired_sell_cost_usdc?: number;
+	/** Latest SELL fill timestamp (ms epoch) observed for this group. */
+	last_sell_at_ms?: number;
 }
 
 /**
@@ -868,7 +874,7 @@ export interface TenantOrderLedger {
 	 */
 	marketExposure(
 		market_id: string,
-		options?: { with_lots?: boolean },
+		options?: { with_lots?: boolean; with_sell_retirements?: boolean },
 	): Promise<MarketExposureRow[]>;
 
 	/**
@@ -1275,6 +1281,8 @@ export interface OrderLedger {
 		market_id: string;
 		/** bug.5273: add one aggregate of per-order lots to the same grouped read; absent keeps the query as it was. */
 		with_lots?: boolean;
+		/** story.5069: preserve flat post-SELL rows and emit cumulative retired FIFO BUY cost/shares and latest SELL timestamp. */
+		with_sell_retirements?: boolean;
 	}): Promise<MarketExposureRow[]>;
 	/** story.5041, bug.5281 — the self-managed guard's two-window exposure read on the `service_read` pool, one guard-class statement. */
 	readMakerAlgorithmExposureWindows?(args: {
