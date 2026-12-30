@@ -12,27 +12,43 @@ import {
 	classifyFeeDateRegime,
 	classifyFinePriceBand,
 	classifyGo1000Asset,
+	classifyGo1000Cadence,
 	classifyGo1000Family,
 	classifyGo1000Position,
 	computeArmStats,
 	computeCausalJumpRegime,
 	computeCscvPbo,
 	computeFiveTermMarkout,
+	computeUserPnlSummary,
 	DEFAULT_NOTIONAL_USD,
+	dedupeTradePages,
+	dedupeTrades,
 	deflatedSharpeRatio,
 	directionalLogDist,
+	fdKeyForPosition,
+	fetchPaginatedWallet,
 	finalizeTrap13,
+	fitLogitCalOnDev,
 	type Kline,
 	LIVE_CRYPTO_FD,
 	MAX_RESULT_BYTES,
+	normalizeAndDedupeMarketTradePages,
 	parseCliArgs,
+	parseClobFeeResponse,
+	parseGammaOutcomeSettlePrices,
 	priceJumpAugmentedBarrierYes,
+	priceLogitCalibrated,
+	pricePr1000Barrier,
 	reconstructGo1000ConditionFills,
+	resetHttpStateForTests,
 	runFixtureMode,
 	type SimulatedTrade,
+	selectBestArmOnSplit,
 	serializeBounded,
+	shouldAcceptTier2Backfill,
 	simulateDynamicCancelMakerFill,
 	studentTBonfThreshold,
+	summarizeAttributionReport,
 	type TradePrint,
 } from "./go1000-attribution-dynamic-cancel";
 
@@ -304,6 +320,8 @@ describe("go1000-attribution-dynamic-cancel", () => {
 		assert.equal(recon.multiTokenCondition, true);
 		assert.ok(Math.abs(recon.byBandHoldPnl["0.20_0.50"] - 24) < 1e-9);
 		assert.ok(Math.abs(recon.byBandSellPnl["0.20_0.50"] - 6) < 1e-9);
+		// Proportional mergePnl split across legs by cost: 16/(16+18) and 18/(16+18).
+		assert.ok(Math.abs(recon.byBandMergePnl["0.20_0.50"] - 6) < 1e-9);
 	});
 
 	it("keeps per-token holdPnl isolated across price bands on two-sided conditions", () => {
@@ -600,5 +618,786 @@ describe("go1000-attribution-dynamic-cancel", () => {
 		assert.ok(Buffer.byteLength(s, "utf8") <= MAX_RESULT_BYTES);
 		const parsed = JSON.parse(s) as Record<string, unknown>;
 		assert.equal(parsed.mode, "fixture");
+	});
+
+	it("marks fetchPaginatedWallet truncated on deadline exit and guards Tier-2 backfill", async () => {
+		resetHttpStateForTests();
+		const noop = () => {};
+		// Already past deadline before page 0.
+		const preExpired = await fetchPaginatedWallet<{ id: string }>(
+			"https://example.test/v2/trades",
+			{ user: "0xabc" },
+			5,
+			noop,
+			{
+				nowFn: () => 100_000,
+				deadlineMs: 110_000,
+				minRemainMs: 25_000,
+				fetchImpl: async () => {
+					throw new Error("should not call fetch");
+				},
+			},
+		);
+		assert.equal(preExpired.truncated, true);
+		assert.equal(preExpired.rows.length, 0);
+
+		// Page 0 succeeds with next_cursor; clock advances past deadline before page 1.
+		let now = 0;
+		const midExpired = await fetchPaginatedWallet<{ id: string }>(
+			"https://example.test/v2/trades",
+			{ user: "0xabc" },
+			5,
+			noop,
+			{
+				nowFn: () => now,
+				deadlineMs: 100_000,
+				minRemainMs: 25_000,
+				minGapMs: 0,
+				fetchImpl: async () => {
+					now = 80_000;
+					return new Response(
+						JSON.stringify({
+							data: [{ id: "r1" }],
+							pagination: { next_cursor: "cur2" },
+						}),
+						{ status: 200 },
+					);
+				},
+			},
+		);
+		assert.equal(midExpired.truncated, true);
+		assert.equal(midExpired.rows.length, 1);
+		assert.equal(midExpired.pages.length, 1);
+
+		assert.equal(
+			shouldAcceptTier2Backfill(
+				{ rows: [1], truncated: false },
+				{ truncated: true },
+			),
+			false,
+		);
+		assert.equal(
+			shouldAcceptTier2Backfill(
+				{ rows: [1], truncated: true },
+				{ truncated: false },
+			),
+			false,
+		);
+		assert.equal(
+			shouldAcceptTier2Backfill(
+				{ rows: [1], truncated: false },
+				{ truncated: false },
+			),
+			true,
+		);
+
+		// Unreconciled taker data must NOT emit false makers or $0 maker fees, and lowercases condition_id.
+		const pos = classifyGo1000Position({
+			token_id: "tok1",
+			condition_id: "0xAbCdEf",
+			status: "CLOSED",
+			avg_price: 0.9,
+			total_size: 100,
+			current_price: 1,
+			entry_fees_usdc: 0.09,
+			realized_pnl: 9.91,
+			title: "BTC above $90k",
+		});
+		assert.ok(pos);
+		assert.equal(pos.conditionId, "0xabcdef");
+		const unrec = reconstructGo1000ConditionFills({
+			conditionId: "0xAbCdEf",
+			positions: [pos],
+			allTrades: [
+				{
+					transaction_hash: "0x1",
+					condition_id: "0xAbCdEf",
+					token_id: "tok1",
+					side: "BUY",
+					size: 100,
+					price: 0.9,
+					timestamp: 100,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+			takerDataUnreconciled: true,
+		});
+		assert.equal(unrec.conditionId, "0xabcdef");
+		assert.equal(unrec.execRole, "unreconciled");
+		assert.equal(unrec.takerDataUnreconciled, true);
+		assert.equal(unrec.trap13.makerCount, 0);
+		assert.equal(unrec.trap13.takerCount, 0);
+		assert.equal(unrec.liveFdBuyFeeUsd, 0);
+		assert.equal(unrec.liveFdSellFeeUsd, 0);
+	});
+
+	it("rejects signed-residual cancellation, splits BUY/SELL fd fees, and probes cadence/null fd", () => {
+		const p1 = classifyGo1000Position({
+			token_id: "t1",
+			condition_id: "0xc1",
+			status: "CLOSED",
+			avg_price: 0.5,
+			total_size: 100,
+			current_price: 1,
+			entry_fees_usdc: 0,
+			realized_pnl: 500,
+			title: "BTC hit $100k",
+			timestamp: Date.UTC(2026, 11, 15) / 1000,
+		});
+		const p2 = classifyGo1000Position({
+			token_id: "t2",
+			condition_id: "0xc2",
+			status: "CLOSED",
+			avg_price: 0.5,
+			total_size: 100,
+			current_price: 0,
+			entry_fees_usdc: 0,
+			realized_pnl: -400,
+			title: "BTC hit $100k",
+			timestamp: Date.UTC(2026, 11, 15) / 1000,
+		});
+		assert.ok(p1 && p2);
+		// Fill timestamps pre-Nov-20 override position timestamps in byFeeDateRegime.
+		const preNov20Ts = Date.UTC(2026, 10, 10) / 1000;
+		const r1 = reconstructGo1000ConditionFills({
+			conditionId: "0xc1",
+			positions: [p1],
+			allTrades: [
+				{
+					transaction_hash: "0x1",
+					condition_id: "0xc1",
+					token_id: "t1",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: preNov20Ts,
+				},
+			],
+			takerTrades: [
+				{
+					transaction_hash: "0x1",
+					condition_id: "0xc1",
+					token_id: "t1",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: preNov20Ts,
+				},
+			],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		const r2 = reconstructGo1000ConditionFills({
+			conditionId: "0xc2",
+			positions: [p2],
+			allTrades: [
+				{
+					transaction_hash: "0x2",
+					condition_id: "0xc2",
+					token_id: "t2",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: preNov20Ts,
+				},
+			],
+			takerTrades: [
+				{
+					transaction_hash: "0x2",
+					condition_id: "0xc2",
+					token_id: "t2",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: preNov20Ts,
+				},
+			],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		const curve = computeUserPnlSummary([
+			{
+				timestamp: 1000,
+				position_pnl: 100,
+				realized_pnl: 100,
+				unrealized_pnl: 0,
+			},
+			{
+				timestamp: 2000,
+				position_pnl: 100,
+				realized_pnl: 100,
+				unrealized_pnl: 0,
+			},
+		]);
+		const rep = summarizeAttributionReport({
+			wallet: "0x0",
+			curve,
+			positions: [p1, p2],
+			recons: new Map([
+				["0xc1", r1],
+				["0xc2", r2],
+			]),
+			truncFlags: {},
+			activityCounts: {},
+			activityUsdc: {},
+			fdByKey: {},
+			firstRecordedFeeTsSec: null,
+			backfilledConditions: 0,
+			totalConditions: 2,
+			elapsedSec: 1,
+			errs: {},
+		});
+		// Signed residual cancels (+450 + -350 = +100 -> Wait: abs is 800/900 = 88.89%).
+		assert.ok((rep.attributionClosure.absUnattributedResidualPct ?? 0) > 20);
+		assert.equal(rep.attributionClosure.passesTypeIIBar, false);
+		assert.equal(rep.reconciliation.fillTsBucketedPositions, 2);
+		assert.ok("pre_2026_11_20" in rep.byFeeDateRegime);
+		assert.equal("post_2026_12_09" in rep.byFeeDateRegime, false);
+
+		// BUY vs SELL liveFd fee separation: recordedFeeUsd (entry_fees_usdc) compared ONLY to liveFdBuyFeeUsd.
+		const pBs = classifyGo1000Position({
+			token_id: "tbs",
+			condition_id: "0xbs",
+			status: "CLOSED",
+			avg_price: 0.5,
+			total_size: 100,
+			current_price: 1,
+			entry_fees_usdc: 0.25, // exact 0.01 * 0.5 * 0.5 * 100
+			realized_pnl: 19.5,
+			title: "BTC hit $100k",
+		});
+		assert.ok(pBs);
+		const rBs = reconstructGo1000ConditionFills({
+			conditionId: "0xbs",
+			positions: [pBs],
+			allTrades: [
+				{
+					transaction_hash: "0xb1",
+					condition_id: "0xbs",
+					token_id: "tbs",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: 10,
+				},
+				{
+					transaction_hash: "0xs1",
+					condition_id: "0xbs",
+					token_id: "tbs",
+					side: "SELL",
+					size: 100,
+					price: 0.7,
+					timestamp: 20,
+				},
+			],
+			takerTrades: [
+				{
+					transaction_hash: "0xb1",
+					condition_id: "0xbs",
+					token_id: "tbs",
+					side: "BUY",
+					size: 100,
+					price: 0.5,
+					timestamp: 10,
+				},
+				{
+					transaction_hash: "0xs1",
+					condition_id: "0xbs",
+					token_id: "tbs",
+					side: "SELL",
+					size: 100,
+					price: 0.7,
+					timestamp: 20,
+				},
+			],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.ok(Math.abs(rBs.liveFdBuyFeeUsd - 0.25) < 1e-9);
+		assert.ok(Math.abs(rBs.liveFdSellFeeUsd - 0.21) < 1e-9);
+		assert.ok(Math.abs(rBs.liveFdRepricedFeeUsd - 0.46) < 1e-9);
+		const repBs = summarizeAttributionReport({
+			wallet: "0x0",
+			curve: computeUserPnlSummary([
+				{
+					timestamp: 1,
+					position_pnl: 19.5,
+					realized_pnl: 19.5,
+					unrealized_pnl: 0,
+				},
+			]),
+			positions: [pBs],
+			recons: new Map([["0xbs", rBs]]),
+			truncFlags: {},
+			activityCounts: {},
+			activityUsdc: {},
+			fdByKey: {},
+			firstRecordedFeeTsSec: null,
+			backfilledConditions: 0,
+			totalConditions: 1,
+			elapsedSec: 1,
+			errs: {},
+		});
+		assert.equal(repBs.attributionClosure.liveFdBuyFeeUsd, 0.25);
+		assert.equal(repBs.attributionClosure.liveFdSellFeeUsd, 0.21);
+		assert.equal(repBs.attributionClosure.liveFdBuyFeeDeltaUsd, 0);
+		assert.equal(repBs.attributionClosure.liveFdRepricedNetPnlUsd, 19.5);
+
+		// Signed-residual exact cancellation (+500 vs -500 -> signed 0, abs 100%).
+		const pPlus = classifyGo1000Position({
+			token_id: "pp",
+			condition_id: "0xp",
+			status: "CLOSED",
+			avg_price: 0.5,
+			total_size: 1000,
+			current_price: 1,
+			entry_fees_usdc: 0,
+			realized_pnl: 1000, // FIFO hold = 500 -> residual +500
+			title: "BTC hit $100k",
+		});
+		const pMinus = classifyGo1000Position({
+			token_id: "pm",
+			condition_id: "0xm2",
+			status: "CLOSED",
+			avg_price: 0.5,
+			total_size: 1000,
+			current_price: 0,
+			entry_fees_usdc: 0,
+			realized_pnl: -1000, // FIFO hold = -500 -> residual -500
+			title: "BTC hit $100k",
+		});
+		assert.ok(pPlus && pMinus);
+		const rP = reconstructGo1000ConditionFills({
+			conditionId: "0xp",
+			positions: [pPlus],
+			allTrades: [
+				{
+					transaction_hash: "0xa",
+					condition_id: "0xp",
+					token_id: "pp",
+					side: "BUY",
+					size: 1000,
+					price: 0.5,
+					timestamp: 10,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		const rM = reconstructGo1000ConditionFills({
+			conditionId: "0xm2",
+			positions: [pMinus],
+			allTrades: [
+				{
+					transaction_hash: "0xb",
+					condition_id: "0xm2",
+					token_id: "pm",
+					side: "BUY",
+					size: 1000,
+					price: 0.5,
+					timestamp: 10,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		const repCancel = summarizeAttributionReport({
+			wallet: "0x0",
+			curve: computeUserPnlSummary([
+				{ timestamp: 1, position_pnl: 0, realized_pnl: 0, unrealized_pnl: 0 },
+			]),
+			positions: [pPlus, pMinus],
+			recons: new Map([
+				["0xp", rP],
+				["0xm2", rM],
+			]),
+			truncFlags: {},
+			activityCounts: {},
+			activityUsdc: {},
+			fdByKey: {},
+			firstRecordedFeeTsSec: null,
+			backfilledConditions: 0,
+			totalConditions: 2,
+			elapsedSec: 1,
+			errs: {},
+		});
+		assert.equal(repCancel.attributionClosure.fifoResidualOnFilledUsd, 0);
+		assert.equal(repCancel.attributionClosure.absFifoResidualOnFilledUsd, 1000);
+		assert.equal(repCancel.attributionClosure.passesTypeIIBar, false);
+
+		// HTTP-200 fd: null means fee rate 0; cadence keys separate btc_5m/eth_5m/btc_15m vs eth_15m.
+		assert.deepEqual(parseClobFeeResponse({ fd: null }), {
+			fd: { rate: 0, exponent: 1, takerOnly: true },
+			basis: "live_clob_fd_null_zero",
+		});
+		assert.equal(parseClobFeeResponse(null), null);
+		assert.equal(
+			classifyGo1000Cadence({
+				title: "Bitcoin Up or Down - Dec 20, 3:00PM-3:15PM ET",
+			}),
+			"15m",
+		);
+		assert.equal(
+			classifyGo1000Cadence({
+				title: "Ethereum Up or Down - Dec 20, 3:00PM-3:05PM ET",
+			}),
+			"5m",
+		);
+		assert.equal(
+			fdKeyForPosition({
+				family: "updown_5m15m",
+				asset: "BTC",
+				cadence: "15m",
+			}),
+			"updown_5m15m:BTC:15m",
+		);
+		assert.equal(
+			fdKeyForPosition({
+				family: "updown_5m15m",
+				asset: "ETH",
+				cadence: "15m",
+			}),
+			"updown_5m15m:ETH:15m",
+		);
+		// Tightened family regex must NOT misclassify "above ... in 1 hour" as updown.
+		assert.equal(
+			classifyGo1000Family({
+				title: "Will Bitcoin be above $95,000 in 1 hour?",
+			}),
+			"daily_above",
+		);
+	});
+
+	it("computes market-delta ratio cost, Gamma 50/50 void payout, and same-tx #occ dedupe", () => {
+		const ratioPos = classifyGo1000Position({
+			token_id: "r1",
+			condition_id: "0xr",
+			status: "CLOSED",
+			avg_price: 0.0123, // truncated 4 decimals
+			total_size: 1000,
+			current_price: 1,
+			realized_pnl: 987.65,
+			percent_realized_pnl: 8000, // exact cost = 100 * 987.65 / 8000 = 12.345625
+			title: "BTC hit $200k",
+		});
+		assert.ok(ratioPos);
+		assert.ok(Math.abs(ratioPos.notionalUsd - (100 * 987.65) / 8000) < 1e-9);
+
+		const midPos = classifyGo1000Position({
+			token_id: "r2",
+			condition_id: "0xr2",
+			status: "CLOSED",
+			avg_price: 0.9,
+			total_size: 100,
+			current_price: 1,
+			realized_pnl: 5,
+			percent_realized_pnl: 5, // |pct| < 10 -> (avg_price + 0.00005) * total_size
+			title: "BTC hit $100k",
+		});
+		assert.ok(midPos);
+		assert.ok(Math.abs(midPos.notionalUsd - 90.005) < 1e-9);
+
+		const voidSettle = parseGammaOutcomeSettlePrices({
+			conditionId: "0xvoid",
+			closed: true,
+			resolutionStatus: "resolved",
+			clobTokenIds: JSON.stringify(["vy", "vn"]),
+			outcomePrices: JSON.stringify(["0.5", "0.5"]),
+		});
+		assert.deepEqual(voidSettle, { vy: 0.5, vn: 0.5 });
+		const voidPos = classifyGo1000Position(
+			{
+				token_id: "vy",
+				condition_id: "0xvoid",
+				status: "CLOSED",
+				avg_price: 0.6,
+				total_size: 100,
+				current_price: 0.5,
+				entry_fees_usdc: 0,
+				realized_pnl: -10,
+				title: "BTC hit $100k",
+			},
+			voidSettle?.vy ?? null,
+		);
+		assert.ok(voidPos);
+		assert.equal(voidPos.settlePrice, 0.5);
+		assert.equal(voidPos.won, null);
+		const voidRecon = reconstructGo1000ConditionFills({
+			conditionId: "0xvoid",
+			positions: [voidPos],
+			allTrades: [
+				{
+					transaction_hash: "0xv1",
+					condition_id: "0xvoid",
+					token_id: "vy",
+					side: "BUY",
+					size: 100,
+					price: 0.6,
+					timestamp: 50,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.ok(Math.abs(voidRecon.fillReconResidualUsd) < 1e-9);
+
+		// Proportional merge split across two DIFFERENT price bands.
+		const mA = classifyGo1000Position({
+			token_id: "ma",
+			condition_id: "0xmg",
+			status: "CLOSED",
+			avg_price: 0.25,
+			total_size: 100,
+			current_price: 1,
+			entry_fees_usdc: 0,
+			realized_pnl: 25,
+			title: "BTC hit $100k",
+		});
+		const mB = classifyGo1000Position({
+			token_id: "mb",
+			condition_id: "0xmg",
+			status: "CLOSED",
+			avg_price: 0.75,
+			total_size: 100,
+			current_price: 0,
+			entry_fees_usdc: 0,
+			realized_pnl: -25,
+			title: "BTC hit $100k",
+		});
+		assert.ok(mA && mB);
+		const mRec = reconstructGo1000ConditionFills({
+			conditionId: "0xmg",
+			positions: [mA, mB],
+			allTrades: [
+				{
+					transaction_hash: "0x1",
+					condition_id: "0xmg",
+					token_id: "ma",
+					side: "BUY",
+					size: 100,
+					price: 0.25,
+					timestamp: 10,
+				},
+				{
+					transaction_hash: "0x2",
+					condition_id: "0xmg",
+					token_id: "mb",
+					side: "BUY",
+					size: 100,
+					price: 0.65,
+					timestamp: 12,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 100,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		// mergePnl = 100 - (25 + 65) = 10; split 25/90 and 65/90 across 0.20_0.50 and 0.50_0.85.
+		assert.ok(Math.abs(mRec.mergePnlUsd - 10) < 1e-9);
+		assert.ok(
+			Math.abs(mRec.byBandMergePnl["0.20_0.50"] - (10 * 25) / 90) < 1e-9,
+		);
+		assert.ok(
+			Math.abs(mRec.byBandMergePnl["0.50_0.85"] - (10 * 65) / 90) < 1e-9,
+		);
+
+		// Per-page occurrence suffix keeps 2 identical same-tx partial fills while deduping cross-page overlap.
+		const dup = {
+			transaction_hash: "0xdup",
+			proxy_wallet: "0xw",
+			condition_id: "0xc",
+			token_id: "y",
+			side: "BUY",
+			price: 0.5,
+			size: 10,
+			timestamp: 1000,
+		};
+		assert.equal(dedupeTrades([dup, dup]).length, 2);
+		assert.equal(dedupeTradePages([[dup, dup], [dup]]).length, 2);
+		const mktPrints = normalizeAndDedupeMarketTradePages(
+			[[dup, dup], [dup]],
+			"y",
+		);
+		assert.equal(mktPrints.length, 2);
+	});
+
+	it("isolates M1=M0+jump, matches minEdgeCancel callback, stabilizes Newton-Raphson, and removes A14 fallback", () => {
+		const asOfMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+		const common = {
+			barrier: 3000,
+			touchDir: "up" as const,
+			spot: 2800,
+			spotMs: asOfMs,
+			rv24: 0.6,
+			rv7: 0.5,
+			endMs: asOfMs + 12 * HOUR_MS,
+			asOfMs,
+			diurnalMult: 1,
+			rnCarryAnn: 0,
+		};
+		const p0 = pricePr1000Barrier({ ...common, sviIvAnn: 0.55 });
+		const p1Zero = priceJumpAugmentedBarrierYes({
+			...common,
+			sviDev: 0.55,
+			jump: { lambda0: 0, eta0: 25 },
+			volRatio: 1.5,
+			jumpShare: 0.5,
+		});
+		assert.ok(p0 !== null && p1Zero !== null);
+		assert.ok(Math.abs(p1Zero - p0) < 1e-12);
+
+		// Model-matched priceYesAtBar callback triggers edge_flip cancel even when spot barely moved.
+		const edgeArm = ABLATION_ARMS.find((a) => a.id === "A7_edge_flip")?.policy;
+		assert.ok(edgeArm);
+		const simEdge = simulateDynamicCancelMakerFill({
+			market: {
+				eventId: "e_cb",
+				marketId: "m_cb",
+				endMs: asOfMs + 12 * HOUR_MS,
+				symbol: "BTCUSDT",
+				cadence: "daily",
+				barrier: 3500,
+				touchDir: "up",
+				tickSize: 0.001,
+				asOfMs,
+			},
+			outcomeSide: "NO",
+			midAtDecision: 0.97,
+			modelProb: 0.99,
+			spotAtDecision: 2800,
+			sigmaEff: 0.5,
+			rnCarryAnn: 0,
+			settlementOutcome: 0,
+			prints: [{ tsMs: asOfMs + 10 * 60_000 + 20_000, price: 0.95, size: 500 }],
+			bars: [makeBar(asOfMs + 10 * 60_000, 2800, 2805, 2795, 2802)],
+			regime: {
+				rv4h: 0.5,
+				rv24: 0.5,
+				rv7: 0.5,
+				volRatio: 1,
+				jumpShare: 0,
+				maxJumpZ24h: 0.5,
+			},
+			policy: edgeArm,
+			priceYesAtBar: () => 0.1, // NO prob = 0.90 < pLimit 0.965 -> edge_flip!
+		});
+		assert.equal(simEdge.cancelled, true);
+		assert.equal(simEdge.cancelReason, "edge_flip");
+		assert.equal(simEdge.trade, null);
+
+		// Regularized 2x2 Newton-Raphson stability on extreme probabilities (p=0.9999, |x|>9).
+		const pairs = Array.from({ length: 120 }, (_, i) => ({
+			p: i % 12 === 0 ? 0.0001 : 0.9999,
+			y: (i % 10 === 0 ? 0 : 1) as 0 | 1,
+		}));
+		const cal = fitLogitCalOnDev(pairs);
+		assert.ok(Number.isFinite(cal.a) && Number.isFinite(cal.b));
+		assert.ok(cal.a >= -2 && cal.a <= 2 && cal.b >= 0.25 && cal.b <= 2);
+		assert.ok(
+			priceLogitCalibrated(0.9999, cal) > priceLogitCalibrated(0.5, cal),
+		);
+		assert.ok(
+			priceLogitCalibrated(0.5, cal) > priceLogitCalibrated(0.0001, cal),
+		);
+
+		// selectBestArmOnSplit picks non-keyArm directly (e.g. A11_btc_only_static) with zero A14 fallback.
+		const mkTrades = (
+			prefix: string,
+			n: number,
+			lossIdx: number[],
+		): SimulatedTrade[] =>
+			Array.from({ length: n }, (_, i) => {
+				const loss = lossIdx.includes(i);
+				const mk = computeFiveTermMarkout({
+					side: 1,
+					midAtDecision: 0.97,
+					fillPrice: 0.96,
+					midAt60s: loss ? 0.9 : 0.975,
+					settlementOutcome: loss ? 0 : 1,
+					feePerShare: 0,
+				});
+				return {
+					eventId: `${prefix}_${i}`,
+					marketId: `m_${prefix}_${i}`,
+					eventEndMs: 1_700_000_000_000 + i * HOUR_MS,
+					symbol: "BTCUSDT",
+					cadence: "daily",
+					barrier: 100_000,
+					touchDir: "up",
+					outcomeSide: "NO",
+					executionMode: "maker_only",
+					signalTsMs: 1_700_000_000_000,
+					fillTsMs: 1_700_000_060_000,
+					midAtDecision: 0.97,
+					fillPrice: 0.96,
+					modelProb: 0.99,
+					settlementOutcome: loss ? 0 : 1,
+					notionalUsd: DEFAULT_NOTIONAL_USD,
+					feePerShare: 0,
+					netPnlUsd: (DEFAULT_NOTIONAL_USD / 0.96) * mk.netPerShare,
+					hasRealM60: true,
+					markout: mk,
+				};
+			});
+		const armA11 = computeArmStats(
+			"A11_btc_only_static",
+			mkTrades("a11", 120, [5]),
+			{
+				executionMode: "maker_only",
+				nQuoted: 150,
+				nCancelled: 0,
+			},
+		);
+		const armA14 = computeArmStats(
+			"A14_m1_jump_static",
+			mkTrades("a14", 120, [5, 10, 15, 20]),
+			{
+				executionMode: "maker_only",
+				nQuoted: 150,
+				nCancelled: 0,
+			},
+		);
+		const sel = selectBestArmOnSplit([armA14, armA11], 30);
+		assert.equal(sel.bestUncensored.armId, "A11_btc_only_static");
+		assert.equal(sel.usedFallback, false);
+		const vA11 = classifyDynamicCancelVerdict({
+			arm: sel.bestUncensored,
+			size50NetUsd: 100,
+			queue200NetUsd: -5,
+			tick010NetUsd: 100,
+			pbo: {
+				pbo: 0.2,
+				nBlocks: 8,
+				nCombos: 70,
+				nStrategies: 2,
+				medianOosLogit: 0.4,
+				criterion: "tstat",
+			},
+		});
+		assert.match(vA11.reason, /^A11_btc_only_static failed/);
+
+		const pboT = computeCscvPbo(
+			[
+				Array.from({ length: 16 }, (_, i) => (i % 4 === 0 ? -0.5 : 0.02)),
+				Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? 0.01 : -0.02)),
+			],
+			8,
+			{ criterion: "tstat", excludeZeroLossInIs: true },
+		);
+		assert.equal(pboT.criterion, "tstat");
+		assert.equal(pboT.nCombos, 70);
 	});
 });

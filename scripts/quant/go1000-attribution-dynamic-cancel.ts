@@ -572,12 +572,36 @@ export interface PboResult {
 	readonly nCombos: number;
 	readonly nStrategies: number;
 	readonly medianOosLogit: number | null;
+	readonly criterion?: "tstat" | "mean";
+}
+
+function scoreHalfReturns(
+	vals: readonly number[],
+	mode: "tstat" | "mean",
+): number {
+	if (vals.length === 0) return 0;
+	const mean = vals.reduce((s, x) => s + x, 0) / vals.length;
+	if (mode === "mean") return mean;
+	if (vals.length < 2) return 0;
+	const v =
+		vals.reduce((s, x) => s + (x - mean) * (x - mean), 0) / (vals.length - 1);
+	const sd = Math.sqrt(v);
+	if (!Number.isFinite(sd) || sd <= 1e-12) {
+		return mean > 1e-12 ? 1e6 : mean < -1e-12 ? -1e6 : 0;
+	}
+	return mean / (sd / Math.sqrt(vals.length));
 }
 
 export function computeCscvPbo(
 	eventReturnsByStrat: readonly (readonly number[])[],
 	nBlocks = 8,
+	opts: {
+		readonly criterion?: "tstat" | "mean";
+		readonly excludeZeroLossInIs?: boolean;
+	} = {},
 ): PboResult {
+	const criterion = opts.criterion ?? "tstat";
+	const excludeZeroLossInIs = opts.excludeZeroLossInIs ?? true;
 	const k = eventReturnsByStrat.length;
 	const nEv = eventReturnsByStrat[0]?.length ?? 0;
 	const s = nBlocks % 2 === 0 && nBlocks >= 4 ? nBlocks : 8;
@@ -588,8 +612,10 @@ export function computeCscvPbo(
 			nCombos: 0,
 			nStrategies: k,
 			medianOosLogit: null,
+			criterion,
 		};
 	}
+	const blocks: number[][][] = Array.from({ length: k }, () => []);
 	const blkMean: number[][] = Array.from({ length: k }, () =>
 		new Array<number>(s).fill(0),
 	);
@@ -598,9 +624,11 @@ export function computeCscvPbo(
 		const hi = Math.floor(((b + 1) * nEv) / s);
 		const cnt = Math.max(1, hi - lo);
 		for (let i = 0; i < k; i += 1) {
-			let sum = 0;
 			const row = eventReturnsByStrat[i] as readonly number[];
-			for (let e = lo; e < hi; e += 1) sum += row[e] ?? 0;
+			const slice = row.slice(lo, hi);
+			(blocks[i] as number[][]).push(slice);
+			let sum = 0;
+			for (let e = 0; e < slice.length; e += 1) sum += slice[e] ?? 0;
 			(blkMean[i] as number[])[b] = sum / cnt;
 		}
 	}
@@ -609,24 +637,55 @@ export function computeCscvPbo(
 	const choose = (start: number, picked: number[]) => {
 		if (picked.length === half) {
 			const inIs = new Set(picked);
+			const isScores = new Array<number>(k).fill(0);
 			const oosScores = new Array<number>(k).fill(0);
-			let bestK = 0;
+			const hasLossIs = new Array<boolean>(k).fill(false);
+			for (let i = 0; i < k; i += 1) {
+				if (criterion === "mean") {
+					const row = blkMean[i] as number[];
+					let sIs = 0;
+					let sOos = 0;
+					for (let b = 0; b < s; b += 1) {
+						if (inIs.has(b)) sIs += row[b] ?? 0;
+						else sOos += row[b] ?? 0;
+					}
+					isScores[i] = sIs / half;
+					oosScores[i] = sOos / half;
+					hasLossIs[i] = (blocks[i] as number[][]).some(
+						(sl, b) => inIs.has(b) && sl.some((v) => v < 0),
+					);
+				} else {
+					const isVals: number[] = [];
+					const oosVals: number[] = [];
+					const stratBlocks = blocks[i] as number[][];
+					for (let b = 0; b < s; b += 1) {
+						const sl = stratBlocks[b] as number[];
+						if (inIs.has(b)) {
+							for (const v of sl) {
+								isVals.push(v);
+								if (v < 0) hasLossIs[i] = true;
+							}
+						} else {
+							for (const v of sl) oosVals.push(v);
+						}
+					}
+					isScores[i] = scoreHalfReturns(isVals, "tstat");
+					oosScores[i] = scoreHalfReturns(oosVals, "tstat");
+				}
+			}
+			const useLossFilter =
+				excludeZeroLossInIs && hasLossIs.some((flag) => flag);
+			let bestK = -1;
 			let bestIs = Number.NEGATIVE_INFINITY;
 			for (let i = 0; i < k; i += 1) {
-				const row = blkMean[i] as number[];
-				let sIs = 0;
-				let sOos = 0;
-				for (let b = 0; b < s; b += 1) {
-					if (inIs.has(b)) sIs += row[b] ?? 0;
-					else sOos += row[b] ?? 0;
-				}
-				const isMean = sIs / half;
-				oosScores[i] = sOos / half;
-				if (isMean > bestIs) {
-					bestIs = isMean;
+				if (useLossFilter && !hasLossIs[i]) continue;
+				const sc = isScores[i] ?? Number.NEGATIVE_INFINITY;
+				if (sc > bestIs) {
+					bestIs = sc;
 					bestK = i;
 				}
 			}
+			if (bestK < 0) bestK = 0;
 			const chosenOos = oosScores[bestK] ?? 0;
 			let less = 0;
 			let eq = 0;
@@ -655,6 +714,7 @@ export function computeCscvPbo(
 		nCombos: logits.length,
 		nStrategies: k,
 		medianOosLogit: medL !== null ? r4(medL) : null,
+		criterion,
 	};
 }
 
@@ -671,6 +731,15 @@ export type Go1000Family =
 	| "bucket"
 	| "crypto_other"
 	| "non_crypto";
+export type Go1000Cadence =
+	| "5m"
+	| "15m"
+	| "1h"
+	| "4h"
+	| "daily"
+	| "weekly"
+	| "monthly"
+	| "other";
 export type Go1000Asset = "BTC" | "ETH" | "SOL" | "XRP" | "OTHER";
 export type FinePriceBand =
 	| "lt_0.05"
@@ -710,6 +779,7 @@ export const FINE_PRICE_BAND_ORDER: readonly FinePriceBand[] = [
 export interface UserPnlPoint {
 	readonly timestamp: number;
 	readonly realized_pnl?: number;
+	readonly percent_realized_pnl?: number | null;
 	readonly unrealized_pnl?: number;
 	readonly position_pnl?: number;
 	readonly fees_refunded?: number;
@@ -730,6 +800,7 @@ export interface PositionRowV2 {
 	readonly current_price?: number;
 	readonly current_value?: number;
 	readonly realized_pnl?: number;
+	readonly percent_realized_pnl?: number | null;
 	readonly unrealized_pnl?: number;
 	readonly status: string;
 	readonly redeemable?: boolean;
@@ -747,6 +818,7 @@ export interface PositionRowV2 {
 }
 export interface TradeRowV2 {
 	readonly transaction_hash?: string;
+	readonly proxy_wallet?: string;
 	readonly condition_id?: string;
 	readonly token_id?: string;
 	readonly side?: string;
@@ -777,6 +849,7 @@ export interface ClassifiedGo1000Position {
 	readonly eventId: string;
 	readonly status: "CLOSED" | "REDEEMABLE" | "OPEN";
 	readonly family: Go1000Family;
+	readonly cadence: Go1000Cadence;
 	readonly asset: Go1000Asset;
 	readonly otherAssetTag: string | null;
 	readonly priceBand: FinePriceBand;
@@ -906,15 +979,12 @@ export function classifyGo1000Family(row: {
 	const text = `${title} ${slug} ${evSlug} ${evTitle}`.toLowerCase();
 	const titleLow = title.toLowerCase();
 	if (!CRYPTO_WORD_RE.test(text)) return "non_crypto";
-	if (
-		/\b(up or down|updown)\b/.test(text) ||
-		/\b(5m|15m|1h|4h|5-minute|15-minute|5 min|15 min|1 hour|4 hour)\b/.test(
-			text,
-		)
-	) {
+	if (/\b(up or down|up-or-down|updown)\b/.test(text)) {
 		if (/\b(5m|15m|5-minute|15-minute|5 min|15 min)\b/.test(text)) {
 			return "updown_5m15m";
 		}
+		const spanMin = parseTitleTimeSpanMinutes(title);
+		if (spanMin === 5 || spanMin === 15) return "updown_5m15m";
 		return "updown_1h4h1d";
 	}
 	if (
@@ -997,10 +1067,166 @@ export function classifyFeeDateRegime(tsSec: number): FeeDateRegime {
 	return "post_2026_12_09";
 }
 
+function parseTitleTimeSpanMinutes(title: string): number | null {
+	const m =
+		/\b(\d{1,2}):(\d{2})\s*(am|pm)\s*[-–]\s*(\d{1,2}):(\d{2})\s*(am|pm)\b/i.exec(
+			title,
+		);
+	if (!m) return null;
+	const toMin = (hh: string, mm: string, ap: string): number => {
+		let h = Number(hh) % 12;
+		if (ap.toLowerCase() === "pm") h += 12;
+		return h * 60 + Number(mm);
+	};
+	const t1 = toMin(m[1] as string, m[2] as string, m[3] as string);
+	const t2 = toMin(m[4] as string, m[5] as string, m[6] as string);
+	const diff = (t2 - t1 + 1440) % 1440;
+	return diff > 0 ? diff : null;
+}
+
+export function classifyGo1000Cadence(row: {
+	readonly title?: string;
+	readonly slug?: string;
+	readonly event_slug?: string;
+	readonly event_title?: string;
+}): Go1000Cadence {
+	const title = String(row.title ?? "");
+	const text =
+		`${title} ${row.slug ?? ""} ${row.event_slug ?? ""} ${row.event_title ?? ""}`.toLowerCase();
+	if (/\b(5m|5-minute|5 min)\b/.test(text) || /-5m-/.test(text)) return "5m";
+	if (/\b(15m|15-minute|15 min)\b/.test(text) || /-15m-/.test(text)) {
+		return "15m";
+	}
+	const spanMin = parseTitleTimeSpanMinutes(title);
+	if (spanMin === 5) return "5m";
+	if (spanMin === 15) return "15m";
+	if (spanMin === 60) return "1h";
+	if (spanMin === 240) return "4h";
+	if (/\b(4h|4-hour|4 hour)\b/.test(text) || /-4h-/.test(text)) return "4h";
+	if (
+		/\b(1h|1-hour|1 hour|hourly)\b/.test(text) ||
+		/-1h-/.test(text) ||
+		/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*(?:et|est|edt|utc|pt|pst|pdt)?\b/i.test(
+			`${title} ${row.event_title ?? ""}`,
+		) ||
+		/-\d{1,2}(?:am|pm)-et\b/i.test(`${row.slug ?? ""} ${row.event_slug ?? ""}`)
+	) {
+		return "1h";
+	}
+	if (/\b(weekly|this week)\b/.test(text)) return "weekly";
+	if (
+		/\b(monthly|in (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/.test(
+			text,
+		)
+	) {
+		return "monthly";
+	}
+	if (
+		/\b(daily|today|tomorrow|on (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2})\b/.test(
+			text,
+		)
+	) {
+		return "daily";
+	}
+	return "other";
+}
+
+export function fdKeyForPosition(p: {
+	readonly family: Go1000Family;
+	readonly asset: Go1000Asset;
+	readonly cadence: Go1000Cadence;
+}): string {
+	return `${p.family}:${p.asset}:${p.cadence}`;
+}
+
+export function parseClobFeeResponse(
+	info: {
+		readonly fd?: {
+			readonly r?: number;
+			readonly e?: number;
+			readonly to?: boolean;
+		} | null;
+	} | null,
+): {
+	readonly fd: VenueFeeDescriptor;
+	readonly basis: "live_clob_fd" | "live_clob_fd_null_zero";
+} | null {
+	if (info === null) return null;
+	const fd = info.fd;
+	if (fd && typeof fd.r === "number" && Number.isFinite(fd.r)) {
+		return {
+			fd: {
+				rate: fd.r,
+				exponent: typeof fd.e === "number" && Number.isFinite(fd.e) ? fd.e : 1,
+				takerOnly: fd.to !== false,
+			},
+			basis: "live_clob_fd",
+		};
+	}
+	return {
+		fd: { rate: 0, exponent: 1, takerOnly: true },
+		basis: "live_clob_fd_null_zero",
+	};
+}
+
+export function parseGammaOutcomeSettlePrices(market: {
+	readonly conditionId?: string;
+	readonly closed?: boolean | null;
+	readonly clobTokenIds?: readonly string[] | string | null;
+	readonly outcomePrices?: readonly (string | number)[] | string | null;
+	readonly resolutionStatus?: string | null;
+}): Record<string, number> | null {
+	if (market.closed !== true) return null;
+	if (
+		market.resolutionStatus != null &&
+		market.resolutionStatus !== "resolved"
+	) {
+		return null;
+	}
+	const decode = (v: unknown): unknown[] | null => {
+		if (Array.isArray(v)) return v;
+		if (typeof v !== "string") return null;
+		try {
+			const p: unknown = JSON.parse(v);
+			return Array.isArray(p) ? p : null;
+		} catch {
+			return null;
+		}
+	};
+	const tokens = decode(market.clobTokenIds);
+	const prices = decode(market.outcomePrices);
+	if (
+		!tokens ||
+		!prices ||
+		tokens.length === 0 ||
+		tokens.length !== prices.length
+	) {
+		return null;
+	}
+	const out: Record<string, number> = {};
+	let sum = 0;
+	for (let i = 0; i < tokens.length; i += 1) {
+		const tok = tokens[i];
+		const ent = prices[i];
+		if (typeof ent === "string" ? ent.trim() === "" : typeof ent !== "number") {
+			return null;
+		}
+		const px = Number(ent);
+		if (typeof tok !== "string" || tok === "") return null;
+		if (!Number.isFinite(px) || px < 0 || px > 1) return null;
+		out[tok] = px;
+		sum += px;
+	}
+	if (Math.abs(sum - 1) > 0.001) return null;
+	return out;
+}
+
 export function classifyGo1000Position(
 	row: PositionRowV2,
+	gammaSettlePrice: number | null = null,
 ): ClassifiedGo1000Position | null {
 	if (!row.token_id || !row.condition_id) return null;
+	const conditionId = row.condition_id.toLowerCase();
 	const rawSt = String(row.status ?? "").toUpperCase();
 	const status: "CLOSED" | "REDEEMABLE" | "OPEN" =
 		rawSt === "CLOSED"
@@ -1019,6 +1245,12 @@ export function classifyGo1000Position(
 	const entryCost = num(row.entry_cost_usdc);
 	const totalCost = num(row.total_cost_usdc);
 	const entryFees = num(row.entry_fees_usdc);
+	const hasGamma =
+		gammaSettlePrice !== null &&
+		gammaSettlePrice !== undefined &&
+		Number.isFinite(gammaSettlePrice) &&
+		gammaSettlePrice >= 0 &&
+		gammaSettlePrice <= 1;
 
 	let shares = 0;
 	let notionalUsd = 0;
@@ -1027,19 +1259,44 @@ export function classifyGo1000Position(
 	let won: boolean | null = null;
 	if (status === "CLOSED") {
 		shares = totalSize > 0 ? totalSize : currentSize;
+		const realized = num(row.realized_pnl);
+		const pctReal = row.percent_realized_pnl;
+		let ratioCost: number | null = null;
+		if (
+			typeof pctReal === "number" &&
+			Number.isFinite(pctReal) &&
+			Math.abs(pctReal) >= 10
+		) {
+			const rc = (100 * realized) / pctReal;
+			if (Number.isFinite(rc) && rc > 0) ratioCost = rc;
+		}
 		notionalUsd =
-			shares > 0 && avgPrice > 0
-				? shares * avgPrice
-				: entryCost > 0
-					? entryCost
-					: 0;
-		economicPnlUsd = num(row.realized_pnl);
-		if (hasCp && currentPrice >= 0.99) {
+			ratioCost !== null
+				? ratioCost
+				: shares > 0
+					? (avgPrice + 0.00005) * shares
+					: entryCost > 0
+						? entryCost
+						: 0;
+		economicPnlUsd = realized;
+		if (hasGamma) {
+			settlePrice = gammaSettlePrice as number;
+			won = settlePrice >= 0.99 ? true : settlePrice <= 0.01 ? false : null;
+		} else if (hasCp && currentPrice >= 0.99) {
 			won = true;
 			settlePrice = 1;
 		} else if (hasCp && currentPrice <= 0.01) {
 			won = false;
 			settlePrice = 0;
+		} else if (hasCp && Math.abs(currentPrice - 0.5) <= 0.02) {
+			won = null;
+			settlePrice = 0.5;
+		} else if (
+			shares > 0 &&
+			Math.abs((realized + notionalUsd) / shares - 0.5) <= 0.03
+		) {
+			won = null;
+			settlePrice = 0.5;
 		} else {
 			won = economicPnlUsd > 0;
 			settlePrice = won ? 1 : 0;
@@ -1048,23 +1305,45 @@ export function classifyGo1000Position(
 		shares = currentSize > 0 ? currentSize : totalSize;
 		const costBasis = totalCost > 0 ? totalCost : entryCost + entryFees;
 		notionalUsd = costBasis > 0 ? costBasis : shares * avgPrice;
-		const mktValue =
-			currentSize >= 0 && hasCp
-				? currentSize * currentPrice
-				: num(row.current_value);
-		economicPnlUsd = mktValue - costBasis;
-		settlePrice =
-			status === "OPEN" ? currentPrice : currentPrice >= 0.5 ? 1 : 0;
-		won = status === "REDEEMABLE" ? settlePrice >= 0.5 : null;
+		if (status === "REDEEMABLE" && hasGamma) {
+			settlePrice = gammaSettlePrice as number;
+			economicPnlUsd = currentSize * settlePrice - costBasis;
+			won = settlePrice >= 0.99 ? true : settlePrice <= 0.01 ? false : null;
+		} else {
+			const mktValue =
+				currentSize >= 0 && hasCp
+					? currentSize * currentPrice
+					: num(row.current_value);
+			economicPnlUsd = mktValue - costBasis;
+			if (status === "OPEN") {
+				settlePrice = currentPrice;
+				won = null;
+			} else if (hasCp && currentPrice >= 0.99) {
+				settlePrice = 1;
+				won = true;
+			} else if (hasCp && currentPrice <= 0.01) {
+				settlePrice = 0;
+				won = false;
+			} else if (hasCp && Math.abs(currentPrice - 0.5) <= 0.02) {
+				settlePrice = 0.5;
+				won = null;
+			} else {
+				settlePrice = currentPrice >= 0.5 ? 1 : 0;
+				won = settlePrice >= 0.5;
+			}
+		}
 	}
 	const { asset, otherTag } = classifyGo1000Asset(row);
+	const family = classifyGo1000Family(row);
+	const cadence = classifyGo1000Cadence(row);
 	const eventTsSec = parsePosTsSec(row);
 	return {
 		tokenId: row.token_id,
-		conditionId: row.condition_id,
-		eventId: String(row.event_id ?? row.event_slug ?? row.condition_id),
+		conditionId,
+		eventId: String(row.event_id ?? row.event_slug ?? conditionId),
 		status,
-		family: classifyGo1000Family(row),
+		family,
+		cadence,
 		asset,
 		otherAssetTag: otherTag,
 		priceBand: classifyFinePriceBand(avgPrice),
@@ -1101,16 +1380,23 @@ export interface ConditionFillRecon {
 	readonly fifoGrossPnlUsd: number;
 	readonly fifoNetPnlUsd: number;
 	readonly recordedFeeUsd: number;
+	readonly liveFdBuyFeeUsd: number;
+	readonly liveFdSellFeeUsd: number;
 	readonly liveFdRepricedFeeUsd: number;
 	readonly positionEconomicPnlUsd: number;
 	readonly fillReconResidualUsd: number;
 	readonly exitBucket: ExitModeBucket;
 	readonly execRole: ExecRoleBucket;
+	readonly takerDataUnreconciled: boolean;
 	readonly trap13: Trap13Accumulator;
 	readonly byBandTrap13: Record<FinePriceBand, Trap13Accumulator>;
 	readonly byBandHoldPnl: Record<FinePriceBand, number>;
 	readonly byBandSellPnl: Record<FinePriceBand, number>;
+	readonly byBandMergePnl: Record<FinePriceBand, number>;
+	readonly byBandLiveFdBuyFeeUsd: Record<FinePriceBand, number>;
+	readonly byBandLiveFdSellFeeUsd: Record<FinePriceBand, number>;
 	readonly byBandLiveFdFeeUsd: Record<FinePriceBand, number>;
+	readonly firstFillTsByToken: Record<string, number>;
 	readonly multiTokenCondition: boolean;
 	readonly hasMergeActivity: boolean;
 	readonly hasSplitOrConvActivity: boolean;
@@ -1119,14 +1405,32 @@ export interface ConditionFillRecon {
 const tradeKey = (t: TradeRowV2): string =>
 	`${String(t.transaction_hash ?? "").toLowerCase()}:${t.token_id ?? ""}:${String(t.side ?? "").toUpperCase()}:${r4(num(t.size))}:${r4(num(t.price))}`;
 
-export function dedupeTrades(rows: readonly TradeRowV2[]): TradeRowV2[] {
-	const seen = new Map<string, TradeRowV2>();
-	for (const r of rows) {
-		if (!r.token_id || !r.condition_id) continue;
-		const k = `${tradeKey(r)}:${toTsSec(r.timestamp)}`;
-		if (!seen.has(k)) seen.set(k, r);
+export function dedupeTradePages(
+	pages: readonly (readonly TradeRowV2[])[],
+): TradeRowV2[] {
+	const rawByKey = new Map<string, TradeRowV2>();
+	for (const page of pages) {
+		const seenThisPage = new Map<string, number>();
+		for (const r of page) {
+			if (!r.token_id || !r.condition_id) continue;
+			const baseKey = `${String(r.transaction_hash ?? "").toLowerCase()}:${String(r.proxy_wallet ?? "").toLowerCase()}:${r.token_id}:${String(r.side ?? "").toUpperCase()}:${r4(num(r.price))}:${r4(num(r.size))}:${toTsSec(r.timestamp)}`;
+			const occ = seenThisPage.get(baseKey) ?? 0;
+			seenThisPage.set(baseKey, occ + 1);
+			rawByKey.set(`${baseKey}#${occ}`, r);
+		}
 	}
-	return [...seen.values()];
+	return [...rawByKey.values()];
+}
+
+export function dedupeTrades(rows: readonly TradeRowV2[]): TradeRowV2[] {
+	return dedupeTradePages([rows]);
+}
+
+export function shouldAcceptTier2Backfill(
+	ca: { readonly rows: readonly unknown[]; readonly truncated: boolean },
+	ct: { readonly truncated: boolean },
+): boolean {
+	return !ca.truncated && !ct.truncated && ca.rows.length > 0;
 }
 
 export function reconstructGo1000ConditionFills(inp: {
@@ -1138,11 +1442,16 @@ export function reconstructGo1000ConditionFills(inp: {
 	readonly hasSplitOrConvActivity: boolean;
 	readonly fd: VenueFeeDescriptor;
 	readonly feeMode?: "recorded_taker" | "live_fd_taker";
+	readonly takerDataUnreconciled?: boolean;
 }): ConditionFillRecon {
+	const conditionId = inp.conditionId.toLowerCase();
+	const takerUnreconciled = inp.takerDataUnreconciled === true;
 	const takerCounts = new Map<string, number>();
-	for (const t of inp.takerTrades) {
-		const k = tradeKey(t);
-		takerCounts.set(k, (takerCounts.get(k) ?? 0) + 1);
+	if (!takerUnreconciled) {
+		for (const t of inp.takerTrades) {
+			const k = tradeKey(t);
+			takerCounts.set(k, (takerCounts.get(k) ?? 0) + 1);
+		}
 	}
 	const trap13 = emptyTrap13();
 	const byBandTrap13 = Object.fromEntries(
@@ -1152,6 +1461,15 @@ export function reconstructGo1000ConditionFills(inp: {
 		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
 	) as Record<FinePriceBand, number>;
 	const byBandSellPnl = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const byBandMergePnl = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const byBandLiveFdBuyFeeUsd = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const byBandLiveFdSellFeeUsd = Object.fromEntries(
 		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
 	) as Record<FinePriceBand, number>;
 	const byBandLiveFdFeeUsd = Object.fromEntries(
@@ -1170,12 +1488,15 @@ export function reconstructGo1000ConditionFills(inp: {
 			isMaker: boolean;
 		}>
 	>();
+	const firstBuyTsByToken: Record<string, number> = {};
+	const firstAnyTsByToken: Record<string, number> = {};
 	let fillCount = 0;
 	let buyShares = 0;
 	let sellShares = 0;
 	let buyNotionalUsd = 0;
 	let sellNotionalUsd = 0;
-	let liveFdRepricedFeeUsd = 0;
+	let liveFdBuyFeeUsd = 0;
+	let liveFdSellFeeUsd = 0;
 
 	for (const t of inp.allTrades) {
 		const tok = String(t.token_id ?? "");
@@ -1190,46 +1511,64 @@ export function reconstructGo1000ConditionFills(inp: {
 		) {
 			continue;
 		}
-		const k = tradeKey(t);
-		const rem = takerCounts.get(k) ?? 0;
-		const isMaker = rem <= 0;
-		if (rem > 0) takerCounts.set(k, rem - 1);
+		const ts = toTsSec(t.timestamp);
+		if (ts > 0) {
+			const prevAny = firstAnyTsByToken[tok];
+			if (prevAny === undefined || ts < prevAny) firstAnyTsByToken[tok] = ts;
+			if (side === "BUY") {
+				const prevBuy = firstBuyTsByToken[tok];
+				if (prevBuy === undefined || ts < prevBuy) firstBuyTsByToken[tok] = ts;
+			}
+		}
 		const not = size * price;
 		const band = classifyFinePriceBand(price);
 		const bAcc = byBandTrap13[band];
-		if (isMaker) {
-			trap13.makerCount += 1;
-			trap13.makerShares += size;
-			trap13.makerNotional += not;
-			bAcc.makerCount += 1;
-			bAcc.makerShares += size;
-			bAcc.makerNotional += not;
-			if (side === "BUY") {
-				trap13.buyMakerShares += size;
-				bAcc.buyMakerShares += size;
+		let isMaker = false;
+		if (!takerUnreconciled) {
+			const k = tradeKey(t);
+			const rem = takerCounts.get(k) ?? 0;
+			isMaker = rem <= 0;
+			if (rem > 0) takerCounts.set(k, rem - 1);
+			if (isMaker) {
+				trap13.makerCount += 1;
+				trap13.makerShares += size;
+				trap13.makerNotional += not;
+				bAcc.makerCount += 1;
+				bAcc.makerShares += size;
+				bAcc.makerNotional += not;
+				if (side === "BUY") {
+					trap13.buyMakerShares += size;
+					bAcc.buyMakerShares += size;
+				} else {
+					trap13.sellMakerShares += size;
+					bAcc.sellMakerShares += size;
+				}
 			} else {
-				trap13.sellMakerShares += size;
-				bAcc.sellMakerShares += size;
+				trap13.takerCount += 1;
+				trap13.takerShares += size;
+				trap13.takerNotional += not;
+				bAcc.takerCount += 1;
+				bAcc.takerShares += size;
+				bAcc.takerNotional += not;
+				if (side === "BUY") {
+					trap13.buyTakerShares += size;
+					bAcc.buyTakerShares += size;
+				} else {
+					trap13.sellTakerShares += size;
+					bAcc.sellTakerShares += size;
+				}
+				const feeThis =
+					size * computePolymarketPerShareFee(price, inp.fd, "taker");
+				const feeBand = posBandByTok.get(tok) ?? band;
+				if (side === "BUY") {
+					liveFdBuyFeeUsd += feeThis;
+					byBandLiveFdBuyFeeUsd[feeBand] += feeThis;
+				} else {
+					liveFdSellFeeUsd += feeThis;
+					byBandLiveFdSellFeeUsd[feeBand] += feeThis;
+				}
+				byBandLiveFdFeeUsd[feeBand] += feeThis;
 			}
-		} else {
-			trap13.takerCount += 1;
-			trap13.takerShares += size;
-			trap13.takerNotional += not;
-			bAcc.takerCount += 1;
-			bAcc.takerShares += size;
-			bAcc.takerNotional += not;
-			if (side === "BUY") {
-				trap13.buyTakerShares += size;
-				bAcc.buyTakerShares += size;
-			} else {
-				trap13.sellTakerShares += size;
-				bAcc.sellTakerShares += size;
-			}
-			const feeThis =
-				size * computePolymarketPerShareFee(price, inp.fd, "taker");
-			liveFdRepricedFeeUsd += feeThis;
-			const feeBand = posBandByTok.get(tok) ?? band;
-			byBandLiveFdFeeUsd[feeBand] += feeThis;
 		}
 		fillCount += 1;
 		if (side === "BUY") {
@@ -1240,9 +1579,14 @@ export function reconstructGo1000ConditionFills(inp: {
 			sellNotionalUsd += not;
 		}
 		const arr = byToken.get(tok) ?? [];
-		arr.push({ side, size, price, ts: toTsSec(t.timestamp), isMaker });
+		arr.push({ side, size, price, ts, isMaker });
 		byToken.set(tok, arr);
 	}
+	const firstFillTsByToken: Record<string, number> = { ...firstAnyTsByToken };
+	for (const [tok, ts] of Object.entries(firstBuyTsByToken)) {
+		firstFillTsByToken[tok] = ts;
+	}
+	const liveFdRepricedFeeUsd = liveFdBuyFeeUsd + liveFdSellFeeUsd;
 
 	const posByTok = new Map<string, ClassifiedGo1000Position>();
 	let recordedFeeUsd = 0;
@@ -1320,6 +1664,17 @@ export function reconstructGo1000ConditionFills(inp: {
 			const c1 = popCost(q1, toMerge);
 			mergedShares = toMerge;
 			mergePnlUsd = toMerge - (c0 + c1);
+			const totC = c0 + c1;
+			const w0 = totC > 1e-12 ? c0 / totC : 0.5;
+			const w1 = 1 - w0;
+			const b0 =
+				posBandByTok.get(t0) ??
+				classifyFinePriceBand(toMerge > 0 ? c0 / toMerge : 0.5);
+			const b1 =
+				posBandByTok.get(t1) ??
+				classifyFinePriceBand(toMerge > 0 ? c1 / toMerge : 0.5);
+			byBandMergePnl[b0] += mergePnlUsd * w0;
+			byBandMergePnl[b1] += mergePnlUsd * w1;
 			toMerge = 0;
 		}
 	}
@@ -1358,7 +1713,7 @@ export function reconstructGo1000ConditionFills(inp: {
 						: "partial_sell_plus_settle";
 
 	const execRole: ExecRoleBucket =
-		fillCount === 0
+		fillCount === 0 || takerUnreconciled
 			? "unreconciled"
 			: trap13.makerCount === 0
 				? "taker_only"
@@ -1367,7 +1722,7 @@ export function reconstructGo1000ConditionFills(inp: {
 					: "mixed_maker_taker";
 
 	return {
-		conditionId: inp.conditionId,
+		conditionId,
 		fillCount,
 		buyShares,
 		sellShares,
@@ -1382,16 +1737,23 @@ export function reconstructGo1000ConditionFills(inp: {
 		fifoGrossPnlUsd,
 		fifoNetPnlUsd,
 		recordedFeeUsd,
+		liveFdBuyFeeUsd,
+		liveFdSellFeeUsd,
 		liveFdRepricedFeeUsd,
 		positionEconomicPnlUsd,
 		fillReconResidualUsd,
 		exitBucket,
 		execRole,
+		takerDataUnreconciled: takerUnreconciled,
 		trap13,
 		byBandTrap13,
 		byBandHoldPnl,
 		byBandSellPnl,
+		byBandMergePnl,
+		byBandLiveFdBuyFeeUsd,
+		byBandLiveFdSellFeeUsd,
 		byBandLiveFdFeeUsd,
+		firstFillTsByToken,
 		multiTokenCondition: inp.positions.length > 1,
 		hasMergeActivity: inp.mergeSharesActivity > 1e-6,
 		hasSplitOrConvActivity: inp.hasSplitOrConvActivity,
@@ -1460,6 +1822,8 @@ interface AttrAgg {
 	notionalUsd: number;
 	pnlUsd: number;
 	recordedFeeUsd: number;
+	liveFdBuyFeeUsd: number;
+	liveFdSellFeeUsd: number;
 	liveFdFeeUsd: number;
 	wins: number;
 	settled: number;
@@ -1475,6 +1839,8 @@ function mkAttrAgg(): AttrAgg {
 		notionalUsd: 0,
 		pnlUsd: 0,
 		recordedFeeUsd: 0,
+		liveFdBuyFeeUsd: 0,
+		liveFdSellFeeUsd: 0,
 		liveFdFeeUsd: 0,
 		wins: 0,
 		settled: 0,
@@ -1485,7 +1851,8 @@ function mkAttrAgg(): AttrAgg {
 	};
 }
 function fmtAttrAgg(a: AttrAgg, totalNetPnl: number) {
-	const liveFdNet = a.pnlUsd - (a.liveFdFeeUsd - a.recordedFeeUsd);
+	// `entry_fees_usdc` reflects BUY entry fees only; never double-charge SELL taker fees.
+	const liveFdNet = a.pnlUsd - (a.liveFdBuyFeeUsd - a.recordedFeeUsd);
 	return {
 		nPos: a.posCount,
 		nCond: a.condIds.size,
@@ -1496,6 +1863,8 @@ function fmtAttrAgg(a: AttrAgg, totalNetPnl: number) {
 		roiPct: a.notionalUsd > 1 ? r2((a.pnlUsd / a.notionalUsd) * 100) : null,
 		winRatePct: pct(a.wins, a.settled),
 		recFeeUsd: r2(a.recordedFeeUsd),
+		liveFdBuyFeeUsd: r2(a.liveFdBuyFeeUsd),
+		liveFdSellFeeUsd: r2(a.liveFdSellFeeUsd),
 		liveFdFeeUsd: r2(a.liveFdFeeUsd),
 		liveFdNetUsd: r2(liveFdNet),
 		holdPnlUsd: r2(a.holdPnl),
@@ -1505,17 +1874,20 @@ function fmtAttrAgg(a: AttrAgg, totalNetPnl: number) {
 	};
 }
 
-function summarizeAttributionReport(inp: {
+export function summarizeAttributionReport(inp: {
 	readonly wallet: string;
 	readonly curve: ReturnType<typeof computeUserPnlSummary>;
 	readonly positions: readonly ClassifiedGo1000Position[];
 	readonly recons: ReadonlyMap<string, ConditionFillRecon>;
-	readonly truncFlags: Record<string, boolean>;
+	readonly truncFlags: Record<string, boolean | number>;
 	readonly activityCounts: Record<string, number>;
 	readonly activityUsdc: Record<string, number>;
 	readonly fdByKey: Record<string, { fd: VenueFeeDescriptor; basis: string }>;
 	readonly firstRecordedFeeTsSec: number | null;
 	readonly backfilledConditions: number;
+	readonly unreconciledTakerConds?: number;
+	readonly gammaVoidOrAmbiguousChecked?: number;
+	readonly gammaVoidPayoutTokens?: number;
 	readonly totalConditions: number;
 	readonly elapsedSec: number;
 	readonly errs: Record<string, number>;
@@ -1586,12 +1958,25 @@ function summarizeAttributionReport(inp: {
 			family: Go1000Family;
 			asset: Go1000Asset;
 			feeDate: FeeDateRegime;
+			feeTsSec: number;
 			hasFee: boolean;
-			mainBand: FinePriceBand;
 			maxNot: number;
 		}
 	>();
+	let fillTsBucketedPositions = 0;
+	let derivedFirstFeeTsSec: number | null = null;
 	for (const p of inp.positions) {
+		const rec = inp.recons.get(p.conditionId);
+		const fillTs = rec?.firstFillTsByToken[p.tokenId] ?? 0;
+		const effTs = fillTs > 0 ? fillTs : p.eventTsSec;
+		const effFeeDate =
+			fillTs > 0 ? classifyFeeDateRegime(fillTs) : p.feeDateRegime;
+		if (fillTs > 0) fillTsBucketedPositions += 1;
+		if (p.hasRecordedFee && effTs > 0) {
+			if (derivedFirstFeeTsSec === null || effTs < derivedFirstFeeTsSec) {
+				derivedFirstFeeTsSec = effTs;
+			}
+		}
 		addPos(getAgg(byFamily, p.family), p);
 		if (p.family === "updown_1h4h1d" || p.family === "updown_5m15m") {
 			addPos(updownRollup, p);
@@ -1604,7 +1989,7 @@ function summarizeAttributionReport(inp: {
 			byOtherTag.set(p.otherAssetTag, ot);
 		}
 		addPos(getAgg(byBand, p.priceBand), p);
-		addPos(getAgg(byFeeDate, p.feeDateRegime), p);
+		addPos(getAgg(byFeeDate, effFeeDate), p);
 		addPos(
 			getAgg(
 				byFeePosFlag,
@@ -1612,15 +1997,42 @@ function summarizeAttributionReport(inp: {
 			),
 			p,
 		);
+		let condMinFillTs = 0;
+		if (rec) {
+			for (const t of Object.values(rec.firstFillTsByToken)) {
+				if (t > 0 && (condMinFillTs === 0 || t < condMinFillTs)) {
+					condMinFillTs = t;
+				}
+			}
+		}
+		const condEffTs = condMinFillTs > 0 ? condMinFillTs : p.eventTsSec;
 		const cm = condMeta.get(p.conditionId);
-		if (!cm || p.notionalUsd > cm.maxNot) {
+		if (!cm) {
 			condMeta.set(p.conditionId, {
 				family: p.family,
 				asset: p.asset,
-				feeDate: cm ? cm.feeDate : p.feeDateRegime,
-				hasFee: (cm?.hasFee ?? false) || p.hasRecordedFee,
-				mainBand: p.priceBand,
+				feeDate:
+					condMinFillTs > 0
+						? classifyFeeDateRegime(condMinFillTs)
+						: p.feeDateRegime,
+				feeTsSec: condEffTs,
+				hasFee: p.hasRecordedFee,
 				maxNot: p.notionalUsd,
+			});
+		} else {
+			const nextFeeTs =
+				condEffTs > 0 && (cm.feeTsSec <= 0 || condEffTs < cm.feeTsSec)
+					? condEffTs
+					: cm.feeTsSec;
+			const nextFeeDate =
+				nextFeeTs > 0 ? classifyFeeDateRegime(nextFeeTs) : cm.feeDate;
+			condMeta.set(p.conditionId, {
+				family: p.notionalUsd > cm.maxNot ? p.family : cm.family,
+				asset: p.notionalUsd > cm.maxNot ? p.asset : cm.asset,
+				feeDate: nextFeeDate,
+				feeTsSec: nextFeeTs,
+				hasFee: cm.hasFee || p.hasRecordedFee,
+				maxNot: Math.max(cm.maxNot, p.notionalUsd),
 			});
 		}
 	}
@@ -1629,12 +2041,16 @@ function summarizeAttributionReport(inp: {
 	let reconCoveredAbsPnl = 0;
 	let reconCoveredNetPnl = 0;
 	let totalFillResidualUsd = 0;
+	let totalAbsFillResidualUsd = 0;
 	let totalHoldPnl = 0;
 	let totalSellPnl = 0;
 	let totalMergePnl = 0;
+	let totalLiveFdBuyFeeUsd = 0;
+	let totalLiveFdSellFeeUsd = 0;
 	let totalLiveFdFeeUsd = 0;
 	let totalRecordedFeeUsd = 0;
 	let unfilledTailNetUsd = 0;
+	let unfilledTailAbsUsd = 0;
 	let unfilledTailConds = 0;
 	let multiTokenConditions = 0;
 
@@ -1644,13 +2060,17 @@ function summarizeAttributionReport(inp: {
 		const absP = Math.abs(rec.positionEconomicPnlUsd);
 		totalAbsPosPnl += absP;
 		totalRecordedFeeUsd += rec.recordedFeeUsd;
+		totalLiveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+		totalLiveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 		totalLiveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 		if (rec.fillCount > 0) {
 			reconCoveredAbsPnl += absP;
 			reconCoveredNetPnl += rec.positionEconomicPnlUsd;
 			totalFillResidualUsd += rec.fillReconResidualUsd;
+			totalAbsFillResidualUsd += Math.abs(rec.fillReconResidualUsd);
 		} else {
 			unfilledTailNetUsd += rec.positionEconomicPnlUsd;
+			unfilledTailAbsUsd += absP;
 			unfilledTailConds += 1;
 		}
 		totalHoldPnl += rec.holdToSettlePnlUsd;
@@ -1659,12 +2079,16 @@ function summarizeAttributionReport(inp: {
 		mergeTrap13(globalTrap13, rec.trap13);
 		if (cm) {
 			const fA = getAgg(byFamily, cm.family);
+			fA.liveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+			fA.liveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 			fA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 			fA.holdPnl += rec.holdToSettlePnlUsd;
 			fA.sellPnl += rec.earlySellPnlUsd;
 			fA.mergePnl += rec.mergePnlUsd;
 			mergeTrap13(fA.trap13, rec.trap13);
 			if (cm.family === "updown_1h4h1d" || cm.family === "updown_5m15m") {
+				updownRollup.liveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+				updownRollup.liveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 				updownRollup.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 				updownRollup.holdPnl += rec.holdToSettlePnlUsd;
 				updownRollup.sellPnl += rec.earlySellPnlUsd;
@@ -1672,12 +2096,16 @@ function summarizeAttributionReport(inp: {
 				mergeTrap13(updownRollup.trap13, rec.trap13);
 			}
 			const aA = getAgg(byAsset, cm.asset);
+			aA.liveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+			aA.liveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 			aA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 			aA.holdPnl += rec.holdToSettlePnlUsd;
 			aA.sellPnl += rec.earlySellPnlUsd;
 			aA.mergePnl += rec.mergePnlUsd;
 			mergeTrap13(aA.trap13, rec.trap13);
 			const fdA = getAgg(byFeeDate, cm.feeDate);
+			fdA.liveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+			fdA.liveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 			fdA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 			fdA.holdPnl += rec.holdToSettlePnlUsd;
 			fdA.sellPnl += rec.earlySellPnlUsd;
@@ -1687,6 +2115,8 @@ function summarizeAttributionReport(inp: {
 				byFeePosFlag,
 				cm.hasFee ? "positive_recorded_fee" : "zero_recorded_fee",
 			);
+			fpA.liveFdBuyFeeUsd += rec.liveFdBuyFeeUsd;
+			fpA.liveFdSellFeeUsd += rec.liveFdSellFeeUsd;
 			fpA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
 			fpA.holdPnl += rec.holdToSettlePnlUsd;
 			fpA.sellPnl += rec.earlySellPnlUsd;
@@ -1697,9 +2127,11 @@ function summarizeAttributionReport(inp: {
 				mergeTrap13(bA.trap13, rec.byBandTrap13[b]);
 				bA.holdPnl += rec.byBandHoldPnl[b];
 				bA.sellPnl += rec.byBandSellPnl[b];
+				bA.mergePnl += rec.byBandMergePnl[b];
+				bA.liveFdBuyFeeUsd += rec.byBandLiveFdBuyFeeUsd[b];
+				bA.liveFdSellFeeUsd += rec.byBandLiveFdSellFeeUsd[b];
 				bA.liveFdFeeUsd += rec.byBandLiveFdFeeUsd[b];
 			}
-			getAgg(byBand, cm.mainBand).mergePnl += rec.mergePnlUsd;
 		}
 		const ex = byExit.get(rec.exitBucket) ?? {
 			nCond: 0,
@@ -1736,11 +2168,19 @@ function summarizeAttributionReport(inp: {
 		sumPos - reconCoveredNetPnl + totalFillResidualUsd;
 	const unattributedResidualPct =
 		Math.abs(sumPos) > 1 ? r2((unattributedResidualUsd / sumPos) * 100) : null;
+	const absUnattributedResidualUsd =
+		unfilledTailAbsUsd + totalAbsFillResidualUsd;
+	const absUnattributedResidualPct =
+		totalAbsPosPnl > 1
+			? r2((absUnattributedResidualUsd / totalAbsPosPnl) * 100)
+			: null;
 	const passesTypeIIBar =
 		ledgerDriftPct !== null &&
 		Math.abs(ledgerDriftPct) < 5 &&
 		unattributedResidualPct !== null &&
-		Math.abs(unattributedResidualPct) < 20;
+		Math.abs(unattributedResidualPct) < 20 &&
+		absUnattributedResidualPct !== null &&
+		absUnattributedResidualPct < 20;
 
 	const famObj = Object.fromEntries(
 		[...byFamily.entries()]
@@ -1748,6 +2188,7 @@ function summarizeAttributionReport(inp: {
 			.map(([k, v]) => [k, fmtAttrAgg(v, sumPos)]),
 	);
 	famObj.updown_all = fmtAttrAgg(updownRollup, sumPos);
+	const firstFeeTs = derivedFirstFeeTsSec ?? inp.firstRecordedFeeTsSec;
 
 	return {
 		mode: "attribution",
@@ -1766,8 +2207,13 @@ function summarizeAttributionReport(inp: {
 			nConditions: inp.totalConditions,
 			multiTokenConditions,
 			backfilledConditions: inp.backfilledConditions,
+			unreconciledTakerConds: inp.unreconciledTakerConds ?? 0,
+			fillTsBucketedPositions,
+			gammaVoidOrAmbiguousChecked: inp.gammaVoidOrAmbiguousChecked ?? 0,
+			gammaVoidPayoutTokens: inp.gammaVoidPayoutTokens ?? 0,
 			unfilledTailConds,
 			unfilledTailNetUsd: r2(unfilledTailNetUsd),
+			unfilledTailAbsUsd: r2(unfilledTailAbsUsd),
 			truncFlags: inp.truncFlags,
 		},
 		attributionClosure: {
@@ -1778,20 +2224,23 @@ function summarizeAttributionReport(inp: {
 			fifoEarlySellPnlUsd: r2(totalSellPnl),
 			fifoMergePnlUsd: r2(totalMergePnl),
 			recordedFeeUsd: r2(totalRecordedFeeUsd),
+			liveFdBuyFeeUsd: r2(totalLiveFdBuyFeeUsd),
+			liveFdSellFeeUsd: r2(totalLiveFdSellFeeUsd),
 			liveFdRepricedFeeUsd: r2(totalLiveFdFeeUsd),
-			liveFdFeeDeltaUsd: r2(totalLiveFdFeeUsd - totalRecordedFeeUsd),
+			liveFdBuyFeeDeltaUsd: r2(totalLiveFdBuyFeeUsd - totalRecordedFeeUsd),
 			liveFdRepricedNetPnlUsd: r2(
-				sumPos - (totalLiveFdFeeUsd - totalRecordedFeeUsd),
+				sumPos - (totalLiveFdBuyFeeUsd - totalRecordedFeeUsd),
 			),
 			fifoResidualOnFilledUsd: r2(totalFillResidualUsd),
+			absFifoResidualOnFilledUsd: r2(totalAbsFillResidualUsd),
 			unattributedResidualUsd: r2(unattributedResidualUsd),
 			unattributedResidualPct,
+			absUnattributedResidualUsd: r2(absUnattributedResidualUsd),
+			absUnattributedResidualPct,
 			passesTypeIIBar,
 			firstRecordedFeeDate:
-				inp.firstRecordedFeeTsSec !== null
-					? new Date(inp.firstRecordedFeeTsSec * 1000)
-							.toISOString()
-							.slice(0, 10)
+				firstFeeTs !== null
+					? new Date(firstFeeTs * 1000).toISOString().slice(0, 10)
 					: null,
 		},
 		globalTrap13: finalizeTrap13(globalTrap13),
@@ -1843,47 +2292,68 @@ function summarizeAttributionReport(inp: {
 		activityUsdc: Object.fromEntries(
 			Object.entries(inp.activityUsdc).map(([k, v]) => [k, r2(v)]),
 		),
-		liveFdByFamily: inp.fdByKey,
+		liveFdByKey: inp.fdByKey,
 		verdict: {
 			code: !passesTypeIIBar
 				? "INCOMPLETE_DATA"
 				: "TRANSFERABLE_MECHANISM_UNCOVERED",
 			capitalGate: "BLOCK RELEASE",
 			reason: passesTypeIIBar
-				? `Reconciled ledger (drift=${ledgerDriftPct}%, unattributed=${unattributedResidualPct}%, absFillCov=${fillReconCoveredAbsPnlPct}%).`
-				: `Incomplete attribution closure (drift=${ledgerDriftPct}%, unattributed=${unattributedResidualPct}%).`,
+				? `Reconciled ledger (drift=${ledgerDriftPct}%, signedUnattr=${unattributedResidualPct}%, absUnattr=${absUnattributedResidualPct}%, absFillCov=${fillReconCoveredAbsPnlPct}%).`
+				: `Incomplete attribution closure (drift=${ledgerDriftPct}%, signedUnattr=${unattributedResidualPct}%, absUnattr=${absUnattributedResidualPct}%).`,
 		},
 		errorsBySource: inp.errs,
 		httpStats,
 	};
 }
 
-async function fetchPaginatedWallet<T>(
+export async function fetchPaginatedWallet<T>(
 	baseUrl: string,
 	paramsBase: Record<string, string>,
 	maxPages: number,
 	onErr: () => void,
-): Promise<{ readonly rows: T[]; readonly truncated: boolean }> {
+	opts: HttpRequestOpts & { readonly minRemainMs?: number } = {},
+): Promise<{
+	readonly rows: T[];
+	readonly pages: T[][];
+	readonly truncated: boolean;
+}> {
 	const out: T[] = [];
+	const pages: T[][] = [];
 	const seen = new Set<string>();
+	const nowFn = opts.nowFn ?? Date.now;
+	const deadline = opts.deadlineMs ?? softDeadlineMs;
+	const minRemainMs = opts.minRemainMs ?? 25_000;
 	let cursor: string | null = null;
 	let truncated = false;
-	for (let pg = 0; pg < maxPages && timeLeft() > 25_000; pg += 1) {
+	let done = false;
+	for (let pg = 0; pg < maxPages; pg += 1) {
+		if (deadline - nowFn() <= minRemainMs) {
+			truncated = true;
+			break;
+		}
 		const qs = new URLSearchParams({ ...paramsBase, limit: "1000" });
 		if (cursor) qs.set("cursor", cursor);
 		const res = await fetchJson<PaginatedV2<T>>(`${baseUrl}?${qs}`, onErr, {
 			minGapMs: 70,
 			maxConc: 4,
 			maxRetries: 3,
+			...opts,
 		});
 		if (res === null) {
 			truncated = true;
 			break;
 		}
 		const batch = Array.isArray(res.data) ? res.data : [];
-		out.push(...batch);
+		if (batch.length > 0) {
+			pages.push(batch);
+			out.push(...batch);
+		}
 		const next = extractNextCursor(res);
-		if (!next || batch.length === 0) break;
+		if (!next || batch.length === 0) {
+			done = true;
+			break;
+		}
 		if (seen.has(next)) {
 			truncated = true;
 			break;
@@ -1892,11 +2362,24 @@ async function fetchPaginatedWallet<T>(
 		cursor = next;
 		if (pg === maxPages - 1) truncated = true;
 	}
-	return { rows: out, truncated };
+	if (!done) truncated = true;
+	return { rows: out, pages, truncated };
 }
 
-function defaultFdForFamily(family: Go1000Family): VenueFeeDescriptor {
-	return family === "updown_5m15m" ? LIVE_CRYPTO_5M15M_FD : LIVE_CRYPTO_FD;
+function defaultFdForKey(
+	family: Go1000Family,
+	asset: Go1000Asset,
+	cadence: Go1000Cadence,
+): VenueFeeDescriptor {
+	if (family === "non_crypto") return { rate: 0, exponent: 1, takerOnly: true };
+	if (
+		family === "updown_5m15m" &&
+		((asset === "BTC" && (cadence === "5m" || cadence === "15m")) ||
+			(asset === "ETH" && cadence === "5m"))
+	) {
+		return LIVE_CRYPTO_5M15M_FD;
+	}
+	return LIVE_CRYPTO_FD;
 }
 
 async function runAttributionMode(
@@ -1961,7 +2444,9 @@ async function runAttributionMode(
 	let closedTrunc = closedDesc.truncated;
 	if (closedDesc.truncated) {
 		const descKeys = new Set(
-			closedDesc.rows.map((r) => `${r.token_id}:${r.condition_id}`),
+			closedDesc.rows.map(
+				(r) => `${r.token_id}:${String(r.condition_id ?? "").toLowerCase()}`,
+			),
 		);
 		const closedAsc = await fetchPaginatedWallet<PositionRowV2>(
 			`${DATA_API}/v2/positions`,
@@ -1975,7 +2460,9 @@ async function runAttributionMode(
 			rec("positions"),
 		);
 		const overlap = closedAsc.rows.some((r) =>
-			descKeys.has(`${r.token_id}:${r.condition_id}`),
+			descKeys.has(
+				`${r.token_id}:${String(r.condition_id ?? "").toLowerCase()}`,
+			),
 		);
 		closedRows = [...closedDesc.rows, ...closedAsc.rows];
 		closedTrunc = !overlap && (closedDesc.truncated || closedAsc.truncated);
@@ -1989,10 +2476,82 @@ async function runAttributionMode(
 		),
 	]) {
 		if (!r?.token_id || !r?.condition_id) continue;
-		posMap.set(`${r.token_id}:${r.condition_id}`, r);
+		const cid = r.condition_id.toLowerCase();
+		posMap.set(`${r.token_id}:${cid}`, { ...r, condition_id: cid });
 	}
+	// Batch-check Gamma outcomePrices for non-OPEN conditions with missing or ambiguous current_price / implied payout.
+	const ambiguousCondIds = new Set<string>();
+	for (const r of posMap.values()) {
+		const rawSt = String(r.status ?? "").toUpperCase();
+		const isOpen = rawSt === "OPEN" && r.redeemable !== true;
+		if (isOpen) continue;
+		const hasCp =
+			r.current_price !== null &&
+			r.current_price !== undefined &&
+			Number.isFinite(Number(r.current_price));
+		const cp = hasCp ? Number(r.current_price) : 0;
+		const sh = num(r.total_size) > 0 ? num(r.total_size) : num(r.current_size);
+		const avg = num(r.avg_price);
+		const real = num(r.realized_pnl);
+		const pctR = r.percent_realized_pnl;
+		const approxCost =
+			typeof pctR === "number" &&
+			Number.isFinite(pctR) &&
+			Math.abs(pctR) >= 10 &&
+			(100 * real) / pctR > 0
+				? (100 * real) / pctR
+				: (avg + 0.00005) * sh;
+		const impliedPayout =
+			rawSt === "CLOSED" && sh > 0 ? (real + approxCost) / sh : null;
+		if (
+			!hasCp ||
+			(cp > 0.01 && cp < 0.99) ||
+			(impliedPayout !== null && impliedPayout > 0.05 && impliedPayout < 0.95)
+		) {
+			ambiguousCondIds.add(r.condition_id.toLowerCase());
+		}
+	}
+	const gammaSettleByToken = new Map<string, number>();
+	const ambList = [...ambiguousCondIds].slice(0, 500);
+	const gammaChunks: string[][] = [];
+	for (let i = 0; i < ambList.length; i += 20) {
+		gammaChunks.push(ambList.slice(i, i + 20));
+	}
+	let gammaVoidPayoutTokens = 0;
+	await mapPool(
+		gammaChunks,
+		4,
+		async (chunk) => {
+			const qs = new URLSearchParams();
+			for (const cid of chunk) qs.append("condition_ids", cid);
+			qs.set("closed", "true");
+			qs.set("limit", String(chunk.length));
+			const rows = await fetchJson<Array<Record<string, unknown>>>(
+				`${GAMMA_API}/markets?${qs}`,
+				rec("positions"),
+				{ maxRetries: 1, minGapMs: 80, maxConc: 4 },
+			);
+			for (const m of rows ?? []) {
+				const parsed = parseGammaOutcomeSettlePrices({
+					conditionId: String(m.conditionId ?? ""),
+					closed: m.closed === true,
+					clobTokenIds: m.clobTokenIds as string | string[] | null,
+					outcomePrices: m.outcomePrices as string | string[] | null,
+					resolutionStatus: m.resolutionStatus as string | null,
+				});
+				if (!parsed) continue;
+				for (const [tok, px] of Object.entries(parsed)) {
+					gammaSettleByToken.set(tok, px);
+					if (px > 0.01 && px < 0.99) gammaVoidPayoutTokens += 1;
+				}
+			}
+		},
+		35_000,
+	);
 	const positions = [...posMap.values()]
-		.map(classifyGo1000Position)
+		.map((r) =>
+			classifyGo1000Position(r, gammaSettleByToken.get(r.token_id) ?? null),
+		)
 		.filter((x): x is ClassifiedGo1000Position => x !== null);
 
 	let firstRecordedFeeTsSec: number | null = null;
@@ -2070,103 +2629,136 @@ async function runAttributionMode(
 		...actConv.rows,
 		...actRedeem.rows,
 	]) {
-		const k = `${r.transaction_hash ?? ""}:${r.condition_id ?? ""}:${r.type ?? ""}:${r.token_id ?? ""}:${r4(num(r.size))}:${toTsSec(r.timestamp)}`;
+		const cid = r.condition_id ? r.condition_id.toLowerCase() : "";
+		const k = `${String(r.transaction_hash ?? "").toLowerCase()}:${cid}:${r.type ?? ""}:${r.token_id ?? ""}:${r4(num(r.size))}:${toTsSec(r.timestamp)}`;
 		if (actSeen.has(k)) continue;
 		actSeen.add(k);
 		const t = String(r.type ?? "UNKNOWN").toUpperCase();
 		actCounts[t] = (actCounts[t] ?? 0) + 1;
 		actUsdc[t] = (actUsdc[t] ?? 0) + num(r.usdc_size);
-		if (r.condition_id) {
+		if (cid) {
 			if (t === "MERGE") {
-				mergeShByCond.set(
-					r.condition_id,
-					(mergeShByCond.get(r.condition_id) ?? 0) + num(r.size),
-				);
+				mergeShByCond.set(cid, (mergeShByCond.get(cid) ?? 0) + num(r.size));
 			} else if (t === "SPLIT" || t === "CONVERSION") {
-				splitConvConds.add(r.condition_id);
+				splitConvConds.add(cid);
 			}
 		}
 	}
 
-	const allTrByCond = new Map<string, TradeRowV2[]>();
-	const takTrByCond = new Map<string, TradeRowV2[]>();
-	for (const t of trAll.rows) {
-		if (!t.condition_id) continue;
-		const arr = allTrByCond.get(t.condition_id) ?? [];
-		arr.push(t);
-		allTrByCond.set(t.condition_id, arr);
-	}
-	for (const t of trTaker.rows) {
-		if (!t.condition_id) continue;
-		const arr = takTrByCond.get(t.condition_id) ?? [];
-		arr.push(t);
-		takTrByCond.set(t.condition_id, arr);
-	}
+	const groupPagesByCond = (pages: readonly (readonly TradeRowV2[])[]) => {
+		const mp = new Map<string, TradeRowV2[][]>();
+		for (const page of pages) {
+			const pageMap = new Map<string, TradeRowV2[]>();
+			for (const t of page) {
+				if (!t.condition_id) continue;
+				const cid = t.condition_id.toLowerCase();
+				const norm = t.condition_id === cid ? t : { ...t, condition_id: cid };
+				const arr = pageMap.get(cid) ?? [];
+				arr.push(norm);
+				pageMap.set(cid, arr);
+			}
+			for (const [cid, arr] of pageMap.entries()) {
+				const ps = mp.get(cid) ?? [];
+				ps.push(arr);
+				mp.set(cid, ps);
+			}
+		}
+		return mp;
+	};
+	const allTrPagesByCond = groupPagesByCond(trAll.pages);
+	const takTrPagesByCond = groupPagesByCond(trTaker.pages);
 
-	// Probe representative live CLOB fd per family.
+	// Probe representative live CLOB fd per (family, asset, cadence).
 	const fdByKey: Record<string, { fd: VenueFeeDescriptor; basis: string }> = {};
-	const fams = [...new Set(positions.map((p) => p.family))];
-	for (const fam of fams) {
-		const cands = positions
-			.filter((p) => p.family === fam)
-			.sort(
+	const posByFdKey = new Map<string, ClassifiedGo1000Position[]>();
+	for (const p of positions) {
+		const fk = fdKeyForPosition(p);
+		const arr = posByFdKey.get(fk) ?? [];
+		arr.push(p);
+		posByFdKey.set(fk, arr);
+	}
+	await mapPool(
+		[...posByFdKey.entries()],
+		4,
+		async ([fk, ps]) => {
+			const firstPos = ps[0] as ClassifiedGo1000Position;
+			const cands = [...ps].sort(
 				(a, b) =>
 					(b.status === "OPEN" ? 1 : 0) - (a.status === "OPEN" ? 1 : 0) ||
 					b.eventTsSec - a.eventTsSec,
 			);
-		let found: VenueFeeDescriptor | null = null;
-		const tried = new Set<string>();
-		for (const c of cands) {
-			if (tried.size >= 3) break;
-			if (tried.has(c.conditionId)) continue;
-			tried.add(c.conditionId);
-			const info = await fetchJson<{
-				fd?: { r?: number; e?: number; to?: boolean } | null;
-			}>(`${CLOB_API}/clob-markets/${c.conditionId}`, rec("clobFd"), {
-				maxRetries: 1,
-				minGapMs: 80,
-			});
-			const fd = info?.fd;
-			if (fd && typeof fd.r === "number" && Number.isFinite(fd.r)) {
-				found = {
-					rate: fd.r,
-					exponent:
-						typeof fd.e === "number" && Number.isFinite(fd.e) ? fd.e : 1,
-					takerOnly: fd.to !== false,
-				};
-				break;
+			let parsedFound: { fd: VenueFeeDescriptor; basis: string } | null = null;
+			const tried = new Set<string>();
+			for (const c of cands) {
+				if (tried.size >= 2) break;
+				if (tried.has(c.conditionId)) continue;
+				tried.add(c.conditionId);
+				const info = await fetchJson<{
+					fd?: { r?: number; e?: number; to?: boolean } | null;
+				}>(`${CLOB_API}/clob-markets/${c.conditionId}`, rec("clobFd"), {
+					maxRetries: 1,
+					minGapMs: 80,
+					maxConc: 4,
+				});
+				const parsed = parseClobFeeResponse(info);
+				if (parsed) {
+					parsedFound = parsed;
+					break;
+				}
 			}
-		}
-		fdByKey[fam] = {
-			fd: found ?? defaultFdForFamily(fam),
-			basis: found ? "live_clob_fd" : "fallback_subtype_fd",
-		};
-	}
+			fdByKey[fk] = parsedFound ?? {
+				fd: defaultFdForKey(firstPos.family, firstPos.asset, firstPos.cadence),
+				basis: "fallback_subtype_fd",
+			};
+		},
+		45_000,
+	);
 
-	// Tier 2: Materiality-ordered per-condition backfill for uncovered conditions.
+	// Tier 2: Materiality-ordered per-condition backfill; never overwrite with truncated pages.
 	const condEntries = [...posByCond.entries()].map(([cid, ps]) => ({
 		cid,
 		absPnl: ps.reduce((s, p) => s + Math.abs(p.economicPnlUsd), 0),
 		posShares: ps.reduce((s, p) => s + p.shares, 0),
-		buyCov: (allTrByCond.get(cid) ?? [])
+		buyCov: (allTrPagesByCond.get(cid) ?? [])
+			.flat()
 			.filter((t) => String(t.side ?? "").toUpperCase() === "BUY")
 			.reduce((s, t) => s + num(t.size), 0),
 	}));
 	const totalAbsAll = condEntries.reduce((s, c) => s + c.absPnl, 0);
-	let coveredAbsNow = condEntries
-		.filter((c) => c.buyCov >= 0.9 * c.posShares && c.posShares > 0)
-		.reduce((s, c) => s + c.absPnl, 0);
+	const unreconciledTakerConds = new Set<string>();
+	if (trTaker.truncated) {
+		for (const c of condEntries) {
+			if (c.posShares > 0 || (allTrPagesByCond.get(c.cid)?.length ?? 0) > 0) {
+				unreconciledTakerConds.add(c.cid);
+			}
+		}
+	}
+	let coveredAbsNow = trTaker.truncated
+		? 0
+		: condEntries
+				.filter((c) => c.buyCov >= 0.9 * c.posShares && c.posShares > 0)
+				.reduce((s, c) => s + c.absPnl, 0);
 	const needBackfill = condEntries
-		.filter((c) => c.posShares > 0 && c.buyCov < 0.9 * c.posShares)
+		.filter(
+			(c) =>
+				c.posShares > 0 && (trTaker.truncated || c.buyCov < 0.9 * c.posShares),
+		)
 		.sort((a, b) => b.absPnl - a.absPnl)
 		.slice(0, opts.maxBackfillConditions);
 
 	let backfilledConditions = 0;
+	let backfillTruncConds = 0;
 	await mapPool(
 		needBackfill,
 		5,
 		async (item) => {
-			if (totalAbsAll > 0 && coveredAbsNow / totalAbsAll >= 0.97) return;
+			if (
+				!trTaker.truncated &&
+				totalAbsAll > 0 &&
+				coveredAbsNow / totalAbsAll >= 0.97
+			) {
+				return;
+			}
 			const [ca, ct] = await Promise.all([
 				fetchPaginatedWallet<TradeRowV2>(
 					`${DATA_API}/v2/trades`,
@@ -2181,22 +2773,30 @@ async function runAttributionMode(
 					rec("trades"),
 				),
 			]);
-			if (ca.rows.length > 0) {
-				allTrByCond.set(item.cid, ca.rows);
-				takTrByCond.set(item.cid, ct.rows);
-				coveredAbsNow += item.absPnl;
-				backfilledConditions += 1;
+			if (!ca.truncated && !ct.truncated) {
+				if (shouldAcceptTier2Backfill(ca, ct)) {
+					allTrPagesByCond.set(item.cid, ca.pages);
+					takTrPagesByCond.set(item.cid, ct.pages);
+					coveredAbsNow += item.absPnl;
+					backfilledConditions += 1;
+				}
+				unreconciledTakerConds.delete(item.cid);
+			} else {
+				backfillTruncConds += 1;
+				unreconciledTakerConds.add(item.cid);
 			}
 		},
-		65_000,
+		45_000,
 	);
 
 	const recons = new Map<string, ConditionFillRecon>();
 	for (const [cid, ps] of posByCond.entries()) {
-		const fam = (ps[0] as ClassifiedGo1000Position).family;
-		const fd = fdByKey[fam]?.fd ?? defaultFdForFamily(fam);
-		const allRows = dedupeTrades(allTrByCond.get(cid) ?? []);
-		const takRows = dedupeTrades(takTrByCond.get(cid) ?? []);
+		const p0 = ps[0] as ClassifiedGo1000Position;
+		const fk = fdKeyForPosition(p0);
+		const fd =
+			fdByKey[fk]?.fd ?? defaultFdForKey(p0.family, p0.asset, p0.cadence);
+		const allRows = dedupeTradePages(allTrPagesByCond.get(cid) ?? []);
+		const takRows = dedupeTradePages(takTrPagesByCond.get(cid) ?? []);
 		recons.set(
 			cid,
 			reconstructGo1000ConditionFills({
@@ -2207,6 +2807,7 @@ async function runAttributionMode(
 				mergeSharesActivity: mergeShByCond.get(cid) ?? 0,
 				hasSplitOrConvActivity: splitConvConds.has(cid),
 				fd,
+				takerDataUnreconciled: unreconciledTakerConds.has(cid),
 			}),
 		);
 	}
@@ -2226,12 +2827,17 @@ async function runAttributionMode(
 			actConvTrunc: actConv.truncated,
 			trAllTrunc: trAll.truncated,
 			trTakerTrunc: trTaker.truncated,
+			backfillTrunc: backfillTruncConds > 0,
+			backfillTruncConds,
 		},
 		activityCounts: actCounts,
 		activityUsdc: actUsdc,
 		fdByKey,
 		firstRecordedFeeTsSec,
 		backfilledConditions,
+		unreconciledTakerConds: unreconciledTakerConds.size,
+		gammaVoidOrAmbiguousChecked: ambList.length,
+		gammaVoidPayoutTokens,
 		totalConditions: posByCond.size,
 		elapsedSec: (Date.now() - started) / 1000,
 		errs,
@@ -2445,7 +3051,11 @@ export function computeCausalJumpRegime(inp: {
 	};
 }
 
-/** Kou/Merton Poisson jump-tail augmented barrier touch probability (bounded [0, 1]). */
+/**
+ * Isolated jump-tail augmented barrier touch probability (`M1 = M0 + single Poisson jump lever`).
+ * Uses exact `pricePr1000Barrier` (`M0`) as its diffusion baseline so `jump.lambda0 === 0` reproduces
+ * `M0` identically to machine precision.
+ */
 export function priceJumpAugmentedBarrierYes(inp: {
 	readonly barrier: number;
 	readonly touchDir: "up" | "down";
@@ -2473,47 +3083,25 @@ export function priceJumpAugmentedBarrierYes(inp: {
 	}
 	const logDist = directionalLogDist(inp.spot, inp.barrier, inp.touchDir);
 	if (logDist <= 0) return 1;
-	const dMult =
-		Number.isFinite(inp.diurnalMult) && inp.diurnalMult > 0
-			? inp.diurnalMult
-			: 1;
-	const sigmaDiff = Math.max(
-		inp.rv24 * Math.sqrt(dMult),
-		inp.rv7 * Math.sqrt(dMult),
-		inp.sviDev ?? 0,
-	);
-	const res = evaluateCryptoDistributionFairValue(
-		{
-			contractKind: "one_touch_barrier",
-			barrier: inp.barrier,
-			touchDir: inp.touchDir,
-			spot: inp.spot,
-			spotObservedAtMs: inp.spotMs,
-			sigmaShortAnn: sigmaDiff,
-			sigmaLongAnn: sigmaDiff,
-			sigmaObservedAtMs: inp.spotMs,
-			expiryAtMs: inp.endMs,
-			asOfMs: inp.asOfMs,
-			diurnalVarianceMultiplier: 1,
-			driftAnn: inp.rnCarryAnn,
-			monitoringStepYears: ONE_MIN_YEARS,
-			barrierPricingMode: "drifted_sv_t3_bgk",
-		},
-		{
-			...cryptoDistributionFairValueModel.defaultParams,
-			maxSpotAgeMs: 4 * HOUR_MS,
-			maxSigmaAgeMs: 4 * HOUR_MS,
-			blendWeightT3: 0.5,
-			barrierVolScale: 1.0,
-		},
-	);
-	if (!res.ok) return null;
-	const pDiff = clampProb(res.pStar);
+	const pDiff = pricePr1000Barrier({
+		barrier: inp.barrier,
+		touchDir: inp.touchDir,
+		spot: inp.spot,
+		spotMs: inp.spotMs,
+		rv24: inp.rv24,
+		rv7: inp.rv7,
+		endMs: inp.endMs,
+		asOfMs: inp.asOfMs,
+		diurnalMult: inp.diurnalMult,
+		rnCarryAnn: inp.rnCarryAnn,
+		sviIvAnn: inp.sviDev,
+	});
+	if (pDiff === null) return null;
 	const regimeBoost = Math.max(
 		0.5,
 		1 + inp.jumpShare + Math.max(0, inp.volRatio - 1),
 	);
-	const lambdaEff = inp.jump.lambda0 * regimeBoost;
+	const lambdaEff = Math.max(0, inp.jump.lambda0) * regimeBoost;
 	const hazard = lambdaEff * tRem * Math.exp(-inp.jump.eta0 * logDist);
 	const pJump = 1 - Math.exp(-Math.max(0, Math.min(50, hazard)));
 	return clampProb(1 - (1 - pDiff) * (1 - pJump));
@@ -2542,7 +3130,7 @@ function fitJumpParamsOnDev(
 	}[],
 ): JumpParams {
 	if (samples.length < 15) return { lambda0: 6, eta0: 25 };
-	const lambdas = [2, 6, 15, 35] as const;
+	const lambdas = [0.5, 2, 6, 15, 35] as const;
 	const etas = [15, 25, 40, 60] as const;
 	let best: JumpParams = { lambda0: 6, eta0: 25 };
 	let bestLl = Number.POSITIVE_INFINITY;
@@ -2570,27 +3158,83 @@ function fitJumpParamsOnDev(
 	return best;
 }
 
-function fitLogitCalOnDev(
+function softplus(z: number): number {
+	return z > 0 ? z + Math.log1p(Math.exp(-z)) : Math.log1p(Math.exp(z));
+}
+
+/**
+ * Regularized 2x2 damped Newton-Raphson Platt-logit calibration minimizing
+ * `(1/n) sum [softplus(a + b*x) - y*(a + b*x)] + (l2/2) * (a^2 + (b - 1)^2)`.
+ */
+export function fitLogitCalOnDev(
 	pairs: readonly { readonly p: number; readonly y: 0 | 1 }[],
+	l2 = 0.01,
 ): LogitCalParams {
 	if (pairs.length < 25) return { a: 0, b: 1 };
+	const n = pairs.length;
+	const xs = pairs.map((pt) => logit(pt.p));
+	const ys = pairs.map((pt) => pt.y);
+	const clampA = (v: number) => Math.max(-2, Math.min(2, v));
+	const clampB = (v: number) => Math.max(0.25, Math.min(2.0, v));
+	const lossOf = (ca: number, cb: number): number => {
+		let sum = 0;
+		for (let i = 0; i < n; i += 1) {
+			const z = ca + cb * (xs[i] as number);
+			sum += softplus(z) - (ys[i] as number) * z;
+		}
+		return sum / n + 0.5 * l2 * (ca * ca + (cb - 1) * (cb - 1));
+	};
 	let a = 0;
 	let b = 1;
-	const lr = 0.05;
-	const l2 = 0.01;
-	for (let iter = 0; iter < 80; iter += 1) {
+	for (let iter = 0; iter < 30; iter += 1) {
 		let ga = 0;
 		let gb = 0;
-		for (const pt of pairs) {
-			const x = logit(pt.p);
-			const err = sigmoid(a + b * x) - pt.y;
+		let haa = 0;
+		let hab = 0;
+		let hbb = 0;
+		for (let i = 0; i < n; i += 1) {
+			const x = xs[i] as number;
+			const y = ys[i] as number;
+			const pr = sigmoid(a + b * x);
+			const err = pr - y;
+			const w = Math.max(1e-9, pr * (1 - pr));
 			ga += err;
 			gb += err * x;
+			haa += w;
+			hab += w * x;
+			hbb += w * x * x;
 		}
-		a -= lr * (ga / pairs.length + l2 * a);
-		b -= lr * (gb / pairs.length + l2 * (b - 1));
-		a = Math.max(-2, Math.min(2, a));
-		b = Math.max(0.25, Math.min(2.0, b));
+		ga = ga / n + l2 * a;
+		gb = gb / n + l2 * (b - 1);
+		haa = haa / n + l2;
+		hab = hab / n;
+		hbb = hbb / n + l2;
+		const det = haa * hbb - hab * hab;
+		if (!Number.isFinite(det) || det <= 1e-12) break;
+		const da = (hbb * ga - hab * gb) / det;
+		const db = (-hab * ga + haa * gb) / det;
+		if (!Number.isFinite(da) || !Number.isFinite(db)) break;
+		const curLoss = lossOf(a, b);
+		let accepted = false;
+		let nextA = a;
+		let nextB = b;
+		for (let ls = 0; ls <= 10; ls += 1) {
+			const alpha = 0.5 ** ls;
+			const candA = clampA(a - alpha * da);
+			const candB = clampB(b - alpha * db);
+			const candLoss = lossOf(candA, candB);
+			if (Number.isFinite(candLoss) && candLoss <= curLoss + 1e-12) {
+				nextA = candA;
+				nextB = candB;
+				accepted = true;
+				break;
+			}
+		}
+		if (!accepted) break;
+		const step = Math.max(Math.abs(nextA - a), Math.abs(nextB - b));
+		a = nextA;
+		b = nextB;
+		if (step < 1e-8) break;
 	}
 	return { a: r4(a), b: r4(b) };
 }
@@ -2667,6 +3311,7 @@ export function simulateDynamicCancelMakerFill(inp: {
 	readonly bars: readonly Kline[];
 	readonly regime: JumpRegimeFeatures;
 	readonly policy: DynamicCancelPolicy;
+	readonly priceYesAtBar?: (spot: number, barCloseMs: number) => number | null;
 }): DynamicCancelSimResult {
 	const { market: m, policy } = inp;
 	if (
@@ -2804,17 +3449,21 @@ export function simulateDynamicCancelMakerFill(inp: {
 			} else if (policy.minZDist !== null && zd < policy.minZDist) {
 				reason = "z_dist";
 			} else if (policy.minEdgeCancel !== null) {
-				const pYes = oneTouchDriftedGbmProb(
-					sChk,
-					m.barrier,
-					inp.sigmaEff,
-					tRem,
-					m.touchDir,
-					inp.rnCarryAnn,
-					ONE_MIN_YEARS,
-				);
-				const pSide = inp.outcomeSide === "NO" ? 1 - pYes : pYes;
-				if (pSide - pLimit < policy.minEdgeCancel) reason = "edge_flip";
+				const pYes = inp.priceYesAtBar
+					? inp.priceYesAtBar(sChk, b.closeMs)
+					: oneTouchDriftedGbmProb(
+							sChk,
+							m.barrier,
+							inp.sigmaEff,
+							tRem,
+							m.touchDir,
+							inp.rnCarryAnn,
+							ONE_MIN_YEARS,
+						);
+				if (pYes !== null && Number.isFinite(pYes)) {
+					const pSide = inp.outcomeSide === "NO" ? 1 - pYes : pYes;
+					if (pSide - pLimit < policy.minEdgeCancel) reason = "edge_flip";
+				}
 			}
 			if (reason === null && policy.maxAdverse15mRet !== null) {
 				const refIdx = causalLastIdx(
@@ -3609,7 +4258,31 @@ function buildDayFlooredDiurnalProfile(
 	return buildCausalDiurnalVarianceProfile(samples, profAsOfMs);
 }
 
-function pricePr1000Barrier(inp: {
+export function selectBestArmOnSplit(
+	arms: readonly ArmStats[],
+	minEvents = 30,
+): {
+	readonly bestAll: ArmStats;
+	readonly bestUncensored: ArmStats;
+	readonly usedFallback: boolean;
+} {
+	const sortedAll = [...arms].sort(
+		(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
+	);
+	const bestAll = sortedAll[0] as ArmStats;
+	const uncensored = arms.filter(
+		(a) => a.nEvents >= minEvents && !a.tailCensored,
+	);
+	if (uncensored.length > 0) {
+		const bestUncensored = [...uncensored].sort(
+			(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
+		)[0] as ArmStats;
+		return { bestAll, bestUncensored, usedFallback: false };
+	}
+	return { bestAll, bestUncensored: bestAll, usedFallback: true };
+}
+
+export function pricePr1000Barrier(inp: {
 	readonly barrier: number;
 	readonly touchDir: "up" | "down";
 	readonly spot: number;
@@ -4240,6 +4913,48 @@ function extractBarrierSviIv(
 	return Number.isFinite(iv) && iv > 0.05 && iv < 3.5 ? iv : null;
 }
 
+export function normalizeAndDedupeMarketTradePages(
+	pages: readonly (readonly Record<string, unknown>[])[],
+	yesTokenId: string,
+): TradePrint[] {
+	const yesLower = yesTokenId.toLowerCase();
+	const rawByKey = new Map<string, TradePrint>();
+	for (const rows of pages) {
+		const seenThisPage = new Map<string, number>();
+		for (const r of rows) {
+			const rawTs = Number(r.timestamp);
+			const tsMs =
+				Number.isFinite(rawTs) && rawTs > 0
+					? rawTs > 1e12
+						? Math.floor(rawTs)
+						: Math.floor(rawTs * 1000)
+					: 0;
+			const px = num(r.price);
+			const sz = num(r.size);
+			if (tsMs <= 0 || px <= 0 || px >= 1 || sz <= 0) continue;
+			const tok = String(r.token_id ?? r.asset ?? "").toLowerCase();
+			const os = String(r.outcome ?? "").toLowerCase();
+			const ypx = tok
+				? tok === yesLower
+					? px
+					: 1 - px
+				: os === "yes"
+					? px
+					: os === "no"
+						? 1 - px
+						: null;
+			if (ypx === null || ypx <= 0 || ypx >= 1) continue;
+			const baseKey = `${String(r.transaction_hash ?? "").toLowerCase()}:${String(r.proxy_wallet ?? "").toLowerCase()}:${tok}:${String(r.side ?? "").toUpperCase()}:${r.price ?? ""}:${r.size ?? ""}:${Math.floor(tsMs / 1000)}`;
+			const occ = seenThisPage.get(baseKey) ?? 0;
+			seenThisPage.set(baseKey, occ + 1);
+			rawByKey.set(`${baseKey}#${occ}`, { tsMs, price: ypx, size: sz });
+		}
+	}
+	const out = [...rawByKey.values()];
+	out.sort((a, b) => a.tsMs - b.tsMs);
+	return out;
+}
+
 async function fetchPaginatedTrades(
 	conditionId: string,
 	yesTokenId: string,
@@ -4250,15 +4965,19 @@ async function fetchPaginatedTrades(
 	readonly truncatedBeforeAsOf: boolean;
 	readonly coversAsOf: boolean;
 }> {
-	const yesLower = yesTokenId.toLowerCase();
-	const out: TradePrint[] = [];
+	const pages: Array<Record<string, unknown>[]> = [];
 	const cutoffMs = asOfMs - 4 * HOUR_MS;
 	let cursor: string | null = null;
 	let truncated = false;
+	let done = false;
 	for (let pg = 0; pg < 8; pg += 1) {
+		if (timeLeft() <= 20_000) {
+			truncated = true;
+			break;
+		}
 		const qs = new URLSearchParams({
 			condition: conditionId,
-			taker_only: "false",
+			taker_only: "true",
 			limit: "1000",
 		});
 		if (cursor) qs.set("cursor", cursor);
@@ -4272,6 +4991,7 @@ async function fetchPaginatedTrades(
 			break;
 		}
 		const rows = Array.isArray(res.data) ? res.data : [];
+		if (rows.length > 0) pages.push(rows);
 		let minTs = Number.POSITIVE_INFINITY;
 		for (const r of rows) {
 			const rawTs = Number(r.timestamp);
@@ -4281,31 +5001,21 @@ async function fetchPaginatedTrades(
 						? Math.floor(rawTs)
 						: Math.floor(rawTs * 1000)
 					: 0;
-			const px = num(r.price);
-			const sz = num(r.size);
-			if (tsMs <= 0 || px <= 0 || px >= 1 || sz <= 0) continue;
-			if (tsMs < minTs) minTs = tsMs;
-			const tok = String(r.token_id ?? r.asset ?? "").toLowerCase();
-			const os = String(r.outcome ?? "").toLowerCase();
-			const ypx = tok
-				? tok === yesLower
-					? px
-					: 1 - px
-				: os === "yes"
-					? px
-					: os === "no"
-						? 1 - px
-						: null;
-			if (ypx !== null && ypx > 0 && ypx < 1) {
-				out.push({ tsMs, price: ypx, size: sz });
-			}
+			if (tsMs > 0 && tsMs < minTs) minTs = tsMs;
 		}
 		cursor = res.pagination?.next_cursor ?? res.next_cursor ?? null;
-		if (!cursor || rows.length === 0) break;
-		if (minTs <= cutoffMs) break;
+		if (!cursor || rows.length === 0) {
+			done = true;
+			break;
+		}
+		if (minTs <= cutoffMs) {
+			done = true;
+			break;
+		}
 		if (pg === 7) truncated = true;
 	}
-	out.sort((a, b) => a.tsMs - b.tsMs);
+	if (!done) truncated = true;
+	const out = normalizeAndDedupeMarketTradePages(pages, yesTokenId);
 	const firstTs = out[0]?.tsMs ?? Number.POSITIVE_INFINITY;
 	return {
 		prints: out,
@@ -4902,13 +5612,13 @@ async function runDynamicCancelMode(
 	};
 	for (const sym of syms) {
 		const devSamples = selected
-			.filter(
-				(c) =>
-					c.m.symbol === sym &&
-					splitByEv.get(c.m.eventId) === "DEV" &&
-					c.m.endMs <= devStrictCutoffMs &&
-					tradeMap.get(c.m.marketId)?.mid !== null,
-			)
+			.filter((c) => {
+				if (c.m.symbol !== sym) return false;
+				if (splitByEv.get(c.m.eventId) !== "DEV") return false;
+				if (c.m.endMs > devStrictCutoffMs) return false;
+				const tm = tradeMap.get(c.m.marketId);
+				return Boolean(tm?.usable && tm.mid !== null);
+			})
 			.map((c) => ({
 				barrier: c.m.barrier,
 				touchDir: c.m.touchDir,
@@ -4949,68 +5659,88 @@ async function runDynamicCancelMode(
 			jumpShare: c.regime.jumpShare,
 		});
 		m1YesByMkt.set(c.m.marketId, p1);
+		const tm = tradeMap.get(c.m.marketId);
 		if (
 			p1 !== null &&
 			splitByEv.get(c.m.eventId) === "DEV" &&
 			c.m.endMs <= devStrictCutoffMs &&
-			tradeMap.get(c.m.marketId)?.usable
+			tm?.usable &&
+			tm.mid !== null
 		) {
 			devPairs.push({ p: p1, y: c.m.outcome });
 		}
 	}
 	const logitCal = fitLogitCalOnDev(devPairs);
 
-	// Build OOS calibration arrays (all / BTC / ETH) and evaluate 18 ablation arms.
-	const calAll: Record<ModelKey, CalibrationObservation[]> = {
+	// Build separate VAL, HOLDOUT, and combined OOS (VAL+HOLDOUT) calibration & 18-arm + stress buckets.
+	type SplitKey = "VAL" | "HOLDOUT" | "OOS";
+	type BucketSlot = { q: number; c: number; tr: SimulatedTrade[] };
+	type StressSlot = {
+		size50: BucketSlot;
+		queue200: BucketSlot;
+		lat60s: BucketSlot;
+		tick010: BucketSlot;
+		taker: BucketSlot;
+	};
+	const mkCal = (): Record<ModelKey, CalibrationObservation[]> => ({
 		M0: [],
 		M1: [],
 		M2: [],
+	});
+	const calBySplit: Record<
+		SplitKey,
+		Record<ModelKey, CalibrationObservation[]>
+	> = {
+		VAL: mkCal(),
+		HOLDOUT: mkCal(),
+		OOS: mkCal(),
 	};
 	const calBySym: Record<
 		"BTCUSDT" | "ETHUSDT",
 		Record<ModelKey, CalibrationObservation[]>
 	> = {
-		BTCUSDT: { M0: [], M1: [], M2: [] },
-		ETHUSDT: { M0: [], M1: [], M2: [] },
+		BTCUSDT: mkCal(),
+		ETHUSDT: mkCal(),
+	};
+	const mkArmMap = (): Record<string, BucketSlot> =>
+		Object.fromEntries(
+			ABLATION_ARMS.map((a) => [a.id, { q: 0, c: 0, tr: [] }]),
+		);
+	const mkStressMap = (): Record<string, StressSlot> =>
+		Object.fromEntries(
+			ABLATION_ARMS.map((a) => [
+				a.id,
+				{
+					size50: { q: 0, c: 0, tr: [] },
+					queue200: { q: 0, c: 0, tr: [] },
+					lat60s: { q: 0, c: 0, tr: [] },
+					tick010: { q: 0, c: 0, tr: [] },
+					taker: { q: 0, c: 0, tr: [] },
+				},
+			]),
+		);
+	const armBucketsBySplit: Record<SplitKey, Record<string, BucketSlot>> = {
+		VAL: mkArmMap(),
+		HOLDOUT: mkArmMap(),
+		OOS: mkArmMap(),
+	};
+	const stressBucketsBySplit: Record<SplitKey, Record<string, StressSlot>> = {
+		VAL: mkStressMap(),
+		HOLDOUT: mkStressMap(),
+		OOS: mkStressMap(),
 	};
 
-	const armBuckets = Object.fromEntries(
-		ABLATION_ARMS.map((a) => [
-			a.id,
-			{ q: 0, c: 0, tr: [] as SimulatedTrade[] },
-		]),
-	);
-	const keyArms = [
-		"A0_static_base",
-		"A2_log030",
-		"A8_spec_combo",
-		"A14_m1_jump_static",
-		"A15_m1_jump_combo",
-	] as const;
-	const stressBuckets: Record<
-		string,
-		{
-			size50: { q: number; c: number; tr: SimulatedTrade[] };
-			queue200: { q: number; c: number; tr: SimulatedTrade[] };
-			lat60s: { q: number; c: number; tr: SimulatedTrade[] };
-			tick010: { q: number; c: number; tr: SimulatedTrade[] };
-			taker: { q: number; c: number; tr: SimulatedTrade[] };
-		}
-	> = {};
-	for (const id of keyArms) {
-		stressBuckets[id] = {
-			size50: { q: 0, c: 0, tr: [] },
-			queue200: { q: 0, c: 0, tr: [] },
-			lat60s: { q: 0, c: 0, tr: [] },
-			tick010: { q: 0, c: 0, tr: [] },
-			taker: { q: 0, c: 0, tr: [] },
-		};
-	}
+	const pushSlot = (slot: BucketSlot, res: DynamicCancelSimResult) => {
+		if (res.quoted) slot.q += 1;
+		if (res.cancelled) slot.c += 1;
+		if (res.trade) slot.tr.push(res.trade);
+	};
 
 	let bars1mUsed = 0;
 	let bars5mFallback = 0;
 	const a0Losses: Array<{
 		readonly c: Cand;
+		readonly split: "VAL" | "HOLDOUT";
 		readonly tr: SimulatedTrade;
 		readonly m0Prob: number;
 		readonly m1Prob: number;
@@ -5047,7 +5777,8 @@ async function runDynamicCancelMode(
 				marketProb: tm.mid,
 				outcome: c.m.outcome,
 			};
-			calAll[mk].push(obs);
+			calBySplit[sp][mk].push(obs);
+			calBySplit.OOS[mk].push(obs);
 			calBySym[symKey][mk].push(obs);
 		}
 		const midSide = tm.mid < 0.5 ? 1 - tm.mid : tm.mid;
@@ -5102,6 +5833,54 @@ async function runDynamicCancelMode(
 			sviDev !== null
 				? Math.sqrt(0.75 * rvAnn * rvAnn * c.dMult + 0.25 * sviDev * sviDev)
 				: Math.sqrt(rvAnn * rvAnn * c.dMult);
+		const jp = c.m.symbol === "BTCUSDT" ? jumpBySym.BTCUSDT : jumpBySym.ETHUSDT;
+		const barPriceMemo = new Map<string, number | null>();
+		const getBarPriceYes = (
+			model: ModelKey,
+			spot: number,
+			barCloseMs: number,
+		): number | null => {
+			const memoK = `${model}:${barCloseMs}:${spot}`;
+			if (barPriceMemo.has(memoK)) return barPriceMemo.get(memoK) ?? null;
+			let v: number | null = null;
+			if (model === "M0") {
+				v = pricePr1000Barrier({
+					barrier: c.m.barrier,
+					touchDir: c.m.touchDir,
+					spot,
+					spotMs: barCloseMs,
+					rv24: c.rv24,
+					rv7: c.rv7,
+					endMs: c.m.endMs,
+					asOfMs: barCloseMs,
+					diurnalMult: c.dMult,
+					rnCarryAnn: c.rnCarry,
+					sviIvAnn: sviDev,
+				});
+			} else if (model === "M1") {
+				v = priceJumpAugmentedBarrierYes({
+					barrier: c.m.barrier,
+					touchDir: c.m.touchDir,
+					spot,
+					spotMs: barCloseMs,
+					rv24: c.rv24,
+					rv7: c.rv7,
+					sviDev,
+					endMs: c.m.endMs,
+					asOfMs: barCloseMs,
+					diurnalMult: c.dMult,
+					rnCarryAnn: c.rnCarry,
+					jump: jp,
+					volRatio: c.regime.volRatio,
+					jumpShare: c.regime.jumpShare,
+				});
+			} else {
+				const p1 = getBarPriceYes("M1", spot, barCloseMs);
+				v = p1 !== null ? priceLogitCalibrated(p1, logitCal) : null;
+			}
+			barPriceMemo.set(memoK, v);
+			return v;
+		};
 
 		const mResMap = new Map<string, DynamicCancelSimResult>();
 		for (const arm of ABLATION_ARMS) {
@@ -5109,6 +5888,8 @@ async function runDynamicCancelMode(
 				arm.model === "M0" ? p0Yes : arm.model === "M1" ? p1Yes : p2Yes;
 			if (pYes === null) continue;
 			const mp = clampProb(isNo ? 1 - pYes : pYes);
+			const priceYesAtBar = (spot: number, barCloseMs: number) =>
+				getBarPriceYes(arm.model, spot, barCloseMs);
 			const res = simulateDynamicCancelMakerFill({
 				market: c.m,
 				outcomeSide,
@@ -5122,57 +5903,57 @@ async function runDynamicCancelMode(
 				bars,
 				regime: c.regime,
 				policy: arm.policy,
+				priceYesAtBar,
 			});
-			const bk = armBuckets[arm.id] as {
-				q: number;
-				c: number;
-				tr: SimulatedTrade[];
+			pushSlot(armBucketsBySplit[sp][arm.id] as BucketSlot, res);
+			pushSlot(armBucketsBySplit.OOS[arm.id] as BucketSlot, res);
+			mResMap.set(arm.id, res);
+
+			const sbSplit = stressBucketsBySplit[sp][arm.id] as StressSlot;
+			const sbOos = stressBucketsBySplit.OOS[arm.id] as StressSlot;
+			const runS = (
+				slotKey: "size50" | "queue200" | "lat60s" | "tick010",
+				ov: Partial<DynamicCancelPolicy>,
+			) => {
+				const sr = simulateDynamicCancelMakerFill({
+					market: c.m,
+					outcomeSide,
+					midAtDecision: midSide,
+					modelProb: mp,
+					spotAtDecision: c.spot,
+					sigmaEff,
+					rnCarryAnn: c.rnCarry,
+					settlementOutcome: outcomeSideVal,
+					prints: printsSide,
+					bars,
+					regime: c.regime,
+					policy: { ...arm.policy, ...ov },
+					priceYesAtBar,
+				});
+				pushSlot(sbSplit[slotKey], sr);
+				pushSlot(sbOos[slotKey], sr);
 			};
-			if (res.quoted) bk.q += 1;
-			if (res.cancelled) bk.c += 1;
-			if (res.trade) bk.tr.push(res.trade);
-			if ((keyArms as readonly string[]).includes(arm.id)) {
-				mResMap.set(arm.id, res);
-				const sb = stressBuckets[arm.id];
-				if (sb) {
-					const runS = (
-						slot: { q: number; c: number; tr: SimulatedTrade[] },
-						ov: Partial<DynamicCancelPolicy>,
-					) => {
-						const sr = simulateDynamicCancelMakerFill({
-							market: c.m,
-							outcomeSide,
-							midAtDecision: midSide,
-							modelProb: mp,
-							spotAtDecision: c.spot,
-							sigmaEff,
-							rnCarryAnn: c.rnCarry,
-							settlementOutcome: outcomeSideVal,
-							prints: printsSide,
-							bars,
-							regime: c.regime,
-							policy: { ...arm.policy, ...ov },
-						});
-						if (sr.quoted) slot.q += 1;
-						if (sr.cancelled) slot.c += 1;
-						if (sr.trade) slot.tr.push(sr.trade);
-					};
-					runS(sb.size50, { minFillShares: 50 });
-					runS(sb.queue200, { minFillShares: 200, minDistinctPrints: 2 });
-					runS(sb.lat60s, { cancelLatencyMs: 60_000 });
-					runS(sb.tick010, { tickMode: "coarse_010" });
-					const tk = simulateTakerDiagnostic(
-						c.m,
-						outcomeSide,
-						midSide,
-						mp,
-						outcomeSideVal,
-						printsSide,
-					);
-					if (tk.quoted) sb.taker.q += 1;
-					if (tk.trade) sb.taker.tr.push(tk.trade);
-				}
+			runS("size50", { minFillShares: 50 });
+			runS("queue200", { minFillShares: 200, minDistinctPrints: 2 });
+			runS("lat60s", { cancelLatencyMs: 60_000 });
+			runS("tick010", { tickMode: "coarse_010" });
+			const tk = simulateTakerDiagnostic(
+				c.m,
+				outcomeSide,
+				midSide,
+				mp,
+				outcomeSideVal,
+				printsSide,
+			);
+			if (tk.quoted) {
+				sbSplit.taker.q += 1;
+				sbOos.taker.q += 1;
 			}
+			if (tk.trade) {
+				sbSplit.taker.tr.push(tk.trade);
+				sbOos.taker.tr.push(tk.trade);
+			}
+
 			if (
 				arm.id === "A0_static_base" &&
 				res.trade &&
@@ -5189,6 +5970,7 @@ async function runDynamicCancelMode(
 				}
 				a0Losses.push({
 					c,
+					split: sp,
 					tr: res.trade,
 					m0Prob: mp,
 					m1Prob: p1Yes !== null ? clampProb(isNo ? 1 - p1Yes : p1Yes) : mp,
@@ -5205,37 +5987,41 @@ async function runDynamicCancelMode(
 		if (mResMap.size > 0) armResByMkt.set(c.m.marketId, mResMap);
 	}
 
-	const armStatsList: ArmStats[] = ABLATION_ARMS.map((a) => {
-		const bk = armBuckets[a.id] as {
-			q: number;
-			c: number;
-			tr: SimulatedTrade[];
-		};
-		return computeArmStats(a.id, bk.tr, {
-			executionMode: "maker_only",
-			nQuoted: bk.q,
-			nCancelled: bk.c,
+	const buildArmStats = (sp: SplitKey): ArmStats[] =>
+		ABLATION_ARMS.map((a) => {
+			const bk = armBucketsBySplit[sp][a.id] as BucketSlot;
+			return computeArmStats(a.id, bk.tr, {
+				executionMode: "maker_only",
+				nQuoted: bk.q,
+				nCancelled: bk.c,
+			});
 		});
-	});
-	const baseStats = armStatsList[0] as ArmStats;
+	const armStatsVal = buildArmStats("VAL");
+	const armStatsHoldout = buildArmStats("HOLDOUT");
+	const armStatsOos = buildArmStats("OOS");
+	const baseStats = armStatsOos[0] as ArmStats;
 
-	// CSCV PBO across all 18 arms on chronologically sorted union of OOS events.
-	const evEnd = new Map<string, number>();
-	for (const a of ABLATION_ARMS) {
-		for (const tr of (armBuckets[a.id] as { tr: SimulatedTrade[] }).tr) {
-			evEnd.set(
-				tr.eventId,
-				Math.max(evEnd.get(tr.eventId) ?? 0, tr.eventEndMs),
-			);
+	const buildPboForSplit = (sp: SplitKey, stats: readonly ArmStats[]) => {
+		const evEnd = new Map<string, number>();
+		for (const a of ABLATION_ARMS) {
+			for (const tr of (armBucketsBySplit[sp][a.id] as BucketSlot).tr) {
+				evEnd.set(
+					tr.eventId,
+					Math.max(evEnd.get(tr.eventId) ?? 0, tr.eventEndMs),
+				);
+			}
 		}
-	}
-	const orderedEvs = [...evEnd.entries()]
-		.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
-		.map((x) => x[0]);
-	const pbo = computeCscvPbo(
-		armStatsList.map((s) => orderedEvs.map((id) => s.eventRets.get(id) ?? 0)),
-		8,
-	);
+		const orderedEvs = [...evEnd.entries()]
+			.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
+			.map((x) => x[0]);
+		return computeCscvPbo(
+			stats.map((s) => orderedEvs.map((id) => s.eventRets.get(id) ?? 0)),
+			8,
+			{ criterion: "tstat", excludeZeroLossInIs: true },
+		);
+	};
+	const pboVal = buildPboForSplit("VAL", armStatsVal);
+	const pbo = buildPboForSplit("OOS", armStatsOos);
 
 	const calSummary = (obs: readonly CalibrationObservation[], id: string) => {
 		const r = evaluateFairValueCalibration(obs, {
@@ -5262,58 +6048,157 @@ async function runDynamicCancelMode(
 		};
 	};
 
-	const stressOut = Object.fromEntries(
-		keyArms.map((id) => {
-			const sb = stressBuckets[id];
-			const armS = armStatsList.find((x) => x.armId === id) as ArmStats;
-			const size50 = computeArmStats(`${id}_size50`, sb?.size50.tr ?? [], {
+	const buildStressStats = (
+		sp: SplitKey,
+		statsList: readonly ArmStats[],
+		pboObj: PboResult,
+	) => {
+		const out: Record<
+			string,
+			{
+				size50: ArmStats;
+				queue200: ArmStats;
+				lat60s: ArmStats;
+				tick010: ArmStats;
+				taker: ArmStats;
+				verdict: ReturnType<typeof classifyDynamicCancelVerdict>;
+			}
+		> = {};
+		for (const armS of statsList) {
+			const id = armS.armId;
+			const sb = stressBucketsBySplit[sp][id] as StressSlot;
+			const size50 = computeArmStats(`${id}_size50`, sb.size50.tr, {
 				executionMode: "maker_only",
-				nQuoted: sb?.size50.q ?? 0,
-				nCancelled: sb?.size50.c ?? 0,
+				nQuoted: sb.size50.q,
+				nCancelled: sb.size50.c,
 			});
-			const queue200 = computeArmStats(
-				`${id}_queue200`,
-				sb?.queue200.tr ?? [],
-				{
-					executionMode: "maker_only",
-					nQuoted: sb?.queue200.q ?? 0,
-					nCancelled: sb?.queue200.c ?? 0,
-				},
-			);
-			const lat60s = computeArmStats(`${id}_lat60s`, sb?.lat60s.tr ?? [], {
+			const queue200 = computeArmStats(`${id}_queue200`, sb.queue200.tr, {
 				executionMode: "maker_only",
-				nQuoted: sb?.lat60s.q ?? 0,
-				nCancelled: sb?.lat60s.c ?? 0,
+				nQuoted: sb.queue200.q,
+				nCancelled: sb.queue200.c,
 			});
-			const tick010 = computeArmStats(`${id}_tick010`, sb?.tick010.tr ?? [], {
+			const lat60s = computeArmStats(`${id}_lat60s`, sb.lat60s.tr, {
 				executionMode: "maker_only",
-				nQuoted: sb?.tick010.q ?? 0,
-				nCancelled: sb?.tick010.c ?? 0,
+				nQuoted: sb.lat60s.q,
+				nCancelled: sb.lat60s.c,
 			});
-			const taker = computeArmStats(`${id}_taker`, sb?.taker.tr ?? [], {
+			const tick010 = computeArmStats(`${id}_tick010`, sb.tick010.tr, {
+				executionMode: "maker_only",
+				nQuoted: sb.tick010.q,
+				nCancelled: sb.tick010.c,
+			});
+			const taker = computeArmStats(`${id}_taker`, sb.taker.tr, {
 				executionMode: "taker_diagnostic",
-				nQuoted: sb?.taker.q ?? 0,
+				nQuoted: sb.taker.q,
 				nCancelled: 0,
 			});
+			out[id] = {
+				size50,
+				queue200,
+				lat60s,
+				tick010,
+				taker,
+				verdict: classifyDynamicCancelVerdict({
+					arm: armS,
+					size50NetUsd: size50.netPnlUsd,
+					queue200NetUsd: queue200.netPnlUsd,
+					tick010NetUsd: tick010.netPnlUsd,
+					pbo: pboObj,
+				}),
+			};
+		}
+		return out;
+	};
+	const stressHoldout = buildStressStats("HOLDOUT", armStatsHoldout, pbo);
+	const stressOos = buildStressStats("OOS", armStatsOos, pbo);
+
+	// Frozen HOLDOUT selection: select strictly on VAL, NEVER peek at HOLDOUT!
+	const valSelection = selectBestArmOnSplit(armStatsVal, 30);
+	const selectedArmId = valSelection.bestUncensored.armId;
+	const holdoutSelectedVerdict = (
+		stressHoldout[selectedArmId] as (typeof stressHoldout)[string]
+	).verdict;
+	const oosSelectedVerdict = (
+		stressOos[selectedArmId] as (typeof stressOos)[string]
+	).verdict;
+
+	// Diagnostic OOS ranking (passes bestArm directly to its own stress stats; zero A14 fallback).
+	const oosBestSel = selectBestArmOnSplit(armStatsOos, 100);
+	const oosBestDiagnosticVerdict = (
+		stressOos[oosBestSel.bestUncensored.armId] as (typeof stressOos)[string]
+	).verdict;
+
+	const detailArmIds = [
+		...new Set([
+			"A0_static_base",
+			"A2_log030",
+			"A8_spec_combo",
+			"A14_m1_jump_static",
+			"A15_m1_jump_combo",
+			selectedArmId,
+			oosBestSel.bestUncensored.armId,
+		]),
+	];
+	const stressOut = Object.fromEntries(
+		detailArmIds.map((id) => {
+			const s = stressOos[id] as (typeof stressOos)[string];
 			return [
 				id,
 				{
-					size50: compactArm(size50, null),
-					queue200: compactArm(queue200, null),
-					lat60s: compactArm(lat60s, null),
-					tick010: compactArm(tick010, null),
-					taker: compactArm(taker, null),
-					verdict: classifyDynamicCancelVerdict({
-						arm: armS,
-						size50NetUsd: size50.netPnlUsd,
-						queue200NetUsd: queue200.netPnlUsd,
-						tick010NetUsd: tick010.netPnlUsd,
-						pbo,
-					}),
+					size50: compactArm(s.size50, null),
+					queue200: compactArm(s.queue200, null),
+					lat60s: compactArm(s.lat60s, null),
+					tick010: compactArm(s.tick010, null),
+					taker: compactArm(s.taker, null),
+					verdict: s.verdict,
 				},
 			];
 		}),
 	);
+	const compactSplitArm = (a: ArmStats) => ({
+		id: a.armId,
+		nQ: a.nQuoted,
+		nC: a.nCancelled,
+		nF: a.nFills,
+		nEv: a.nEvents,
+		net: a.netPnlUsd,
+		roi: a.roiPct,
+		lEv: a.nLossEvents,
+		lUsd: a.totalLossUsd,
+		dd: a.maxDrawdownUsd,
+		t: a.tStat,
+		t75: a.tBonfCum75,
+		okT: a.passesTBonf,
+		dsr: a.dsr,
+		ex3: a.exBest3Usd,
+		ex5: a.exBest5Usd,
+		h1: a.h1NetPnlUsd,
+		h2: a.h2NetPnlUsd,
+		m60: a.avgMarkout.m60,
+		netC: a.avgMarkout.net,
+	});
+	const compactStressMap = (mp: typeof stressOos) =>
+		Object.fromEntries(
+			ABLATION_ARMS.map((a) => {
+				const s = mp[a.id] as (typeof stressOos)[string];
+				return [
+					a.id,
+					{
+						size50Net: s.size50.netPnlUsd,
+						size50T: s.size50.tStat,
+						queue200Net: s.queue200.netPnlUsd,
+						queue200T: s.queue200.tStat,
+						queue200H1: s.queue200.h1NetPnlUsd,
+						queue200H2: s.queue200.h2NetPnlUsd,
+						lat60sNet: s.lat60s.netPnlUsd,
+						tick010Net: s.tick010.netPnlUsd,
+						takerNet: s.taker.netPnlUsd,
+						verdict: s.verdict.verdict,
+						failed: s.verdict.failedGates,
+					},
+				];
+			}),
+		);
 
 	// Forensic crash-loss table for every loss fill in A0_static_base.
 	const crashForensics = a0Losses
@@ -5359,6 +6244,7 @@ async function runDynamicCancelMode(
 			};
 			return {
 				ev: l.c.m.eventId,
+				sp: l.split,
 				dt: new Date(l.c.m.endMs).toISOString().slice(0, 10),
 				sym: l.c.m.symbol.replace("USDT", ""),
 				cad: l.c.m.cadence,
@@ -5390,26 +6276,6 @@ async function runDynamicCancelMode(
 			};
 		});
 
-	const bestArmAll = [...armStatsList].sort(
-		(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
-	)[0] as ArmStats;
-	const uncensoredArms = armStatsList.filter(
-		(a) => a.nEvents >= 100 && !a.tailCensored,
-	);
-	const bestArm =
-		(uncensoredArms.length > 0
-			? [...uncensoredArms].sort(
-					(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
-				)[0]
-			: bestArmAll) ?? bestArmAll;
-	const bestKey = (keyArms as readonly string[]).includes(bestArm.armId)
-		? bestArm.armId
-		: "A14_m1_jump_static";
-	const bestVerdict = (
-		stressOut[bestKey] as {
-			verdict: ReturnType<typeof classifyDynamicCancelVerdict>;
-		}
-	).verdict;
 	const splitCounts = { DEV: 0, VAL: 0, HOLDOUT: 0 };
 	for (const s of splitByEv.values()) splitCounts[s] += 1;
 
@@ -5423,6 +6289,9 @@ async function runDynamicCancelMode(
 			excludedTouched,
 			selectedMarkets: selected.length,
 			excludedTrunc,
+			queueFillMode: "taker_only=true_deduped_page_occ",
+			m1Definition: "M0_pr1000_plus_single_poisson_jump_lever",
+			logitCalOptimizer: "regularized_2x2_damped_newton_raphson",
 			splitEvents: splitCounts,
 			overlapCount,
 			devStrictCutoff: Number.isFinite(devStrictCutoffMs)
@@ -5444,11 +6313,21 @@ async function runDynamicCancelMode(
 			errorsBySource: errs,
 			httpStats,
 		},
+		calibrationVal: {
+			M0: calSummary(calBySplit.VAL.M0, "M0_pr1000_val"),
+			M1: calSummary(calBySplit.VAL.M1, "M1_jump_val"),
+			M2: calSummary(calBySplit.VAL.M2, "M2_cal_val"),
+		},
+		calibrationHoldout: {
+			M0: calSummary(calBySplit.HOLDOUT.M0, "M0_pr1000_holdout"),
+			M1: calSummary(calBySplit.HOLDOUT.M1, "M1_jump_holdout"),
+			M2: calSummary(calBySplit.HOLDOUT.M2, "M2_cal_holdout"),
+		},
 		calibrationOos: {
 			all: {
-				M0: calSummary(calAll.M0, "M0_pr1000"),
-				M1: calSummary(calAll.M1, "M1_jump"),
-				M2: calSummary(calAll.M2, "M2_cal"),
+				M0: calSummary(calBySplit.OOS.M0, "M0_pr1000"),
+				M1: calSummary(calBySplit.OOS.M1, "M1_jump"),
+				M2: calSummary(calBySplit.OOS.M2, "M2_cal"),
 			},
 			btc: {
 				M0: calSummary(calBySym.BTCUSDT.M0, "M0_pr1000_btc"),
@@ -5461,13 +6340,22 @@ async function runDynamicCancelMode(
 				M2: calSummary(calBySym.ETHUSDT.M2, "M2_cal_eth"),
 			},
 		},
-		arms: armStatsList.map((a) => compactArm(a, baseStats)),
+		arms: armStatsOos.map((a) => compactArm(a, baseStats)),
+		armsVal: armStatsVal.map(compactSplitArm),
+		armsHoldout: armStatsHoldout.map(compactSplitArm),
+		stressByArmHoldout: compactStressMap(stressHoldout),
+		stressByArmOos: compactStressMap(stressOos),
 		stress: stressOut,
 		pbo,
+		pboVal,
 		crashForensics,
-		bestArmByT: bestArmAll.armId,
-		bestUncensoredArmByT: bestArm.armId,
-		verdict: bestVerdict,
+		selectedArmOnVal: selectedArmId,
+		valSelectionUsedFallback: valSelection.usedFallback,
+		bestArmByT: oosBestSel.bestAll.armId,
+		oosBestUncensoredArmByT: oosBestSel.bestUncensored.armId,
+		verdict: holdoutSelectedVerdict,
+		oosSelectedVerdict,
+		oosBestDiagnosticVerdict,
 	};
 }
 
@@ -5600,12 +6488,22 @@ export function serializeBounded(
 	delete c.otherAssetTop;
 	json = JSON.stringify(c);
 	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+	delete c.activityUsdc;
+	json = JSON.stringify(c);
+	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
 	if (Array.isArray(c.crashForensics) && c.crashForensics.length > 15) {
 		c.crashForensics = c.crashForensics.slice(0, 15);
 	}
 	json = JSON.stringify(c);
 	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-	delete c.activityUsdc;
+	// Preserve armsHoldout, stressByArmHoldout, and verdict before dropping secondary views.
+	delete c.armsVal;
+	json = JSON.stringify(c);
+	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+	delete c.stressByArmOos;
+	json = JSON.stringify(c);
+	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+	delete c.calibrationVal;
 	json = JSON.stringify(c);
 	if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
 	return JSON.stringify({
