@@ -4,9 +4,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	analyzeR2SpreadsRuns,
+	bonferroniThreshold,
 	brierSkillScore,
 	computeTakerFee,
 	computeType2Closure,
+	decomposeFiveTermMarkout,
 	evaluateV3SellDecision,
 	eventClusteredStats,
 	gaussianSpreadFair,
@@ -17,6 +20,9 @@ import {
 	predictSameEventFair,
 	shouldFillRestingOrder,
 	skellamSpreadFair,
+	snapPriceToTick,
+	T_BONF_4_ONE_SIDED,
+	T_BONF_4_TWO_SIDED,
 	updateEwmaBasis,
 } from "./same-event-surface-audit";
 
@@ -141,7 +147,10 @@ describe("same-event-surface-audit pure math", () => {
 		assert.equal(shouldFillRestingOrder("BUY", 0.5, 1_000, 0.5, 2_500), false);
 		assert.equal(shouldFillRestingOrder("BUY", 0.5, 1_000, 0.49, 2_000), true);
 		assert.equal(shouldFillRestingOrder("SELL", null, 0, 0.6, 5_000), false);
-		assert.equal(shouldFillRestingOrder("SELL", 0.5, 1_000, 0.55, 1_999), false);
+		assert.equal(
+			shouldFillRestingOrder("SELL", 0.5, 1_000, 0.55, 1_999),
+			false,
+		);
 		assert.equal(shouldFillRestingOrder("SELL", 0.5, 1_000, 0.5, 2_500), false);
 		assert.equal(shouldFillRestingOrder("SELL", 0.5, 1_000, 0.51, 2_000), true);
 	});
@@ -196,11 +205,227 @@ describe("same-event-surface-audit pure math", () => {
 				line: 2.5,
 			},
 		);
-		assert.equal(parseSpreadSlug("nba-sas-nyk-2026-12-25-total-220pt5")?.kind, "total");
+		assert.equal(
+			parseSpreadSlug("nba-sas-nyk-2026-12-25-total-220pt5")?.kind,
+			"total",
+		);
 		assert.equal(computeTakerFee(100, 0.5, 0.05, 1), 1.25);
 		const st = eventClusteredStats([10, 8, 6, -2, -1]);
 		assert.equal(st.n, 5);
 		assert.equal(st.exTop3, -3);
+		assert.ok(st.se > 0 && Math.abs(st.t - st.mean / st.se) < 1e-9);
 		assert.ok(brierSkillScore([0.8, 0.2], [0.5, 0.5], [1, 0]) > 0.8);
+	});
+
+	it("bonferroniThreshold and snapPriceToTick match live rounding", () => {
+		assert.ok(
+			Math.abs(bonferroniThreshold(4, false) - T_BONF_4_ONE_SIDED) < 1e-3,
+		);
+		assert.ok(
+			Math.abs(bonferroniThreshold(4, true) - T_BONF_4_TWO_SIDED) < 1e-3,
+		);
+		assert.ok(bonferroniThreshold(5, false) > bonferroniThreshold(4, false));
+		assert.equal(snapPriceToTick(0.517, 0.01, "BUY"), 0.51);
+		assert.equal(snapPriceToTick(0.511, 0.01, "SELL"), 0.52);
+		assert.equal(snapPriceToTick(0.5129, 0.001, "BUY"), 0.512);
+		assert.equal(snapPriceToTick(0.5121, 0.001, "SELL"), 0.513);
+		assert.equal(snapPriceToTick(0.0, 0.01, "BUY"), 0.01);
+		assert.equal(snapPriceToTick(1.0, 0.01, "SELL"), 0.99);
+	});
+
+	it("strict_tp_cap_guard blocks adverse-freeze dumps, preserves pairs, and enforces cap", () => {
+		const freeze = evaluateV3SellDecision({
+			mode: "strict_tp_cap_guard",
+			heldShares: 5,
+			entryBasis: 0.6,
+			askPrice: 0.54,
+			pStar: 0.53,
+			adverseFrozen: true,
+			sellMinTpCents: 2,
+			nowMs: 100_000,
+			lastSellMs: null,
+			postSellCooldownMs: 120_000,
+		});
+		assert.equal(freeze.emitSell, false);
+		assert.equal(freeze.allowNewBuy, false);
+		assert.equal(freeze.reason, "adverse_freeze_hold_no_dump");
+
+		const pairHold = evaluateV3SellDecision({
+			mode: "strict_tp_cap_guard",
+			heldShares: 5,
+			entryBasis: 0.55,
+			askPrice: 0.58,
+			pStar: 0.57,
+			adverseFrozen: false,
+			sellMinTpCents: 2,
+			nowMs: 100_000,
+			lastSellMs: null,
+			postSellCooldownMs: 120_000,
+			lightLegBestBid: 0.43,
+			pairSum: 0.99,
+		});
+		assert.equal(pairHold.emitSell, false);
+		assert.equal(pairHold.reason, "pair_first_hold");
+
+		const belowTp = evaluateV3SellDecision({
+			mode: "strict_tp_cap_guard",
+			heldShares: 5,
+			entryBasis: 0.55,
+			askPrice: 0.56,
+			pStar: 0.55,
+			adverseFrozen: false,
+			sellMinTpCents: 2,
+			nowMs: 100_000,
+			lastSellMs: null,
+			postSellCooldownMs: 120_000,
+			lightLegBestBid: 0.48,
+			pairSum: 0.99,
+		});
+		assert.equal(belowTp.emitSell, false);
+		assert.equal(belowTp.reason, "strict_tp_wait");
+
+		const tpSell = evaluateV3SellDecision({
+			mode: "strict_tp_cap_guard",
+			heldShares: 5,
+			entryBasis: 0.55,
+			askPrice: 0.57,
+			pStar: 0.56,
+			adverseFrozen: false,
+			sellMinTpCents: 2,
+			nowMs: 100_000,
+			lastSellMs: null,
+			postSellCooldownMs: 120_000,
+			lightLegBestBid: 0.48,
+			pairSum: 0.99,
+		});
+		assert.equal(tpSell.emitSell, true);
+		assert.equal(tpSell.allowNewBuy, false);
+		assert.equal(tpSell.reason, "strict_tp_sell");
+
+		const capBlocked = evaluateV3SellDecision({
+			mode: "strict_tp_cap_guard",
+			heldShares: 0,
+			entryBasis: 0,
+			askPrice: 0.5,
+			pStar: 0.5,
+			adverseFrozen: false,
+			sellMinTpCents: 2,
+			nowMs: 500_000,
+			lastSellMs: 100_000,
+			postSellCooldownMs: 120_000,
+			cumulativeSoldShares: 15,
+			marketCycleCapShares: 15,
+		});
+		assert.equal(capBlocked.allowNewBuy, false);
+		assert.equal(capBlocked.reason, "sell_cap_preserved");
+	});
+
+	it("decomposeFiveTermMarkout conserves net PnL exactly across BUY, SELL, settle, fee", () => {
+		const led = new IndependentCashLedger(1_000);
+		led.buy("tokA", 10, 0.48, 0.02);
+		led.sell("tokA", 4, 0.54, 0.01);
+		led.settle("tokA", 1);
+		const summary = decomposeFiveTermMarkout([
+			{
+				side: "BUY",
+				shares: 10,
+				fillPrice: 0.48,
+				midAtFill: 0.5,
+				mid60s: 0.47,
+				settlePayout: 1,
+				feeUsd: 0.02,
+			},
+			{
+				side: "SELL",
+				shares: 4,
+				fillPrice: 0.54,
+				midAtFill: 0.52,
+				mid60s: 0.53,
+				settlePayout: 1,
+				feeUsd: 0.01,
+			},
+		]);
+		assert.ok(summary.conservationErrUsd < 1e-9);
+		assert.ok(Math.abs(summary.netPnlUsd - led.netPnl()) < 1e-9);
+		assert.ok(Math.abs(summary.t1HalfSpreadUsd - 0.28) < 1e-9);
+	});
+
+	it("analyzeR2SpreadsRuns verifies spreads purity and inventory_cap collapse", () => {
+		const report = analyzeR2SpreadsRuns(
+			[
+				{
+					runId: "r1",
+					bootId: "cba2c57e97e9",
+					arms: [
+						{
+							spec: "noSELL",
+							fillsCount: 10,
+							settledNetUsdc: 2.0,
+							refusedByReason: { inventory_cap: 100 },
+							markets: [
+								{
+									slug: "nba-a-spread-home-2pt5",
+									eventSlug: "nba-a",
+									marketType: "spreads",
+									fills: 10,
+									costUsdc: 20,
+									netUsdc: 2.0,
+								},
+							],
+							fills: [
+								{
+									t: 1000,
+									price: 0.5,
+									shares: 5,
+									markout60sCents: -1,
+									markout300sCents: 0,
+								},
+							],
+						},
+						{
+							spec: "rawSELL",
+							fillsCount: 30,
+							settledNetUsdc: -5.0,
+							refusedByReason: { inventory_cap: 5, adverse_freeze: 80 },
+							markets: [
+								{
+									slug: "nba-a-spread-home-2pt5",
+									eventSlug: "nba-a",
+									marketType: "spreads",
+									fills: 25,
+									costUsdc: 40,
+									netUsdc: -4.0,
+								},
+								{
+									slug: "nba-a-total-220pt5",
+									eventSlug: "nba-a",
+									marketType: "totals",
+									fills: 5,
+									costUsdc: 10,
+									netUsdc: -1.0,
+								},
+							],
+							fills: [
+								{
+									t: 2000,
+									price: 0.5,
+									shares: 5,
+									markout60sCents: -2,
+									markout300sCents: -1.5,
+								},
+							],
+						},
+					],
+				},
+			],
+			2,
+		);
+		const a0 = report.arms[0] as Record<string, unknown>;
+		const a1 = report.arms[1] as Record<string, unknown>;
+		assert.equal(a0.spreadsOnlyPure, true);
+		assert.equal(a1.spreadsOnlyPure, false);
+		assert.equal(a1.altTotalsFills, 5);
+		assert.equal(a1.fillMultVsArm0, 3);
+		assert.equal(a1.inventoryCapDropPctVsArm0, -95);
 	});
 });

@@ -1,15 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
-/**
- * Same-event $0-fee passive pricing surface audit, 100+ game replay,
- * Type-II exemplar residual closure, and EU live WS shadow (spike.5043).
- *
- * Strictly read-only public Polymarket APIs & public WS (zero wallet keys,
- * zero trading endpoints). Designed for hosted execution on EU poly-sandbox
- * via `POST /api/v1/poly/backtest/research` (writes JSON <= 200 KiB to
- * `process.env.POLY_RESEARCH_RESULT_FILE` when present).
- */
+// Same-event $0-fee passive surface audit, replay, R2 forensics & WS shadow (spike.5043).
+// Read-only public Polymarket APIs; designed for EU poly-sandbox (`POLY_RESEARCH_RESULT_FILE`).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -20,9 +13,13 @@ import {
 } from "../../app/src/features/market-features/streaming-feature-engine";
 
 export type SportKey = "nba" | "cbb" | "nhl";
-export type SellUnwindMode = "raw" | "tp_anchored";
+export type SellUnwindMode = "raw" | "tp_anchored" | "strict_tp_cap_guard";
 export type SplitKey = "DEV" | "VAL" | "LOCKBOX";
 
+const r1 = (x: number) => Math.round(x * 10) / 10;
+const r2 = (x: number) => Math.round(x * 100) / 100;
+const r3 = (x: number) => Math.round(x * 1000) / 1000;
+const r4 = (x: number) => Math.round(x * 10000) / 10000;
 export const EPS = 1e-9;
 export const SIGMA_BY_SPORT: Readonly<Record<SportKey, number>> = {
 	nba: 12.0,
@@ -30,9 +27,29 @@ export const SIGMA_BY_SPORT: Readonly<Record<SportKey, number>> = {
 	nhl: 2.2,
 };
 export const NHL_TOTAL_LAMBDA = 4.2;
-export const PRE_REGISTERED_TRIALS = 4;
-export const T_BONF_4_ONE_SIDED = 2.497;
-export const T_BONF_4_TWO_SIDED = 2.241;
+export const PRE_REGISTERED_TRIALS = 5;
+/** One-sided Bonferroni z for N=4: normInv(1 - 0.05 / 4). */
+export const T_BONF_4_ONE_SIDED = 2.241;
+/** Two-sided Bonferroni z for N=4: normInv(1 - 0.025 / 4). */
+export const T_BONF_4_TWO_SIDED = 2.498;
+export function bonferroniThreshold(nTrials: number, twoSided = false): number {
+	return normInv(1 - (twoSided ? 0.025 : 0.05) / Math.max(1, nTrials));
+}
+export function snapPriceToTick(
+	price: number,
+	tickSize: number,
+	side: "BUY" | "SELL",
+): number {
+	const t =
+		Number.isFinite(tickSize) && tickSize > 0 && tickSize < 0.5
+			? tickSize
+			: 0.01;
+	const raw =
+		side === "BUY"
+			? Math.floor((price + EPS) / t) * t
+			: Math.ceil((price - EPS) / t) * t;
+	return Math.round(clamp(raw, t, 1 - t) * 1e6) / 1e6;
+}
 const GAMMA_BASE = "https://gamma-api.polymarket.com";
 const DATA_BASE = "https://data-api.polymarket.com";
 const CLOB_BASE = "https://clob.polymarket.com";
@@ -76,22 +93,22 @@ export function normCdf(x: number): number {
 }
 
 /** Inverse standard normal CDF (Acklam approximation, err < 1.15e-9). */
-export function normInv(p: number): number {
+function normInv(p: number): number {
 	const pc = clamp(p, 1e-6, 1 - 1e-6);
 	const a = [
-		-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2,
-		1.38357751867269e2, -3.066479806614716e1, 2.506628277459239,
+		-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269,
+		-30.66479806614716, 2.506628277459239,
 	];
 	const b = [
-		-5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2,
-		6.680131188771972e1, -1.328068155288572e1,
+		-54.47609879822406, 161.5858368580409, -155.6989798598866,
+		66.80131188771972, -13.28068155288572,
 	];
 	const c = [
-		-7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838,
+		-0.007784894002430293, -0.3223964580411365, -2.400758277161838,
 		-2.549732539343734, 4.374664141464968, 2.938163982698783,
 	];
 	const d = [
-		7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996,
+		0.007784695709041462, 0.3224671290700398, 2.445134137142996,
 		3.754408661907416,
 	];
 	const plow = 0.02425;
@@ -126,7 +143,8 @@ function poissonPmf(k: number, lam: number): number {
 	return Math.exp(k * Math.log(lam) - lam - logFact);
 }
 
-/** Exact truncated Skellam P(X - Y = d) for goal-difference distribution (d in [-10, 10]). */
+export { normInv };
+/** Exact truncated Skellam P(X-Y=d) for d in [-10, 10]. */
 export function skellamPmf(d: number, lam1: number, lam2: number): number {
 	const l1 = Math.max(0.05, lam1);
 	const l2 = Math.max(0.05, lam2);
@@ -274,6 +292,10 @@ export interface SellDecisionInput {
 	readonly nowMs: number;
 	readonly lastSellMs: number | null;
 	readonly postSellCooldownMs: number;
+	readonly lightLegBestBid?: number | null;
+	readonly pairSum?: number;
+	readonly cumulativeSoldShares?: number;
+	readonly marketCycleCapShares?: number;
 }
 
 /** Decide whether to emit post-only SELL unwind and whether new BUY openings are allowed. */
@@ -286,11 +308,20 @@ export function evaluateV3SellDecision(input: SellDecisionInput): {
 		input.lastSellMs !== null &&
 		input.postSellCooldownMs > 0 &&
 		input.nowMs - input.lastSellMs < input.postSellCooldownMs;
+	const capPreserved =
+		input.mode === "strict_tp_cap_guard" &&
+		input.cumulativeSoldShares !== undefined &&
+		input.marketCycleCapShares !== undefined &&
+		input.cumulativeSoldShares >= input.marketCycleCapShares - EPS;
 	if (input.heldShares <= 0.05) {
 		return {
 			emitSell: false,
-			allowNewBuy: !inCooldown,
-			reason: inCooldown ? "post_sell_cooldown" : "flat_ok",
+			allowNewBuy: !inCooldown && !capPreserved,
+			reason: capPreserved
+				? "sell_cap_preserved"
+				: inCooldown
+					? "post_sell_cooldown"
+					: "flat_ok",
 		};
 	}
 	if (input.mode === "raw") {
@@ -299,6 +330,47 @@ export function evaluateV3SellDecision(input: SellDecisionInput): {
 			emitSell: emit,
 			allowNewBuy: !emit,
 			reason: emit ? "raw_sell_suppress_buy" : "raw_hold",
+		};
+	}
+	if (input.mode === "strict_tp_cap_guard") {
+		if (input.adverseFrozen) {
+			return {
+				emitSell: false,
+				allowNewBuy: false,
+				reason: "adverse_freeze_hold_no_dump",
+			};
+		}
+		if (!Number.isFinite(input.entryBasis) || input.entryBasis <= 0) {
+			return {
+				emitSell: false,
+				allowNewBuy: false,
+				reason: "basis_unknown",
+			};
+		}
+		if (
+			input.lightLegBestBid !== undefined &&
+			input.lightLegBestBid !== null &&
+			Number.isFinite(input.lightLegBestBid) &&
+			input.lightLegBestBid + input.entryBasis <= (input.pairSum ?? 0.99) + EPS
+		) {
+			return {
+				emitSell: false,
+				allowNewBuy: !inCooldown && !capPreserved,
+				reason: "pair_first_hold",
+			};
+		}
+		const tpTarget = input.entryBasis + input.sellMinTpCents / 100;
+		const emit = input.askPrice >= tpTarget - EPS;
+		return {
+			emitSell: emit,
+			allowNewBuy: !emit && !inCooldown && !capPreserved,
+			reason: emit
+				? "strict_tp_sell"
+				: capPreserved
+					? "sell_cap_preserved"
+					: inCooldown
+						? "post_sell_cooldown"
+						: "strict_tp_wait",
 		};
 	}
 	const tpTarget = input.entryBasis + input.sellMinTpCents / 100;
@@ -316,6 +388,78 @@ export function evaluateV3SellDecision(input: SellDecisionInput): {
 	};
 }
 
+export interface FiveTermFillInput {
+	readonly side: "BUY" | "SELL";
+	readonly shares: number;
+	readonly fillPrice: number;
+	readonly midAtFill: number;
+	readonly mid60s: number;
+	readonly settlePayout: 0 | 1;
+	readonly incentivesUsd?: number;
+	readonly feeUsd?: number;
+}
+
+export interface FiveTermMarkoutSummary {
+	readonly fills: number;
+	readonly totalShares: number;
+	readonly t1HalfSpreadUsd: number;
+	readonly t2Toxicity60sUsd: number;
+	readonly m60Usd: number;
+	readonly t3MacroDriftUsd: number;
+	readonly t4IncentivesUsd: number;
+	readonly t5FeesUsd: number;
+	readonly netPnlUsd: number;
+	readonly t1HalfSpreadCents: number;
+	readonly t2Toxicity60sCents: number;
+	readonly m60Cents: number;
+	readonly t3MacroDriftCents: number;
+	readonly conservationErrUsd: number;
+}
+
+/** Exact 5-term markout decomposition: s*(mid_t-p) + Inc - s*(mid_t-mid_60) - s*(mid_60-Y) - Fee. */
+export function decomposeFiveTermMarkout(
+	fills: readonly FiveTermFillInput[],
+): FiveTermMarkoutSummary {
+	let totalShares = 0;
+	let t1 = 0;
+	let t2 = 0;
+	let t3 = 0;
+	let t4 = 0;
+	let t5 = 0;
+	let net = 0;
+	for (const f of fills) {
+		if (!(f.shares > 0)) continue;
+		const s = f.side === "BUY" ? 1 : -1;
+		const inc = f.incentivesUsd ?? 0;
+		const fee = f.feeUsd ?? 0;
+		totalShares += f.shares;
+		t1 += f.shares * s * (f.midAtFill - f.fillPrice);
+		t2 += -f.shares * s * (f.midAtFill - f.mid60s);
+		t3 += -f.shares * s * (f.mid60s - f.settlePayout);
+		t4 += inc;
+		t5 += fee;
+		net += f.shares * s * (f.settlePayout - f.fillPrice) + inc - fee;
+	}
+	const m60 = t1 + t2;
+	const inv = totalShares > EPS ? 100 / totalShares : 0;
+	return {
+		fills: fills.length,
+		totalShares,
+		t1HalfSpreadUsd: t1,
+		t2Toxicity60sUsd: t2,
+		m60Usd: m60,
+		t3MacroDriftUsd: t3,
+		t4IncentivesUsd: t4,
+		t5FeesUsd: t5,
+		netPnlUsd: net,
+		t1HalfSpreadCents: t1 * inv,
+		t2Toxicity60sCents: t2 * inv,
+		m60Cents: m60 * inv,
+		t3MacroDriftCents: t3 * inv,
+		conservationErrUsd: Math.abs(t1 + t2 + t3 + t4 - t5 - net),
+	};
+}
+
 /** Strict trade-through check for resting passive orders with minimum queue delay. */
 export function shouldFillRestingOrder(
 	side: "BUY" | "SELL",
@@ -326,9 +470,7 @@ export function shouldFillRestingOrder(
 	minDelayMs = 1_000,
 ): boolean {
 	if (restingPx === null || tradeTs - restingTs < minDelayMs) return false;
-	return side === "BUY"
-		? tradePx < restingPx - EPS
-		: tradePx > restingPx + EPS;
+	return side === "BUY" ? tradePx < restingPx - EPS : tradePx > restingPx + EPS;
 }
 
 export function round5(x: number): number {
@@ -452,7 +594,10 @@ export class IndependentCashLedger {
 			this.totalBuyCost -
 			this.totalFees +
 			this.totalSettlement;
-		return Math.max(Math.abs(cashNet - lotNet), Math.abs(this.cash - flowCheck));
+		return Math.max(
+			Math.abs(cashNet - lotNet),
+			Math.abs(this.cash - flowCheck),
+		);
 	}
 }
 
@@ -487,9 +632,7 @@ export function computeType2Closure(input: {
 	const unexplainedResidualPct = (unexplainedUsd / denom) * 100;
 	const gate1FaithfulnessPass = faithfulnessPct >= 50;
 	const gate2ResidualClosurePass =
-		input.nPositions < 20 ||
-		input.nEvents < 10 ||
-		unexplainedResidualPct < 20;
+		input.nPositions < 20 || input.nEvents < 10 || unexplainedResidualPct < 20;
 	const gate3PivotCountPass = input.distinctMechanismPivots >= 2;
 	const gate4NoDemotionPass = !input.demotedFromBaselineRejected;
 	return {
@@ -511,23 +654,24 @@ export function eventClusteredStats(values: readonly number[]): {
 	readonly n: number;
 	readonly mean: number;
 	readonly sd: number;
+	readonly se: number;
 	readonly t: number;
 	readonly total: number;
 	readonly exTop3: number;
 } {
 	const n = values.length;
-	if (n === 0) return { n: 0, mean: 0, sd: 0, t: 0, total: 0, exTop3: 0 };
+	if (n === 0)
+		return { n: 0, mean: 0, sd: 0, se: 0, t: 0, total: 0, exTop3: 0 };
 	const total = values.reduce((a, b) => a + b, 0);
 	const mean = total / n;
 	const variance =
-		n > 1
-			? values.reduce((a, v) => a + (v - mean) ** 2, 0) / (n - 1)
-			: 0;
+		n > 1 ? values.reduce((a, v) => a + (v - mean) ** 2, 0) / (n - 1) : 0;
 	const sd = Math.sqrt(variance);
-	const t = n > 1 && sd > EPS ? mean / (sd / Math.sqrt(n)) : 0;
+	const se = n > 1 ? sd / Math.sqrt(n) : 0;
+	const t = n > 1 && se > EPS ? mean / se : 0;
 	const sorted = [...values].sort((a, b) => b - a);
 	const exTop3 = sorted.slice(3).reduce((a, b) => a + b, 0);
-	return { n, mean, sd, t, total, exTop3 };
+	return { n, mean, sd, se, t, total, exTop3 };
 }
 
 export function parseSpreadSlug(slug: string): {
@@ -550,9 +694,7 @@ export function parseSpreadSlug(slug: string): {
 			line: Number((mSp[4] as string).replace("pt", ".")),
 		};
 	}
-	const mTot = s.match(
-		/^((nba|cbb|nhl)-[a-z0-9-]+-\d{4}-\d{2}-\d{2})-total-/,
-	);
+	const mTot = s.match(/^((nba|cbb|nhl)-[a-z0-9-]+-\d{4}-\d{2}-\d{2})-total-/);
 	if (mTot) {
 		return {
 			ev: mTot[1] as string,
@@ -590,7 +732,10 @@ export function brierSkillScore(
 	return 1 - bsModel / bsMid;
 }
 
-async function fetchJson<T>(url: string, timeoutMs = 15_000): Promise<T | null> {
+async function fetchJson<T>(
+	url: string,
+	timeoutMs = 15_000,
+): Promise<T | null> {
 	const ctrl = new AbortController();
 	const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 	try {
@@ -686,19 +831,33 @@ function winnerFromGamma(m: GammaMarketRow): 0 | 1 | null {
 	return null;
 }
 
-async function fetchFdRate(cid: string): Promise<number> {
-	const d = await fetchJson<{ fd?: { r?: number; e?: number } }>(
-		`${CLOB_BASE}/clob-markets/${cid}`,
-		8_000,
-	);
+async function fetchMarketMicro(
+	cid: string,
+): Promise<{ fdRate: number; fdExp: number; tickSize: number }> {
+	const d = await fetchJson<{
+		fd?: { r?: number; e?: number };
+		minimum_tick_size?: number;
+	}>(`${CLOB_BASE}/clob-markets/${cid}`, 8_000);
 	const r = d?.fd?.r;
-	if (typeof r === "number" && Number.isFinite(r) && r >= 0 && r < 10) {
-		return r;
-	}
-	return 0.01;
+	const e = d?.fd?.e;
+	const t = d?.minimum_tick_size;
+	return {
+		fdRate:
+			typeof r === "number" && Number.isFinite(r) && r >= 0 && r < 10
+				? r
+				: 0.01,
+		fdExp:
+			typeof e === "number" && Number.isFinite(e) && e >= 0 && e <= 4 ? e : 1,
+		tickSize:
+			typeof t === "number" && Number.isFinite(t) && t > 0 && t < 0.5
+				? t
+				: 0.01,
+	};
 }
 
-function countSports(events: readonly CoupledEvent[]): Record<SportKey, number> {
+function countSports(
+	events: readonly CoupledEvent[],
+): Record<SportKey, number> {
 	const counts: Record<SportKey, number> = { nba: 0, nhl: 0, cbb: 0 };
 	for (const ev of events) counts[ev.sport] += 1;
 	return counts;
@@ -730,7 +889,8 @@ async function discoverCoupledEvents(opts: {
 			for (const ev of rows) {
 				if (sportAdded >= perSportCap || out.length >= opts.targetEvents) break;
 				const evSlug = String(ev.slug ?? "").toLowerCase();
-				if (seen.has(evSlug) || evSlug.endsWith("-old") || !ev.markets) continue;
+				if (seen.has(evSlug) || evSlug.endsWith("-old") || !ev.markets)
+					continue;
 				const mls: CoupledMarket[] = [];
 				const spreads: CoupledMarket[] = [];
 				let gameStartMs = Date.parse(ev.startTime ?? "") || 0;
@@ -891,7 +1051,10 @@ async function runExemplarMode(maxEvents: number): Promise<unknown> {
 					volume_usdc?: number;
 				}>;
 			};
-		}>(`${DATA_BASE}/v2/user-pnl?user=${addr}&interval=all&fidelity=1d`, 12_000);
+		}>(
+			`${DATA_BASE}/v2/user-pnl?user=${addr}&interval=all&fidelity=1d`,
+			12_000,
+		);
 		const posResp = await fetchJson<{
 			data?: Array<{ realized_pnl?: number; total_pnl?: number }>;
 		}>(`${DATA_BASE}/v2/positions?user=${addr}&status=OPEN&limit=500`, 12_000);
@@ -903,7 +1066,10 @@ async function runExemplarMode(maxEvents: number): Promise<unknown> {
 				realized_pnl?: number;
 				total_pnl?: number;
 			}>;
-		}>(`${DATA_BASE}/v2/positions?user=${addr}&status=CLOSED&limit=500`, 12_000);
+		}>(
+			`${DATA_BASE}/v2/positions?user=${addr}&status=CLOSED&limit=500`,
+			12_000,
+		);
 		const pts = Array.isArray(pnlResp?.data?.points)
 			? [...pnlResp.data.points].sort(
 					(a, b) => Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0),
@@ -922,7 +1088,10 @@ async function runExemplarMode(maxEvents: number): Promise<unknown> {
 		const posRows = Array.isArray(posResp?.data) ? posResp.data : [];
 		const openRealizedSample =
 			posRows.length > 0
-				? posRows.reduce((s, r) => s + Number(r.total_pnl ?? r.realized_pnl ?? 0), 0)
+				? posRows.reduce(
+						(s, r) => s + Number(r.total_pnl ?? r.realized_pnl ?? 0),
+						0,
+					)
 				: null;
 		const closedRows = Array.isArray(closedResp?.data) ? closedResp.data : [];
 		let closedTotalPnl = 0;
@@ -949,30 +1118,24 @@ async function runExemplarMode(maxEvents: number): Promise<unknown> {
 		audited.push({
 			label,
 			wallet: addr,
-			positionPnl: posPnl !== null ? Math.round(posPnl * 100) / 100 : null,
-			walletIncome: Math.round(income * 100) / 100,
-			subsidySharePct: subSharePct !== null ? Math.round(subSharePct * 10) / 10 : null,
+			positionPnl: posPnl !== null ? r2(posPnl) : null,
+			walletIncome: r2(income),
+			subsidySharePct: subSharePct !== null ? r1(subSharePct) : null,
 			volumeUsdc: Math.round(vol),
 			openRowsSampled: posRows.length,
 			openTotalPnlSample:
-				openRealizedSample !== null
-					? Math.round(openRealizedSample * 100) / 100
-					: null,
+				openRealizedSample !== null ? r2(openRealizedSample) : null,
 			closedRowsSampled: closedRows.length,
 			closedSpreadRowCount,
-			closedTotalPnlSample:
-				closedRows.length > 0 ? Math.round(closedTotalPnl * 100) / 100 : null,
-			closedSpreadPnlSample:
-				closedRows.length > 0 ? Math.round(closedSpreadPnl * 100) / 100 : null,
-			closedMlPnlSample:
-				closedRows.length > 0 ? Math.round(closedMlPnl * 100) / 100 : null,
-			closedOtherPnlSample:
-				closedRows.length > 0 ? Math.round(closedOtherPnl * 100) / 100 : null,
+			closedTotalPnlSample: closedRows.length > 0 ? r2(closedTotalPnl) : null,
+			closedSpreadPnlSample: closedRows.length > 0 ? r2(closedSpreadPnl) : null,
+			closedMlPnlSample: closedRows.length > 0 ? r2(closedMlPnl) : null,
+			closedOtherPnlSample: closedRows.length > 0 ? r2(closedOtherPnl) : null,
 			sampleSpreadVol: ws ? Math.round(ws.spreadVol) : 0,
 			sampleMlVol: ws ? Math.round(ws.mlVol) : 0,
 			samplePreGamePct:
 				ws && ws.preGameVol + ws.liveVol > 0
-					? Math.round((ws.preGameVol / (ws.preGameVol + ws.liveVol)) * 1000) / 10
+					? r1((ws.preGameVol / (ws.preGameVol + ws.liveVol)) * 100)
 					: null,
 			sampleEvents: ws ? ws.events.size : 0,
 		});
@@ -1000,10 +1163,17 @@ interface SimArmResult {
 	netPnl: number;
 	costDeployed: number;
 	meanEvPnl: number;
+	seEv: number;
 	tEv: number;
 	tBonf: number;
 	exTop3: number;
+	t1HalfSpreadCents: number;
+	t2Toxicity60sCents: number;
 	m60Cents: number;
+	t3MacroDriftCents: number;
+	t4IncentivesUsd: number;
+	t5FeesUsd: number;
+	fiveTermReconErrUsd: number;
 	bss: number;
 	reconMaxErr: number;
 }
@@ -1023,12 +1193,25 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 
 	const armNames = [
 		"SE0_RawSkellam_NegCtrl",
-		"SE1_Live_TwoSided_S2Ewma",
-		"SE2_Live_OneSided_StaleSibling_TPSell",
-		"SE3_PreGame_SlowSurface_S2Ewma",
+		"SE1_Live_S2Ewma_NoSell",
+		"SE2_Live_S2Ewma_RawSellBug",
+		"SE3_Live_S2Ewma_FixedSell_StrictTP",
+		"SE4_PreGame_SlowSurface_S2Ewma",
 	] as const;
 
-	const evPnls: Record<string, Array<{ split: SplitKey; pnl: number; cost: number; active: boolean; m60s: number[]; buyF: number; sellF: number; recon: number }>> = {};
+	const evPnls: Record<
+		string,
+		Array<{
+			split: SplitKey;
+			pnl: number;
+			cost: number;
+			active: boolean;
+			fills5: FiveTermFillInput[];
+			buyF: number;
+			sellF: number;
+			recon: number;
+		}>
+	> = {};
 	for (const a of armNames) evPnls[a] = [];
 	const predsBss: number[] = [];
 	const predsRawBss: number[] = [];
@@ -1036,19 +1219,23 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 	const ysBss: number[] = [];
 	let totalConds = 0;
 	let truncatedConds = 0;
-	const sampleFds: Record<string, number> = {};
+	const sampleMicro: Record<
+		string,
+		{ fdRate: number; fdExp: number; tickSize: number }
+	> = {};
 
-	// Fetch live subtype fd samples once per sport
+	// Fetch live subtype fd & tick_size samples once per sport
 	for (const sp of ["nba", "nhl", "cbb"] as const) {
 		const sampleEv = rawEvents.find((e) => e.sport === sp);
 		if (sampleEv?.spreads[0]) {
-			sampleFds[sp] = await fetchFdRate(sampleEv.spreads[0].conditionId);
+			sampleMicro[sp] = await fetchMarketMicro(sampleEv.spreads[0].conditionId);
 		}
 	}
 
 	for (let ei = 0; ei < rawEvents.length; ei += 1) {
 		const ev = rawEvents[ei] as CoupledEvent;
 		const split = splitOf(ei, rawEvents.length);
+		const tick = sampleMicro[ev.sport]?.tickSize ?? 0.01;
 		const mlRes = await fetchConditionTrades(ev.ml.conditionId, 3);
 		totalConds += 1;
 		if (mlRes.truncated) truncatedConds += 1;
@@ -1065,7 +1252,7 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 			.sort((a, b) => a.tsMs - b.tsMs);
 		if (mlPrints.length < 3) continue;
 
-		// Fetch each coupled spread tape once per event so all 4 arms share identical prints.
+		// Fetch each coupled spread tape once per event so all arms share identical prints.
 		const spreadData: Array<{
 			sp: CoupledMarket;
 			spPrints: Array<{ tsMs: number; p0: number; size: number }>;
@@ -1093,7 +1280,7 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 
 		for (const a of armNames) {
 			const led = new IndependentCashLedger(5_000);
-			const m60s: number[] = [];
+			const fills5: FiveTermFillInput[] = [];
 			let active = false;
 			for (const { sp, spPrints } of spreadData) {
 				const spW = sp.winnerIdx as 0 | 1;
@@ -1102,6 +1289,7 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 				let lastMlP: number | null = null;
 				const mlHist: Array<{ t: number; p: number }> = [];
 				let lastSellMs: number | null = null;
+				let cumSoldShares = 0;
 				const resting: Array<{ px: number | null; ts: number }> = [
 					{ px: null, ts: 0 },
 					{ px: null, ts: 0 },
@@ -1113,7 +1301,8 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 
 				for (let pi = 0; pi < spPrints.length; pi += 1) {
 					const pt = spPrints[pi] as { tsMs: number; p0: number; size: number };
-					// Strict >= 1s causal lag: never peek at same-second or future ML prints.
+					const prevPt =
+						pi > 0 ? (spPrints[pi - 1] as { tsMs: number; p0: number }) : pt;
 					while (
 						mlIdx < mlPrints.length &&
 						(mlPrints[mlIdx]?.tsMs as number) <= pt.tsMs - 1_000
@@ -1121,7 +1310,10 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 						const mlPt = mlPrints[mlIdx] as { tsMs: number; p0: number };
 						lastMlP = mlPt.p0;
 						mlHist.push({ t: mlPt.tsMs, p: mlPt.p0 });
-						while (mlHist.length > 0 && mlPt.tsMs - (mlHist[0]?.t as number) > 5_000) {
+						while (
+							mlHist.length > 0 &&
+							mlPt.tsMs - (mlHist[0]?.t as number) > 5_000
+						) {
 							mlHist.shift();
 						}
 						mlIdx += 1;
@@ -1129,7 +1321,9 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 					if (lastMlP === null) continue;
 					const preGame = pt.tsMs < ev.gameStartMs;
 					const inPreWindow =
-						preGame && pt.tsMs >= ev.gameStartMs - 6 * 3_600_000 && pt.tsMs <= ev.gameStartMs - 60_000;
+						preGame &&
+						pt.tsMs >= ev.gameStartMs - 6 * 3_600_000 &&
+						pt.tsMs <= ev.gameStartMs - 60_000;
 					const useBasis = a !== "SE0_RawSkellam_NegCtrl";
 					const pred = predictSameEventFair({
 						sport: ev.sport,
@@ -1143,7 +1337,7 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 					});
 					if (!pred) continue;
 					if (
-						a === "SE1_Live_TwoSided_S2Ewma" &&
+						a === "SE1_Live_S2Ewma_NoSell" &&
 						!preGame &&
 						basisState.count >= 3 &&
 						pt.p0 >= 0.05 &&
@@ -1155,30 +1349,44 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 						ysBss.push(spW === 0 ? 1 : 0);
 					}
 					const pStar0 = pred.pStar;
+					const fwdMid = (sideIdx: 0 | 1, payout: 0 | 1): number => {
+						for (let fj = pi + 1; fj < spPrints.length; fj += 1) {
+							const fp = spPrints[fj] as { tsMs: number; p0: number };
+							if (fp.tsMs >= pt.tsMs + 60_000) {
+								return sideIdx === 0 ? fp.p0 : 1 - fp.p0;
+							}
+						}
+						return payout;
+					};
 					// Strict trade-through check for resting BUY orders from prior step (min 1s delay)
 					for (const sideIdx of [0, 1] as const) {
 						const ord = resting[sideIdx] as { px: number | null; ts: number };
 						const tradePx = sideIdx === 0 ? pt.p0 : 1 - pt.p0;
-						if (shouldFillRestingOrder("BUY", ord.px, ord.ts, tradePx, pt.tsMs)) {
+						if (
+							shouldFillRestingOrder("BUY", ord.px, ord.ts, tradePx, pt.tsMs)
+						) {
 							const fillPx = ord.px as number;
 							const q = Math.min(5, pt.size);
+							const payout: 0 | 1 = spW === sideIdx ? 1 : 0;
 							led.buy(sp.tokenIds[sideIdx], q, fillPx, 0);
 							active = true;
-							let fwd = tradePx;
-							for (let fj = pi + 1; fj < spPrints.length; fj += 1) {
-								const fp = spPrints[fj] as { tsMs: number; p0: number };
-								if (fp.tsMs >= pt.tsMs + 60_000) {
-									fwd = sideIdx === 0 ? fp.p0 : 1 - fp.p0;
-									break;
-								}
-							}
-							m60s.push((fwd - fillPx) * 100);
+							fills5.push({
+								side: "BUY",
+								shares: q,
+								fillPrice: fillPx,
+								midAtFill: sideIdx === 0 ? prevPt.p0 : 1 - prevPt.p0,
+								mid60s: fwdMid(sideIdx, payout),
+								settlePayout: payout,
+							});
 							ord.px = null;
 						}
 					}
 					// Strict trade-through check for resting SELL unwinds from prior step (min 1s delay)
 					for (const sideIdx of [0, 1] as const) {
-						const sOrd = restingSell[sideIdx] as { px: number | null; ts: number };
+						const sOrd = restingSell[sideIdx] as {
+							px: number | null;
+							ts: number;
+						};
 						const tradePx = sideIdx === 0 ? pt.p0 : 1 - pt.p0;
 						const heldS = led.heldShares(sp.tokenIds[sideIdx]);
 						if (
@@ -1186,18 +1394,24 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 							shouldFillRestingOrder("SELL", sOrd.px, sOrd.ts, tradePx, pt.tsMs)
 						) {
 							const fillPx = sOrd.px as number;
-							const sold = led.sell(sp.tokenIds[sideIdx], Math.min(5, heldS), fillPx, 0);
+							const sold = led.sell(
+								sp.tokenIds[sideIdx],
+								Math.min(5, heldS),
+								fillPx,
+								0,
+							);
 							if (sold > EPS) {
 								lastSellMs = pt.tsMs;
-								let fwd = tradePx;
-								for (let fj = pi + 1; fj < spPrints.length; fj += 1) {
-									const fp = spPrints[fj] as { tsMs: number; p0: number };
-									if (fp.tsMs >= pt.tsMs + 60_000) {
-										fwd = sideIdx === 0 ? fp.p0 : 1 - fp.p0;
-										break;
-									}
-								}
-								m60s.push((fillPx - fwd) * 100);
+								cumSoldShares += sold;
+								const payout: 0 | 1 = spW === sideIdx ? 1 : 0;
+								fills5.push({
+									side: "SELL",
+									shares: sold,
+									fillPrice: fillPx,
+									midAtFill: sideIdx === 0 ? prevPt.p0 : 1 - prevPt.p0,
+									mid60s: fwdMid(sideIdx, payout),
+									settlePayout: payout,
+								});
 							}
 							sOrd.px = null;
 						}
@@ -1205,49 +1419,53 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 					// Update EWMA strictly AFTER fills/decisions on this tick
 					basisState = updateEwmaBasis(basisState, pt.p0, pred.pRaw, 0.05);
 
-					// Rest/update TP-anchored SELL unwind asks for SE2 / SE3
+					// SELL unwind logic: SE2 reproduces raw zero-anchor bug; SE3 uses strict_tp_cap_guard
+					let sellBlockedBuy = false;
 					for (const sideIdx of [0, 1] as const) {
-						const sOrd = restingSell[sideIdx] as { px: number | null; ts: number };
+						const sOrd = restingSell[sideIdx] as {
+							px: number | null;
+							ts: number;
+						};
 						const heldS = led.heldShares(sp.tokenIds[sideIdx]);
-						if (
-							(a === "SE2_Live_OneSided_StaleSibling_TPSell" ||
-								a === "SE3_PreGame_SlowSurface_S2Ewma") &&
-							heldS > 0.05
-						) {
+						const isRawBug = a === "SE2_Live_S2Ewma_RawSellBug";
+						const isFixed = a === "SE3_Live_S2Ewma_FixedSell_StrictTP";
+						if ((isRawBug || isFixed) && heldS > 0.05) {
 							const sidePx = sideIdx === 0 ? pt.p0 : 1 - pt.p0;
 							const sidePStar = sideIdx === 0 ? pStar0 : 1 - pStar0;
+							const oppPx = 1 - sidePx;
 							const avgCost = led.avgCost(sp.tokenIds[sideIdx]);
-							const askPrice = Math.min(
-								0.98,
-								Math.ceil(Math.max(sidePx + 0.01, avgCost + 0.01) * 100) / 100,
+							const askTarget = snapPriceToTick(
+								isRawBug
+									? Math.max(sidePx + tick, sidePStar)
+									: Math.max(sidePx + tick, avgCost + 0.02),
+								tick,
+								"SELL",
 							);
 							const sd = evaluateV3SellDecision({
-								mode: "tp_anchored",
+								mode: isRawBug ? "raw" : "strict_tp_cap_guard",
 								heldShares: heldS,
 								entryBasis: avgCost,
-								askPrice,
+								askPrice: askTarget,
 								pStar: sidePStar,
 								adverseFrozen: sidePStar < avgCost - 0.03,
-								sellMinTpCents: 1.0,
+								sellMinTpCents: isRawBug ? 0 : 2.0,
 								nowMs: pt.tsMs,
 								lastSellMs,
-								postSellCooldownMs: 60_000,
+								postSellCooldownMs: isRawBug ? 0 : 120_000,
+								...(isFixed
+									? {
+											lightLegBestBid: Math.max(tick, oppPx - tick),
+											pairSum: 0.99,
+											cumulativeSoldShares: cumSoldShares,
+											marketCycleCapShares: 15,
+										}
+									: {}),
 							});
-							if (sd.emitSell) {
-								const sellTarget = Math.min(
-									0.98,
-									Math.ceil(
-										Math.max(
-											sidePx + 0.01,
-											sd.reason === "adverse_freeze_sell"
-												? sidePx + 0.01
-												: avgCost + 0.01,
-										) * 100,
-									) / 100,
-								);
-								if (sOrd.px !== sellTarget) {
+							if (!sd.allowNewBuy) sellBlockedBuy = true;
+							if (sd.emitSell && askTarget < 1 - tick) {
+								if (sOrd.px !== askTarget) {
 									sOrd.ts = pt.tsMs;
-									sOrd.px = sellTarget;
+									sOrd.px = askTarget;
 								}
 							} else {
 								sOrd.px = null;
@@ -1257,7 +1475,6 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 						}
 					}
 
-					// Determine whether to rest new BUY bids (only reset queue clock when price changes)
 					const setBuyQuote = (idx: 0 | 1, newPx: number | null) => {
 						const ord = resting[idx] as { px: number | null; ts: number };
 						if (ord.px !== newPx) {
@@ -1265,49 +1482,50 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 							ord.ts = pt.tsMs;
 						}
 					};
-					const mlJump5s =
-						mlHist.length >= 2
-							? Math.abs(lastMlP - (mlHist[0]?.p as number)) * 100
-							: 0;
 					const warmed = !useBasis || basisState.count >= 3;
-					if (!warmed || led.heldShares(sp.tokenIds[0]) + led.heldShares(sp.tokenIds[1]) >= 15) {
+					const capHit =
+						a === "SE3_Live_S2Ewma_FixedSell_StrictTP"
+							? led.heldShares(sp.tokenIds[0]) +
+									led.heldShares(sp.tokenIds[1]) +
+									cumSoldShares >=
+								15
+							: led.heldShares(sp.tokenIds[0]) +
+									led.heldShares(sp.tokenIds[1]) >=
+								15;
+					if (!warmed || capHit || sellBlockedBuy) {
 						setBuyQuote(0, null);
 						setBuyQuote(1, null);
 						continue;
 					}
-					if (a === "SE3_PreGame_SlowSurface_S2Ewma") {
+					if (a === "SE4_PreGame_SlowSurface_S2Ewma") {
 						if (!inPreWindow) {
 							setBuyQuote(0, null);
 							setBuyQuote(1, null);
 							continue;
 						}
 						const e0 = pStar0 - pt.p0;
-						const e1 = (1 - pStar0) - (1 - pt.p0);
-						const px0 = e0 >= 0.02 && pStar0 >= 0.35 && pStar0 <= 0.85 ? Math.floor((pt.p0 - 0.01) * 100) / 100 : null;
-						const px1 = px0 === null && e1 >= 0.02 && 1 - pStar0 >= 0.35 && 1 - pStar0 <= 0.85 ? Math.floor((1 - pt.p0 - 0.01) * 100) / 100 : null;
-						setBuyQuote(0, px0);
-						setBuyQuote(1, px1);
-					} else if (a === "SE2_Live_OneSided_StaleSibling_TPSell") {
-						if (preGame || mlJump5s >= 3.0) {
-							setBuyQuote(0, null);
-							setBuyQuote(1, null);
-							continue;
-						}
-						const e0 = pStar0 - pt.p0;
-						const e1 = (1 - pStar0) - (1 - pt.p0);
-						const px0 = e0 >= 0.02 && pStar0 >= 0.45 && pStar0 <= 0.85 ? Math.floor((pt.p0 - 0.01) * 100) / 100 : null;
-						const px1 = px0 === null && e1 >= 0.02 && 1 - pStar0 >= 0.45 && 1 - pStar0 <= 0.85 ? Math.floor((1 - pt.p0 - 0.01) * 100) / 100 : null;
+						const e1 = 1 - pStar0 - (1 - pt.p0);
+						const px0 =
+							e0 >= 0.02 && pStar0 >= 0.35 && pStar0 <= 0.85
+								? snapPriceToTick(pt.p0 - tick, tick, "BUY")
+								: null;
+						const px1 =
+							px0 === null &&
+							e1 >= 0.02 &&
+							1 - pStar0 >= 0.35 &&
+							1 - pStar0 <= 0.85
+								? snapPriceToTick(1 - pt.p0 - tick, tick, "BUY")
+								: null;
 						setBuyQuote(0, px0);
 						setBuyQuote(1, px1);
 					} else {
-						// SE0 & SE1: true two-sided live passive bids offset 1.5c from pStar
 						if (preGame) {
 							setBuyQuote(0, null);
 							setBuyQuote(1, null);
 							continue;
 						}
-						const px0 = Math.floor((pStar0 - 0.015) * 100) / 100;
-						const px1 = Math.floor((1 - pStar0 - 0.015) * 100) / 100;
+						const px0 = snapPriceToTick(pStar0 - 0.015, tick, "BUY");
+						const px1 = snapPriceToTick(1 - pStar0 - 0.015, tick, "BUY");
 						setBuyQuote(0, px0 >= 0.1 && px0 <= 0.9 ? px0 : null);
 						setBuyQuote(1, px1 >= 0.1 && px1 <= 0.9 ? px1 : null);
 					}
@@ -1320,7 +1538,7 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 				pnl: led.netPnl(),
 				cost: led.totalBuyCost,
 				active,
-				m60s,
+				fills5,
 				buyF: led.buyFills,
 				sellF: led.sellFills,
 				recon: led.reconError(),
@@ -1330,13 +1548,19 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 
 	const bssAll = brierSkillScore(predsBss, midsBss, ysBss);
 	const bssRaw = brierSkillScore(predsRawBss, midsBss, ysBss);
+	const tBonf = r3(bonferroniThreshold(PRE_REGISTERED_TRIALS, false));
 	const scorecard: SimArmResult[] = [];
 	for (const a of armNames) {
 		const allRows = evPnls[a] ?? [];
 		for (const sp of ["ALL", "DEV", "VAL", "LOCKBOX"] as const) {
-			const rows = sp === "ALL" ? allRows : allRows.filter((r) => r.split === sp);
+			const rows =
+				sp === "ALL" ? allRows : allRows.filter((r) => r.split === sp);
 			const st = eventClusteredStats(rows.map((r) => r.pnl));
-			const allM60 = rows.flatMap((r) => r.m60s);
+			const ft = decomposeFiveTermMarkout(rows.flatMap((r) => r.fills5));
+			const fiveErr = Math.max(
+				ft.conservationErrUsd,
+				Math.abs(ft.netPnlUsd - st.total),
+			);
 			scorecard.push({
 				arm: a,
 				split: sp,
@@ -1344,17 +1568,21 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 				nActiveEvents: rows.filter((r) => r.active).length,
 				buyFills: rows.reduce((s, r) => s + r.buyF, 0),
 				sellFills: rows.reduce((s, r) => s + r.sellF, 0),
-				netPnl: Math.round(st.total * 100) / 100,
-				costDeployed: Math.round(rows.reduce((s, r) => s + r.cost, 0) * 100) / 100,
-				meanEvPnl: Math.round(st.mean * 1000) / 1000,
-				tEv: Math.round(st.t * 100) / 100,
-				tBonf: T_BONF_4_ONE_SIDED,
-				exTop3: Math.round(st.exTop3 * 100) / 100,
-				m60Cents:
-					allM60.length > 0
-						? Math.round((allM60.reduce((x, y) => x + y, 0) / allM60.length) * 100) / 100
-						: 0,
-				bss: Math.round(bssAll * 10000) / 10000,
+				netPnl: r2(st.total),
+				costDeployed: r2(rows.reduce((s, r) => s + r.cost, 0)),
+				meanEvPnl: r3(st.mean),
+				seEv: r3(st.se),
+				tEv: r2(st.t),
+				tBonf,
+				exTop3: r2(st.exTop3),
+				t1HalfSpreadCents: r2(ft.t1HalfSpreadCents),
+				t2Toxicity60sCents: r2(ft.t2Toxicity60sCents),
+				m60Cents: r2(ft.m60Cents),
+				t3MacroDriftCents: r2(ft.t3MacroDriftCents),
+				t4IncentivesUsd: r2(ft.t4IncentivesUsd),
+				t5FeesUsd: r2(ft.t5FeesUsd),
+				fiveTermReconErrUsd: fiveErr,
+				bss: r4(bssAll),
 				reconMaxErr: rows.reduce((m, r) => Math.max(m, r.recon), 0),
 			});
 		}
@@ -1367,15 +1595,198 @@ async function runReplayMode(targetGames: number): Promise<unknown> {
 		sportBreakdown: countSports(rawEvents),
 		totalConds,
 		truncatedConds,
-		truncatedPct:
-			totalConds > 0 ? Math.round((truncatedConds / totalConds) * 1000) / 10 : 0,
-		sampleFdRates: sampleFds,
+		truncatedPct: totalConds > 0 ? r1((truncatedConds / totalConds) * 100) : 0,
+		sampleMarketMicro: sampleMicro,
 		bssObs: predsBss.length,
-		bssS2EwmaVsMid: Math.round(bssAll * 10000) / 10000,
-		bssRawVsMid: Math.round(bssRaw * 10000) / 10000,
+		bssS2EwmaVsMid: r4(bssAll),
+		bssRawVsMid: r4(bssRaw),
 		caveat:
-			"Hosted /v2/trades strict resting BUY/SELL trade-through replay (min 1s delay, strict >=1s causal ML lag, BSS on [0.05,0.95], $0 maker fee, independent cashflow ledger, alt totals dropped). Verify any passing arm on live L2 WS / hosted R2 before capital.",
+			"Hosted /v2/trades strict resting BUY/SELL trade-through replay (min 1s delay, causal ML lag >=1s, live tick_size snapped, $0 maker fee, 5-term markout conservation, alt totals dropped). Live capital remains BLOCK RELEASE unless full quant-proof-checklist clears.",
 		scorecard,
+	};
+}
+
+export interface R2MarketRow {
+	readonly conditionId?: string;
+	readonly slug?: string;
+	readonly eventSlug?: string;
+	readonly marketType?: string;
+	readonly fills?: number;
+	readonly costUsdc?: number;
+	readonly valueUsdc?: number;
+	readonly netUsdc?: number;
+	readonly feesUsdc?: number;
+	readonly makerRebateUsdc?: number;
+	readonly settled?: boolean;
+}
+
+export interface R2FillRow {
+	readonly t: number;
+	readonly conditionId?: string;
+	readonly tokenId?: string;
+	readonly price: number;
+	readonly shares: number;
+	readonly side?: "BUY" | "SELL";
+	readonly markout60sCents?: number | null;
+	readonly markout300sCents?: number | null;
+}
+
+export interface R2ArmRow {
+	readonly spec: string;
+	readonly fillsCount: number;
+	readonly marketsWithFills?: number;
+	readonly settledNetUsdc: number;
+	readonly feesUsdc?: number;
+	readonly makerRebateUsdc?: number;
+	readonly refusedByReason?: Readonly<Record<string, number>>;
+	readonly markets?: readonly R2MarketRow[];
+	readonly fills?: readonly R2FillRow[];
+}
+
+export interface R2BacktestRunInput {
+	readonly runId: string;
+	readonly bootId: string;
+	readonly arms: readonly R2ArmRow[];
+}
+
+/** Pure pooled R2 spreads-only purity, 5-term markout & v3 SELL churn forensics analyzer. */
+export function analyzeR2SpreadsRuns(
+	runs: readonly R2BacktestRunInput[],
+	nTrials = 6,
+): {
+	readonly runsAnalyzed: number;
+	readonly boots: readonly string[];
+	readonly tBonfOneSided: number;
+	readonly arms: readonly Record<string, unknown>[];
+} {
+	const tBonf = bonferroniThreshold(nTrials, false);
+	const nArms = runs[0]?.arms.length ?? 0;
+	const baselineFills: number[] = [];
+	const baselineInvCap: number[] = [];
+	const summaries: Record<string, unknown>[] = [];
+	for (let ai = 0; ai < nArms; ai += 1) {
+		let fills = 0;
+		let nonSpreads = 0;
+		let altTotals = 0;
+		let activeMkts = 0;
+		let netUsd = 0;
+		let feesUsd = 0;
+		let rebateUsd = 0;
+		let costUsd = 0;
+		let m60Usd = 0;
+		let m60Sh = 0;
+		let m300Usd = 0;
+		let m300Sh = 0;
+		let invCap = 0;
+		let mktCap = 0;
+		let advFreeze = 0;
+		let regimeFreeze = 0;
+		let minT = Infinity;
+		let maxT = -Infinity;
+		const evNet = new Map<string, number>();
+		const labelSpec = runs[0]?.arms[ai]?.spec ?? `arm_${ai}`;
+		for (const run of runs) {
+			const arm = run.arms[ai];
+			if (!arm) continue;
+			fills += arm.fillsCount;
+			netUsd += arm.settledNetUsdc;
+			feesUsd += arm.feesUsdc ?? 0;
+			rebateUsd += arm.makerRebateUsdc ?? 0;
+			const ref = arm.refusedByReason ?? {};
+			invCap +=
+				(ref.inventory_cap ?? 0) + (ref["inventory_cap:inventory_cap"] ?? 0);
+			mktCap += (ref.market_cap ?? 0) + (ref["market_cap:market_cap"] ?? 0);
+			advFreeze +=
+				(ref.adverse_freeze ?? 0) + (ref["adverse_freeze:adverse_freeze"] ?? 0);
+			for (const [k, v] of Object.entries(ref)) {
+				if (k.startsWith("regime_freeze")) regimeFreeze += v;
+			}
+			for (const m of arm.markets ?? []) {
+				const mt = String(m.marketType ?? "").toLowerCase();
+				const sl = String(m.slug ?? "").toLowerCase();
+				if (mt === "spreads" || sl.includes("-spread-")) {
+					if ((m.fills ?? 0) > 0) {
+						activeMkts += 1;
+						costUsd += m.costUsdc ?? 0;
+						const ev = String(m.eventSlug ?? run.bootId);
+						evNet.set(ev, (evNet.get(ev) ?? 0) + (m.netUsdc ?? 0));
+					}
+				} else if ((m.fills ?? 0) > 0) {
+					nonSpreads += m.fills ?? 0;
+					if (mt === "totals" || sl.includes("-total-"))
+						altTotals += m.fills ?? 0;
+				}
+			}
+			for (const f of arm.fills ?? []) {
+				if (f.t < minT) minT = f.t;
+				if (f.t > maxT) maxT = f.t;
+				if (
+					typeof f.markout60sCents === "number" &&
+					Number.isFinite(f.markout60sCents)
+				) {
+					m60Usd += (f.markout60sCents / 100) * f.shares;
+					m60Sh += f.shares;
+				}
+				if (
+					typeof f.markout300sCents === "number" &&
+					Number.isFinite(f.markout300sCents)
+				) {
+					m300Usd += (f.markout300sCents / 100) * f.shares;
+					m300Sh += f.shares;
+				}
+			}
+		}
+		baselineFills[ai] = fills;
+		baselineInvCap[ai] = invCap;
+		const bF = baselineFills[0] || 0;
+		const bI = baselineInvCap[0] || 0;
+		const st = eventClusteredStats([...evNet.values()]);
+		const d60To300Usd = m300Usd - m60Usd;
+		const d60ToSettleUsd = netUsd - m60Usd + feesUsd;
+		const d300ToSettleUsd = netUsd - m300Usd + feesUsd;
+		summaries.push({
+			armIndex: ai,
+			spec: labelSpec,
+			spreadsOnlyPure: nonSpreads === 0 && altTotals === 0,
+			nonSpreadsFills: nonSpreads,
+			altTotalsFills: altTotals,
+			activeMarkets: activeMkts,
+			nActiveEvents: st.n,
+			fills,
+			fillMultVsArm0: bF > 0 ? r2(fills / bF) : null,
+			costUsd: r2(costUsd),
+			netUsd: r2(netUsd),
+			edgeBps: costUsd > EPS ? r1((netUsd / costUsd) * 10_000) : null,
+			meanEvUsd: r2(st.mean),
+			seEvUsd: r2(st.se),
+			tEv: r2(st.t),
+			exTop3Usd: r2(st.exTop3),
+			m60Cents: m60Sh > EPS ? r1((m60Usd / m60Sh) * 100) : null,
+			m60Usd: r2(m60Usd),
+			d60To300Usd: r2(d60To300Usd),
+			m300Cents: m300Sh > EPS ? r1((m300Usd / m300Sh) * 100) : null,
+			m300Usd: r2(m300Usd),
+			t3Drift60sToSettleUsd: r2(d60ToSettleUsd),
+			d300ToSettleUsd: r2(d300ToSettleUsd),
+			t4IncentivesUsd: 0,
+			t5FeesUsd: r2(feesUsd),
+			rebateDiagUsd: r2(rebateUsd),
+			inventoryCapCycles: invCap,
+			inventoryCapDropPctVsArm0: bI > 0 ? r1(((invCap - bI) / bI) * 100) : null,
+			marketCapCycles: mktCap,
+			adverseFreezeCycles: advFreeze,
+			regimeFreezeCycles: regimeFreeze,
+			activeSpanHours:
+				Number.isFinite(minT) && Number.isFinite(maxT) && maxT > minT
+					? r2((maxT - minT) / 3_600_000)
+					: 0,
+		});
+	}
+	return {
+		runsAnalyzed: runs.length,
+		boots: runs.map((r) => r.bootId),
+		tBonfOneSided: r3(tBonf),
+		arms: summaries,
 	};
 }
 
@@ -1387,19 +1798,39 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 	});
 	const tokenToRole = new Map<
 		string,
-		{ evSlug: string; kind: "ml" | "spread"; sport: SportKey; condId: string; isToken0: boolean }
+		{
+			evSlug: string;
+			kind: "ml" | "spread";
+			sport: SportKey;
+			condId: string;
+			isToken0: boolean;
+		}
 	>();
 	const engines = new Map<string, StreamingFeatureEngine>();
 	const tokenIds: string[] = [];
 	const spreadByEv = new Map<string, CoupledEvent>();
 	for (const ev of events) {
 		spreadByEv.set(ev.slug, ev);
-		const addTok = (tid: string, kind: "ml" | "spread", condId: string, isToken0: boolean) => {
+		const addTok = (
+			tid: string,
+			kind: "ml" | "spread",
+			condId: string,
+			isToken0: boolean,
+		) => {
 			if (tokenIds.includes(tid)) return;
 			tokenIds.push(tid);
-			tokenToRole.set(tid, { evSlug: ev.slug, kind, sport: ev.sport, condId, isToken0 });
+			tokenToRole.set(tid, {
+				evSlug: ev.slug,
+				kind,
+				sport: ev.sport,
+				condId,
+				isToken0,
+			});
 			if (isToken0) {
-				engines.set(tid, createStreamingFeatureEngine({ endDateMs: ev.endDateMs }));
+				engines.set(
+					tid,
+					createStreamingFeatureEngine({ endDateMs: ev.endDateMs }),
+				);
 			}
 		};
 		addTok(ev.ml.tokenIds[0], "ml", ev.ml.conditionId, true);
@@ -1419,8 +1850,19 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 	}
 
 	const lastMid = new Map<string, number>();
-	const triggers: Array<{ tMs: number; evSlug: string; dMlCents: number; spreadTid: string; spMid0: number }> = [];
-	const leadLagStats: Record<string, number[]> = { "1s": [], "5s": [], "15s": [], "60s": [] };
+	const triggers: Array<{
+		tMs: number;
+		evSlug: string;
+		dMlCents: number;
+		spreadTid: string;
+		spMid0: number;
+	}> = [];
+	const leadLagStats: Record<string, number[]> = {
+		"1s": [],
+		"5s": [],
+		"15s": [],
+		"60s": [],
+	};
 	const resolvedTriggers = new Set<string>();
 	let frames = 0;
 	let tradeEvents = 0;
@@ -1465,7 +1907,7 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 					if (et === "book") {
 						const tid = String(msg.asset_id ?? "");
 						const role = tokenToRole.get(tid);
-						if (!role || !role.isToken0) continue;
+						if (!role?.isToken0) continue;
 						const bids = Array.isArray(msg.bids) ? msg.bids : [];
 						const asks = Array.isArray(msg.asks) ? msg.asks : [];
 						const parseLvl = (arr: unknown[]) =>
@@ -1473,7 +1915,10 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 								.slice(0, 5)
 								.map((x) => {
 									const o = x as { price?: string; size?: string };
-									return { price: Number(o.price ?? 0), size: Number(o.size ?? 0) };
+									return {
+										price: Number(o.price ?? 0),
+										size: Number(o.size ?? 0),
+									};
 								})
 								.filter((l) => l.price > 0 && l.price < 1 && l.size >= 0);
 						const tb = parseLvl(bids).sort((a, b) => b.price - a.price);
@@ -1498,7 +1943,11 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 									maxHawkes = s.hawkesLambda;
 								}
 							}
-							if (role.kind === "ml" && prev !== undefined && Math.abs(mid - prev) >= 0.02) {
+							if (
+								role.kind === "ml" &&
+								prev !== undefined &&
+								Math.abs(mid - prev) >= 0.02
+							) {
 								const ev = spreadByEv.get(role.evSlug);
 								const spTid = ev?.spreads[0]?.tokenIds[0];
 								const spMid = spTid ? lastMid.get(spTid) : undefined;
@@ -1524,7 +1973,10 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 								observedAtMs: now,
 								price: Number(msg.price ?? 0),
 								size: Number(msg.size ?? 0),
-								side: String(msg.side ?? "").toUpperCase() === "SELL" ? "SELL" : "BUY",
+								side:
+									String(msg.side ?? "").toUpperCase() === "SELL"
+										? "SELL"
+										: "BUY",
 							});
 						}
 					}
@@ -1562,7 +2014,7 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 	});
 
 	const meanOf = (arr: number[]) =>
-		arr.length > 0 ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 1000) / 1000 : null;
+		arr.length > 0 ? r3(arr.reduce((a, b) => a + b, 0) / arr.length) : null;
 	return {
 		mode: "shadow",
 		generatedAt: new Date().toISOString(),
@@ -1579,10 +2031,22 @@ async function runShadowMode(durationSec: number): Promise<unknown> {
 		maxHawkes: Math.round(maxHawkes * 1000) / 1000,
 		mlJumpTriggers: triggers.length,
 		leadLagMeanFollowCents: {
-			"1s": { n: leadLagStats["1s"]?.length ?? 0, meanCents: meanOf(leadLagStats["1s"] ?? []) },
-			"5s": { n: leadLagStats["5s"]?.length ?? 0, meanCents: meanOf(leadLagStats["5s"] ?? []) },
-			"15s": { n: leadLagStats["15s"]?.length ?? 0, meanCents: meanOf(leadLagStats["15s"] ?? []) },
-			"60s": { n: leadLagStats["60s"]?.length ?? 0, meanCents: meanOf(leadLagStats["60s"] ?? []) },
+			"1s": {
+				n: leadLagStats["1s"]?.length ?? 0,
+				meanCents: meanOf(leadLagStats["1s"] ?? []),
+			},
+			"5s": {
+				n: leadLagStats["5s"]?.length ?? 0,
+				meanCents: meanOf(leadLagStats["5s"] ?? []),
+			},
+			"15s": {
+				n: leadLagStats["15s"]?.length ?? 0,
+				meanCents: meanOf(leadLagStats["15s"] ?? []),
+			},
+			"60s": {
+				n: leadLagStats["60s"]?.length ?? 0,
+				meanCents: meanOf(leadLagStats["60s"] ?? []),
+			},
 		},
 	};
 }
@@ -1600,11 +2064,25 @@ async function main(): Promise<void> {
 		result = await runExemplarMode(Number(getArg(args, "--max-events", "10")));
 	} else if (mode === "shadow") {
 		result = await runShadowMode(Number(getArg(args, "--duration-sec", "420")));
+	} else if (mode === "r2-forensics") {
+		const inputPath = getArg(args, "--input", "");
+		if (!inputPath) {
+			throw new Error("--mode r2-forensics requires --input <json-path>");
+		}
+		const runs = JSON.parse(
+			fs.readFileSync(inputPath, "utf8"),
+		) as R2BacktestRunInput[];
+		result = {
+			mode: "r2-forensics",
+			generatedAt: new Date().toISOString(),
+			...analyzeR2SpreadsRuns(runs, Number(getArg(args, "--trials", "6"))),
+		};
 	} else {
 		result = await runReplayMode(Number(getArg(args, "--max-events", "100")));
 	}
 	const json = JSON.stringify(result, null, 2);
-	const outPath = process.env.POLY_RESEARCH_RESULT_FILE || getArg(args, "--out", "");
+	const outPath =
+		process.env.POLY_RESEARCH_RESULT_FILE || getArg(args, "--out", "");
 	if (outPath) {
 		fs.mkdirSync(path.dirname(outPath), { recursive: true });
 		fs.writeFileSync(outPath, json);
