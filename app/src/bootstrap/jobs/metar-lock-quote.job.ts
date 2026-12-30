@@ -68,6 +68,74 @@ export interface MetarLockFeedInit {
 	readonly initialMinOrderShares?: number | null;
 }
 
+export interface MetarLockPerSideBookState {
+	readonly yesBook: MetarLockBookTop | null;
+	readonly noBook: MetarLockBookTop | null;
+	readonly yesBookAtMs: number | null;
+	readonly noBookAtMs: number | null;
+	readonly yesBookUnavailableReason: string | null;
+	readonly noBookUnavailableReason: string | null;
+}
+
+export interface MetarLockDerivedBookFacts {
+	readonly bookObservedAtMs: number | null;
+	readonly yesBookObservedAtMs: number | null;
+	readonly noBookObservedAtMs: number | null;
+	readonly bookUnavailableReason: string | null;
+	readonly yesBookUnavailableReason: string | null;
+	readonly noBookUnavailableReason: string | null;
+	readonly yesBook: MetarLockBookTop | null;
+	readonly noBook: MetarLockBookTop | null;
+}
+
+function pickBookUnavailableReason(
+	yesReason: string | null,
+	noReason: string | null,
+): string {
+	if (yesReason === "crossed" || noReason === "crossed") return "crossed";
+	if (yesReason === "malformed" || noReason === "malformed") return "malformed";
+	if (yesReason === "one_sided" || noReason === "one_sided") return "one_sided";
+	return yesReason ?? noReason ?? "no_snapshot";
+}
+
+/**
+ * Pure per-side book fact builder preserving independent YES/NO freshness and
+ * unavailable reasons so one token going one-sided never masks the opposite side.
+ */
+export function deriveMetarLockBookFacts(
+	state: MetarLockPerSideBookState,
+): MetarLockDerivedBookFacts {
+	const yesBookUnavailableReason =
+		state.yesBookAtMs !== null
+			? null
+			: (state.yesBookUnavailableReason ?? "no_snapshot");
+	const noBookUnavailableReason =
+		state.noBookAtMs !== null
+			? null
+			: (state.noBookUnavailableReason ?? "no_snapshot");
+	const bookObservedAtMs =
+		state.yesBookAtMs !== null && state.noBookAtMs !== null
+			? Math.min(state.yesBookAtMs, state.noBookAtMs)
+			: (state.yesBookAtMs ?? state.noBookAtMs);
+	const bookUnavailableReason =
+		state.yesBookAtMs === null && state.noBookAtMs === null
+			? pickBookUnavailableReason(
+					yesBookUnavailableReason,
+					noBookUnavailableReason,
+				)
+			: null;
+	return {
+		bookObservedAtMs,
+		yesBookObservedAtMs: state.yesBookAtMs,
+		noBookObservedAtMs: state.noBookAtMs,
+		bookUnavailableReason,
+		yesBookUnavailableReason,
+		noBookUnavailableReason,
+		yesBook: state.yesBook,
+		noBook: state.noBook,
+	};
+}
+
 export interface MetarLockSources {
 	createFeed(init: MetarLockFeedInit): MetarLockFactsFeed;
 	close(): Promise<void>;
@@ -253,25 +321,14 @@ export function createMetarLockSources(args: {
 			return {
 				current(): MetarLockMarketFacts {
 					const obsSnap = metarSub.current();
-					const bookObservedAtMs =
-						yesBookAtMs !== null && noBookAtMs !== null
-							? Math.min(yesBookAtMs, noBookAtMs)
-							: null;
-					const bookUnavailableReason =
-						bookObservedAtMs !== null
-							? null
-							: yesBookUnavailableReason === "crossed" ||
-									noBookUnavailableReason === "crossed"
-								? "crossed"
-								: yesBookUnavailableReason === "malformed" ||
-										noBookUnavailableReason === "malformed"
-									? "malformed"
-									: yesBookUnavailableReason === "one_sided" ||
-											noBookUnavailableReason === "one_sided"
-										? "one_sided"
-										: (yesBookUnavailableReason ??
-											noBookUnavailableReason ??
-											"no_snapshot");
+					const bookFacts = deriveMetarLockBookFacts({
+						yesBook,
+						noBook,
+						yesBookAtMs,
+						noBookAtMs,
+						yesBookUnavailableReason,
+						noBookUnavailableReason,
+					});
 					return {
 						conditionId: init.conditionId,
 						eventId: init.eventId,
@@ -290,11 +347,8 @@ export function createMetarLockSources(args: {
 						stationIcao: init.stationIcao,
 						stationUtcOffsetMin: init.stationUtcOffsetMin,
 						metarObs: obsSnap?.metarObs ?? [],
-						bookObservedAtMs,
-						bookUnavailableReason,
+						...bookFacts,
 						metarReceiptAtMs: obsSnap?.receiptAtMs ?? null,
-						yesBook,
-						noBook,
 					};
 				},
 				subscribe(onChange) {

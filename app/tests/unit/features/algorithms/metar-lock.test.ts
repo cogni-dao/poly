@@ -737,3 +737,436 @@ describe("metar-lock contract, split/join, schema strictness, trace, and naming"
 		}
 	});
 });
+
+describe("metar-lock per-side book freshness and split/join parity (story.5073)", () => {
+	it("(a) allows target YES fresh when opposite NO book is one-sided/null or stale", () => {
+		const yesNoMissing = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				bookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: null,
+				yesBook: { bestBid: 0.89, bestAsk: 0.91 },
+				noBook: null,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(yesNoMissing.status).toBe("ready");
+		expect(yesNoMissing.reason).toBe("lock_quote_placed");
+		expect(yesNoMissing.signalKind).toBe("post_peak_winner_yes");
+		expect(yesNoMissing.orders).toEqual([
+			{
+				tokenId: "yes-token-1",
+				outcome: "YES",
+				side: "BUY",
+				sizeUsdc: 17.8,
+				shares: 20,
+				limitPrice: 0.89,
+				positionBranch: "post_peak_winner_yes",
+			},
+		]);
+
+		const yesNoStale = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				bookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 10) * 1_000,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 10) * 1_000,
+				yesBook: { bestBid: 0.9, bestAsk: 0.92 },
+				noBook: { bestBid: 0.08, bestAsk: 0.1 },
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(yesNoStale.status).toBe("ready");
+		expect(yesNoStale.reason).toBe("lock_quote_placed");
+		expect(yesNoStale.orders[0]?.outcome).toBe("YES");
+	});
+
+	it("(b) allows target NO fresh for eliminated_no and post_peak_above_no when YES book is one-sided/null or stale", () => {
+		const elimNo = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "4°C",
+				bracketMinInclusive: 4,
+				bracketMaxInclusive: 4,
+				metarObs: [
+					{ obsAtMs: BASE_NOW_MS - 1_800_000, tempC: 4, isSpeci: false },
+					{ obsAtMs: BASE_NOW_MS - 300_000, tempC: 5, isSpeci: false },
+				],
+				bookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				noBook: { bestBid: 0.91, bestAsk: 0.93 },
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(elimNo.status).toBe("ready");
+		expect(elimNo.reason).toBe("lock_quote_placed");
+		expect(elimNo.signalKind).toBe("eliminated_no");
+		expect(elimNo.orders[0]?.outcome).toBe("NO");
+		expect(elimNo.orders[0]?.limitPrice).toBe(0.91);
+
+		const aboveNoStaleYes = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "7°C",
+				bracketMinInclusive: 7,
+				bracketMaxInclusive: 7,
+				bookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 5) * 1_000,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 5) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 2_000,
+				yesBook: null,
+				noBook: { bestBid: 0.92, bestAsk: 0.94 },
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(aboveNoStaleYes.status).toBe("ready");
+		expect(aboveNoStaleYes.reason).toBe("lock_quote_placed");
+		expect(aboveNoStaleYes.signalKind).toBe("post_peak_above_no");
+		expect(aboveNoStaleYes.orders[0]?.outcome).toBe("NO");
+		expect(aboveNoStaleYes.orders[0]?.limitPrice).toBe(0.92);
+	});
+
+	it("(c) blocks cleanly when target book is stale, missing, one-sided, or empty-ask, while preserving idle/expired/resting semantics and invariants", () => {
+		const targetYesStale = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(targetYesStale.status).toBe("blocked");
+		expect(targetYesStale.reason).toBe("stale_book_fact");
+		expect(targetYesStale.diagnostics.targetSide).toBe("YES");
+
+		const targetNoMissing = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "7°C",
+				bracketMinInclusive: 7,
+				bracketMaxInclusive: 7,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: null,
+				noBook: null,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(targetNoMissing.status).toBe("blocked");
+		expect(targetNoMissing.reason).toBe("invalid_input");
+		expect(targetNoMissing.diagnostics).toMatchObject({
+			detail: "missing_book_timestamp:no",
+			targetSide: "NO",
+		});
+
+		const targetYesMissing = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(targetYesMissing.status).toBe("blocked");
+		expect(targetYesMissing.reason).toBe("invalid_input");
+		expect(targetYesMissing.diagnostics).toMatchObject({
+			detail: "missing_book_timestamp:yes",
+			targetSide: "YES",
+		});
+
+		for (const badBook of [
+			{ bestBid: 0.91, bestAsk: 1 },
+			{ bestBid: 0.91, bestAsk: 0 },
+			null,
+		]) {
+			const res = planMetarLockOrders({
+				input: makeBaseInput({
+					bracketLabel: "7°C",
+					bracketMinInclusive: 7,
+					bracketMaxInclusive: 7,
+					noBookObservedAtMs: BASE_NOW_MS - 1_000,
+					noBook: badBook,
+				}),
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			});
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.diagnostics.detail).toBe("invalid_target_book");
+			expect(res.orders).toEqual([]);
+		}
+
+		// Resting order stays already_placed when opposite side drops, blocks when target side drops/stales.
+		const restingOrder = {
+			orderId: "ord-yes",
+			tokenId: "yes-token-1",
+			side: "BUY" as const,
+			price: 0.9,
+			shares: 20,
+			placedAtMs: BASE_NOW_MS - 60_000,
+		};
+		const restingOppMissing = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: null,
+				yesBook: { bestBid: 0.9, bestAsk: 0.92 },
+				noBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingOppMissing.status).toBe("skipped");
+		expect(restingOppMissing.reason).toBe("already_placed");
+
+		const restingTargetMissing = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingTargetMissing.status).toBe("blocked");
+		expect(restingTargetMissing.reason).toBe("invalid_input");
+		expect(restingTargetMissing.diagnostics.detail).toBe(
+			"missing_book_timestamp:yes",
+		);
+
+		const restingTargetStale = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingTargetStale.status).toBe("blocked");
+		expect(restingTargetStale.reason).toBe("stale_book_fact");
+
+		// B1 fail-safe: resting order + SPECI (or !acceptingOrders) still blocks when target book is stale/missing.
+		const speciObs = [
+			...makePostPeakObs({}),
+			{ obsAtMs: BASE_NOW_MS - 60_000, tempC: 4, isSpeci: true },
+		];
+		const restingSpeciStaleTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciStaleTarget.status).toBe("blocked");
+		expect(restingSpeciStaleTarget.reason).toBe("stale_book_fact");
+
+		const restingSpeciMissingTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciMissingTarget.status).toBe("blocked");
+		expect(restingSpeciMissingTarget.reason).toBe("invalid_input");
+		expect(restingSpeciMissingTarget.diagnostics.detail).toBe(
+			"missing_book_timestamp:yes",
+		);
+
+		const restingNotAcceptingStaleTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				acceptingOrders: false,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingNotAcceptingStaleTarget.status).toBe("blocked");
+		expect(restingNotAcceptingStaleTarget.reason).toBe("stale_book_fact");
+
+		const restingSpeciHealthyTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: null,
+				yesBook: { bestBid: 0.9, bestAsk: 0.92 },
+				noBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciHealthyTarget.status).toBe("skipped");
+		expect(restingSpeciHealthyTarget.reason).toBe("no_lock_signal");
+		expect(restingSpeciHealthyTarget.diagnostics.detail).toBe("speci_ignored");
+
+		// Idle market and expired lock window with no open orders skip cleanly even with null books.
+		const idleNoBooks = planMetarLockOrders({
+			input: makeBaseInput({
+				metarObs: [
+					{ obsAtMs: BASE_NOW_MS - 300_000, tempC: 3, isSpeci: false },
+				],
+				bookObservedAtMs: null,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: null,
+				yesBook: null,
+				noBook: null,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(idleNoBooks.status).toBe("skipped");
+		expect(idleNoBooks.reason).toBe("no_lock_signal");
+
+		const expiredNoBooks = planMetarLockOrders({
+			input: makeBaseInput({
+				metarObs: makePostPeakObs({ latestAtMs: BASE_NOW_MS - 901_000 }),
+				bookObservedAtMs: null,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: null,
+				yesBook: null,
+				noBook: null,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(expiredNoBooks.status).toBe("skipped");
+		expect(expiredNoBooks.reason).toBe("lock_window_expired");
+
+		// Hard upper tail ban, would_cross_book, and tick parity remain enforced with per-side timestamps.
+		const upperBan = planMetarLockOrders({
+			input: makeBaseInput({
+				tickSize: 0.001,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				noBook: { bestBid: 0.96, bestAsk: 0.97 },
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(upperBan.status).toBe("skipped");
+		expect(upperBan.reason).toBe("price_banned_upper_tail");
+
+		for (const lockedOrCrossed of [
+			{ bestBid: 0.91, bestAsk: 0.91 },
+			{ bestBid: 0.91, bestAsk: 0.9 },
+		]) {
+			const res = planMetarLockOrders({
+				input: makeBaseInput({
+					tickSize: 0.01,
+					yesBookObservedAtMs: null,
+					noBookObservedAtMs: BASE_NOW_MS - 1_000,
+					yesBook: null,
+					noBook: lockedOrCrossed,
+				}),
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			});
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.diagnostics.detail).toBe("invalid_target_book");
+			expect(res.orders).toEqual([]);
+		}
+
+		// Valid tight spread still emits strictly non-crossing post-only bid (< bestAsk) at scale=100 and scale=1000.
+		const tightSpread = planMetarLockOrders({
+			input: makeBaseInput({
+				tickSize: 0.001,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				noBook: { bestBid: 0.9129, bestAsk: 0.913 },
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(tightSpread.status).toBe("ready");
+		expect(tightSpread.orders[0]?.limitPrice).toBe(0.912);
+		expect(tightSpread.orders[0]?.limitPrice).toBeLessThan(0.913);
+	});
+
+	it("(d) preserves strict split/join round-trip parity and snapshot-id invariance for per-side timestamps", () => {
+		const def = ALGORITHM_DEFINITIONS[METAR_LOCK_ALGORITHM_ID];
+		const legacyInput = makeBaseInput();
+		const yesFreshNoNull = makeBaseInput({
+			bracketLabel: "5°C",
+			bracketMinInclusive: 5,
+			bracketMaxInclusive: 5,
+			yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+			noBookObservedAtMs: null,
+			noBook: null,
+		});
+		const yesNullNoFresh = makeBaseInput({
+			yesBookObservedAtMs: null,
+			noBookObservedAtMs: BASE_NOW_MS - 1_500,
+			yesBook: null,
+		});
+
+		for (const sample of [legacyInput, yesFreshNoNull, yesNullNoFresh]) {
+			expect(MetarLockInputSchema.safeParse(sample).success).toBe(true);
+			const split = splitMetarLockInput(sample);
+			const joined = joinMetarLockInput(split.facts, split.runFacts);
+			expect(joined).toEqual(sample);
+			expect("yesBookObservedAtMs" in joined).toBe(
+				"yesBookObservedAtMs" in sample,
+			);
+			expect("noBookObservedAtMs" in joined).toBe(
+				"noBookObservedAtMs" in sample,
+			);
+			expect(def.decide(sample, DEFAULT_METAR_LOCK_CONFIG)).toEqual(
+				def.decide(joined, DEFAULT_METAR_LOCK_CONFIG),
+			);
+		}
+
+		const evalBase = evaluateAlgorithm({
+			definition: def,
+			input: yesNullNoFresh,
+			config: DEFAULT_METAR_LOCK_CONFIG,
+			implementationRevision: IMPLEMENTATION_REVISION,
+			assignmentId: "asgn-1",
+			correlationId: "corr-1",
+		});
+		const evalShifted = evaluateAlgorithm({
+			definition: def,
+			input: {
+				...yesNullNoFresh,
+				yesBookObservedAtMs: BASE_NOW_MS - 500,
+				noBookObservedAtMs: BASE_NOW_MS - 250,
+			},
+			config: DEFAULT_METAR_LOCK_CONFIG,
+			implementationRevision: IMPLEMENTATION_REVISION,
+			assignmentId: "asgn-1",
+			correlationId: "corr-1",
+		});
+		expect(evalBase.lineage.input_snapshot_id).toBe(
+			evalShifted.lineage.input_snapshot_id,
+		);
+	});
+});

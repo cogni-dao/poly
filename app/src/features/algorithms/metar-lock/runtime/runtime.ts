@@ -74,7 +74,11 @@ export interface MetarLockMarketFacts {
 	readonly stationUtcOffsetMin: number;
 	readonly metarObs: readonly MetarLockObs[];
 	readonly bookObservedAtMs: number | null;
+	readonly yesBookObservedAtMs?: number | null | undefined;
+	readonly noBookObservedAtMs?: number | null | undefined;
 	readonly bookUnavailableReason?: string | null | undefined;
+	readonly yesBookUnavailableReason?: string | null | undefined;
+	readonly noBookUnavailableReason?: string | null | undefined;
 	readonly metarReceiptAtMs: number | null;
 	readonly yesBook: MetarLockBookTop | null;
 	readonly noBook: MetarLockBookTop | null;
@@ -152,11 +156,24 @@ function formatDecisionDetail(
 			: null;
 	if (
 		decision.reason === "invalid_input" &&
-		rawDetail === "missing_book_timestamp" &&
-		typeof facts.bookUnavailableReason === "string" &&
-		facts.bookUnavailableReason.trim().length > 0
+		(rawDetail === "missing_book_timestamp" ||
+			rawDetail === "missing_book_timestamp:yes" ||
+			rawDetail === "missing_book_timestamp:no")
 	) {
-		return `missing_book_timestamp:${facts.bookUnavailableReason.trim()}`;
+		const sideReason =
+			rawDetail === "missing_book_timestamp:yes"
+				? facts.yesBookUnavailableReason !== undefined
+					? facts.yesBookUnavailableReason
+					: facts.bookUnavailableReason
+				: rawDetail === "missing_book_timestamp:no"
+					? facts.noBookUnavailableReason !== undefined
+						? facts.noBookUnavailableReason
+						: facts.bookUnavailableReason
+					: facts.bookUnavailableReason;
+		if (typeof sideReason === "string" && sideReason.trim().length > 0) {
+			return `missing_book_timestamp:${sideReason.trim()}`;
+		}
+		return rawDetail;
 	}
 	if (
 		decision.reason === "invalid_input" &&
@@ -335,6 +352,12 @@ export function createMetarLockRuntime(
 			metarObs: facts.metarObs,
 			nowMs: input.nowMs,
 			bookObservedAtMs: facts.bookObservedAtMs,
+			...(facts.yesBookObservedAtMs !== undefined
+				? { yesBookObservedAtMs: facts.yesBookObservedAtMs }
+				: {}),
+			...(facts.noBookObservedAtMs !== undefined
+				? { noBookObservedAtMs: facts.noBookObservedAtMs }
+				: {}),
 			metarReceiptAtMs: facts.metarReceiptAtMs,
 			yesBook: facts.yesBook,
 			noBook: facts.noBook,
@@ -458,12 +481,12 @@ export function createMetarLockRuntime(
 			})),
 		});
 
+		const spreadBook = facts.yesBook ?? facts.noBook;
 		const spreadCents =
-			facts.yesBook &&
-			Number.isFinite(facts.yesBook.bestBid) &&
-			Number.isFinite(facts.yesBook.bestAsk)
-				? Math.round((facts.yesBook.bestAsk - facts.yesBook.bestBid) * 10_000) /
-					100
+			spreadBook &&
+			Number.isFinite(spreadBook.bestBid) &&
+			Number.isFinite(spreadBook.bestAsk)
+				? Math.round((spreadBook.bestAsk - spreadBook.bestBid) * 10_000) / 100
 				: null;
 
 		return {
