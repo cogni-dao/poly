@@ -496,12 +496,16 @@ async function main(): Promise<void> {
 
 	// Evaluate exact pure planner across eligible markets with isolated "other" topic caps
 	// and measure counterfactual legacy shared-"other" guard halts on the same stream.
+	// Unauthenticated --rest-only EU sweeps fetch ~180 books sequentially over ~90s;
+	// keep strict 60s staleness guard for live authenticated WS v2 runs.
+	const effectiveMaxBookAgeMs = restOnly || !creds ? 300_000 : 60_000;
+
 	const plannerConfig: PassiveNoMentionConfig = {
 		wordCapUsd: clipUsd,
 		minNoEdgeCents: 0,
 		maxSpreadCents: 20,
 		minBookDepthShares: 25,
-		maxBookAgeMs: 60_000,
+		maxBookAgeMs: effectiveMaxBookAgeMs,
 		maxShieldAgeMs: 60_000,
 		preCallCancelHours: 1,
 		entryWindowMaxHours: maxDaysAhead * 24,
@@ -523,7 +527,7 @@ async function main(): Promise<void> {
 		perTopicFactorCapUsd: clipUsd * 10,
 		maxPortfolioExposureUsd: clipUsd * 80,
 		maxDrawdownUsd: clipUsd * 20,
-		maxFeedStaleMs: 60_000,
+		maxFeedStaleMs: effectiveMaxBookAgeMs,
 		eProcess: {
 			alpha: 0.05,
 			rMin: 0.02,
@@ -867,6 +871,7 @@ async function main(): Promise<void> {
 		peerWeight,
 		minNoBidPrice,
 		maxNoBidPrice: maxNoBidPrice ?? 1,
+		effectiveMaxBookAgeMs,
 		topicCapMode: "isolated_other_by_word",
 		seriesCount: series.length,
 		upcomingCalls: openEvents.length,
