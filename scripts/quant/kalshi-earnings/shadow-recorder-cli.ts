@@ -549,9 +549,12 @@ async function main(): Promise<void> {
 	const decisionsByReason: Record<string, number> = {};
 	const guardHaltsByReason: Record<string, number> = {};
 	const legacyGuardHaltsByReason: Record<string, number> = {};
+	const legacyDecisionsByReason: Record<string, number> = {};
 	const topicBucketCounts: Record<string, number> = {};
 	let actualGuardHalted = 0;
 	let legacySharedOtherGuardHalts = 0;
+	let legacySharedOtherOrdersPlaced = 0;
+	let legacySharedOtherTopicDustBlocked = 0;
 	let virtualOrdersPlaced = 0;
 	let virtualFills = 0;
 
@@ -600,6 +603,33 @@ async function main(): Promise<void> {
 			incCount(guardHaltsByReason, guard.haltReason);
 		}
 
+		const evalOut = evaluateEarningsAlgorithm({
+			definition: PASSIVE_NO_MENTION_DEFINITION,
+			config: plannerConfig,
+			implementationRevision: gitSha,
+			assignmentId: "spike-5037-v2-shadow-preview",
+			correlationId: `${meta.m.ticker}:${nowMs}`,
+			input: {
+				ticker: meta.m.ticker,
+				eventTicker: meta.ev.eventTicker,
+				symbol: meta.ev.symbol,
+				word: meta.word,
+				callStartMs: meta.ev.callStartMs,
+				guardStatus: guard.status,
+				guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
+				edgarFilingTriggered: recent8k,
+				heldNoShares: 0,
+				ownOrders: [],
+				peerEstimate: meta.peerEstimate,
+				recentYesTakerShares: 0,
+				recentYesMidJumpCents: 0,
+				nowMs,
+				book: bookObj,
+				bookObservedAtMs: bk.observedAtMs,
+				shieldObservedAtMs: nowMs,
+			},
+		});
+
 		// Counterfactual legacy shared-"other" check for apples-to-apples reduction read.
 		const legacyGuard = evaluateEarningsAssignmentGuard(
 			{
@@ -620,6 +650,7 @@ async function main(): Promise<void> {
 		if (legacyGuard.status === "halt") {
 			legacySharedOtherGuardHalts += 1;
 			incCount(legacyGuardHaltsByReason, legacyGuard.haltReason);
+			incCount(legacyDecisionsByReason, "guard_halted");
 		} else {
 			const legacyEval = evaluateEarningsAlgorithm({
 				definition: PASSIVE_NO_MENTION_DEFINITION,
@@ -647,7 +678,16 @@ async function main(): Promise<void> {
 					shieldObservedAtMs: nowMs,
 				},
 			});
+			incCount(legacyDecisionsByReason, legacyEval.decision.reason);
+			if (
+				legacyEval.decision.orders.length === 0 &&
+				legacyGuard.remainingTopicUsd < 1.0 &&
+				evalOut.decision.status === "ready"
+			) {
+				legacySharedOtherTopicDustBlocked += 1;
+			}
 			for (const ord of legacyEval.decision.orders) {
+				legacySharedOtherOrdersPlaced += 1;
 				legacyCallExposure.set(
 					ord.event_ticker,
 					(legacyCallExposure.get(ord.event_ticker) ?? 0) + ord.size_usd,
@@ -659,33 +699,6 @@ async function main(): Promise<void> {
 				legacyPortfolioExposure += ord.size_usd;
 			}
 		}
-
-		const evalOut = evaluateEarningsAlgorithm({
-			definition: PASSIVE_NO_MENTION_DEFINITION,
-			config: plannerConfig,
-			implementationRevision: gitSha,
-			assignmentId: "spike-5037-v2-shadow-preview",
-			correlationId: `${meta.m.ticker}:${nowMs}`,
-			input: {
-				ticker: meta.m.ticker,
-				eventTicker: meta.ev.eventTicker,
-				symbol: meta.ev.symbol,
-				word: meta.word,
-				callStartMs: meta.ev.callStartMs,
-				guardStatus: guard.status,
-				guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
-				edgarFilingTriggered: recent8k,
-				heldNoShares: 0,
-				ownOrders: [],
-				peerEstimate: meta.peerEstimate,
-				recentYesTakerShares: 0,
-				recentYesMidJumpCents: 0,
-				nowMs,
-				book: bookObj,
-				bookObservedAtMs: bk.observedAtMs,
-				shieldObservedAtMs: nowMs,
-			},
-		});
 
 		if (evalOut.decision.status === "ready") decisionsReady += 1;
 		else if (evalOut.decision.status === "blocked") decisionsBlocked += 1;
@@ -893,6 +906,12 @@ async function main(): Promise<void> {
 		guardHaltsByReason,
 		legacySharedOtherGuardHalts,
 		legacyGuardHaltsByReason,
+		legacySharedOtherOrdersPlaced,
+		legacySharedOtherExposureUsd: Number(legacyPortfolioExposure.toFixed(2)),
+		legacySharedOtherTopicDustBlocked,
+		legacySharedOtherEffectiveBlocked:
+			legacySharedOtherGuardHalts + legacySharedOtherTopicDustBlocked,
+		legacyDecisionsByReason,
 		topicBucketCountUnique: Object.keys(topicBucketCounts).length,
 		virtualOrdersPlaced,
 		virtualPortfolioExposureUsd: Number(portfolioExposure.toFixed(2)),
