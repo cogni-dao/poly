@@ -34,6 +34,7 @@ import {
 	type MetarLockSlotCandidate,
 	startMetarLockLane,
 } from "@/features/algorithms/metar-lock/runtime";
+import { METAR_WEATHER_RANKER_DAILY_LOW_VERSION } from "@/features/algorithms/selectors";
 import {
 	createAssignmentRiskGuard,
 	measureAssignmentRisk,
@@ -1078,6 +1079,95 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 		expect(res).toMatchObject({
 			status: "invalid_input",
 			code: "unknown_selector_version",
+		});
+	});
+
+	it("rejects metar-weather-ranker/daily-low on configure and enable while keeping omitted version accepted", async () => {
+		const dailyLowPolicy = makePolicy({
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+			},
+		});
+		const previewHandler = createAlgorithmApplyHandler("preview");
+
+		// (a) Configure with daily-low selector -> selector_mode_mismatch.
+		const cfgTx = makeFakeTx({ connectionKinds: ["paper"] });
+		expect(
+			await previewHandler(
+				cfgTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "configure",
+					expected_revision: 0,
+					idempotency_key: "k-dl-cfg",
+					config: dailyLowPolicy,
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "selector_mode_mismatch",
+		});
+
+		// (b) Enable seeded DB row tagged with daily-low selector -> selector_mode_mismatch without updating row.
+		const enableTx = makeFakeTx({
+			connectionKinds: ["paper"],
+			controlRow: {
+				environment: "preview",
+				revision: 1,
+				desired_enabled: 0,
+				config: dailyLowPolicy,
+				risk_start: new Date(BASE_NOW_MS).toISOString(),
+				observed_revision: 1,
+				stop_status: "STOPPED",
+				observation_fresh: true,
+				has_wallet_connection: true,
+			},
+		});
+		expect(
+			await previewHandler(
+				enableTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "enable",
+					expected_revision: 1,
+					idempotency_key: "k-dl-en",
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "selector_mode_mismatch",
+		});
+		expect(
+			enableTx.queries.some((q) =>
+				q.includes("update poly_algorithm_controls"),
+			),
+		).toBe(false);
+
+		// (c) Configure with version omitted (ABSENT_IS_OLD) still succeeds.
+		const absentVerTx = makeFakeTx({ connectionKinds: ["paper"] });
+		expect(
+			await previewHandler(
+				absentVerTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "configure",
+					expected_revision: 0,
+					idempotency_key: "k-absent-ver",
+					config: makePolicy({
+						market: { kind: "metar_weather_ranked_universe" },
+					}),
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "ok",
+			data: { revision: 1, status: "accepted" },
 		});
 	});
 

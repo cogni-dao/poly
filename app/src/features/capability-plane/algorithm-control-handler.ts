@@ -810,6 +810,18 @@ const applyAlgorithmCommand = async (
 		const metarPolicy = MetarLockControlPolicySchema.safeParse(control.config);
 		if (
 			metarPolicy.success &&
+			metarPolicy.data.market.kind === "metar_weather_ranked_universe" &&
+			metarPolicy.data.market.version === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+		) {
+			return {
+				status: "invalid_input",
+				code: "selector_mode_mismatch",
+				message:
+					"metar-weather-ranker/daily-low cannot be enabled on daily_high poly.metar-lock before daily_low runtime wiring (story.5076 Slice 2)",
+			};
+		}
+		if (
+			metarPolicy.success &&
 			metarPolicy.data.config.executionMode === "diagnostic_cross"
 		) {
 			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(

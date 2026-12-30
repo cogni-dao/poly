@@ -4043,6 +4043,24 @@ function createContainer(): Container {
 						) {
 							return undefined;
 						}
+						if (
+							policy.market.kind === "metar_weather_ranked_universe" &&
+							policy.market.version ===
+								selectorsModule.METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+						) {
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+									billing_account_id: control.billingAccountId,
+									environment: deployEnvironment,
+									revision: control.revision,
+									selector_version: policy.market.version,
+									phase: "selector_mode_mismatch",
+								},
+								"metar-lock daily_high lane refused metar-weather-ranker/daily-low policy before daily_low runtime wiring",
+							);
+							return undefined;
+						}
 						const { billingAccountId } = control;
 						const laneVenue = await executionVenueResolver(
 							billingAccountId,
