@@ -707,6 +707,24 @@ describe("weather-metar-r2-audit", () => {
 		assert.equal(agg.prodByPriceSource.ph30m?.nFills, 1);
 		assert.equal(agg.prodByQuarter["2026-Q4"]?.nFills, 1);
 		assert.equal(agg.prodExMmmx.nFills, 1);
+
+		// Regression: Dec-2026+ conditionIds sharing prefix 0x02... MUST NOT collide when trailing suffix differs.
+		const decShard: HistoricalOosShardReceipt = {
+			...shard1,
+			shardId: "s-dec",
+			events: [["ev-dec", "EGLC", "C", dayEnd, "2026-Q4", 0, 1, 0]],
+			rows: [
+				[0, 0, "0x022452b148-000100", 2, dayStart, 1, 0.9, 0.94, 0, 1 | 2],
+				[0, 0, "0x022452b148-000200", 1, dayStart, 1, 0.91, 0.95, 0, 1 | 2],
+			],
+		};
+		const decAgg = aggregateHistoricalOosShards([decShard]);
+		assert.equal(
+			decAgg.arms.find(
+				(a) => a.arm === "ML_PROD_900s" && a.execMode === "maker_strict",
+			)?.nFills,
+			2,
+		);
 	});
 
 	it("parses multi-station IEM ASOS CSV mapping US 3-letter and intl 4-letter ICAOs with SPECI detection", () => {

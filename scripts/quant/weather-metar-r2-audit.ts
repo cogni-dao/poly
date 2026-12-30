@@ -3511,10 +3511,15 @@ async function runHistoricalOosShard(opts: {
 		for (const f of fills) {
 			const srcBits =
 				(Math.max(0, OOS_SOURCES.indexOf(f.priceSource)) & 3) << 6;
+			// Dec-2026+ conditionIds share 0x02+event prefix and differ in trailing bytes.
+			const cidKey =
+				f.conditionId.length > 20
+					? `${f.conditionId.slice(0, 12)}-${f.conditionId.slice(-6)}`
+					: f.conditionId;
 			rowsTable.push([
 				evIdx,
 				OOS_ARMS.indexOf(f.arm),
-				f.conditionId.slice(0, 12),
+				cidKey,
 				OOS_BRANCHES.indexOf(f.branch),
 				f.placedAtMs,
 				f.won,
