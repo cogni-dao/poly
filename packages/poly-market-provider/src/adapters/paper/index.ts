@@ -14,6 +14,10 @@ export {
 	PaperAdapter,
 	type PaperAdapterConfig,
 	PaperAdapterError,
+	type PaperCarryOverPositionResolver,
+	type PaperCarryOverRead,
 	PaperDispatchFenceError,
+	type PaperPositionReconciledEvent,
+	type PaperReconciledPositions,
 	type PaperSimulatorLostSegment,
 } from "./paper.adapter.js";

@@ -298,6 +298,7 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
     with TestClient(server.create_app()) as client:
         for method, path in (
             ("GET", "/recorder-v1"),
+            ("POST", "/reconcile-position-v1"),
             ("POST", "/place-order"),
             ("GET", "/portfolio"),
             ("GET", "/docs"),
@@ -320,6 +321,7 @@ def test_catalog_mode_gates_non_replay_routes_and_leaves_live_mode_untouched(tmp
         assert client.get("/healthz").status_code == 200
         assert client.get("/readyz").status_code == 200
         assert client.get("/version").status_code == 200
+        assert "positionReconciliation" not in client.get("/version").json()
         assert client.get("/replay/state-v1").status_code == 200
 
     # Live mode routes stay untouched.

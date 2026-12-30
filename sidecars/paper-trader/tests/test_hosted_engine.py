@@ -576,3 +576,122 @@ def test_nfl_fixture_has_zero_same_ts_multi_asset_prints_mirror_parity():
     assert total == 56
     assert sum(1 for s in by_receipt.values() if len(s) > 1) == 0
     assert sum(1 for s in by_exchange.values() if len(s) > 1) == 0
+
+
+def test_reconcile_position_nets_with_current_boot_buy_and_pads_low_cash():
+    feed = TapeFeed()
+
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    recorded_fills: list[tuple] = []
+
+    class RecordingStub:
+        enabled = True
+        reason = None
+
+        def attach(self, **_kw):
+            pass
+
+        def touch(self, *_a, **_kw):
+            return True
+
+        def record_instruments(self, *_a, **_kw):
+            pass
+
+        def holds(self, *_a, **_kw):
+            return False
+
+        def deltas(self, *_a, **_kw):
+            pass
+
+        def instrument(self, *_a, **_kw):
+            pass
+
+        def trade(self, *_a, **_kw):
+            pass
+
+        def marker(self, *_a, **_kw):
+            pass
+
+        def fill(self, *args, **kwargs):
+            recorded_fills.append((args, kwargs))
+
+        def status(self):
+            return {"enabled": True}
+
+    venue = pe.Venue(feed, source, boot_id=BOOT, queue_position=True, recorder=RecordingStub())
+    feed.attach(venue)
+    market = asyncio.run(venue.market(feed.market_record["condition_id"], Budget()))
+    feed.subscribe(list(market.iids))
+    venue.subscribed.add(market.condition_id)
+    feed.play_until(at(feed, 90))
+
+    # Current-boot 5-share BUY + prior-boot 10-share reconcile must net to 15 shares on token 1.
+    acct = venue.get_or_create("net-acct", 1000.0)
+    buy_po = place(venue, market, acct, 1, 0.43, shares=5.0, cid="cur-buy")
+    feed.play_until(at(feed, 105))
+    assert buy_po.cogni_status == "filled"
+    fills_before = len(recorded_fills)
+
+    reconciled, open_shares = acct.reconcile_position(
+        instrument=feed.instrument(market.iids[1]),
+        shares=10.0,
+        avg_price=0.40,
+        ts_ns=feed.now_ns(),
+        condition_id=market.condition_id,
+        token_id=market.token_ids[1],
+    )
+    assert reconciled is True
+    assert open_shares == pytest.approx(15.0)
+    assert len(recorded_fills) == fills_before
+    assert list(acct.orders.keys()) == [buy_po.order_id]
+    assert [h["order_id"] for h in acct.history(50)] == [buy_po.order_id]
+
+    # A 15-share post-only SELL at the ask must now be accepted cleanly under NETTING.
+    ask = feed.book(market.iids[1]).best_ask_price().as_double()
+    sell_po = acct.place(
+        instrument=feed.instrument(market.iids[1]),
+        side="SELL",
+        size_usdc=round(15.0 * ask, 6),
+        limit_price=ask,
+        post_only=True,
+        client_order_id="net-sell-15",
+        market_id=f"prediction-market:polymarket:{market.condition_id}",
+        token_id=market.token_ids[1],
+        outcome="1",
+        now_iso="2026-12-20T01:39:30Z",
+    )
+    assert sell_po.cogni_status == "open"
+
+    # Low free cash deficit guard: $10 seed reconciling 50 shares @ $0.50 ($25 notional) never faults.
+    low = venue.get_or_create("low-cash", 10.0)
+    venue.prepare(low, market)
+    ok, low_shares = low.reconcile_position(
+        instrument=feed.instrument(market.iids[0]),
+        shares=50.0,
+        avg_price=0.50,
+        ts_ns=feed.now_ns(),
+        condition_id=market.condition_id,
+        token_id=market.token_ids[0],
+    )
+    assert ok is True
+    assert low.faulted is None
+    assert low_shares == pytest.approx(50.0)
+    assert low.balance()["cash"] >= 0.0
+
+    # Dust-rounding below instrument step marks flat and never passes 0 to OrderFilled.
+    dust = venue.get_or_create("dust-acct", 100.0)
+    venue.prepare(dust, market)
+    dust_ok, dust_shares = dust.reconcile_position(
+        instrument=feed.instrument(market.iids[0]),
+        shares=1e-9,
+        avg_price=0.50,
+        ts_ns=feed.now_ns(),
+        condition_id=market.condition_id,
+        token_id=market.token_ids[0],
+    )
+    assert dust_ok is False
+    assert dust_shares == 0.0
+    assert dust.is_reconciled(market.iids[0]) is True
+    assert dust.faulted is None

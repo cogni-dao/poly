@@ -90,6 +90,7 @@ MAKER_ACTION_SECONDS = 10.0
 ENGINE_VERSION = nautilus_trader.__version__
 MAKER_ADMISSION = "exact-token-post-only-v1"
 TAKER_FOK = "fok-max-price-v1"
+POSITION_RECONCILIATION = "reconcile-position-v1"
 
 # Per-process boot id. Every order id embeds it, every response carries it.
 # No paper state survives a restart (no store yet; task.1791071141 owns one),
@@ -177,6 +178,26 @@ class PlaceOrderRequest(BaseModel):
     size_usdc: float = Field(..., gt=0)
     limit_price: float = Field(..., gt=0)
     attributes: Optional[dict[str, Any]] = None
+
+
+class ReconcilePositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    starting_balance_usdc: float = Field(..., gt=0, allow_inf_nan=False)
+    expected_boot_id: Optional[str] = None
+    action_deadline_at_ms: Optional[StrictInt] = Field(None, gt=0)
+    market_id: str = Field(..., min_length=1)
+    token_id: str = Field(..., min_length=1)
+    shares: float = Field(..., ge=0, allow_inf_nan=False)
+    avg_price: Optional[float] = Field(None, gt=0, lt=1, allow_inf_nan=False)
+
+    @field_validator("starting_balance_usdc", "shares", "avg_price", mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("must be a finite number, not a boolean")
+        return v
 
 
 class ReplayAdvanceRequest(BaseModel):
@@ -821,7 +842,7 @@ def create_app(
     @app.get("/version")
     async def version() -> dict[str, Any]:
         current = app.state.venue
-        return {
+        body: dict[str, Any] = {
             "buildSha": BUILD_SHA,
             "bootId": _active_boot_id(),
             "makerAdmission": MAKER_ADMISSION,
@@ -833,6 +854,74 @@ def create_app(
             "cancelLatencyMs": current.cancel_latency_ms if current is not None else CANCEL_LATENCY_MS,
             "makerRebateEnabled": current.maker_rebate_enabled if current is not None else MAKER_REBATE_ENABLED,
         }
+        if app.state.feed_mode == "live":
+            body["positionReconciliation"] = POSITION_RECONCILIATION
+        return body
+
+    @app.post("/reconcile-position-v1")
+    async def reconcile_position(req: ReconcilePositionRequest) -> dict[str, Any]:
+        if app.state.feed_mode == "catalog":
+            raise HTTPException(status_code=404, detail="catalog_mode_disabled")
+        active_boot = _active_boot_id()
+        if req.expected_boot_id is not None:
+            if not _BOOT_ID_SHAPE.fullmatch(req.expected_boot_id):
+                raise HTTPException(status_code=422, detail="paper_reconcile_invalid")
+            if req.expected_boot_id != active_boot:
+                raise HTTPException(status_code=409, detail="boot_id_mismatch")
+        if req.shares > 0 and req.avg_price is None:
+            raise HTTPException(status_code=422, detail="paper_reconcile_invalid")
+        raw_condition = (
+            req.market_id[len(MARKET_ID_PREFIX):]
+            if req.market_id.startswith(MARKET_ID_PREFIX)
+            else req.market_id
+        )
+        if not _CONDITION_SHAPE.fullmatch(raw_condition):
+            raise HTTPException(status_code=422, detail="paper_market_unavailable")
+        deadline = _deadline(req.action_deadline_at_ms, MAKER_ACTION_SECONDS)
+        venue = venue_of()
+        account = account_of(venue, req.account_id, req.starting_balance_usdc)
+        try:
+            market = await venue.market(raw_condition, deadline)
+            iid = market.iid_for_token(req.token_id)
+            if iid is None:
+                raise VenueError(422, "paper_reconcile_invalid", "token_not_in_market")
+            if account.is_reconciled(iid):
+                return {
+                    "bootId": active_boot,
+                    "reconciled": False,
+                    "alreadyReconciled": True,
+                    "shares": account.open_position_shares(iid),
+                }
+            if req.shares == 0:
+                reconciled_now, open_shares = account.mark_reconciled_flat(iid)
+                return {
+                    "bootId": active_boot,
+                    "reconciled": reconciled_now,
+                    "alreadyReconciled": not reconciled_now,
+                    "shares": open_shares,
+                }
+            if not await venue.wait_ready(market, deadline):
+                raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+            deadline.remaining()
+            venue.prepare(account, market)
+            reconciled_now, open_shares = account.reconcile_position(
+                instrument=venue.feed.instrument(iid),
+                shares=req.shares,
+                avg_price=float(req.avg_price),
+                ts_ns=venue.feed.now_ns(),
+                condition_id=raw_condition,
+                token_id=req.token_id,
+            )
+            return {
+                "bootId": active_boot,
+                "reconciled": reconciled_now,
+                "alreadyReconciled": not reconciled_now,
+                "shares": open_shares,
+            }
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        except VenueError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
 
     @app.post("/replay/advance-v1")
     async def replay_advance(request: Request) -> dict[str, Any]:

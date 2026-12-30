@@ -96,6 +96,7 @@ def test_health_readiness_version_and_boot_header(client):
         "placeLatencyMs": 0,
         "cancelLatencyMs": 0,
         "makerRebateEnabled": False,
+        "positionReconciliation": "reconcile-position-v1",
     }
     assert client.get("/readyz").json()["feed"]["subscribed"] == 2
 
@@ -523,3 +524,130 @@ def test_live_cancel_pending_fill_during_transit_sleep(monkeypatch: pytest.Monke
         assert receipt["status"] == "filled"
         assert "maker_rebate_usdc" not in receipt["attributes"]
         assert client.get("/balance", params={"account_id": "acct-1"}).json()["cash"] == pytest.approx(SEED - 4.3)
+
+
+# ─── Restart position reconciliation (bug.5372) ─────────────────────────────
+
+
+def _make_tape_client(feed: TapeFeed):
+    async def source(condition_id, deadline):
+        return feed.market_record
+
+    return server.create_app(feed=feed, market_source=source)
+
+
+def test_restart_reconcile_allows_post_only_sell_and_prevents_double_sell(monkeypatch: pytest.MonkeyPatch):
+    # Boot 1: fill a 10-share BUY on Bills (token 1) at 0.43.
+    feed1 = TapeFeed()
+    boot1 = "111111111111"
+    monkeypatch.setattr(server, "BOOT_ID", boot1)
+    with TestClient(_make_tape_client(feed1)) as c1:
+        c1.feed = feed1
+        c1.portal.call(feed1.subscribe, feed1.iids)
+        c1.portal.call(feed1.play_until, at(feed1, 90))
+        buy = c1.post("/place-maker-order-v1", json=maker_body(c1, 1, 0.43, cid="b1-buy", shares=10.0))
+        assert buy.status_code == 200, buy.text
+        c1.portal.call(feed1.play_until, at(feed1, 105))
+        assert c1.get(f"/orders/{buy.json()['order_id']}", params=ACCOUNT).json()["status"] == "filled"
+        assert c1.get("/portfolio", params={"account_id": "acct-1"}).json()[0]["shares"] == pytest.approx(10.0)
+
+    # Boot 2 (simulated restart): fresh in-memory engine loses Boot 1 position.
+    feed2 = TapeFeed()
+    boot2 = "222222222222"
+    monkeypatch.setattr(server, "BOOT_ID", boot2)
+    with TestClient(_make_tape_client(feed2)) as c2:
+        c2.feed = feed2
+        c2.portal.call(feed2.subscribe, feed2.iids)
+        c2.portal.call(feed2.play_until, at(feed2, 60))
+        bears_bid = best(c2, 0, "bid")
+        bears_ask = best(c2, 0, "ask")
+        sell_px = max(bears_ask, round(bears_bid + 0.01, 4))
+
+        def sell_body(cid: str, shares: float = 10.0):
+            body = maker_body(c2, 0, sell_px, cid=cid, shares=shares)
+            body["side"] = "SELL"
+            return body
+
+        # Without reconciliation, REDUCE_ONLY SELL is refused 422.
+        refused = c2.post("/place-maker-order-v1", json=sell_body("pre-recon-sell"))
+        assert refused.status_code == 422
+        assert refused.json()["detail"] == "paper_maker_admission_refused"
+
+        # Reconcile prior-boot held 10 shares of Bears (token 0).
+        recon_payload = {
+            **ACCOUNT,
+            "expected_boot_id": boot2,
+            "market_id": f"prediction-market:polymarket:{condition(c2)}",
+            "token_id": token(c2, 0),
+            "shares": 10.0,
+            "avg_price": 0.50,
+        }
+        r1 = c2.post("/reconcile-position-v1", json=recon_payload)
+        assert r1.status_code == 200, r1.text
+        assert r1.json() == {"bootId": boot2, "reconciled": True, "alreadyReconciled": False, "shares": pytest.approx(10.0)}
+
+        # Second reconcile call on same boot is idempotent (no doubling).
+        r2 = c2.post("/reconcile-position-v1", json=recon_payload)
+        assert r2.status_code == 200, r2.text
+        assert r2.json() == {"bootId": boot2, "reconciled": False, "alreadyReconciled": True, "shares": pytest.approx(10.0)}
+        assert c2.get("/portfolio", params={"account_id": "acct-1"}).json()[0]["shares"] == pytest.approx(10.0)
+
+        # Synthetic hydration creates zero fake receipts or history rows.
+        assert c2.get("/orders", params=ACCOUNT).json() == []
+        assert c2.get("/history", params={"account_id": "acct-1"}).json() == []
+
+        # Post-only SELL now rests, fills on the +104.54s Bears BUYER print with 0 maker fee, and flattens.
+        sell_resp = c2.post("/place-maker-order-v1", json=sell_body("post-recon-sell"))
+        assert sell_resp.status_code == 200, sell_resp.text
+        sell_oid = sell_resp.json()["order_id"]
+        c2.portal.call(feed2.play_until, feed2.frames[-1][0])
+        sell_receipt = c2.get(f"/orders/{sell_oid}", params=ACCOUNT).json()
+        assert sell_receipt["status"] == "filled"
+        assert sell_receipt["total_shares"] == pytest.approx(10.0)
+        assert sell_receipt["fees_usdc"] == 0.0
+        assert sell_receipt["attributes"]["liquidity"] == ["MAKER"]
+        assert c2.get("/portfolio", params={"account_id": "acct-1"}).json() == []
+
+        # Re-calling reconcile after close must NOT reopen the position; second SELL stays refused (NEVER_SHORT).
+        r3 = c2.post("/reconcile-position-v1", json=recon_payload)
+        assert r3.status_code == 200
+        assert r3.json() == {"bootId": boot2, "reconciled": False, "alreadyReconciled": True, "shares": 0.0}
+        second_sell = c2.post("/place-maker-order-v1", json=sell_body("after-close-sell"))
+        assert second_sell.status_code == 422
+        assert second_sell.json()["detail"] == "paper_maker_admission_refused"
+
+
+def test_reconcile_position_validation_flat_and_boot_mismatch(client):
+    cid = condition(client)
+    tok = token(client, 0)
+    base = {
+        **ACCOUNT,
+        "market_id": f"prediction-market:polymarket:{cid}",
+        "token_id": tok,
+        "shares": 5.0,
+        "avg_price": 0.45,
+    }
+    mismatch = client.post("/reconcile-position-v1", json={**base, "expected_boot_id": "aaaaaaaaaaaa"})
+    assert mismatch.status_code == 409 and mismatch.json()["detail"] == "boot_id_mismatch"
+    assert client.get("/portfolio", params={"account_id": "acct-1"}).json() == []
+
+    for bad in (
+        {**base, "expected_boot_id": "not-hex"},
+        {**base, "shares": -1.0},
+        {**base, "shares": True},
+        {**base, "avg_price": None},
+        {**base, "avg_price": 0.0},
+        {**base, "avg_price": 1.0},
+        {**base, "avg_price": True},
+        {**base, "token_id": "unknown-token"},
+        {**base, "extra_field": 1},
+    ):
+        resp = client.post("/reconcile-position-v1", json=bad)
+        assert resp.status_code == 422, (bad, resp.text)
+
+    # Reconciling flat (shares=0) succeeds and keeps NEVER_SHORT active.
+    flat = client.post("/reconcile-position-v1", json={**ACCOUNT, "market_id": f"prediction-market:polymarket:{cid}", "token_id": tok, "shares": 0.0})
+    assert flat.status_code == 200 and flat.json() == {"bootId": server.BOOT_ID, "reconciled": True, "alreadyReconciled": False, "shares": 0.0}
+    sell_body = maker_body(client, 0, best(client, 0, "ask"), cid="flat-sell", shares=5.0)
+    sell_body["side"] = "SELL"
+    assert client.post("/place-maker-order-v1", json=sell_body).status_code == 422
