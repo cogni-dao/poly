@@ -16,56 +16,103 @@
  * @public
  */
 
+import {
+	CredentialRateLimitedError,
+	CredentialStoreUnavailableError,
+	credentialErrorHttp,
+	isRevocableKey,
+	storeFailureFields,
+	V1SupersededError,
+} from "@cogni/agent-grants/credentials";
 import type { SessionUser } from "@cogni/node-shared";
 import { type NextRequest, NextResponse } from "next/server";
 import type { Container } from "@/bootstrap/container";
 import { withRootSpan } from "@/bootstrap/otel";
 import { ServiceAuthUnavailableError } from "@/bootstrap/service-auth-error";
 import {
-  createRequestContext,
-  httpRequestDurationMs,
-  httpRequestsTotal,
-  logRequestEnd,
-  logRequestError,
-  logRequestStart,
-  makeLogger,
-  type RequestContext,
-  statusBucket,
+	createRequestContext,
+	EVENT_NAMES,
+	httpRequestDurationMs,
+	httpRequestsTotal,
+	logRequestEnd,
+	logRequestError,
+	logRequestStart,
+	makeLogger,
+	type RequestContext,
+	statusBucket,
 } from "@/shared/observability";
 
+function bearerFromHeader(authHeader: string | null): string | null {
+	if (!authHeader?.toLowerCase().startsWith("bearer ")) return null;
+	const token = authHeader.slice(7).trimStart();
+	return token || null;
+}
+
+/** One warning line for a credential outcome answered before the handler. Never logs keys, hashes, or SQL messages. */
+function logCredentialRefusal(
+	log: RequestContext["log"],
+	error: unknown,
+	routeId: string,
+): void {
+	if (error instanceof V1SupersededError) {
+		log.warn(
+			{
+				event: EVENT_NAMES.AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED,
+				routeId,
+				userId: error.userId,
+			},
+			EVENT_NAMES.AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED,
+		);
+	} else if (error instanceof CredentialRateLimitedError) {
+		log.warn(
+			{ event: EVENT_NAMES.AGENT_CREDENTIAL_RATE_LIMITED, routeId },
+			EVENT_NAMES.AGENT_CREDENTIAL_RATE_LIMITED,
+		);
+	} else if (error instanceof CredentialStoreUnavailableError) {
+		log.warn(
+			{
+				event: EVENT_NAMES.AGENT_CREDENTIAL_STORE_UNAVAILABLE,
+				routeId,
+				...storeFailureFields(error),
+			},
+			EVENT_NAMES.AGENT_CREDENTIAL_STORE_UNAVAILABLE,
+		);
+	}
+}
+
 type AuthRequiredHandler<TContext = unknown> = (
-  ctx: RequestContext,
-  request: NextRequest,
-  sessionUser: SessionUser,
-  context?: TContext
+	ctx: RequestContext,
+	request: NextRequest,
+	sessionUser: SessionUser,
+	context?: TContext,
 ) => Promise<NextResponse>;
 
 type AuthOptionalHandler<TContext = unknown> = (
-  ctx: RequestContext,
-  request: NextRequest,
-  sessionUser: SessionUser | null,
-  context?: TContext
+	ctx: RequestContext,
+	request: NextRequest,
+	sessionUser: SessionUser | null,
+	context?: TContext,
 ) => Promise<NextResponse>;
 
 type AuthRequiredOptions = {
-  routeId: string;
-  auth: {
-    mode: "required";
-    getSessionUser: () => Promise<SessionUser | null>;
-  };
+	routeId: string;
+	auth: {
+		mode: "required";
+		getSessionUser: () => Promise<SessionUser | null>;
+	};
 };
 
 type AuthOptionalOptions = {
-  routeId: string;
-  auth: {
-    mode: "optional";
-    getSessionUser: () => Promise<SessionUser | null>;
-  };
+	routeId: string;
+	auth: {
+		mode: "optional";
+		getSessionUser: () => Promise<SessionUser | null>;
+	};
 };
 
 type AuthNoneOptions = {
-  routeId: string;
-  auth?: { mode: "none" };
+	routeId: string;
+	auth?: { mode: "none" };
 };
 
 type WrapOptions = AuthRequiredOptions | AuthOptionalOptions | AuthNoneOptions;
@@ -106,158 +153,189 @@ type WrapOptions = AuthRequiredOptions | AuthOptionalOptions | AuthNoneOptions;
  */
 // Overload: mode "required" → handler receives SessionUser (non-null)
 export function wrapRouteHandlerWithLogging<TContext = unknown>(
-  options: AuthRequiredOptions,
-  handler: AuthRequiredHandler<TContext>
+	options: AuthRequiredOptions,
+	handler: AuthRequiredHandler<TContext>,
 ): (request: NextRequest, context?: TContext) => Promise<NextResponse>;
 // Overload: mode "optional" or "none" → handler receives SessionUser | null
 export function wrapRouteHandlerWithLogging<TContext = unknown>(
-  options: AuthOptionalOptions | AuthNoneOptions,
-  handler: AuthOptionalHandler<TContext>
+	options: AuthOptionalOptions | AuthNoneOptions,
+	handler: AuthOptionalHandler<TContext>,
 ): (request: NextRequest, context?: TContext) => Promise<NextResponse>;
 // Implementation
 export function wrapRouteHandlerWithLogging<TContext = unknown>(
-  options: WrapOptions,
-  handler: AuthRequiredHandler<TContext> | AuthOptionalHandler<TContext>
+	options: WrapOptions,
+	handler: AuthRequiredHandler<TContext> | AuthOptionalHandler<TContext>,
 ): (request: NextRequest, context?: TContext) => Promise<NextResponse> {
-  return async (
-    request: NextRequest,
-    context?: TContext
-  ): Promise<NextResponse> => {
-    // Dynamic import: breaks Turbopack's per-route static module graph tracing
-    // of the entire DI composition root (spike.0203 — was causing 6GB RSS in dev).
-    let container: Container;
-    let unhandledErrorPolicy: "rethrow" | "respond_500";
+	return async (
+		request: NextRequest,
+		context?: TContext,
+	): Promise<NextResponse> => {
+		// Dynamic import: breaks Turbopack's per-route static module graph tracing
+		// of the entire DI composition root (spike.0203 — was causing 6GB RSS in dev).
+		let container: Container;
+		let unhandledErrorPolicy: "rethrow" | "respond_500";
 
-    try {
-      const mod = await import("@/bootstrap/container");
-      container = mod.getContainer();
-      unhandledErrorPolicy = container.config.unhandledErrorPolicy;
-    } catch (bootError) {
-      // Container init failed (env validation, missing secrets, etc.)
-      // Return structured 503 so /readyz never returns an empty 500.
-      const fallbackLog = makeLogger({ component: "wrapRouteHandler" });
-      fallbackLog.error(
-        {
-          errorCode: "CONTAINER_INIT_FAILED",
-          err:
-            bootError instanceof Error ? bootError.message : String(bootError),
-        },
-        "container initialization failed — returning 503"
-      );
-      return new NextResponse(
-        JSON.stringify({
-          status: "error",
-          reason: "CONTAINER_INIT_FAILED",
-          message:
-            bootError instanceof Error
-              ? bootError.message
-              : "Unknown container initialization error",
-        }),
-        {
-          status: 503,
-          headers: { "content-type": "application/json" },
-        }
-      );
-    }
+		try {
+			const mod = await import("@/bootstrap/container");
+			container = mod.getContainer();
+			unhandledErrorPolicy = container.config.unhandledErrorPolicy;
+		} catch (bootError) {
+			// Container init failed (env validation, missing secrets, etc.)
+			// Return structured 503 so /readyz never returns an empty 500.
+			const fallbackLog = makeLogger({ component: "wrapRouteHandler" });
+			fallbackLog.error(
+				{
+					errorCode: "CONTAINER_INIT_FAILED",
+					err:
+						bootError instanceof Error ? bootError.message : String(bootError),
+				},
+				"container initialization failed — returning 503",
+			);
+			return new NextResponse(
+				JSON.stringify({
+					status: "error",
+					reason: "CONTAINER_INIT_FAILED",
+					message:
+						bootError instanceof Error
+							? bootError.message
+							: "Unknown container initialization error",
+				}),
+				{
+					status: 503,
+					headers: { "content-type": "application/json" },
+				},
+			);
+		}
 
-    // Fetch session based on auth mode. An unreachable trusted-home JWKS answers 503, never 401.
-    let sessionUser: SessionUser | null = null;
-    if (options.auth && options.auth.mode !== "none") {
-      try {
-        sessionUser = await options.auth.getSessionUser();
-      } catch (error) {
-        if (error instanceof ServiceAuthUnavailableError) {
-          return NextResponse.json(
-            { error: "authz_unavailable", errorCode: "authz_unavailable" },
-            { status: 503, headers: { "cache-control": "no-store" } }
-          );
-        }
-        throw error;
-      }
-    }
+		// Wrap entire request in OTel root span for distributed tracing.
+		// Resolve session inside the span so credential outcomes (401 v1_superseded, 429 rate_limited, 503 authz_unavailable)
+		// are logged, measured, and traced once like every other response.
+		return withRootSpan(
+			`${request.method} ${options.routeId}`,
+			{ route_id: options.routeId },
+			async ({ traceId, span }) => {
+				const start = performance.now();
 
-    // Wrap entire request in OTel root span for distributed tracing
-    // Per AI_SETUP_SPEC.md: root span bound to context via context.with()
-    return withRootSpan(
-      `${request.method} ${options.routeId}`,
-      { route_id: options.routeId },
-      async ({ traceId, span }) => {
-        const ctx = createRequestContext(
-          { baseLog: container.log, clock: container.clock },
-          request,
-          {
-            routeId: options.routeId,
-            traceId,
-            session: sessionUser ?? undefined,
-          }
-        );
+				let sessionUser: SessionUser | null = null;
+				let sessionError: unknown;
+				if (options.auth && options.auth.mode !== "none") {
+					try {
+						sessionUser = await options.auth.getSessionUser();
+					} catch (error) {
+						sessionError = error;
+					}
+				}
 
-        // Per AI_SETUP_SPEC.md: request_id must be on root span for trace-log correlation
-        span.setAttribute("request_id", ctx.reqId);
+				const ctx = createRequestContext(
+					{ baseLog: container.log, clock: container.clock },
+					request,
+					{
+						routeId: options.routeId,
+						traceId,
+						session: sessionUser ?? undefined,
+					},
+				);
 
-        logRequestStart(ctx.log);
-        const start = performance.now();
+				// Per AI_SETUP_SPEC.md: request_id must be on root span for trace-log correlation
+				span.setAttribute("request_id", ctx.reqId);
 
-        // Track response for metrics/logging (captured in try/catch, used in finally)
-        let responseStatus = 500;
-        let response: NextResponse;
+				logRequestStart(ctx.log);
 
-        try {
-          // Check session requirement before calling handler
-          if (options.auth?.mode === "required" && !sessionUser) {
-            responseStatus = 401;
-            response = NextResponse.json(
-              { error: "Session required" },
-              { status: responseStatus }
-            );
-            return response;
-          }
+				// Track response for metrics/logging (captured in try/catch, used in finally)
+				let responseStatus = 500;
+				let response: NextResponse;
 
-          // Safe cast: for mode "required", the guard above returns 401 if null.
-          // For mode "optional"/"none", handlers accept null. Either way, this is sound.
-          response = await (handler as AuthOptionalHandler<TContext>)(
-            ctx,
-            request,
-            sessionUser,
-            context
-          );
-          responseStatus = response.status;
-          return response;
-        } catch (error) {
-          // Wrapper only catches unhandled errors - route should handle domain errors
-          responseStatus = 500;
-          logRequestError(ctx.log, error, "INTERNAL_SERVER_ERROR");
+				try {
+					if (sessionError !== undefined) {
+						if (sessionError instanceof ServiceAuthUnavailableError) {
+							responseStatus = 503;
+							response = NextResponse.json(
+								{ error: "authz_unavailable", errorCode: "authz_unavailable" },
+								{
+									status: responseStatus,
+									headers: { "cache-control": "no-store" },
+								},
+							);
+							return response;
+						}
+						const refusal = credentialErrorHttp(sessionError);
+						if (!refusal) throw sessionError;
+						logCredentialRefusal(ctx.log, sessionError, options.routeId);
+						responseStatus = refusal.status;
+						response = NextResponse.json(refusal.body, {
+							status: refusal.status,
+							headers: { ...refusal.headers },
+						});
+						return response;
+					}
 
-          if (unhandledErrorPolicy === "rethrow") {
-            throw error;
-          }
+					// Check session requirement before calling handler
+					if (options.auth?.mode === "required" && !sessionUser) {
+						responseStatus = 401;
+						const bearer = bearerFromHeader(
+							request.headers.get("authorization"),
+						);
+						if (bearer && isRevocableKey(bearer)) {
+							ctx.log.warn(
+								{
+									event: EVENT_NAMES.AGENT_CREDENTIAL_INVALID_DENIED,
+									routeId: options.routeId,
+								},
+								EVENT_NAMES.AGENT_CREDENTIAL_INVALID_DENIED,
+							);
+						}
+						response = NextResponse.json(
+							{ error: "Session required" },
+							{ status: responseStatus },
+						);
+						return response;
+					}
 
-          // respond_500: convert to 500 for production safety
-          response = NextResponse.json(
-            { error: "Internal server error" },
-            { status: responseStatus }
-          );
-          return response;
-        } finally {
-          // Always log request end exactly once and record metrics
-          const durationMs = performance.now() - start;
+					// Safe cast: for mode "required", the guard above returns 401 if null.
+					// For mode "optional"/"none", handlers accept null. Either way, this is sound.
+					response = await (handler as AuthOptionalHandler<TContext>)(
+						ctx,
+						request,
+						sessionUser,
+						context,
+					);
+					responseStatus = response.status;
+					return response;
+				} catch (error) {
+					// Wrapper only catches unhandled errors - route should handle domain errors
+					responseStatus = 500;
+					logRequestError(ctx.log, error, "INTERNAL_SERVER_ERROR");
 
-          logRequestEnd(ctx.log, { status: responseStatus, durationMs });
+					if (unhandledErrorPolicy === "rethrow") {
+						throw error;
+					}
 
-          // Skip metrics recording for scraper endpoint to avoid polluting user traffic metrics
-          if (options.routeId !== "meta.metrics") {
-            httpRequestsTotal.inc({
-              route: options.routeId,
-              method: request.method,
-              status: statusBucket(responseStatus),
-            });
-            httpRequestDurationMs.observe(
-              { route: options.routeId, method: request.method },
-              durationMs
-            );
-          }
-        }
-      }
-    );
-  };
+					// respond_500: convert to 500 for production safety
+					response = NextResponse.json(
+						{ error: "Internal server error" },
+						{ status: responseStatus },
+					);
+					return response;
+				} finally {
+					// Always log request end exactly once and record metrics
+					const durationMs = performance.now() - start;
+
+					logRequestEnd(ctx.log, { status: responseStatus, durationMs });
+
+					// Skip metrics recording for scraper endpoint to avoid polluting user traffic metrics
+					if (options.routeId !== "meta.metrics") {
+						httpRequestsTotal.inc({
+							route: options.routeId,
+							method: request.method,
+							status: statusBucket(responseStatus),
+						});
+						httpRequestDurationMs.observe(
+							{ route: options.routeId, method: request.method },
+							durationMs,
+						);
+					}
+				}
+			},
+		);
+	};
 }
