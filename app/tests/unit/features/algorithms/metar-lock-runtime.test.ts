@@ -41,6 +41,7 @@ import {
 	createAlgorithmApplyHandler,
 	mapMakerControlRow,
 } from "@/features/capability-plane/algorithm-control-handler";
+import { EVENT_NAMES } from "@/shared/observability/events";
 import { metarLockTargetId } from "@/shared/util/poly-target-id";
 
 const IMPL_REV = "0123456789abcdef0123456789abcdef01234567";
@@ -703,6 +704,76 @@ describe("startMetarLockLane scoped event/market caps and halt handling", () => 
 			ownOrders: [],
 		});
 		expect(dec.status).not.toBe("blocked");
+	});
+
+	it("forwards warnings, pagesFetched, and eventsScanned onto poly.metar_lock.slate logs", async () => {
+		const policy = makePolicy({ maxMarkets: 1 });
+		const emptyReading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [],
+			marks: [],
+			trackScopedOpenCost: true,
+		});
+		const guard = createAssignmentRiskGuard({
+			limits: { ...policy.risk, startMs: BASE_NOW_MS - 86_400_000 },
+			read: async () => emptyReading,
+		});
+		const logger = makeLogger();
+		const infoSpy = logger.info as ReturnType<typeof vi.fn>;
+		let nextSnapshot = {
+			selectorVersion: "metar-weather-ranker/v1",
+			scanComplete: true,
+			warnings: [] as readonly string[],
+			pagesFetched: 3,
+			eventsScanned: 259,
+			candidates: [candidate(COND_A, "98765", "highest-temp-milan", 1)],
+		};
+		const lane = startMetarLockLane({
+			billingAccountId: "acct-1",
+			assignmentId: "metar-lock:preview",
+			policy,
+			guard,
+			logger,
+			pollMs: 60_000,
+			now: () => BASE_NOW_MS,
+			getCandidates: async () => nextSnapshot,
+			startSlot: async () => ({ stop: async () => {} }),
+		});
+
+		await lane.pollNow();
+		expect(infoSpy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: EVENT_NAMES.POLY_METAR_LOCK_SLATE,
+				scan_complete: true,
+				warnings: [],
+				pages_fetched: 3,
+				events_scanned: 259,
+			}),
+			"metar-lock slate refreshed",
+		);
+
+		infoSpy.mockClear();
+		nextSnapshot = {
+			selectorVersion: "metar-weather-ranker/v1",
+			scanComplete: false,
+			warnings: ["gamma_weather_http_502"],
+			pagesFetched: 1,
+			eventsScanned: 100,
+			candidates: [],
+		};
+		await lane.pollNow();
+		expect(infoSpy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: EVENT_NAMES.POLY_METAR_LOCK_SLATE,
+				scan_complete: false,
+				warnings: ["gamma_weather_http_502"],
+				pages_fetched: 1,
+				events_scanned: 100,
+			}),
+			"metar-lock slate refreshed",
+		);
+		await lane.stop();
 	});
 });
 

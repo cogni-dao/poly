@@ -7,7 +7,7 @@
  *   and extracts `MetarWeatherCandidateInput` plus slot metadata for
  *   `poly.metar-lock`.
  * Scope: Adapter I/O only. Zero planner/selector/algorithm-family imports.
- * Side-effects: outbound HTTP GET to Gamma `/events`.
+ * Side-effects: outbound HTTP GET to Gamma `/events/keyset`.
  * Links: https://poly.cognidao.org/knowledge/market-selector-contract,
  *   work/items/story.5073
  * @public
@@ -259,7 +259,8 @@ export function createMetarWeatherUniverseSource(args?: {
 			const items: MetarWeatherUniverseItem[] = [];
 			const seen = new Set<string>();
 			const seenEventKeys = new Set<string>();
-			let offset = 0;
+			const seenCursors = new Set<string>();
+			let afterCursor: string | null = null;
 			let fetchedEvents = 0;
 			let pagesFetched = 0;
 			let scanComplete = false;
@@ -281,7 +282,18 @@ export function createMetarWeatherUniverseSource(args?: {
 				const timer = setTimeout(() => controller.abort(), pageTimeoutMs);
 				let raw: unknown;
 				try {
-					const url = `${gammaBaseUrl}/events?active=true&closed=false&limit=${pageLimit}&offset=${offset}&order=id&ascending=true&tag_slug=weather`;
+					const params = new URLSearchParams({
+						active: "true",
+						closed: "false",
+						limit: String(pageLimit),
+						order: "id",
+						ascending: "true",
+						tag_slug: "weather",
+					});
+					if (afterCursor !== null) {
+						params.set("after_cursor", afterCursor);
+					}
+					const url = `${gammaBaseUrl}/events/keyset?${params.toString()}`;
 					const res = await fetchFn(url, {
 						method: "GET",
 						signal: controller.signal,
@@ -314,16 +326,35 @@ export function createMetarWeatherUniverseSource(args?: {
 				} finally {
 					clearTimeout(timer);
 				}
-				if (!Array.isArray(raw)) {
-					warnings.push("gamma_weather_not_array");
+				if (
+					raw === null ||
+					typeof raw !== "object" ||
+					Array.isArray(raw) ||
+					!Array.isArray((raw as { events?: unknown }).events)
+				) {
+					warnings.push("gamma_weather_invalid_envelope");
 					break;
 				}
+				const rawEvents = (raw as { events: unknown[] }).events;
+				const rawNextCursor = (raw as { next_cursor?: unknown }).next_cursor;
+				if (
+					rawNextCursor !== undefined &&
+					rawNextCursor !== null &&
+					typeof rawNextCursor !== "string"
+				) {
+					warnings.push("gamma_weather_invalid_cursor");
+					break;
+				}
+				const nextCursor =
+					typeof rawNextCursor === "string" && rawNextCursor.trim().length > 0
+						? rawNextCursor.trim()
+						: null;
 
 				pagesFetched += 1;
-				fetchedEvents += raw.length;
+				fetchedEvents += rawEvents.length;
 				let newEventKeysOnPage = 0;
 
-				for (const entry of raw) {
+				for (const entry of rawEvents) {
 					const evParsed = GammaWeatherEventSchema.safeParse(entry);
 					if (!evParsed.success) continue;
 					const ev = evParsed.data;
@@ -400,11 +431,15 @@ export function createMetarWeatherUniverseSource(args?: {
 					}
 				}
 
-				if (raw.length < pageLimit) {
+				if (nextCursor === null) {
 					scanComplete = true;
 					break;
 				}
-				if (newEventKeysOnPage === 0) {
+				if (
+					seenCursors.has(nextCursor) ||
+					rawEvents.length === 0 ||
+					newEventKeysOnPage === 0
+				) {
 					warnings.push("gamma_weather_pagination_stalled");
 					break;
 				}
@@ -412,7 +447,8 @@ export function createMetarWeatherUniverseSource(args?: {
 					warnings.push("gamma_weather_truncated");
 					break;
 				}
-				offset += raw.length;
+				seenCursors.add(nextCursor);
+				afterCursor = nextCursor;
 			}
 
 			return {

@@ -4065,6 +4065,13 @@ function createContainer(): Container {
 								return {
 									selectorVersion: out.snapshot.selectorVersion,
 									scanComplete: out.snapshot.scanComplete,
+									warnings: out.snapshot.warnings,
+									...(out.snapshot.pagesFetched !== undefined
+										? { pagesFetched: out.snapshot.pagesFetched }
+										: {}),
+									...(out.snapshot.eventsScanned !== undefined
+										? { eventsScanned: out.snapshot.eventsScanned }
+										: {}),
 									candidates: out.snapshot.candidates.map((c) => ({
 										conditionId: c.item.conditionId,
 										rank: c.rank,

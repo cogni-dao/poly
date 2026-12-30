@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 CACHE_META_FILE = ".cache-meta.json"
-DEFAULT_MAX_WORKERS = 8
-MAX_ALLOWED_WORKERS = 16
+DEFAULT_MAX_WORKERS = 32
+MAX_ALLOWED_WORKERS = 64
 
 ENV_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+/$")
 BOOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]*$")
@@ -119,7 +119,7 @@ def make_s3_client(cfg: Mapping[str, str], *, max_workers: int = DEFAULT_MAX_WOR
             retries={"max_attempts": 2, "mode": "standard"},
             connect_timeout=15,
             read_timeout=60,
-            max_pool_connections=max(16, workers + 4),
+            max_pool_connections=max(32, workers + 8),
         ),
     )
 
@@ -145,6 +145,7 @@ RETRYABLE_S3_CODES = frozenset({
     "ThrottlingException",
 })
 RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 412, 416})
 
 
 def _is_retryable_download_error(exc: BaseException) -> bool:
@@ -154,9 +155,33 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
         if isinstance(err, Mapping) and str(err.get("Code") or "") in RETRYABLE_S3_CODES:
             return True
         meta = response.get("ResponseMetadata") or {}
-        if isinstance(meta, Mapping) and meta.get("HTTPStatusCode") in RETRYABLE_HTTP_STATUSES:
+        status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
+        if status in RETRYABLE_HTTP_STATUSES:
             return True
+        if status in NON_RETRYABLE_HTTP_STATUSES:
+            return False
     msg = str(exc)
+    exc_name = type(exc).__name__
+    retryable_names = (
+        "ReadTimeoutError",
+        "ConnectTimeoutError",
+        "IncompleteRead",
+        "IncompleteReadError",
+        "ConnectionClosedError",
+        "EndpointConnectionError",
+        "ResponseStreamingError",
+        "ChunkedEncodingError",
+        "ProtocolError",
+        "RemoteDisconnected",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
+        "TimeoutError",
+        "ConnectionResetError",
+    )
+    if exc_name in retryable_names or isinstance(
+        exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+    ):
+        return True
     return any(
         token in msg
         for token in (
@@ -164,6 +189,13 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
             "SlowDown",
             "Reduce your rate",
             "RequestTimeout",
+            "IncompleteRead",
+            "ConnectionResetError",
+            "ReadTimeoutError",
+            "ConnectTimeoutError",
+            "ConnectionClosedError",
+            "ResponseStreamingError",
+            "ChunkedEncodingError",
         )
     )
 
@@ -174,6 +206,7 @@ def download_object_with_retry(
     key: str,
     tmp: Path,
     *,
+    expected_size: int | None = None,
     max_attempts: int = 5,
     base_delay_s: float = 0.5,
     max_delay_s: float = 15.0,
@@ -181,13 +214,38 @@ def download_object_with_retry(
     jitter_fn: Callable[[], float] = random.random,
     transfer_config: Any = _UNSET,
 ) -> None:
-    """Download one object sequentially (max_concurrency=1) with bounded jittered exponential backoff."""
-    cfg = _default_transfer_config() if transfer_config is _UNSET else transfer_config
+    """Download one object in 1 RTT via `get_object` (fallback `download_file`) with bounded jittered backoff."""
+    use_get_object = hasattr(client, "get_object")
+    cfg = None if use_get_object else (_default_transfer_config() if transfer_config is _UNSET else transfer_config)
     for attempt in range(1, max_attempts + 1):
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         try:
-            if cfg is not None:
+            if use_get_object:
+                resp = client.get_object(Bucket=bucket, Key=key)
+                body = resp["Body"]
+                written = 0
+                try:
+                    with tmp.open("wb") as fh:
+                        if hasattr(body, "iter_chunks"):
+                            for chunk in body.iter_chunks(chunk_size=65536):
+                                if chunk:
+                                    fh.write(chunk)
+                                    written += len(chunk)
+                        else:
+                            while True:
+                                chunk = body.read(65536)
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                                written += len(chunk)
+                finally:
+                    if hasattr(body, "close"):
+                        body.close()
+                if expected_size is not None and written != expected_size:
+                    tmp.unlink(missing_ok=True)
+                    raise OSError(f"IncompleteRead: expected {expected_size} bytes, got {written}")
+            elif cfg is not None:
                 client.download_file(bucket, key, str(tmp), Config=cfg)
             else:
                 client.download_file(bucket, key, str(tmp))
@@ -221,6 +279,67 @@ def list_all_objects(client: Any, bucket: str, prefix: str) -> list[dict[str, An
         token = page.get("NextContinuationToken")
         if not token:
             break
+    return objects
+
+
+def list_env_objects(
+    client: Any,
+    bucket: str,
+    prefix: str,
+    *,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+) -> list[dict[str, Any]]:
+    """List `<env>/` by discovering boot `CommonPrefixes` first, then fanning out per-boot listings."""
+    workers = validate_max_workers(max_workers)
+    objects: list[dict[str, Any]] = []
+    boot_prefixes: list[str] = []
+    if hasattr(client, "get_paginator"):
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"):
+            objects.extend(page.get("Contents") or [])
+            for cp in page.get("CommonPrefixes") or []:
+                cp_prefix = str(cp.get("Prefix") or "")
+                if cp_prefix:
+                    boot_prefixes.append(cp_prefix)
+    else:
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
+            if token:
+                kwargs["ContinuationToken"] = token
+            page = client.list_objects_v2(**kwargs)
+            objects.extend(page.get("Contents") or [])
+            for cp in page.get("CommonPrefixes") or []:
+                cp_prefix = str(cp.get("Prefix") or "")
+                if cp_prefix:
+                    boot_prefixes.append(cp_prefix)
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+            if not token:
+                break
+
+    if not boot_prefixes:
+        return objects
+
+    unique_prefixes = sorted(set(boot_prefixes))
+    list_workers = min(16, workers, len(unique_prefixes))
+    if list_workers <= 1 or len(unique_prefixes) == 1:
+        for cp_prefix in unique_prefixes:
+            objects.extend(list_all_objects(client, bucket, cp_prefix))
+        return objects
+
+    by_prefix: dict[str, list[dict[str, Any]]] = {}
+    with ThreadPoolExecutor(max_workers=list_workers) as executor:
+        fut_to_prefix = {
+            executor.submit(list_all_objects, client, bucket, cp_prefix): cp_prefix
+            for cp_prefix in unique_prefixes
+        }
+        for fut in as_completed(fut_to_prefix):
+            cp_prefix = fut_to_prefix[fut]
+            by_prefix[cp_prefix] = fut.result()
+    for cp_prefix in unique_prefixes:
+        objects.extend(by_prefix[cp_prefix])
     return objects
 
 
@@ -601,6 +720,7 @@ def sync_selected_roots(
                         bucket,
                         key,
                         tmp,
+                        expected_size=size,
                         sleep_fn=sleep_fn,
                         jitter_fn=jitter_fn,
                         transfer_config=transfer_cfg,
@@ -719,6 +839,7 @@ def run_cli(
         p.add_argument("--since-hours", type=int, default=24)
         p.add_argument("--max-roots", type=int, default=200)
         p.add_argument("--max-tape-mb", type=int, default=3072)
+        p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
         if name == "sync":
             p.add_argument("--out", required=True)
             p.add_argument("--max-cache-mb", type=int, default=4096)
@@ -734,9 +855,13 @@ def run_cli(
     try:
         cfg = validate_tape_env(env if env is not None else os.environ)
         validate_selectors(args.env_prefix, args.boot_id, args.since_hours, args.max_roots, args.max_tape_mb)
-        client = client_factory(cfg)
-        list_prefix = f"{args.env_prefix}{args.boot_id}/" if args.boot_id else args.env_prefix
-        objs = list_all_objects(client, cfg["POLY_TAPE_S3_BUCKET"], list_prefix)
+        workers = validate_max_workers(args.max_workers)
+        client = make_s3_client(cfg, max_workers=workers) if client_factory is make_s3_client else client_factory(cfg)
+        if args.boot_id:
+            list_prefix = f"{args.env_prefix}{args.boot_id}/"
+            objs = list_all_objects(client, cfg["POLY_TAPE_S3_BUCKET"], list_prefix)
+        else:
+            objs = list_env_objects(client, cfg["POLY_TAPE_S3_BUCKET"], args.env_prefix, max_workers=workers)
         selection = select_roots(
             objs,
             env_prefix=args.env_prefix,
@@ -756,6 +881,7 @@ def run_cli(
                 max_tape_mb=args.max_tape_mb,
                 max_cache_mb=args.max_cache_mb,
                 min_free_mb=args.min_free_mb,
+                max_workers=workers,
                 protected_roots=args.protected_root,
                 free_mb_fn=free_mb_fn,
             )

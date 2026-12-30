@@ -58,6 +58,9 @@ export interface MetarLockCandidatesSnapshot {
 	readonly selectorVersion: string;
 	readonly scanComplete: boolean;
 	readonly candidates: readonly MetarLockSlotCandidate[];
+	readonly warnings?: readonly string[] | undefined;
+	readonly pagesFetched?: number | undefined;
+	readonly eventsScanned?: number | undefined;
 }
 
 export interface MetarLockSlotHandle {
@@ -511,6 +514,13 @@ export function startMetarLockLane(
 				assignment_id: deps.assignmentId,
 				selector_version: snapshot.selectorVersion,
 				scan_complete: snapshot.scanComplete,
+				warnings: snapshot.warnings ?? [],
+				...(snapshot.pagesFetched !== undefined
+					? { pages_fetched: snapshot.pagesFetched }
+					: {}),
+				...(snapshot.eventsScanned !== undefined
+					? { events_scanned: snapshot.eventsScanned }
+					: {}),
 				guard_verdict: guardVerdict.kind,
 				guard_halt: deps.guard.haltReason(),
 				active_slots: activeSlots.size,
