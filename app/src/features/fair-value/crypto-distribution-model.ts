@@ -44,6 +44,11 @@ export type CryptoContractKind =
 	| "digital_bucket"
 	| "one_touch_barrier";
 
+/**
+ * Raw SVI parameters `(a, b, rho, m, sigma)` expressed as uniform-time total
+ * variance for `tYears`. Pass `diurnalVarianceMultiplier: 1` when the slice fit
+ * is already diurnally scaled to prevent double-scaling.
+ */
 export interface CryptoSviSliceInput extends SviSliceParams {
 	readonly forward: number;
 	readonly tYears: number;
@@ -78,6 +83,8 @@ export interface CryptoDistributionParams {
 	readonly blendWeightT3: number;
 	readonly minTimeYears: number;
 	readonly minDurrlemanG: number;
+	/** Maximum allowed ratio between `sviSlice.tYears` and `rawTYears` (>= 1). */
+	readonly maxSviTimeRatio: number;
 }
 
 export const DEFAULT_CRYPTO_DISTRIBUTION_PARAMS: CryptoDistributionParams =
@@ -89,6 +96,7 @@ export const DEFAULT_CRYPTO_DISTRIBUTION_PARAMS: CryptoDistributionParams =
 		blendWeightT3: 0.25,
 		minTimeYears: 1 / (365 * 24 * 60),
 		minDurrlemanG: 0,
+		maxSviTimeRatio: 1.5,
 	});
 
 function areParamsValid(params: CryptoDistributionParams): boolean {
@@ -108,7 +116,9 @@ function areParamsValid(params: CryptoDistributionParams): boolean {
 		Number.isFinite(params.minTimeYears) &&
 		params.minTimeYears > 0 &&
 		Number.isFinite(params.minDurrlemanG) &&
-		params.minDurrlemanG >= 0
+		params.minDurrlemanG >= 0 &&
+		Number.isFinite(params.maxSviTimeRatio) &&
+		params.maxSviTimeRatio >= 1
 	);
 }
 
@@ -142,6 +152,7 @@ function fail(
 function evaluateSviPath(
 	state: CryptoDistributionState,
 	params: CryptoDistributionParams,
+	rawTYears: number,
 	diurnalMult: number,
 	bsReference: number,
 ): FairValueResult {
@@ -153,6 +164,14 @@ function evaluateSviPath(
 		svi.tYears <= 0
 	) {
 		return fail("invalid_state", "invalid_svi_forward_or_time", state.asOfMs);
+	}
+	const sviTimeRatio = svi.tYears / rawTYears;
+	if (
+		!Number.isFinite(sviTimeRatio) ||
+		sviTimeRatio < 1 / params.maxSviTimeRatio ||
+		sviTimeRatio > params.maxSviTimeRatio
+	) {
+		return fail("invalid_state", "svi_expiry_mismatch", state.asOfMs);
 	}
 	const scaledParams: SviSliceParams = {
 		a: svi.a * diurnalMult,
@@ -192,6 +211,7 @@ function evaluateSviPath(
 				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
 				diurnalVarianceMultiplier: diurnalMult,
 			},
 		});
@@ -243,6 +263,7 @@ function evaluateSviPath(
 				rawBucketMass: Number(rawBucket.toFixed(6)),
 				durrlemanGLow: Number(blLow.durrlemanG.toFixed(6)),
 				durrlemanGHigh: Number(blHigh.durrlemanG.toFixed(6)),
+				sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
 				diurnalVarianceMultiplier: diurnalMult,
 			},
 		});
@@ -278,6 +299,7 @@ function evaluateSviPath(
 			durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 			wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 			zeroDriftApproximation: true,
+			sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
 			diurnalVarianceMultiplier: diurnalMult,
 		},
 	});
@@ -543,7 +565,7 @@ export function evaluateCryptoDistributionFairValue(
 	}
 
 	if (state.sviSlice !== undefined && state.sviSlice !== null) {
-		return evaluateSviPath(state, params, diurnalMult, bsPoint);
+		return evaluateSviPath(state, params, rawTYears, diurnalMult, bsPoint);
 	}
 
 	return buildFairValueEstimate({

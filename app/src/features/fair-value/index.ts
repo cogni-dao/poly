@@ -12,6 +12,7 @@
 
 import { cryptoDistributionFairValueModel } from "./crypto-distribution-model";
 import { negriskParityFairValueModel } from "./negrisk-parity-model";
+import { sportsGameStateFairValueModel } from "./sports-game-state-model";
 import { weatherMetarDistributionFairValueModel } from "./weather-metar-distribution-model";
 
 export * from "./calibration";
@@ -19,6 +20,7 @@ export * from "./contract";
 export * from "./crypto-distribution-model";
 export * from "./math";
 export * from "./negrisk-parity-model";
+export * from "./sports-game-state-model";
 export * from "./weather-metar-distribution-model";
 
 export const FAIR_VALUE_MODEL_REGISTRY = Object.freeze({
@@ -26,4 +28,5 @@ export const FAIR_VALUE_MODEL_REGISTRY = Object.freeze({
 	[weatherMetarDistributionFairValueModel.modelId]:
 		weatherMetarDistributionFairValueModel,
 	[negriskParityFairValueModel.modelId]: negriskParityFairValueModel,
+	[sportsGameStateFairValueModel.modelId]: sportsGameStateFairValueModel,
 });
