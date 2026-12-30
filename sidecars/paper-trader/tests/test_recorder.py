@@ -3073,6 +3073,8 @@ def test_slice1c_restart_hydration_ledger_throttle_and_env_isolation(tmp_path, c
         clock["now"] += 300.0
         feed1.play_until(at(feed1, 40))
         await boot1.flush()
+        assert boot1._usage_task is not None
+        await boot1._usage_task
         assert ledger1.exists()
         mid_doc = json.loads(ledger1.read_text(encoding="utf-8"))
         assert mid_doc["v"] == 1
@@ -3107,6 +3109,8 @@ def test_slice1c_restart_hydration_ledger_throttle_and_env_isolation(tmp_path, c
         await touch(feed1b, venue1b)
         feed1b.play_until(at(feed1b, 15))
         await boot1b.flush()
+        assert boot1b._usage_task is not None
+        await boot1b._usage_task
         assert ledger1b.exists()
         assert json.loads(ledger1b.read_text(encoding="utf-8"))["bytes"] == boot1b.status()["total_bytes"]
         await boot1b.stop()
@@ -3144,6 +3148,7 @@ def test_slice1c_restart_hydration_ledger_throttle_and_env_isolation(tmp_path, c
         assert st["daily_hard_cap_bytes"] == 2_500_000_000
         assert st["hard_cap_reached"] is False
         assert st["env"] == "preview"
+        assert st["record_env"] == "preview"
         await touch(feed2, venue2)
         feed2.play_until(at(feed2, 20))
         await boot2.flush()
@@ -3166,6 +3171,7 @@ def test_slice1c_restart_hydration_ledger_throttle_and_env_isolation(tmp_path, c
     flushed_logs = [r for r in caplog.records if getattr(r, "event", "") == rec.EVENT_RECORDER_FLUSHED]
     assert flushed_logs
     for field_name in (
+        "record_env",
         "bytes_today_boot",
         "bytes_today_prior_boots",
         "bytes_today",
@@ -3509,16 +3515,21 @@ def test_slice1c_hard_cap_pause_and_utc_midnight_rollover_reseed(tmp_path, caplo
         assert recorder.status()["hard_cap_reached"] is False
         before_soft = sum(b.events for b in recorder._open.by_iid.values())
         feed.play_until(at(feed, 30))
+        recorder.trade(_make_iid_trade(feed, feed.iids[0], feed.now_ns() + 1, "t-soft"))
         after_soft = sum(b.events for b in recorder._open.by_iid.values())
-        assert after_soft > before_soft
+        after_soft_trades = sum(len(b.trades) for b in recorder._open.by_iid.values())
+        assert after_soft > before_soft and after_soft_trades >= 1
 
         # Hard cap pauses deltas/trades and emits one gap marker while preserving control rows.
         recorder._bytes_today = 2_100
         feed.play_until(at(feed, 50))
         assert recorder.status()["hard_cap_reached"] is True
         paused_events = sum(b.events for b in recorder._open.by_iid.values())
+        paused_trades = sum(len(b.trades) for b in recorder._open.by_iid.values())
         feed.play_until(at(feed, 80))
+        recorder.trade(_make_iid_trade(feed, feed.iids[0], feed.now_ns() + 1, "t-paused"))
         assert sum(b.events for b in recorder._open.by_iid.values()) == paused_events
+        assert sum(len(b.trades) for b in recorder._open.by_iid.values()) == paused_trades
         recorder.command(
             command="place_maker",
             account_hash="h",
@@ -3535,10 +3546,13 @@ def test_slice1c_hard_cap_pause_and_utc_midnight_rollover_reseed(tmp_path, caplo
         clock["now"] = _utc_ts(2026, 12, 31, 0, 0, 5)
         midnight_ts_box["ns"] = feed.now_ns()
         feed.play_until(at(feed, 110))
+        recorder.trade(_make_iid_trade(feed, feed.iids[0], feed.now_ns() + 1, "t-resumed"))
         assert recorder._day == "2026-12-31"
         assert recorder.status()["bytes_today_boot"] == 0
         assert recorder.status()["hard_cap_reached"] is False
         assert sum(b.events for b in recorder._open.by_iid.values()) > 0
+        assert any(str(t.trade_id) == "t-resumed" for b in recorder._open.by_iid.values() for t in b.trades)
+        assert not any(str(t.trade_id) == "t-paused" for b in recorder._open.by_iid.values() for t in b.trades)
         assert recorder.holds(market.condition_id)
         await recorder.stop()
         return pre_midnight_bytes
@@ -3608,9 +3622,303 @@ def test_slice1c_hard_cap_pause_and_utc_midnight_rollover_reseed(tmp_path, caplo
     cmds = table_rows(recorder._root, rec.TABLE_COMMANDS)
     assert [c["client_order_id"] for c in cmds] == ["cmd-during-pause"]
 
-    # Catalog readback contains CLEAR snapshot deltas at midnight plus post-midnight deltas.
-    deltas = catalog_of(recorder).order_book_deltas()
+    # Catalog readback contains CLEAR snapshot deltas at midnight plus post-midnight deltas and resumed trade (not paused trade).
+    cat = catalog_of(recorder)
+    deltas = cat.order_book_deltas()
     clear_after = [d for d in deltas if d.action == BookAction.CLEAR and d.ts_init >= midnight_ts_box["ns"]]
     assert {d.instrument_id for d in clear_after} == set(feed.iids)
     assert any(d.action != BookAction.CLEAR and d.ts_init >= midnight_ts_box["ns"] for d in deltas)
+    trade_ids = {str(t.trade_id) for t in cat.trade_ticks()}
+    assert {"t-soft", "t-resumed"} <= trade_ids and "t-paused" not in trade_ids
+
+
+def test_slice1c_json_formatter_preserves_deploy_env_with_record_env(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="poly-paper-sidecar")
+    formatter = server._JsonFormatter()
+    deploy_env = server._BASE_FIELDS["env"]
+    assert deploy_env != "preview-paper"
+
+    clock = {"now": _utc_ts(2026, 12, 30, 23, 59, 50)}
+    usage_dir = tmp_path / "preview-paper" / "_daily_usage"
+    usage_dir.mkdir(parents=True)
+    # Trigger parse failure alongside truncated local listing.
+    (usage_dir / "2026-12-30-bad.json").write_text("{bad")
+    (usage_dir / "2026-12-30-s1.json").write_text(
+        json.dumps({"v": 1, "day": "2026-12-30", "boot_id": "s1", "bytes": 100})
+    )
+    (usage_dir / "2026-12-30-s2.json").write_text(
+        json.dumps({"v": 1, "day": "2026-12-30", "boot_id": "s2", "bytes": 100})
+    )
+
+    cfg = rec.RecorderConfig(
+        uri=f"file://{tmp_path}",
+        env="preview-paper",
+        boot_id=BOOT,
+        flush_seconds=3600.0,
+        flush_events=10**9,
+        maintain_seconds=3600.0,
+        daily_cap_bytes=500,
+        daily_hard_cap_bytes=1_000,
+        daily_usage_max_keys=2,
+    )
+    recorder = rec.Recorder(cfg, wall=lambda: clock["now"])
+    feed, venue = make_venue(recorder)
+
+    async def scenario() -> None:
+        await recorder.start()
+        await touch(feed, venue)
+        feed.play_until(at(feed, 10))
+        recorder._bytes_today = 1_100
+        recorder._check_caps()
+        await recorder.flush()
+        clock["now"] = _utc_ts(2026, 12, 31, 0, 0, 5)
+        recorder._roll_day()
+        await recorder.stop()
+
+    asyncio.run(scenario())
+
+    # Also exercise scan + write failure logs with record_env.
+    r_fail = rec.Recorder(
+        rec.RecorderConfig(uri=f"file://{tmp_path / 'fail'}", env="preview-paper", boot_id=BOOT),
+        wall=lambda: clock["now"],
+    )
+    r_fail._env_root = "poly-tape/preview-paper"
+    r_fail._local = False
+
+    def boom_list(_s3, _kwargs):
+        raise OSError("scan 503")
+
+    def boom_open(self, path, mode):
+        raise OSError("write 503")
+
+    s3_fail = _make_ledger_s3(list_handler=boom_list)
+    s3_fail.open = boom_open.__get__(s3_fail, type(s3_fail))  # type: ignore[method-assign]
+    r_fail._fs = s3_fail
+
+    async def scenario_fail() -> None:
+        await r_fail.start()
+        r_fail._bytes_today = 10
+        await r_fail._flush_usage_ledgers(force_current=True)
+        await r_fail.stop()
+
+    asyncio.run(scenario_fail())
+
+    required_record_env_events = {
+        rec.EVENT_RECORDER_STARTED,
+        rec.EVENT_RECORDER_USAGE_HYDRATED,
+        rec.EVENT_RECORDER_USAGE_TRUNCATED,
+        rec.EVENT_RECORDER_USAGE_FAILED,
+        rec.EVENT_RECORDER_CAP_REACHED,
+        rec.EVENT_RECORDER_HARD_CAP_REACHED,
+        rec.EVENT_RECORDER_FLUSHED,
+        rec.EVENT_RECORDER_DAY_ROLLOVER,
+    }
+    seen_events: set[str] = set()
+    fail_ops: set[str] = set()
+    for record in caplog.records:
+        ev = getattr(record, "event", "")
+        if not ev.startswith("adapter.paper_sidecar.recorder_"):
+            continue
+        payload = json.loads(formatter.format(record))
+        assert payload["env"] == deploy_env, f"{ev} clobbered env: {payload}"
+        if ev in required_record_env_events:
+            assert payload["record_env"] == "preview-paper", f"{ev} missing record_env: {payload}"
+            seen_events.add(ev)
+        if ev == rec.EVENT_RECORDER_USAGE_FAILED:
+            fail_ops.add(payload.get("op", ""))
+
+    assert required_record_env_events <= seen_events
+    assert {"parse", "scan", "write"} <= fail_ops
+
+
+def test_slice1c_bounded_usage_write_budget_and_nonblocking_flush(tmp_path, caplog):
+    from concurrent.futures import ThreadPoolExecutor
+
+    caplog.set_level(logging.WARNING, logger="poly-paper-sidecar")
+    now = _utc_ts(2026, 12, 30, 12, 0, 0)
+
+    # Sub-case A: hanging multi-day writer respects one shared wall-clock budget and stops on first timeout.
+    release_hang = threading.Event()
+    hang_calls: list[str] = []
+    r_hang = rec.Recorder(
+        rec.RecorderConfig(uri=f"file://{tmp_path / 'hang'}", env="preview", boot_id=BOOT),
+        wall=lambda: now,
+    )
+    r_hang._day = "2026-12-30"
+    r_hang._bytes_today = 500
+    for d in range(1, 6):
+        r_hang._pending_usage_writes[f"2026-12-{20 + d:02d}"] = (100 * d, now)
+
+    def hang_write(day: str, _nbytes: int, _updated_at: float) -> None:
+        hang_calls.append(day)
+        release_hang.wait(timeout=5.0)
+
+    r_hang._write_usage_file_sync = hang_write  # type: ignore[method-assign]
+
+    async def run_hang() -> None:
+        r_hang._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recorder-io")
+        try:
+            t0 = time.monotonic()
+            await r_hang._flush_usage_ledgers(force_current=True, total_timeout_seconds=0.15)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0
+            assert len(hang_calls) == 1
+        finally:
+            release_hang.set()
+            r_hang._executor.shutdown(wait=True)
+
+    asyncio.run(run_hang())
+
+    # Sub-case B: raising multi-day writer aborts immediately on first transport error.
+    err_calls: list[str] = []
+    r_err = rec.Recorder(
+        rec.RecorderConfig(uri=f"file://{tmp_path / 'err'}", env="preview", boot_id=BOOT),
+        wall=lambda: now,
+    )
+    r_err._day = "2026-12-30"
+    r_err._bytes_today = 500
+    for d in range(1, 6):
+        r_err._pending_usage_writes[f"2026-12-{20 + d:02d}"] = (100 * d, now)
+
+    def err_write(day: str, _nbytes: int, _updated_at: float) -> None:
+        err_calls.append(day)
+        raise OSError("503")
+
+    r_err._write_usage_file_sync = err_write  # type: ignore[method-assign]
+
+    async def run_err() -> None:
+        r_err._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder-io")
+        try:
+            await r_err._flush_usage_ledgers(force_current=True, total_timeout_seconds=5.0)
+            assert len(err_calls) == 1
+        finally:
+            r_err._executor.shutdown(wait=True)
+
+    asyncio.run(run_err())
+
+    # Sub-case C: flush() schedules due usage write asynchronously instead of awaiting inline.
+    flush_hang = threading.Event()
+    write_started = threading.Event()
+    r_nb = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path / 'nb'}",
+            env="preview",
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=10**9,
+            maintain_seconds=3600.0,
+            daily_usage_write_bytes=1,
+            daily_usage_timeout_seconds=5.0,
+        ),
+        wall=lambda: now,
+    )
+    feed_nb, venue_nb = make_venue(r_nb)
+
+    def slow_flush_write(_day: str, _nbytes: int, _updated_at: float) -> None:
+        write_started.set()
+        flush_hang.wait(timeout=5.0)
+
+    async def run_nb() -> None:
+        await r_nb.start()
+        r_nb._write_usage_file_sync = slow_flush_write  # type: ignore[method-assign]
+        await touch(feed_nb, venue_nb)
+        feed_nb.play_until(at(feed_nb, 10))
+        t0 = time.monotonic()
+        try:
+            await r_nb.flush()
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.5
+            assert r_nb._usage_task is not None
+            assert await asyncio.to_thread(write_started.wait, 2.0)
+        finally:
+            flush_hang.set()
+            await r_nb.stop()
+
+    asyncio.run(run_nb())
+
+
+def test_slice1c_stop_midnight_skips_resume_and_reseed_error_isolated(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="poly-paper-sidecar")
+
+    # Sub-case A: crossing UTC midnight after stop() begins skips _resume_from_hard_cap() while still flushing prev_day ledger.
+    clock_a = {"now": _utc_ts(2026, 12, 30, 23, 59, 55)}
+    rec_a = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path / 'stopmid'}",
+            env="preview",
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=10**9,
+            maintain_seconds=3600.0,
+            daily_cap_bytes=1_000,
+            daily_hard_cap_bytes=2_000,
+        ),
+        wall=lambda: clock_a["now"],
+    )
+    feed_a, venue_a = make_venue(rec_a)
+
+    async def run_stop_midnight() -> None:
+        await rec_a.start()
+        await touch(feed_a, venue_a)
+        feed_a.play_until(at(feed_a, 15))
+        rec_a._bytes_today = 2_500
+        rec_a._check_caps()
+        assert rec_a.status()["hard_cap_reached"] is True
+        clock_a["now"] = _utc_ts(2026, 12, 31, 0, 0, 5)
+        await rec_a.stop()
+
+    asyncio.run(run_stop_midnight())
+    prev_ledger = tmp_path / "stopmid" / "preview" / "_daily_usage" / f"2026-12-30-{BOOT}.json"
+    assert prev_ledger.exists()
+    assert json.loads(prev_ledger.read_text(encoding="utf-8"))["bytes"] >= 2_500
+    rollovers_a = [r for r in caplog.records if getattr(r, "event", "") == rec.EVENT_RECORDER_DAY_ROLLOVER]
+    assert len(rollovers_a) == 1
+    assert rollovers_a[0].resumed_from_hard_cap is False
+    assert rollovers_a[0].reseeded_tokens == 0
+    markers_a = table_rows(rec_a._root, rec.TABLE_MARKERS)
+    assert markers_a[-1]["kind"] == "boot_end"
+    assert not any(
+        m["kind"] == "gap" and json.loads(m["detail"])["cause"] == "record_resumed" for m in markers_a
+    )
+
+    # Sub-case B: _resume_from_hard_cap failure during status() rollover is isolated (never 500s /recorder-v1).
+    caplog.clear()
+    clock_b = {"now": _utc_ts(2026, 12, 30, 23, 59, 55)}
+    rec_b = rec.Recorder(
+        rec.RecorderConfig(
+            uri=f"file://{tmp_path / 'reseederr'}",
+            env="preview",
+            boot_id=BOOT,
+            flush_seconds=3600.0,
+            flush_events=10**9,
+            maintain_seconds=3600.0,
+            daily_cap_bytes=1_000,
+            daily_hard_cap_bytes=2_000,
+        ),
+        wall=lambda: clock_b["now"],
+    )
+    feed_b, venue_b = make_venue(rec_b)
+
+    async def run_reseed_err() -> None:
+        await rec_b.start()
+        await touch(feed_b, venue_b)
+        feed_b.play_until(at(feed_b, 15))
+        rec_b._bytes_today = 2_500
+        rec_b._check_caps()
+
+        def boom_book(_iid: Any) -> Any:
+            raise RuntimeError("book exploded")
+
+        feed_b.book = boom_book  # type: ignore[method-assign]
+        clock_b["now"] = _utc_ts(2026, 12, 31, 0, 0, 5)
+        st = rec_b.status()
+        assert st["hard_cap_reached"] is False
+        assert st["hook_errors"] >= 1
+        assert st["bytes_today_boot"] == 0
+        await rec_b.stop()
+
+    asyncio.run(run_reseed_err())
+    assert any(getattr(r, "event", "") == rec.EVENT_RECORDER_HOOK_FAILED for r in caplog.records)
+    assert any(getattr(r, "event", "") == rec.EVENT_RECORDER_DAY_ROLLOVER for r in caplog.records)
+
 

@@ -87,6 +87,7 @@ DAILY_USAGE_REFRESH_SECONDS = 600.0
 DAILY_USAGE_MAX_KEYS = 2_000
 DAILY_USAGE_MAX_OBJECT_BYTES = 4_096
 DAILY_USAGE_TIMEOUT_SECONDS = 10.0
+DAILY_USAGE_SHUTDOWN_TIMEOUT_SECONDS = 3.0
 _DAILY_USAGE_DIR = "_daily_usage"
 _DAILY_USAGE_MAX_PENDING_DAYS = 7
 _RECORD_ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
@@ -272,6 +273,7 @@ class RecorderConfig:
     daily_usage_max_keys: int = DAILY_USAGE_MAX_KEYS
     daily_usage_max_object_bytes: int = DAILY_USAGE_MAX_OBJECT_BYTES
     daily_usage_timeout_seconds: float = DAILY_USAGE_TIMEOUT_SECONDS
+    daily_usage_shutdown_timeout_seconds: float = DAILY_USAGE_SHUTDOWN_TIMEOUT_SECONDS
     hold_seconds: float = 6 * 3600.0
     close_poll_seconds: float = 300.0
     maintain_seconds: float = 30.0
@@ -1484,7 +1486,14 @@ class Recorder:
             loop.create_task(self._maintain_loop(), name="recorder-maintain"),
             loop.create_task(self._rss_loop(), name="recorder-rss"),
         ]
-        log.info("recorder started", extra={"event": EVENT_RECORDER_STARTED, "root": self._root})
+        log.info(
+            "recorder started",
+            extra={
+                "event": EVENT_RECORDER_STARTED,
+                "root": self._root,
+                "record_env": self.config.env if self.config is not None else "",
+            },
+        )
 
     async def stop(self) -> None:
         """Flush once on shutdown. A redeploy loses at most what that flush
@@ -1505,7 +1514,13 @@ class Recorder:
         if self._lock is not None:
             await self.flush(kind="shutdown")
         if self._executor is not None:
-            await self._flush_usage_ledgers(force_current=True)
+            cfg = self.config
+            shutdown_budget = (
+                min(cfg.daily_usage_timeout_seconds, cfg.daily_usage_shutdown_timeout_seconds)
+                if cfg is not None
+                else DAILY_USAGE_SHUTDOWN_TIMEOUT_SECONDS
+            )
+            await self._flush_usage_ledgers(force_current=True, total_timeout_seconds=shutdown_budget)
             self._executor.shutdown(wait=False)
 
     async def _flush_loop(self) -> None:
@@ -1735,7 +1750,7 @@ class Recorder:
         if not self._stopped and self._executor is not None and (
             self._pending_usage_writes or self._usage_write_due() or self._usage_refresh_due()
         ):
-            await self._sync_usage_if_due(
+            self._schedule_usage_sync(
                 source="rollover" if self._usage_rollover_refresh_pending else "flush",
             )
 
@@ -1881,6 +1896,7 @@ class Recorder:
                         "op": "parse",
                         "reason": "object_too_large",
                         "day": day,
+                        "record_env": cfg.env,
                         "path": path,
                         "size": hinted_size,
                     },
@@ -1897,6 +1913,7 @@ class Recorder:
                             "op": "parse",
                             "reason": "object_too_large",
                             "day": day,
+                            "record_env": cfg.env,
                             "path": path,
                         },
                     )
@@ -1910,6 +1927,7 @@ class Recorder:
                         "op": "parse",
                         "reason": "read_or_json_error",
                         "day": day,
+                        "record_env": cfg.env,
                         "path": path,
                         "error": f"{type(exc).__name__}: {exc}"[:200],
                     },
@@ -1918,7 +1936,14 @@ class Recorder:
             if not isinstance(obj, dict):
                 log.warning(
                     "recorder daily usage ledger skipped: invalid schema",
-                    extra={"event": EVENT_RECORDER_USAGE_FAILED, "op": "parse", "reason": "not_object", "day": day, "path": path},
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "parse",
+                        "reason": "not_object",
+                        "day": day,
+                        "record_env": cfg.env,
+                        "path": path,
+                    },
                 )
                 continue
             boot_val = obj.get("boot_id")
@@ -1934,7 +1959,14 @@ class Recorder:
             ):
                 log.warning(
                     "recorder daily usage ledger skipped: invalid schema",
-                    extra={"event": EVENT_RECORDER_USAGE_FAILED, "op": "parse", "reason": "invalid_schema", "day": day, "path": path},
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "parse",
+                        "reason": "invalid_schema",
+                        "day": day,
+                        "record_env": cfg.env,
+                        "path": path,
+                    },
                 )
                 continue
             if boot_val == cfg.boot_id:
@@ -1995,6 +2027,7 @@ class Recorder:
                     extra={
                         "event": EVENT_RECORDER_USAGE_FAILED,
                         "op": "sync",
+                        "record_env": self.config.env if self.config is not None else "",
                         "source": source,
                         "error": f"{type(exc).__name__}: {exc}"[:200],
                     },
@@ -2022,7 +2055,7 @@ class Recorder:
                         "event": EVENT_RECORDER_USAGE_FAILED,
                         "op": "scan",
                         "day": day,
-                        "env": cfg.env,
+                        "record_env": cfg.env,
                         "source": source,
                         "error": f"{type(exc).__name__}: {exc}"[:200],
                     },
@@ -2040,7 +2073,7 @@ class Recorder:
                     extra={
                         "event": EVENT_RECORDER_USAGE_TRUNCATED,
                         "day": day,
-                        "env": cfg.env,
+                        "record_env": cfg.env,
                         "source": source,
                         "keys_limit": cfg.daily_usage_max_keys,
                         "prior_boot_files": prior_files,
@@ -2052,7 +2085,7 @@ class Recorder:
                 extra={
                     "event": EVENT_RECORDER_USAGE_HYDRATED,
                     "day": day,
-                    "env": cfg.env,
+                    "record_env": cfg.env,
                     "source": source,
                     "prior_boot_files": prior_files,
                     "bytes_today_prior_boots": prior_bytes,
@@ -2065,30 +2098,47 @@ class Recorder:
             )
             self._check_caps()
 
-    async def _flush_usage_ledgers(self, *, force_current: bool = False) -> None:
+    async def _flush_usage_ledgers(
+        self, *, force_current: bool = False, total_timeout_seconds: Optional[float] = None
+    ) -> None:
         cfg = self.config
         if cfg is None or self._executor is None:
             return
+        budget = cfg.daily_usage_timeout_seconds if total_timeout_seconds is None else total_timeout_seconds
+        deadline = time.monotonic() + max(0.0, float(budget))
         loop = asyncio.get_running_loop()
         async with self._get_usage_lock():
             for p_day, (p_bytes, p_wall) in list(self._pending_usage_writes.items()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    log.warning(
+                        "recorder daily usage ledger write budget exhausted",
+                        extra={
+                            "event": EVENT_RECORDER_USAGE_FAILED,
+                            "op": "write",
+                            "reason": "budget_exhausted",
+                            "day": p_day,
+                            "record_env": cfg.env,
+                        },
+                    )
+                    return
                 try:
                     await asyncio.wait_for(
                         loop.run_in_executor(self._executor, self._write_usage_file_sync, p_day, p_bytes, p_wall),
-                        timeout=cfg.daily_usage_timeout_seconds,
+                        timeout=remaining,
                     )
-                except Exception as exc:  # noqa: BLE001 - retry next sync
+                except Exception as exc:  # noqa: BLE001 - stop batch on first timeout/transport failure
                     log.warning(
                         "recorder daily usage ledger write failed",
                         extra={
                             "event": EVENT_RECORDER_USAGE_FAILED,
                             "op": "write",
                             "day": p_day,
-                            "env": cfg.env,
+                            "record_env": cfg.env,
                             "error": f"{type(exc).__name__}: {exc}"[:200],
                         },
                     )
-                    continue
+                    return
                 cur = self._pending_usage_writes.get(p_day)
                 if cur is not None and cur[0] <= p_bytes:
                     self._pending_usage_writes.pop(p_day, None)
@@ -2114,10 +2164,23 @@ class Recorder:
                 )
                 if elapsed < cfg.daily_usage_write_seconds and delta < cfg.daily_usage_write_bytes:
                     return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                log.warning(
+                    "recorder daily usage ledger write budget exhausted",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "write",
+                        "reason": "budget_exhausted",
+                        "day": day,
+                        "record_env": cfg.env,
+                    },
+                )
+                return
             try:
                 await asyncio.wait_for(
                     loop.run_in_executor(self._executor, self._write_usage_file_sync, day, boot_bytes, now),
-                    timeout=cfg.daily_usage_timeout_seconds,
+                    timeout=remaining,
                 )
             except Exception as exc:  # noqa: BLE001 - retry next sync
                 log.warning(
@@ -2126,14 +2189,15 @@ class Recorder:
                         "event": EVENT_RECORDER_USAGE_FAILED,
                         "op": "write",
                         "day": day,
-                        "env": cfg.env,
+                        "record_env": cfg.env,
                         "error": f"{type(exc).__name__}: {exc}"[:200],
                     },
                 )
                 return
-            self._usage_last_write_wall = now
-            self._usage_last_written_day = day
-            self._usage_last_written_bytes = boot_bytes
+            if day == self._day:
+                self._usage_last_write_wall = now
+                self._usage_last_written_day = day
+                self._usage_last_written_bytes = boot_bytes
 
     async def _sync_usage_if_due(
         self, *, force_write: bool = False, force_refresh: bool = False, source: str = "periodic"
@@ -2215,17 +2279,23 @@ class Recorder:
         self._usage_last_written_day = ""
         self._usage_last_refresh_wall = 0.0
         self._usage_rollover_refresh_pending = True
-        reseeded_tokens = self._resume_from_hard_cap() if was_hard_capped else 0
+        resuming = was_hard_capped and not self._stopped
+        reseeded_tokens = 0
+        if resuming:
+            try:
+                reseeded_tokens = self._resume_from_hard_cap()
+            except Exception as exc:  # noqa: BLE001 - rollover and /recorder-v1 must never fail
+                self._hook_failed("_resume_from_hard_cap", exc)
         log.info(
             "recorder UTC day rolled over",
             extra={
                 "event": EVENT_RECORDER_DAY_ROLLOVER,
                 "prev_day": prev_day,
                 "day": day,
-                "env": self.config.env if self.config is not None else "",
+                "record_env": self.config.env if self.config is not None else "",
                 "prev_bytes_today_boot": prev_boot_bytes,
                 "prev_bytes_today": prev_effective,
-                "resumed_from_hard_cap": was_hard_capped,
+                "resumed_from_hard_cap": resuming,
                 "reseeded_tokens": reseeded_tokens,
             },
         )
@@ -2248,7 +2318,7 @@ class Recorder:
                 extra={
                     "event": EVENT_RECORDER_CAP_REACHED,
                     "day": self._day,
-                    "env": cfg.env,
+                    "record_env": cfg.env,
                     "bytes_today_boot": self._bytes_today,
                     "bytes_today_prior_boots": self._bytes_today_prior_boots,
                     "bytes_today": effective,
@@ -2267,7 +2337,7 @@ class Recorder:
                     extra={
                         "event": EVENT_RECORDER_HARD_CAP_REACHED,
                         "day": self._day,
-                        "env": cfg.env,
+                        "record_env": cfg.env,
                         "bytes_today_boot": self._bytes_today,
                         "bytes_today_prior_boots": self._bytes_today_prior_boots,
                         "bytes_today": effective,
@@ -2321,6 +2391,7 @@ class Recorder:
     def _fields(self, flush_age_s: float) -> dict[str, Any]:
         cfg = self.config
         return {
+            "record_env": cfg.env if cfg is not None else "",
             "events": self._last_events,
             "bytes": self._last_bytes,
             "flush_age_s": round(flush_age_s, 1),
