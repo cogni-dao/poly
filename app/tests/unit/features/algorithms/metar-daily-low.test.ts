@@ -695,7 +695,7 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 		expect("contract_mode_mismatch" in METAR_LOCK_REASON_CLASSES).toBe(false);
 		expect("recool_cancel" in METAR_LOCK_REASON_CLASSES).toBe(false);
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
+			"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
 		);
 		expect(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST).toMatch(
 			/^sha256:[a-f0-9]{64}$/,
