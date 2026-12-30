@@ -296,9 +296,24 @@ export const MarketMakerRiskPolicySchema = z
 		nightLossStopUsd: z.number().positive(),
 		lossBudgetUsd: z.number().positive(),
 		maxOpenCostUsd: z.number().positive(),
+		maxMarketCostUsd: z.number().finite().positive().optional(),
+		maxEventCostUsd: z.number().finite().positive().optional(),
 		eProcess: MarketMakerRiskEProcessSchema.optional(),
 	})
-	.strict();
+	.strict()
+	.superRefine((risk, ctx) => {
+		if (
+			risk.maxMarketCostUsd !== undefined &&
+			risk.maxEventCostUsd !== undefined &&
+			risk.maxMarketCostUsd > risk.maxEventCostUsd
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxMarketCostUsd"],
+				message: "maxMarketCostUsd must be less than or equal to maxEventCostUsd",
+			});
+		}
+	});
 
 export type MarketMakerRiskPolicy = z.infer<typeof MarketMakerRiskPolicySchema>;
 
