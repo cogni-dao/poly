@@ -601,6 +601,13 @@ export const polyCopyTradeFills = pgTable(
           AND (COALESCE(${table.attributes}->>'fee_provenance_source', '') <> 'clob_associated_trades'
             OR COALESCE(${table.attributes}->>'venue_fill_role', '') NOT IN ('maker', 'taker', 'mixed'))`,
 			),
+		// bug.5377 — guard exposure-window & SELL/merge lot scans read only filled rows
+		// (shares > 0), skipping ~95% zero-fill canceled/expired maker quotes.
+		// Built CONCURRENTLY via 0145_hydration-indexes.json; keep textually identical in
+		// packages/poly-db-schema/src/copy-trade.ts.
+		index("poly_copy_trade_fills_exposure_window_idx")
+			.on(table.billingAccountId, table.algorithmId, table.createdAt)
+			.where(sql`${table.shares} > 0`),
 		// fill_id format is owned by per-source helpers in @cogni/poly-market-provider.
 		// Dedupe is enforced by the partial unique index on (target_id, fill_id).
 		check(

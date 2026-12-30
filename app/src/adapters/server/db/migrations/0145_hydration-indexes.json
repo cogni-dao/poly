@@ -1,0 +1,9 @@
+[
+	{
+		"name": "poly_copy_trade_fills_exposure_window_idx",
+		"owner": "bug.5377",
+		"table": "poly_copy_trade_fills",
+		"definition": "CREATE INDEX poly_copy_trade_fills_exposure_window_idx ON public.poly_copy_trade_fills USING btree (billing_account_id, algorithm_id, created_at) WHERE (shares > (0)::numeric)",
+		"ddlHash": "301de0bbc79722e39f02d26551bd3b7bdd77a29c45afd063006d112068b34e3a"
+	}
+]

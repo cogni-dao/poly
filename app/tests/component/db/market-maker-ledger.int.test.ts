@@ -8,9 +8,11 @@
  * exposure read the planner's account facts come from.
  */
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { polyMergeJobs } from "@cogni/db-schema/poly-merge-jobs";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { drizzle } from "drizzle-orm/postgres-js";
 import pino, { type Logger } from "pino";
@@ -30,7 +32,9 @@ import {
 	polyCopyTradeFills,
 	users,
 } from "@/shared/db/schema";
+import { summarizeDbPlan } from "@/shared/observability/db-plan-summary";
 import { marketMakerTargetId } from "@/shared/util/poly-target-id";
+import { prepareHydrationIndexes } from "../../../../scripts/db/poly-hydration-indexes.mjs";
 
 vi.mock("@/bootstrap/container", () => ({
 	getContainer: () => ({
@@ -125,6 +129,7 @@ async function harness() {
 		mode?: "live" | "paper";
 		marketId?: string;
 		filledSizeUsdc?: string;
+		side?: "BUY" | "SELL";
 	}) {
 		const id = randomUUID();
 		const createdAt = new Date(Date.now() - row.ageMinutes * 60_000);
@@ -147,6 +152,7 @@ async function harness() {
 				...(row.filledSizeUsdc !== undefined
 					? { filled_size_usdc: row.filledSizeUsdc }
 					: {}),
+				...(row.side ? { side: row.side } : {}),
 				...(row.positionGapVersion
 					? { position_gap_version: row.positionGapVersion }
 					: {}),
@@ -1433,5 +1439,581 @@ describe("quote family writes on the trading pool (task.1791071088, real Postgre
 				.map((r) => r.executed_shares)
 				.sort((a, b) => a - b),
 		).toEqual([10, 10]);
+	});
+});
+
+describe("bug.5377 — exposure window partial index (0145) and InitPlan", () => {
+	type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
+	const walkPlan = (node: PlanNode): PlanNode[] => [
+		node,
+		...(node.Plans ?? []).flatMap(walkPlan),
+	];
+	const containsRelation = (node: PlanNode, relation: string): boolean =>
+		walkPlan(node).some((n) => n["Relation Name"] === relation);
+	const extractDetail = (raw: unknown): Record<string, unknown> => {
+		const detail = (
+			raw as Array<{ "QUERY PLAN"?: Array<Record<string, unknown>> }>
+		)[0]?.["QUERY PLAN"]?.[0];
+		if (!detail?.Plan) throw new Error("missing EXPLAIN QUERY PLAN detail");
+		return detail;
+	};
+
+	it("builds and verifies poly_copy_trade_fills_exposure_window_idx via prepareHydrationIndexes", async () => {
+		const client = await getAppDb().$client.reserve();
+		const folder = fileURLToPath(
+			new URL("../../../src/adapters/server/db/migrations", import.meta.url),
+		);
+		const entries = JSON.parse(
+			readFileSync(`${folder}/0145_hydration-indexes.json`, "utf8"),
+		) as Array<{ name: string; definition: string; ddlHash: string }>;
+		const statements = readFileSync(
+			`${folder}/0145_fills_exposure_window_idx.sql`,
+			"utf8",
+		).split("--> statement-breakpoint");
+		try {
+			for (const entry of entries) {
+				await client.unsafe(`DROP INDEX CONCURRENTLY public."${entry.name}"`);
+			}
+			await prepareHydrationIndexes(client, folder);
+			for (const entry of entries) {
+				const [state] = await client`
+					SELECT i.indisvalid, i.indisready, i.indislive,
+						pg_get_indexdef(i.indexrelid) AS definition,
+						obj_description(i.indexrelid, 'pg_class') AS marker
+					FROM pg_index i
+					WHERE i.indexrelid = to_regclass(${`public.${entry.name}`})
+				`;
+				expect(state).toMatchObject({
+					indisvalid: true,
+					indisready: true,
+					indislive: true,
+					definition: entry.definition,
+					marker: `poly-murmur:bug.5377:${entry.ddlHash}`,
+				});
+			}
+			await prepareHydrationIndexes(client, folder);
+		} finally {
+			try {
+				for (const statement of statements) {
+					if (statement.trim()) await client.unsafe(statement);
+				}
+				await prepareHydrationIndexes(client, folder);
+				await client`RESET lock_timeout`;
+				await client`RESET statement_timeout`;
+			} finally {
+				client.release();
+			}
+		}
+	}, 60_000);
+
+	it("uses poly_copy_trade_fills_exposure_window_idx with InitPlan and no JIT across exposure windows (false/true), sellLotRows, and lotRows", async () => {
+		const h = await harness();
+		const sqlClient = postgres(process.env.DATABASE_SERVICE_URL as string, {
+			max: 1,
+		});
+		const captured: Array<{ query: string; params: unknown[] }> = [];
+		const logged = drizzle(sqlClient, {
+			logger: {
+				logQuery: (query, params) => {
+					captured.push({ query, params });
+				},
+			},
+		});
+		const loggedLedger = createOrderLedger({
+			db: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			makerReadConcurrency: 1,
+			readDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			appDb: logged as unknown as PostgresJsDatabase<Record<string, unknown>>,
+			logger: pino({ enabled: false }),
+			resolveExecutionMode: async () => "live",
+		});
+
+		const nowMs = Date.now();
+		const since = new Date(nowMs - 2 * 60 * 60_000);
+		const nightSince = new Date(nowMs - 30 * 60_000);
+		const sellCond = condId64();
+		const sellMarket = `prediction-market:polymarket:${sellCond}`;
+		const mergeCond = condId64();
+		const mergeMarket = `prediction-market:polymarket:${mergeCond}`;
+
+		const bgUserId = randomUUID();
+		const bgAccount = randomUUID();
+		await h.db.insert(users).values({
+			id: bgUserId,
+			walletAddress: `0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`,
+		});
+		await h.db
+			.insert(billingAccounts)
+			.values({ id: bgAccount, ownerUserId: bgUserId, balanceCredits: 0n });
+
+		try {
+			// Seed 4,500 interleaved pre-`since` rows spanning ~12.5 days across two accounts:
+			// 300 historical filled rows for `h.account` (every 15th row, scattered across heap
+			// pages -> ~6.7% fill rate) and 4,200 zero-fill canceled rows split 50/50 so planner
+			// statistics mirror live multi-tenant selectivity without `enable_seqscan = off`.
+			const bgTarget = marketMakerTargetId(condId64());
+			const bgMarket = `prediction-market:polymarket:${condId64()}`;
+			const totalBackground = 4_500;
+			const chunkSize = 500;
+			for (let offset = 0; offset < totalBackground; offset += chunkSize) {
+				const batch = Array.from({ length: chunkSize }, (_, idx) => {
+					const g = offset + idx + 1;
+					const id = randomUUID();
+					const isHistoricalFill = g % 15 === 0;
+					const isTargetAccount = isHistoricalFill || g % 2 === 0;
+					const createdAt = new Date(nowMs - 3 * 60 * 60_000 - g * 4 * 60_000);
+					return {
+						billingAccountId: isTargetAccount ? h.account : bgAccount,
+						createdByUserId: isTargetAccount ? h.userId : bgUserId,
+						targetId: bgTarget,
+						fillId: id,
+						marketId: bgMarket,
+						observedAt: createdAt,
+						clientOrderId: id,
+						orderId: `ord-${id}`,
+						status: isHistoricalFill ? "filled" : "canceled",
+						...(isHistoricalFill ? { positionLifecycle: "redeemed" } : {}),
+						mode: "live",
+						attributes: isHistoricalFill
+							? {
+									token_id: "101",
+									size_usdc: 2.25,
+									limit_price: 0.45,
+									quote_level: "0",
+									filled_size_usdc: "2.25",
+									side: "BUY",
+								}
+							: {
+									token_id: "101",
+									size_usdc: 2.35,
+									limit_price: 0.47,
+									quote_level: "0",
+									filled_size_usdc: "0",
+								},
+						...(isHistoricalFill ? { shares: "5", price: "0.45" } : {}),
+						algorithmId: FAMILY,
+						algorithmVersionId: hash("a"),
+						configHash: hash("b"),
+						inputSnapshotId: hash("c"),
+						assignmentId: "market-maker:candidate-a:test",
+						correlationId: id,
+						createdAt,
+						updatedAt: createdAt,
+					};
+				});
+				await h.db.insert(polyCopyTradeFills).values(batch);
+			}
+
+			// Seed ~50 filled rows covering BUY, SELL, live merge candidate, and rewards-maker open.
+			const sellTarget = marketMakerTargetId(sellCond);
+			for (let i = 0; i < 20; i += 1) {
+				await h.seed({
+					status: "filled",
+					mode: "live",
+					ageMinutes: 10 + i,
+					marketId: sellMarket,
+					target: sellTarget,
+					token: "101",
+					shares: "5",
+					price: "0.45",
+					filledSizeUsdc: "2.25",
+					side: "BUY",
+				});
+			}
+			for (let i = 0; i < 5; i += 1) {
+				await h.seed({
+					status: "filled",
+					mode: "live",
+					ageMinutes: 5 + i,
+					marketId: sellMarket,
+					target: sellTarget,
+					token: "101",
+					shares: "2",
+					price: "0.52",
+					filledSizeUsdc: "1.04",
+					side: "SELL",
+				});
+			}
+			const mergeTarget = marketMakerTargetId(mergeCond);
+			for (let i = 0; i < 10; i += 1) {
+				await h.seed({
+					status: "filled",
+					mode: "live",
+					ageMinutes: 15 + i,
+					marketId: mergeMarket,
+					target: mergeTarget,
+					token: i % 2 === 0 ? "201" : "202",
+					shares: "10",
+					price: "0.48",
+					filledSizeUsdc: "4.80",
+					side: "BUY",
+				});
+			}
+			const rewardsTarget = randomUUID();
+			for (let i = 0; i < 15; i += 1) {
+				await h.seed({
+					status: i % 2 === 0 ? "partial" : "canceled",
+					mode: "live",
+					ageMinutes: 180 + i,
+					target: rewardsTarget,
+					algorithmId: REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+					token: String(300 + i),
+					shares: "4",
+					price: "0.46",
+					filledSizeUsdc: "1.84",
+					side: "BUY",
+				});
+			}
+			await h.seedMergeJob({
+				conditionId: mergeCond,
+				yesPositionId: "201",
+				noPositionId: "202",
+				mergeAmountAtomic: "10000000",
+				confirmedAt: new Date(nowMs - 5 * 60_000),
+			});
+			// Table owner (`getAppDb()`) is required for ANALYZE; service role is skipped with WARNING.
+			const ownerDb = getAppDb();
+			await ownerDb.execute(sql`ANALYZE poly_copy_trade_fills`);
+			await ownerDb.execute(sql`ANALYZE poly_merge_jobs`);
+
+			const explainCaptured = async (stmt: {
+				query: string;
+				params: unknown[];
+			}) => {
+				const raw = await sqlClient.unsafe(
+					`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${stmt.query}`,
+					stmt.params as never[],
+				);
+				const detail = extractDetail(raw);
+				const nodes = walkPlan(detail.Plan as PlanNode);
+				const summary = summarizeDbPlan(detail);
+				return { detail, nodes, summary };
+			};
+
+			const assertExposureWindowPlan = async (
+				stmt: { query: string; params: unknown[] },
+				label: string,
+			) => {
+				const { nodes, summary } = await explainCaptured(stmt);
+				const planSummary = nodes.map((n) => ({
+					node: n["Node Type"],
+					rel: n["Relation Name"],
+					idx: n["Index Name"],
+					idxCond: n["Index Cond"],
+					filter: n.Filter,
+					parentRel: n["Parent Relationship"],
+					loops: n["Actual Loops"],
+					cost: n["Total Cost"],
+					rows: n["Plan Rows"],
+				}));
+				const exposureIdxNodes = nodes.filter(
+					(n) =>
+						n["Index Name"] === "poly_copy_trade_fills_exposure_window_idx",
+				);
+				expect(
+					exposureIdxNodes.length,
+					`${label}: ${JSON.stringify(planSummary)}`,
+				).toBeGreaterThan(0);
+				expect(
+					nodes.some(
+						(n) =>
+							n["Node Type"] === "Seq Scan" &&
+							n["Relation Name"] === "poly_copy_trade_fills",
+					),
+					label,
+				).toBe(false);
+				expect(
+					exposureIdxNodes.some(
+						(n) =>
+							typeof n["Index Cond"] === "string" &&
+							n["Index Cond"].includes("created_at"),
+					),
+					`${label}: created_at in Index Cond`,
+				).toBe(true);
+				expect(summary.estimatedCost, label).toBeLessThan(100_000);
+				expect(summary.estimatedJit, label).toBeNull();
+				const initPlanNode = nodes.find(
+					(n) =>
+						n["Parent Relationship"] === "InitPlan" &&
+						containsRelation(n, "poly_merge_jobs"),
+				);
+				expect(
+					initPlanNode,
+					`${label}: poly_merge_jobs InitPlan`,
+				).toBeDefined();
+				expect(initPlanNode?.["Actual Loops"], label).toBe(1);
+				const mergeScanNode = nodes.find(
+					(n) => n["Relation Name"] === "poly_merge_jobs",
+				);
+				expect(mergeScanNode?.["Actual Loops"], label).toBe(1);
+			};
+
+			const assertLotPlan = async (
+				stmt: { query: string; params: unknown[] },
+				label: string,
+			) => {
+				const { nodes, summary } = await explainCaptured(stmt);
+				const planSummary = nodes.map((n) => ({
+					node: n["Node Type"],
+					rel: n["Relation Name"],
+					idx: n["Index Name"],
+					cost: n["Total Cost"],
+					rows: n["Plan Rows"],
+				}));
+				expect(
+					nodes.some(
+						(n) =>
+							n["Index Name"] === "poly_copy_trade_fills_exposure_window_idx",
+					),
+					`${label}: ${JSON.stringify(planSummary)}`,
+				).toBe(true);
+				expect(
+					nodes.some(
+						(n) =>
+							n["Node Type"] === "Seq Scan" &&
+							n["Relation Name"] === "poly_copy_trade_fills",
+					),
+					`${label}: ${JSON.stringify(planSummary)}`,
+				).toBe(false);
+				expect(summary.estimatedCost, label).toBeLessThan(100_000);
+				expect(summary.estimatedJit, label).toBeNull();
+			};
+
+			// Pass 1: include_rewards_maker_open = false (captures main query + sellLotRows + lotRows).
+			captured.length = 0;
+			await loggedLedger.readMakerAlgorithmExposureWindows?.({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				algorithm_id: FAMILY,
+				since,
+				night_since: nightSince,
+			});
+			const isNonExplain = (s: { query: string }) =>
+				!s.query.trimStart().toUpperCase().startsWith("EXPLAIN");
+			const mainFalse = captured.find(
+				(s) =>
+					isNonExplain(s) &&
+					s.query.includes("poly_copy_trade_fills") &&
+					s.query.toLowerCase().includes("group by"),
+			);
+			const sellLotStmt = captured.find(
+				(s) =>
+					isNonExplain(s) &&
+					s.query.includes("poly_copy_trade_fills") &&
+					!s.query.toLowerCase().includes("group by") &&
+					!s.query.includes("= 'live'"),
+			);
+			const mergeLotStmt = captured.find(
+				(s) =>
+					isNonExplain(s) &&
+					s.query.includes("poly_copy_trade_fills") &&
+					!s.query.toLowerCase().includes("group by") &&
+					s.query.includes("= 'live'"),
+			);
+			if (!mainFalse || !sellLotStmt || !mergeLotStmt) {
+				throw new Error(
+					`missing captured statements: main=${Boolean(mainFalse)} sell=${Boolean(sellLotStmt)} merge=${Boolean(mergeLotStmt)}`,
+				);
+			}
+			await assertExposureWindowPlan(
+				mainFalse,
+				"algorithmExposureWindowsQuery(false)",
+			);
+			await assertLotPlan(sellLotStmt, "sellLotRows");
+			await assertLotPlan(mergeLotStmt, "lotRows");
+
+			// Pass 2: include_rewards_maker_open = true.
+			captured.length = 0;
+			await loggedLedger.readMakerAlgorithmExposureWindows?.({
+				billing_account_id: h.account,
+				created_by_user_id: h.userId,
+				algorithm_id: FAMILY,
+				since,
+				night_since: nightSince,
+				include_rewards_maker_open: true,
+			});
+			const mainTrue = captured.find(
+				(s) =>
+					isNonExplain(s) &&
+					s.query.includes("poly_copy_trade_fills") &&
+					s.query.toLowerCase().includes("group by"),
+			);
+			if (!mainTrue) {
+				throw new Error(
+					"missing captured statement for include_rewards_maker_open=true",
+				);
+			}
+			await assertExposureWindowPlan(
+				mainTrue,
+				"algorithmExposureWindowsQuery(true)",
+			);
+		} finally {
+			try {
+				await h.db
+					.delete(polyMergeJobs)
+					.where(eq(polyMergeJobs.billingAccountId, h.account));
+				await h.db
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+				await h.db
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, bgAccount));
+				// Reset pg_statistic on the owner connection so later shared-DB tests don't plan against deleted bulk rows.
+				const ownerDb = getAppDb();
+				await ownerDb.execute(sql`ANALYZE poly_copy_trade_fills`);
+				await ownerDb.execute(sql`ANALYZE poly_merge_jobs`);
+			} finally {
+				await sqlClient.end({ timeout: 5 });
+			}
+		}
+	}, 60_000);
+
+	it("preserves exposure and hasConfirmedMerge semantics for empty merge jobs, mixed-case/prefixed market_id, dry_run, pre-since, cross-account merges, and zero-fill rows", async () => {
+		const h = await harness();
+		const otherUserId = randomUUID();
+		const otherAccount = randomUUID();
+		await h.db.insert(users).values({
+			id: otherUserId,
+			walletAddress: `0x${randomUUID().replaceAll("-", "").padEnd(40, "0")}`,
+		});
+		await h.db.insert(billingAccounts).values({
+			id: otherAccount,
+			ownerUserId: otherUserId,
+			balanceCredits: 0n,
+		});
+
+		const nowMs = Date.now();
+		const since = new Date(nowMs - 2 * 60 * 60_000);
+		const nightSince = new Date(nowMs - 30 * 60_000);
+		const mixedCondHex = condId64();
+		const mixedCond = `0x${mixedCondHex.slice(2).toUpperCase()}`;
+		const mixedMarket = `PREDICTION-MARKET:POLYMARKET:${mixedCond}`;
+		const mixedTarget = marketMakerTargetId(mixedCondHex);
+		const ignoredCond = condId64();
+		const ignoredMarket = `prediction-market:polymarket:${ignoredCond}`;
+		const ignoredTarget = marketMakerTargetId(ignoredCond);
+
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 20,
+			marketId: mixedMarket,
+			target: mixedTarget,
+			token: "501",
+			shares: "10",
+			price: "0.45",
+			filledSizeUsdc: "4.50",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 15,
+			marketId: mixedMarket,
+			target: mixedTarget,
+			token: "502",
+			shares: "10",
+			price: "0.52",
+			filledSizeUsdc: "5.20",
+		});
+		await h.seed({
+			status: "filled",
+			mode: "live",
+			ageMinutes: 10,
+			marketId: ignoredMarket,
+			target: ignoredTarget,
+			token: "601",
+			shares: "8",
+			price: "0.50",
+			filledSizeUsdc: "4.00",
+		});
+		// Zero-fill rows across non-filled statuses must never affect any window or gross total.
+		for (const [idx, status] of (
+			["canceled", "open", "pending", "error"] as const
+		).entries()) {
+			await h.seed({
+				status,
+				mode: "live",
+				ageMinutes: 5,
+				marketId: ignoredMarket,
+				target: ignoredTarget,
+				token: String(610 + idx),
+			});
+		}
+
+		// Empty poly_merge_jobs: `= ANY('{}')` returns false without error.
+		const emptyJobs = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		expect(
+			emptyJobs.total
+				.map((r) => [r.token_id, r.executed_shares])
+				.sort(([a], [b]) => String(a).localeCompare(String(b))),
+		).toEqual([
+			["501", 10],
+			["502", 10],
+			["601", 8],
+		]);
+		expect(emptyJobs.merged_realized_loss_usd).toBeUndefined();
+
+		// Ignored merge jobs: dry_run=true, pre-since confirmed_at, and other billing_account_id.
+		await h.seedMergeJob({
+			conditionId: ignoredCond,
+			yesPositionId: "601",
+			noPositionId: "602",
+			mergeAmountAtomic: "8000000",
+			dryRun: true,
+			confirmedAt: new Date(nowMs - 5 * 60_000),
+		});
+		await h.seedMergeJob({
+			conditionId: ignoredCond,
+			yesPositionId: "601",
+			noPositionId: "602",
+			mergeAmountAtomic: "8000000",
+			confirmedAt: new Date(since.getTime() - 10 * 60_000),
+		});
+		await h.seedMergeJob({
+			billingAccountId: otherAccount,
+			conditionId: ignoredCond,
+			yesPositionId: "601",
+			noPositionId: "602",
+			mergeAmountAtomic: "8000000",
+			confirmedAt: new Date(nowMs - 5 * 60_000),
+		});
+		// Matching confirmed non-dry-run merge job (lowercase condition_id vs mixed-case prefixed market_id).
+		await h.seedMergeJob({
+			conditionId: mixedCondHex.toLowerCase(),
+			yesPositionId: "501",
+			noPositionId: "502",
+			mergeAmountAtomic: "10000000",
+			expectedUsdcAtomic: "10000000",
+			confirmedAt: new Date(nowMs - 5 * 60_000),
+		});
+
+		const win = await h.tenant.algorithmExposureWindows({
+			algorithm_id: FAMILY,
+			since,
+			night_since: nightSince,
+		});
+		// mixedMarket merged away (10+10 @ 4.50+5.20 vs 10.00 -> -0.30 profit); ignoredMarket untouched (8).
+		expect(win.total.map((r) => [r.token_id, r.executed_shares])).toEqual([
+			["601", 8],
+		]);
+		expect(win.night.map((r) => [r.token_id, r.executed_shares])).toEqual([
+			["601", 8],
+		]);
+		expect(
+			win.own_gross_total
+				?.map((r) => [r.token_id, r.executed_shares])
+				.sort(([a], [b]) => String(a).localeCompare(String(b))),
+		).toEqual([
+			["501", 10],
+			["502", 10],
+			["601", 8],
+		]);
+		expect(win.merged_realized_loss_usd).toBeCloseTo(-0.3, 6);
+		expect(win.night_merged_realized_loss_usd).toBeCloseTo(-0.3, 6);
 	});
 });

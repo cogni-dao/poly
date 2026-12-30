@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "poly_copy_trade_fills_exposure_window_idx" ON "poly_copy_trade_fills" USING btree ("billing_account_id","algorithm_id","created_at") WHERE "poly_copy_trade_fills"."shares" > 0;

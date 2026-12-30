@@ -2683,11 +2683,6 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		if (!(args.night_since.getTime() >= args.since.getTime())) {
 			throw new Error("exposure_window_order");
 		}
-		const filledSizeUsdc = sql`CASE
-      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
-      ELSE 0
-    END`;
 		const usdc = sql`CASE
       WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
         THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
@@ -2713,13 +2708,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		// task.1791071363 / task.1791071367: retain open/unsettled pre-`risk_start`
 		// `poly.rewards-maker` positions (including partial-then-`canceled` fills)
 		// for cutover headroom while excluding zero-fill cancels and settled rows.
-		const openOrPartialCanceled = sql`(
-      ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
-      OR (
-        ${polyCopyTradeFills.status} = 'canceled'
-        AND (${shares} > 0 OR ${filledSizeUsdc} > 0)
-      )
-    )`;
+		// bug.5377: top-level `shares > 0` guarantees every matched canceled row has
+		// positive realized shares, eliminating the per-row `filled_size_usdc` regex.
+		const openOrPartialCanceled = sql`${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled', 'canceled')`;
 		const windowFilter = args.include_rewards_maker_open
 			? sql`(
           (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
@@ -2733,15 +2724,17 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
 					gte(polyCopyTradeFills.createdAt, args.since),
 				);
-		const hasConfirmedMerge = sql<boolean>`EXISTS (
-      SELECT 1 FROM ${polyMergeJobs} AS pmj
+		// bug.5377: uncorrelated InitPlan evaluates poly_merge_jobs once per query
+		// instead of once per grouped row, keeping estimatedCost < 100k (no JIT).
+		const hasConfirmedMerge = sql<boolean>`${normalizedMarketConditionSql()} = ANY(ARRAY(
+      SELECT DISTINCT pmj.condition_id
+      FROM ${polyMergeJobs} AS pmj
       WHERE pmj.billing_account_id = ${billingAccountId}
-        AND pmj.condition_id = ${normalizedMarketConditionSql()}
         AND pmj.status = 'confirmed'
         AND pmj.dry_run = false
         AND pmj.confirmed_at IS NOT NULL
         AND pmj.confirmed_at >= ${args.since.toISOString()}::timestamptz
-    )`;
+    ))`;
 		return db
 			.select({
 				marketId: polyCopyTradeFills.marketId,
@@ -2759,6 +2752,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			.where(
 				and(
 					eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+					// Literal `0` (not parameterized `gt`) lets Postgres match the partial index predicate.
+					sql`${polyCopyTradeFills.shares} > 0`,
 					windowFilter,
 				),
 			)
@@ -2838,19 +2833,9 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			return { night, total, own_gross_total: ownGrossTotal };
 		}
 
-		const filledSizeUsdc = sql`CASE
-      WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
-        THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric
-      ELSE 0
-    END`;
-		const sharesExpr = sql`COALESCE(${polyCopyTradeFills.shares}, 0)`;
-		const openOrPartialCanceled = sql`(
-      ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled')
-      OR (
-        ${polyCopyTradeFills.status} = 'canceled'
-        AND (${sharesExpr} > 0 OR ${filledSizeUsdc} > 0)
-      )
-    )`;
+		// bug.5377: top-level literal `shares > 0` on sellLotRows/lotRows lets Postgres
+		// use the partial exposure-window index and simplifies openOrPartialCanceled.
+		const openOrPartialCanceled = sql`${polyCopyTradeFills.status} IN ('pending', 'open', 'partial', 'filled', 'canceled')`;
 		const windowFilter = args.include_rewards_maker_open
 			? sql`(
           (${polyCopyTradeFills.algorithmId} = ${args.algorithm_id} AND ${polyCopyTradeFills.createdAt} >= ${args.since.toISOString()}::timestamptz)
@@ -2919,9 +2904,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				.where(
 					and(
 						eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+						sql`${polyCopyTradeFills.shares} > 0`,
 						inArray(normalizedMarketConditionSql(), sellConds),
 						sellAlgoFilter,
-						sql`(${windowFilter} OR (${notPositionTerminal} AND ${sharesExpr} > 0))`,
+						sql`(${windowFilter} OR ${notPositionTerminal})`,
 					),
 				)
 				.orderBy(asc(lotAt), asc(polyCopyTradeFills.clientOrderId));
@@ -3044,9 +3030,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				.where(
 					and(
 						eq(polyCopyTradeFills.billingAccountId, billingAccountId),
+						sql`${polyCopyTradeFills.shares} > 0`,
 						inArray(normalizedMarketConditionSql(), mergedConds),
 						sql`${polyCopyTradeFills.mode} = 'live'`,
-						sql`(${windowFilter} OR (${notPositionTerminal} AND ${sharesExpr} > 0))`,
+						sql`(${windowFilter} OR ${notPositionTerminal})`,
 					),
 				)
 				.orderBy(asc(lotAt), asc(polyCopyTradeFills.clientOrderId));
