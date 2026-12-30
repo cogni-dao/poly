@@ -24,7 +24,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Protocol
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from recorder import release_glibc_memory
 from slate import BACKOFF_PENDING, _read_bounded_bytes
@@ -60,6 +60,25 @@ DEFAULT_TGFTP_CONCURRENCY = 4
 DEFAULT_TGFTP_MAX_BYTES = 16_384
 DEFAULT_TGFTP_MAX_FALLBACK_PER_POLL = 16
 
+DEFAULT_BINANCE_BASE_URL = "https://data-api.binance.vision"
+BINANCE_POLL_SECONDS = 15.0
+BINANCE_MAX_SYMBOLS = 8
+BINANCE_MAX_RESPONSE_BYTES = 262_144
+BINANCE_SUPPORTED_SYMBOLS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"})
+
+DEFAULT_DERIBIT_BASE_URL = "https://www.deribit.com"
+DERIBIT_POLL_SECONDS = 60.0
+DERIBIT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+DERIBIT_MAX_EXPIRIES = 3
+DERIBIT_MAX_STRIKES_PER_EXPIRY = 25
+DERIBIT_MIN_EXPIRY_LEAD_MS = 30 * 60_000
+DERIBIT_SYMBOL_TO_CURRENCY = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
+_DERIBIT_EXPIRY_RE = re.compile(r"^(\d{1,2})([A-Z]{3})(\d{2})$")
+_DERIBIT_MONTHS = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
 _ICAO_RE = re.compile(r"^[A-Z]{4}$")
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 _METAR_PREFIX_RE = re.compile(r"^(?:METAR|SPECI)\s+", re.IGNORECASE)
@@ -75,6 +94,60 @@ def external_signals_enabled(environ: Mapping[str, str]) -> bool:
     `PAPER_RECORD_EXTERNAL_SIGNALS=0|false|no|off` disables."""
     raw = (environ.get("PAPER_RECORD_EXTERNAL_SIGNALS") or "").strip().lower()
     return raw not in _DISABLED_VALUES
+
+
+def binance_signals_enabled(environ: Mapping[str, str]) -> bool:
+    raw = (environ.get("PAPER_RECORD_BINANCE_SIGNALS") or "").strip().lower()
+    return raw not in _DISABLED_VALUES
+
+
+def deribit_signals_enabled(environ: Mapping[str, str]) -> bool:
+    raw = (environ.get("PAPER_RECORD_DERIBIT_SIGNALS") or "").strip().lower()
+    return raw not in _DISABLED_VALUES
+
+
+def _valid_https_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _strict_pos_int(raw: Any) -> Optional[int]:
+    if type(raw) is int and raw > 0:
+        return raw
+    return None
+
+
+def _parse_finite_num(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            val = float(stripped)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -493,6 +566,410 @@ class AwcMetarSignalSource:
         return records, succeeded
 
 
+def _parse_binance_ticker_records(
+    raw_bytes: bytes,
+    *,
+    allowed_symbols: set[str],
+    receipt_time_ms: int,
+) -> list[ExternalSignalRecord]:
+    body = json.loads(raw_bytes)
+    if not isinstance(body, list):
+        raise ValueError("binance_ticker_payload_not_list")
+    out: list[ExternalSignalRecord] = []
+    for item in body:
+        if not isinstance(item, dict):
+            continue
+        raw_sym = item.get("symbol")
+        if not isinstance(raw_sym, str):
+            continue
+        sym = raw_sym.strip().upper()
+        if sym not in allowed_symbols:
+            continue
+        bid = _parse_finite_num(item.get("bidPrice"))
+        ask = _parse_finite_num(item.get("askPrice"))
+        last = _parse_finite_num(item.get("lastPrice"))
+        if bid is None or ask is None or last is None or bid <= 0 or ask <= 0 or last <= 0 or ask < bid:
+            continue
+        bid_qty = _parse_finite_num(item.get("bidQty"))
+        ask_qty = _parse_finite_num(item.get("askQty"))
+        high_24h = _parse_finite_num(item.get("highPrice"))
+        low_24h = _parse_finite_num(item.get("lowPrice"))
+        quote_vol = _parse_finite_num(item.get("quoteVolume"))
+        obs_time_ms = _strict_pos_int(item.get("closeTime"))
+        ts_part = obs_time_ms if obs_time_ms is not None else receipt_time_ms
+        # Include BBO and last price so quote-only moves between trades are not dropped.
+        dedupe_key = f"{sym}:{ts_part}:{bid:.10g}:{ask:.10g}:{last:.10g}"
+        payload: dict[str, Any] = {
+            "symbol": sym,
+            "bid_price": bid,
+            "ask_price": ask,
+            "mid_price": round((bid + ask) / 2.0, 8),
+            "last_price": last,
+            "bid_qty": bid_qty if bid_qty is not None and bid_qty >= 0 else None,
+            "ask_qty": ask_qty if ask_qty is not None and ask_qty >= 0 else None,
+            "high_24h": high_24h if high_24h is not None and high_24h > 0 else None,
+            "low_24h": low_24h if low_24h is not None and low_24h > 0 else None,
+            "quote_volume_24h": round(quote_vol, 2) if quote_vol is not None and quote_vol >= 0 else None,
+        }
+        out.append(
+            ExternalSignalRecord(
+                provider="binance_spot",
+                signal_type="spot_ticker",
+                entity_key=sym,
+                obs_time_ms=obs_time_ms,
+                receipt_time_ms=receipt_time_ms,
+                dedupe_key=dedupe_key,
+                payload=payload,
+                condition_id="",
+            )
+        )
+    return out
+
+
+class BinanceSpotSignalSource:
+    """Provider #3: Binance Vision public `/api/v3/ticker/24hr` BBO + 24h stats
+    for active crypto slate symbols (zero calls when crypto pool is empty)."""
+
+    name = "binance_spot"
+    signal_type = "spot_ticker"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_BINANCE_BASE_URL,
+        poll_seconds: float = BINANCE_POLL_SECONDS,
+        max_symbols: int = BINANCE_MAX_SYMBOLS,
+        max_response_bytes: int = BINANCE_MAX_RESPONSE_BYTES,
+        wall_ms: Optional[Callable[[], int]] = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.poll_seconds = poll_seconds
+        self.max_symbols = max(1, int(max_symbols))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
+
+    @classmethod
+    def from_environ(cls, environ: Mapping[str, str]) -> tuple[Optional[BinanceSpotSignalSource], str]:
+        if not binance_signals_enabled(environ):
+            return None, "disabled_by_env"
+        base_url = (environ.get("BINANCE_MARKET_DATA_URL") or DEFAULT_BINANCE_BASE_URL).strip().rstrip("/")
+        if not _valid_https_url(base_url):
+            return None, "invalid_config"
+        return cls(base_url=base_url), ""
+
+    def active_keys(self, slate: Any) -> list[str]:
+        if slate is None:
+            return []
+        getter = getattr(slate, "crypto_symbols", None)
+        if not callable(getter):
+            return []
+        syms = {
+            str(s).strip().upper()
+            for s in getter()
+            if isinstance(s, str) and str(s).strip().upper() in BINANCE_SUPPORTED_SYMBOLS
+        }
+        return sorted(syms)[: self.max_symbols]
+
+    async def fetch(
+        self,
+        keys: list[str],
+        client: Any,
+        *,
+        cold_keys: set[str],
+        max_bytes: int,
+    ) -> tuple[list[ExternalSignalRecord], set[str]]:
+        del cold_keys
+        if not keys:
+            return [], set()
+        qs = urlencode({"symbols": json.dumps(keys, separators=(",", ":"))})
+        url = f"{self.base_url}/api/v3/ticker/24hr?{qs}"
+        bound = min(max_bytes, self.max_response_bytes)
+        raw = await _read_bounded_bytes(client, url, bound, label="binance_spot")
+        try:
+            receipt_ms = self._wall_ms()
+            records = await asyncio.to_thread(
+                _parse_binance_ticker_records,
+                raw,
+                allowed_symbols=set(keys),
+                receipt_time_ms=receipt_ms,
+            )
+        finally:
+            del raw
+            gc.collect()
+            release_glibc_memory()
+        return records, {rec.entity_key for rec in records}
+
+
+def _parse_deribit_expiry_ms(exp_str: str) -> Optional[int]:
+    """Parse Deribit expiry token (`1JAN27`, `15JAN27`) to `08:00:00Z` UTC ms.
+    Rejects invalid calendar dates like `31FEB27` or `0JAN27`."""
+    m = _DERIBIT_EXPIRY_RE.match(exp_str.strip().upper())
+    if not m:
+        return None
+    day = int(m.group(1))
+    month = _DERIBIT_MONTHS.get(m.group(2))
+    year = 2000 + int(m.group(3))
+    if month is None:
+        return None
+    try:
+        dt = datetime(year, month, day, 8, 0, 0, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return int(dt.timestamp()) * 1_000
+
+
+def _round_opt(val: Optional[float], digits: int) -> Optional[float]:
+    return round(val, digits) if val is not None else None
+
+
+def _parse_deribit_option_surface_records(
+    raw_bytes: bytes,
+    *,
+    currency: str,
+    receipt_time_ms: int,
+    max_expiries: int = DERIBIT_MAX_EXPIRIES,
+    max_strikes: int = DERIBIT_MAX_STRIKES_PER_EXPIRY,
+    min_lead_ms: int = DERIBIT_MIN_EXPIRY_LEAD_MS,
+) -> list[ExternalSignalRecord]:
+    """Compress Deribit option summary into one marker row per `(currency, expiry)`.
+
+    Units: `underlying_price` is USD; `bid`, `ask`, and `mark` are coin-denominated
+    (`BTC`/`ETH`), matching Deribit's public book summary API. `iv` is annualized decimal.
+    """
+    body = json.loads(raw_bytes)
+    if not isinstance(body, dict):
+        raise ValueError("deribit_payload_not_dict")
+    rows = body.get("result")
+    if not isinstance(rows, list):
+        raise ValueError("deribit_result_not_list")
+
+    by_exp: dict[str, list[dict[str, Any]]] = {}
+    scanned = 0
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("instrument_name")
+        if not isinstance(name, str):
+            continue
+        parts = name.split("-")
+        if len(parts) != 4:
+            continue
+        if parts[0].strip().upper() != currency.strip().upper():
+            continue
+        exp = parts[1].strip().upper()
+        cp = parts[3].strip().upper()
+        if cp not in ("C", "P"):
+            continue
+        strike = _parse_finite_num(item.get("strike"))
+        if strike is None:
+            strike = _parse_finite_num(parts[2])
+        spot = _parse_finite_num(item.get("underlying_price"))
+        mark_iv_pct = _parse_finite_num(item.get("mark_iv"))
+        if strike is None or strike <= 0 or spot is None or spot <= 0 or mark_iv_pct is None or mark_iv_pct <= 0:
+            continue
+        bid = _parse_finite_num(item.get("bid_price"))
+        ask = _parse_finite_num(item.get("ask_price"))
+        if bid is not None and bid < 0:
+            continue
+        if ask is not None and ask < 0:
+            continue
+        if bid is not None and ask is not None and ask < bid:
+            continue
+        mark = _parse_finite_num(item.get("mark_price"))
+        if mark is not None and mark < 0:
+            continue
+        oi = _parse_finite_num(item.get("open_interest"))
+        if oi is not None and oi < 0:
+            oi = None
+        creation_ms = _strict_pos_int(item.get("creation_timestamp"))
+        underlying_index = item.get("underlying_index") if isinstance(item.get("underlying_index"), str) else None
+        scanned += 1
+        by_exp.setdefault(exp, []).append(
+            {
+                "strike": strike,
+                "cp": cp,
+                "iv": mark_iv_pct / 100.0,
+                "bid": bid,
+                "ask": ask,
+                "mark": mark,
+                "oi": oi,
+                "spot": spot,
+                "creation_ms": creation_ms,
+                "underlying_index": underlying_index,
+            }
+        )
+
+    upcoming: list[tuple[int, str]] = []
+    for exp in by_exp:
+        exp_ms = _parse_deribit_expiry_ms(exp)
+        if exp_ms is not None and exp_ms > receipt_time_ms + min_lead_ms:
+            upcoming.append((exp_ms, exp))
+    upcoming.sort(key=lambda item: (item[0], item[1]))
+
+    out: list[ExternalSignalRecord] = []
+    for exp_ms, exp in upcoming[:max_expiries]:
+        chain = by_exp[exp]
+        if not chain:
+            continue
+        ref_row = max(chain, key=lambda r: r["creation_ms"] or 0)
+        spot = ref_row["spot"]
+        underlying_index = ref_row["underlying_index"]
+        # Pick one OTM-convention contract per strike (P for K < F, C for K >= F; fallback to other side).
+        by_strike: dict[float, dict[str, dict[str, Any]]] = {}
+        for row in chain:
+            by_strike.setdefault(row["strike"], {})[row["cp"]] = row
+        chosen: list[dict[str, Any]] = []
+        for strike, sides in by_strike.items():
+            preferred = "P" if strike < spot else "C"
+            pick = sides.get(preferred) or sides.get("C" if preferred == "P" else "P")
+            if pick is not None:
+                chosen.append(pick)
+        chosen.sort(key=lambda r: (abs(math.log(r["strike"] / spot)), r["strike"]))
+        trimmed = sorted(chosen[:max_strikes], key=lambda r: r["strike"])
+        if not trimmed:
+            continue
+        obs_candidates = [r["creation_ms"] for r in trimmed if r["creation_ms"] is not None]
+        obs_time_ms = max(obs_candidates) if obs_candidates else None
+        strikes_rows = [
+            [
+                round(r["strike"], 4),
+                r["cp"],
+                round(r["iv"], 5),
+                _round_opt(r["bid"], 6),
+                _round_opt(r["ask"], 6),
+                _round_opt(r["mark"], 6),
+                _round_opt(r["oi"], 2),
+            ]
+            for r in trimmed
+        ]
+        payload: dict[str, Any] = {
+            "currency": currency,
+            "expiry": exp,
+            "expiry_ms": exp_ms,
+            "underlying_price": round(spot, 2),
+            "underlying_index": underlying_index,
+            "contracts_scanned": scanned,
+            "strikes": strikes_rows,
+        }
+        canon = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8]
+        ts_part = obs_time_ms if obs_time_ms is not None else receipt_time_ms
+        entity_key = f"{currency}:{exp}"
+        out.append(
+            ExternalSignalRecord(
+                provider="deribit_options",
+                signal_type="option_surface",
+                entity_key=entity_key,
+                obs_time_ms=obs_time_ms,
+                receipt_time_ms=receipt_time_ms,
+                dedupe_key=f"{currency}:{exp}:{ts_part}:{digest}",
+                payload=payload,
+                condition_id="",
+            )
+        )
+    return out
+
+
+class DeribitOptionsSignalSource:
+    """Provider #4: compact Deribit public option smiles (`BTC`/`ETH`) for
+    nearest `<= 3` expiries (`> 30 min` lead), `<= 25` OTM-convention strikes each."""
+
+    name = "deribit_options"
+    signal_type = "option_surface"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_DERIBIT_BASE_URL,
+        poll_seconds: float = DERIBIT_POLL_SECONDS,
+        max_expiries: int = DERIBIT_MAX_EXPIRIES,
+        max_strikes: int = DERIBIT_MAX_STRIKES_PER_EXPIRY,
+        max_response_bytes: int = DERIBIT_MAX_RESPONSE_BYTES,
+        wall_ms: Optional[Callable[[], int]] = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.poll_seconds = poll_seconds
+        self.max_expiries = max(1, int(max_expiries))
+        self.max_strikes = max(1, int(max_strikes))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
+
+    @classmethod
+    def from_environ(cls, environ: Mapping[str, str]) -> tuple[Optional[DeribitOptionsSignalSource], str]:
+        if not deribit_signals_enabled(environ):
+            return None, "disabled_by_env"
+        base_url = (environ.get("DERIBIT_API_URL") or DEFAULT_DERIBIT_BASE_URL).strip().rstrip("/")
+        if not _valid_https_url(base_url):
+            return None, "invalid_config"
+        return cls(base_url=base_url), ""
+
+    def active_keys(self, slate: Any) -> list[str]:
+        if slate is None:
+            return []
+        getter = getattr(slate, "crypto_symbols", None)
+        if not callable(getter):
+            return []
+        curs = {
+            DERIBIT_SYMBOL_TO_CURRENCY[str(s).strip().upper()]
+            for s in getter()
+            if isinstance(s, str) and str(s).strip().upper() in DERIBIT_SYMBOL_TO_CURRENCY
+        }
+        return sorted(curs)
+
+    async def fetch(
+        self,
+        keys: list[str],
+        client: Any,
+        *,
+        cold_keys: set[str],
+        max_bytes: int,
+    ) -> tuple[list[ExternalSignalRecord], set[str]]:
+        del cold_keys
+        if not keys:
+            return [], set()
+        records: list[ExternalSignalRecord] = []
+        succeeded: set[str] = set()
+        errors = 0
+        for cur in keys:
+            qs = urlencode({"currency": cur, "kind": "option"})
+            url = f"{self.base_url}/api/v2/public/get_book_summary_by_currency?{qs}"
+            raw: Optional[bytes] = None
+            try:
+                bound = min(max_bytes, self.max_response_bytes)
+                raw = await _read_bounded_bytes(client, url, bound, label="deribit_options")
+                receipt_ms = self._wall_ms()
+                parsed = await asyncio.to_thread(
+                    _parse_deribit_option_surface_records,
+                    raw,
+                    currency=cur,
+                    receipt_time_ms=receipt_ms,
+                    max_expiries=self.max_expiries,
+                    max_strikes=self.max_strikes,
+                )
+                records.extend(parsed)
+                succeeded.add(cur)
+            except Exception as exc:  # noqa: BLE001 - isolate per-currency failures
+                errors += 1
+                log.warning(
+                    "deribit option surface fetch failed",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": self.name,
+                        "signal_type": self.signal_type,
+                        "currency": cur,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:160],
+                    },
+                )
+            finally:
+                raw = None
+                gc.collect()
+                release_glibc_memory()
+        if errors and not succeeded:
+            raise RuntimeError(f"deribit_options_all_failed:{errors}")
+        return records, succeeded
+
+
 @dataclass
 class _SourceState:
     warm_keys: set[str]
@@ -561,10 +1038,11 @@ class ExternalSignalManager:
     def _source_key(self, source: Any) -> str:
         return f"{source.name}:{source.signal_type}"
 
-    def _control_rows_under_pressure(self) -> bool:
+    def _control_rows_under_pressure(self, *, force: bool = False) -> bool:
         now = self._mono()
         if (
-            self._last_row_check_mono is not None
+            not force
+            and self._last_row_check_mono is not None
             and now - self._last_row_check_mono < self._control_row_check_interval_s
         ):
             return self._rows_pressured
@@ -592,8 +1070,8 @@ class ExternalSignalManager:
             self._rows_pressured = False
         return self._rows_pressured
 
-    def _is_under_pressure(self) -> bool:
-        return self._feed_under_pressure() or self._control_rows_under_pressure()
+    def _is_under_pressure(self, *, force_row_check: bool = False) -> bool:
+        return self._feed_under_pressure() or self._control_rows_under_pressure(force=force_row_check)
 
     def _emit_stream_record(self, skey: str, rec: ExternalSignalRecord) -> bool:
         """Event-loop-thread emit hook for `StreamingExternalSignalSource`."""
@@ -658,7 +1136,7 @@ class ExternalSignalManager:
         if not active:
             state.next_poll_mono = self._mono() + float(source.poll_seconds)
             return {"active_keys": 0, "emitted": 0, "deduped": 0, "cold_keys": 0}
-        if self._feed_under_pressure():
+        if self._is_under_pressure():
             state.skipped_pressure += 1
             state.next_poll_mono = self._mono() + min(15.0, float(source.poll_seconds))
             return {"active_keys": len(active), "emitted": 0, "deduped": 0, "skipped_pressure": True}
@@ -692,6 +1170,12 @@ class ExternalSignalManager:
                 },
             )
             return {"active_keys": len(active), "emitted": 0, "deduped": 0, "error": state.last_error}
+
+        # Re-check pressure post-fetch (bypassing 1s WS cache) so control rows never overflow.
+        if self._is_under_pressure(force_row_check=True):
+            state.skipped_pressure += 1
+            state.next_poll_mono = self._mono() + min(15.0, float(source.poll_seconds))
+            return {"active_keys": len(active), "emitted": 0, "deduped": 0, "skipped_pressure": True}
 
         # Only warm keys that are still active and belonged to succeeded chunks.
         still_active = set(source.active_keys(self._slate))

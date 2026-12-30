@@ -1134,3 +1134,130 @@ def test_kalshi_orderbook_imports_and_fails_closed_without_cryptography(
     assert "k-secret-val" not in caplog.text
     assert "pem-secret-val" not in caplog.text
     assert mod.KalshiOrderbookSignalSource.from_environ({}).status()["reason"] == "credentials_missing"
+
+
+def test_ok_control_frame_advances_seq_only_on_active_sid_continuity(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    priv, _ = rsa_keypair
+    emitted: list[ExternalSignalRecord] = []
+    src = ko.KalshiOrderbookSignalSource(
+        api_key="k-test",
+        private_key=priv,
+        enabled=True,
+        wall_ms=lambda: 1798507000000,
+        mono=lambda: 100.0,
+    )
+    src._emit = lambda rec: (emitted.append(rec), True)[1]
+    match = ko.KalshiSportsMatch(
+        condition_id=COND_NFL_ML,
+        kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+        series_ticker="KXNFLGAME",
+        event_ticker="KXNFLGAME-26DEC28NYGDET",
+        sport="nfl",
+        market_type="moneyline",
+        inverted=False,
+    )
+    ws = _FakeWs()
+
+    async def scenario() -> None:
+        src._ws = ws
+        await src._apply_matches({match.kalshi_ticker: match})
+        await src.handle_frame(
+            json.dumps({"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 7}}),
+            ws=ws,
+        )
+        # Snapshot establishes seq=10.
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_snapshot",
+                        "sid": 7,
+                        "seq": 10,
+                        "msg": {
+                            "market_ticker": match.kalshi_ticker,
+                            "yes_dollars_fp": [["0.4500", "20.00"]],
+                            "no_dollars_fp": [["0.5300", "20.00"]],
+                        },
+                    }
+                ),
+                ws=ws,
+            )
+            == "ok"
+        )
+        # Mismatched or missing sid on "ok" MUST NOT advance _last_seq.
+        assert await src.handle_frame(json.dumps({"type": "ok", "sid": 99, "seq": 11}), ws=ws) == "ok"
+        assert src._last_seq == 10
+        assert await src.handle_frame(json.dumps({"type": "ok", "seq": 11}), ws=ws) == "ok"
+        assert src._last_seq == 10
+        # bool seq rejected strictly.
+        assert await src.handle_frame(json.dumps({"type": "ok", "sid": 7, "seq": True}), ws=ws) == "ok"
+        assert src._last_seq == 10
+
+        # Contiguous "ok" on active sid advances _last_seq from 10 -> 11; next delta (12) succeeds!
+        assert await src.handle_frame(json.dumps({"type": "ok", "sid": 7, "seq": 11}), ws=ws) == "ok"
+        assert src._last_seq == 11
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_delta",
+                        "sid": 7,
+                        "seq": 12,
+                        "msg": {
+                            "market_ticker": match.kalshi_ticker,
+                            "side": "yes",
+                            "price_dollars": "0.4600",
+                            "delta_fp": "15.00",
+                        },
+                    }
+                ),
+                ws=ws,
+            )
+            == "ok"
+        )
+        assert src.status()["seq_gaps"] == 0
+        assert src.status()["ok_seq_noncontiguous"] == 0
+
+        # Non-contiguous "ok" (got 15, expected 13) logs warning, increments counter,
+        # and does NOT advance _last_seq so subsequent delta 16 triggers fail-closed resync.
+        with caplog.at_level("WARNING"):
+            assert await src.handle_frame(json.dumps({"type": "ok", "sid": 7, "seq": 15}), ws=ws) == "ok"
+        assert src._last_seq == 12
+        assert src.status()["ok_seq_noncontiguous"] == 1
+        assert any(
+            getattr(r, "frame_type", None) == "ok"
+            and getattr(r, "expected_seq", None) == 13
+            and getattr(r, "got_seq", None) == 15
+            and getattr(r, "sid", None) == 7
+            for r in caplog.records
+        )
+        with caplog.at_level("WARNING"):
+            res = await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_delta",
+                        "sid": 7,
+                        "seq": 16,
+                        "msg": {
+                            "market_ticker": match.kalshi_ticker,
+                            "side": "yes",
+                            "price_dollars": "0.4700",
+                            "delta_fp": "15.00",
+                        },
+                    }
+                ),
+                ws=ws,
+            )
+        assert res == "resync"
+        assert src.status()["seq_gaps"] == 1
+        assert any(
+            getattr(r, "frame_type", None) == "orderbook_delta"
+            and getattr(r, "sid", None) == 7
+            and getattr(r, "expected_seq", None) == 13
+            and getattr(r, "got_seq", None) == 16
+            for r in caplog.records
+        )
+
+    asyncio.run(scenario())

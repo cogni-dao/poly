@@ -1202,6 +1202,7 @@ class KalshiOrderbookSignalSource:
         self._unmapped_frames = 0
         self._pre_snapshot_deltas = 0
         self._seq_gaps = 0
+        self._ok_seq_noncontiguous = 0
         self._idle_timeouts = 0
         self._dropped_pressure = 0
         self._rate_limited = 0
@@ -1328,6 +1329,7 @@ class KalshiOrderbookSignalSource:
             "unmapped_frames": self._unmapped_frames,
             "pre_snapshot_deltas": self._pre_snapshot_deltas,
             "seq_gaps": self._seq_gaps,
+            "ok_seq_noncontiguous": self._ok_seq_noncontiguous,
             "idle_timeouts": self._idle_timeouts,
             "dropped_pressure": self._dropped_pressure,
             "rate_limited": self._rate_limited,
@@ -1647,6 +1649,31 @@ class KalshiOrderbookSignalSource:
                     await self._reconcile_subscriptions(ws)
             return "ok"
 
+        if ftype == "ok":
+            # Kalshi v2 control "ok" frames can consume a sequence number on the active sid.
+            # Advance only on exact +1 continuity; non-contiguous "ok" stays fail-closed.
+            frame_sid = _strict_pos_int(msg.get("sid")) or _strict_pos_int(frame.get("sid"))
+            seq = _strict_pos_int(frame.get("seq"))
+            if self._sid is not None and frame_sid == self._sid and seq is not None:
+                if self._last_seq is None or seq == self._last_seq + 1:
+                    self._last_seq = seq
+                else:
+                    self._ok_seq_noncontiguous += 1
+                    log.warning(
+                        "kalshi orderbook ok frame non-contiguous seq",
+                        extra={
+                            "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                            "provider": self.name,
+                            "signal_type": self.signal_type,
+                            "frame_type": "ok",
+                            "sid": self._sid,
+                            "expected_seq": self._last_seq + 1,
+                            "got_seq": seq,
+                            "ok_seq_noncontiguous": self._ok_seq_noncontiguous,
+                        },
+                    )
+            return "ok"
+
         if ftype == "error":
             self._ws_errors += 1
             code = msg.get("code")
@@ -1673,6 +1700,8 @@ class KalshiOrderbookSignalSource:
                         "event": EVENT_EXTERNAL_SIGNAL_FAILED,
                         "provider": self.name,
                         "signal_type": self.signal_type,
+                        "frame_type": ftype,
+                        "sid": frame_sid if frame_sid is not None else self._sid,
                         "expected_seq": self._last_seq + 1,
                         "got_seq": seq,
                         "seq_gaps": self._seq_gaps,
