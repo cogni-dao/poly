@@ -2949,7 +2949,7 @@ def test_slice1c_env_validation_daily_caps_and_record_env(caplog):
         assert cfg.daily_hard_cap_bytes == 2_500_000_000
         assert cfg.env == "preview"
 
-    # PAPER_RECORD_ENV overrides recorder prefix on both file:// and s3:// while slate stays on DEPLOY_ENVIRONMENT.
+    # PAPER_RECORD_ENV overrides recorder prefix on both file:// and s3:// while slate stays on PAPER_RECORD_SLATE.
     f_cfg, err = rec.config_from_environ(
         {**base_file, "PAPER_RECORD_ENV": "preview-paper"}, boot_id=BOOT, env="preview"
     )
@@ -2964,10 +2964,19 @@ def test_slice1c_env_validation_daily_caps_and_record_env(caplog):
     assert s_cfg.protocol_and_env_root() == ("s3", "poly-tape/preview-paper")
     assert s_cfg.protocol_and_root() == ("s3", f"poly-tape/preview-paper/{BOOT}")
 
-    # Slate stays gated on DEPLOY_ENVIRONMENT == "preview" regardless of PAPER_RECORD_ENV.
-    slate_on, _ = slate_mod.config_from_environ({"PAPER_RECORD_ENV": "preview-paper"}, env="preview")
-    slate_off, _ = slate_mod.config_from_environ({"PAPER_RECORD_ENV": "preview"}, env="candidate-a")
-    assert slate_on is not None and slate_off is None
+    # Slate stays gated solely on PAPER_RECORD_SLATE regardless of PAPER_RECORD_ENV.
+    slate_base, slate_base_err = slate_mod.config_from_environ({"PAPER_RECORD_SLATE": "1"})
+    slate_on, slate_on_err = slate_mod.config_from_environ(
+        {"PAPER_RECORD_SLATE": "1", "PAPER_RECORD_ENV": "preview-paper"}
+    )
+    slate_unset, slate_unset_err = slate_mod.config_from_environ({"PAPER_RECORD_ENV": "preview"})
+    slate_off, slate_off_err = slate_mod.config_from_environ(
+        {"PAPER_RECORD_SLATE": "0", "PAPER_RECORD_ENV": "preview"}
+    )
+    assert slate_base_err == "" and slate_base is not None
+    assert slate_on_err == "" and slate_on == slate_base
+    assert slate_unset is None and slate_unset_err == "slate_disabled"
+    assert slate_off is None and slate_off_err == "slate_off"
 
     # Exact lower/upper bounds accepted.
     lo_cfg, err = rec.config_from_environ(
