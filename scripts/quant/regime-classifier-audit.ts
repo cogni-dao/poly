@@ -1498,6 +1498,8 @@ export function analyzeCatalogBacktestComparison(
 	const pairs: Array<Record<string, unknown>> = [];
 	const pCN = new Map<string, number>(),
 		pFN = new Map<string, number>(),
+		pCAN = new Map<string, number>(),
+		pFAN = new Map<string, number>(),
 		pCM = new Map<string, number>(),
 		pFM = new Map<string, number>(),
 		pCMC = new Map<string, number>(),
@@ -1525,46 +1527,66 @@ export function analyzeCatalogBacktestComparison(
 				c2e.set(mk.conditionId, canonicalEventSlug(mk.eventSlug));
 			const agg = (arm: CatalogRunArm) => {
 				const evNet = new Map<string, number>(),
+					evAllNet = new Map<string, number>(),
 					evM60 = new Map<string, number>(),
 					evM60Sh = new Map<string, number>(),
-					evM60CSum = new Map<string, number>();
+					evM60CSum = new Map<string, number>(),
+					settledCids = new Set<string>();
 				let m60Usd = 0,
+					sM60Usd = 0,
 					d60300 = 0,
+					sD60300 = 0,
 					m60S = 0,
 					m60C = 0,
 					m300S = 0,
 					m300C = 0,
-					sNet = 0;
+					sNet = 0,
+					missingM60Fills = 0,
+					missingM300Fills = 0;
 				for (const mk of arm.markets ?? []) {
 					const ev = canonicalEventSlug(mk.eventSlug),
 						net = Number(mk.netUsdc ?? 0);
-					evNet.set(ev, (evNet.get(ev) ?? 0) + net);
-					if (mk.settled) sNet += net;
+					evAllNet.set(ev, (evAllNet.get(ev) ?? 0) + net);
+					if (mk.settled) {
+						sNet += net;
+						settledCids.add(mk.conditionId);
+						evNet.set(ev, (evNet.get(ev) ?? 0) + net);
+					}
 				}
 				for (const fl of arm.fills ?? []) {
 					const ev = c2e.get(fl.conditionId) ?? fl.conditionId;
-					if (
+					const isSettled = settledCids.has(fl.conditionId);
+					const hasM60 =
 						typeof fl.markout60sCents === "number" &&
-						Number.isFinite(fl.markout60sCents)
-					) {
-						const v = (fl.markout60sCents / 100) * fl.shares;
+						Number.isFinite(fl.markout60sCents);
+					const hasM300 =
+						typeof fl.markout300sCents === "number" &&
+						Number.isFinite(fl.markout300sCents);
+					if (hasM60) {
+						const m60Val = fl.markout60sCents as number;
+						const v = (m60Val / 100) * fl.shares;
 						m60Usd += v;
-						m60C += fl.markout60sCents * fl.shares;
+						if (isSettled) sM60Usd += v;
+						m60C += m60Val * fl.shares;
 						m60S += fl.shares;
 						evM60.set(ev, (evM60.get(ev) ?? 0) + v);
 						evM60Sh.set(ev, (evM60Sh.get(ev) ?? 0) + fl.shares);
-						evM60CSum.set(
-							ev,
-							(evM60CSum.get(ev) ?? 0) + fl.markout60sCents * fl.shares,
-						);
-						if (
-							typeof fl.markout300sCents === "number" &&
-							Number.isFinite(fl.markout300sCents)
-						) {
-							d60300 += (fl.markout300sCents / 100) * fl.shares - v;
-							m300C += fl.markout300sCents * fl.shares;
-							m300S += fl.shares;
+						evM60CSum.set(ev, (evM60CSum.get(ev) ?? 0) + m60Val * fl.shares);
+					} else {
+						missingM60Fills += 1;
+					}
+					if (hasM300) {
+						const m300Val = fl.markout300sCents as number;
+						m300C += m300Val * fl.shares;
+						m300S += fl.shares;
+						if (hasM60) {
+							const dv =
+								((m300Val - (fl.markout60sCents as number)) / 100) * fl.shares;
+							d60300 += dv;
+							if (isSettled) sD60300 += dv;
 						}
+					} else {
+						missingM300Fills += 1;
 					}
 				}
 				const evM60C = new Map<string, number>();
@@ -1572,11 +1594,15 @@ export function analyzeCatalogBacktestComparison(
 					if (sh > EPS) evM60C.set(ev, (evM60CSum.get(ev) ?? 0) / sh);
 				return {
 					evNet,
+					evAllNet,
 					evM60,
 					evM60C,
 					m60Usd,
 					d60300,
-					d300Set: sNet + Number(arm.feesUsdc ?? 0) - (m60Usd + d60300),
+					settledResidualPlugUsd:
+						sNet + Number(arm.feesUsdc ?? 0) - (sM60Usd + sD60300),
+					missingM60Fills,
+					missingM300Fills,
 					m60C: m60S > EPS ? m60C / m60S : (arm.markout60sMeanCents ?? null),
 					m300C:
 						m300S > EPS ? m300C / m300S : (arm.markout300sMeanCents ?? null),
@@ -1584,12 +1610,21 @@ export function analyzeCatalogBacktestComparison(
 			};
 			const cs = agg(ctrl),
 				fs = agg(frz);
-			const active = [...new Set([...cs.evNet.keys(), ...fs.evNet.keys()])]
+			const active = [
+				...new Set([
+					...cs.evNet.keys(),
+					...fs.evNet.keys(),
+					...cs.evAllNet.keys(),
+					...fs.evAllNet.keys(),
+				]),
+			]
 				.sort()
 				.filter(
 					(e) =>
 						Math.abs(cs.evNet.get(e) ?? 0) > EPS ||
 						Math.abs(fs.evNet.get(e) ?? 0) > EPS ||
+						Math.abs(cs.evAllNet.get(e) ?? 0) > EPS ||
+						Math.abs(fs.evAllNet.get(e) ?? 0) > EPS ||
 						Math.abs(cs.evM60.get(e) ?? 0) > EPS ||
 						Math.abs(fs.evM60.get(e) ?? 0) > EPS,
 				);
@@ -1598,6 +1633,8 @@ export function analyzeCatalogBacktestComparison(
 			);
 			const cAN = new Map(active.map((e) => [e, cs.evNet.get(e) ?? 0])),
 				fAN = new Map(active.map((e) => [e, fs.evNet.get(e) ?? 0]));
+			const cAAN = new Map(active.map((e) => [e, cs.evAllNet.get(e) ?? 0])),
+				fAAN = new Map(active.map((e) => [e, fs.evAllNet.get(e) ?? 0]));
 			const cAM = new Map(active.map((e) => [e, cs.evM60.get(e) ?? 0])),
 				fAM = new Map(active.map((e) => [e, fs.evM60.get(e) ?? 0]));
 			const cAMC = new Map(
@@ -1605,14 +1642,16 @@ export function analyzeCatalogBacktestComparison(
 				),
 				fAMC = new Map(commonM60.map((e) => [e, fs.evM60C.get(e) as number]));
 			for (const e of active) {
-				const pk = `${bootId}:${i}:${e}`;
+				const pk = `${run.runId}:${i}:${e}`;
 				pCN.set(pk, cAN.get(e) ?? 0);
 				pFN.set(pk, fAN.get(e) ?? 0);
+				pCAN.set(pk, cAAN.get(e) ?? 0);
+				pFAN.set(pk, fAAN.get(e) ?? 0);
 				pCM.set(pk, cAM.get(e) ?? 0);
 				pFM.set(pk, fAM.get(e) ?? 0);
 			}
 			for (const e of commonM60) {
-				const pk = `${bootId}:${i}:${e}`;
+				const pk = `${run.runId}:${i}:${e}`;
 				pCMC.set(pk, cAMC.get(e) as number);
 				pFMC.set(pk, fAMC.get(e) as number);
 			}
@@ -1634,6 +1673,10 @@ export function analyzeCatalogBacktestComparison(
 				nCommonM60: commonM60.length,
 				ctrlFills: ctrl.fillsCount,
 				freezeFills: frz.fillsCount,
+				ctrlMissingM60Fills: cs.missingM60Fills,
+				freezeMissingM60Fills: fs.missingM60Fills,
+				ctrlMissingM300Fills: cs.missingM300Fills,
+				freezeMissingM300Fills: fs.missingM300Fills,
 				ctrlNetUsd: r4(ctrl.settledNetUsdc),
 				freezeNetUsd: r4(frz.settledNetUsdc),
 				ctrlM60C: cs.m60C !== null ? r4(cs.m60C) : null,
@@ -1644,11 +1687,16 @@ export function analyzeCatalogBacktestComparison(
 				freezeM300C: fs.m300C !== null ? r4(fs.m300C) : null,
 				ctrlD60To300Usd: r4(cs.d60300),
 				freezeD60To300Usd: r4(fs.d60300),
-				ctrlD300ToSettleUsd: r4(cs.d300Set),
-				freezeD300ToSettleUsd: r4(fs.d300Set),
+				ctrlD300ToSettleUsd: r4(cs.settledResidualPlugUsd),
+				freezeD300ToSettleUsd: r4(fs.settledResidualPlugUsd),
 				ctrlFeesUsd: r4(ctrl.feesUsdc),
 				freezeFeesUsd: r4(frz.feesUsdc),
 				pairedNetDiff: pairedEventDiffStats(fAN, cAN, Math.max(1, runs.length)),
+				pairedAllNetDiff: pairedEventDiffStats(
+					fAAN,
+					cAAN,
+					Math.max(1, runs.length),
+				),
 				pairedM60UsdDiff: pairedEventDiffStats(
 					fAM,
 					cAM,
@@ -1682,10 +1730,13 @@ export function analyzeCatalogBacktestComparison(
 			ctrlM60Usd: r4(cM),
 			freezeM60Usd: r4(fM),
 			m60UsdReductionPct:
-				Math.abs(cM) > EPS
-					? r4(((Math.abs(cM) - Math.abs(fM)) / Math.abs(cM)) * 100)
-					: null,
+				cM < -EPS ? r4(((fM - cM) / Math.abs(cM)) * 100) : null,
 			pairedNetDiff: pairedEventDiffStats(pFN, pCN, Math.max(1, pairs.length)),
+			pairedAllNetDiff: pairedEventDiffStats(
+				pFAN,
+				pCAN,
+				Math.max(1, pairs.length),
+			),
 			pairedM60UsdDiff: pairedEventDiffStats(
 				pFM,
 				pCM,

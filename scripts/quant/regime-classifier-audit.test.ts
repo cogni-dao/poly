@@ -417,6 +417,171 @@ describe("regime-classifier-audit", () => {
 		assert.equal(report.pooled.dM60C, 1);
 		assert.equal(typeof report.pooled.tDM60C, "number");
 		assert.equal((report.pairs[0] as { dM60C?: number }).dM60C, 1);
+
+		const sameBootReport = analyzeCatalogBacktestComparison([
+			{
+				runId: "r-a",
+				status: "done",
+				summary: {
+					bootId: "719b0c7712ee",
+					catalogArms: [
+						{
+							spec: "base",
+							fillsCount: 2,
+							marketsWithFills: 2,
+							settledMarkets: 1,
+							settledNetUsdc: -10,
+							feesUsdc: 0,
+							markets: [
+								{
+									conditionId: "c1",
+									eventSlug: "nba-1",
+									settled: true,
+									netUsdc: -10,
+								},
+								{
+									conditionId: "c2",
+									eventSlug: "nba-u",
+									settled: false,
+									netUsdc: -3,
+								},
+							],
+							fills: [
+								{
+									t: 1,
+									conditionId: "c1",
+									price: 0.5,
+									shares: 10,
+									markout60sCents: -2,
+									markout300sCents: -1,
+								},
+								{
+									t: 2,
+									conditionId: "c2",
+									price: 0.5,
+									shares: 10,
+									markout60sCents: null,
+									markout300sCents: 0,
+								},
+							],
+						},
+						{
+							spec: "base,regimeFreezeEnabled=true",
+							fillsCount: 1,
+							marketsWithFills: 1,
+							settledMarkets: 1,
+							settledNetUsdc: -4,
+							feesUsdc: 0,
+							markets: [
+								{
+									conditionId: "c1",
+									eventSlug: "nba-1",
+									settled: true,
+									netUsdc: -4,
+								},
+								{
+									conditionId: "c2",
+									eventSlug: "nba-u",
+									settled: false,
+									netUsdc: 0,
+								},
+							],
+							fills: [
+								{
+									t: 1,
+									conditionId: "c1",
+									price: 0.5,
+									shares: 10,
+									markout60sCents: -1,
+									markout300sCents: 0,
+								},
+							],
+						},
+					],
+				},
+			},
+			{
+				runId: "r-b",
+				status: "done",
+				summary: {
+					bootId: "719b0c7712ee",
+					catalogArms: [
+						{
+							spec: "base",
+							fillsCount: 1,
+							marketsWithFills: 1,
+							settledMarkets: 1,
+							settledNetUsdc: -5,
+							feesUsdc: 0,
+							markets: [
+								{
+									conditionId: "c1",
+									eventSlug: "nba-1",
+									settled: true,
+									netUsdc: -5,
+								},
+							],
+							fills: [
+								{
+									t: 1,
+									conditionId: "c1",
+									price: 0.5,
+									shares: 5,
+									markout60sCents: -4,
+									markout300sCents: -2,
+								},
+							],
+						},
+						{
+							spec: "base,regimeFreezeEnabled=true",
+							fillsCount: 1,
+							marketsWithFills: 1,
+							settledMarkets: 1,
+							settledNetUsdc: -2,
+							feesUsdc: 0,
+							markets: [
+								{
+									conditionId: "c1",
+									eventSlug: "nba-1",
+									settled: true,
+									netUsdc: -2,
+								},
+							],
+							fills: [
+								{
+									t: 1,
+									conditionId: "c1",
+									price: 0.5,
+									shares: 5,
+									markout60sCents: -2,
+									markout300sCents: -1,
+								},
+							],
+						},
+					],
+				},
+			},
+		]);
+		assert.equal(sameBootReport.pooled.nActiveEvents, 3);
+		assert.equal(sameBootReport.pooled.nCommonM60, 2);
+		assert.ok(
+			Math.abs(
+				sameBootReport.pooled.freezeNetUsd -
+					sameBootReport.pooled.ctrlNetUsd -
+					sameBootReport.pooled.pairedNetDiff.totalDiff,
+			) < 1e-9,
+		);
+		assert.equal(sameBootReport.pooled.pairedAllNetDiff.totalDiff, 12);
+		assert.equal(
+			(sameBootReport.pairs[0] as { ctrlMissingM60Fills?: number })
+				.ctrlMissingM60Fills,
+			1,
+		);
+		assert.equal(
+			(sameBootReport.pairs[0] as { ctrlD300ToSettleUsd?: number })
+				.ctrlD300ToSettleUsd,
+			-9.9,
+		);
 	});
 
 	it("maps Gamma outcomePrices to YES (outcome[0]) payoff without index inversion", () => {
