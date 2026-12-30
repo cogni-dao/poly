@@ -27,8 +27,10 @@ import {
 	MAX_RESULT_BYTES,
 	parseArgs,
 	parseCryptoAboveTitle,
+	runCryptoDeribitSviLive,
 	runCryptoLiveOos,
 	runFixtureBenchmark,
+	runSportsLiveOos,
 	runWeatherLiveOos,
 } from "../../../../../scripts/quant/evaluate-fair-value-models";
 
@@ -300,11 +302,31 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		}
 	});
 
-	it("runs mocked runCryptoLiveOos with series_id pagination, Data API v2 fallback, null entry safety, and Deribit DVOL/SVI", async () => {
-		const endMs = 1_765_000_000_000;
-		const asOfMs = endMs - 12 * 3_600_000;
+	it("runs mocked runCryptoLiveOos with Binance 5m RV, diurnal profile, and PIT Deribit bracketing SVI", async () => {
+		const endMs = Date.UTC(2026, 11, 15, 17, 0, 0);
+		const asOfMs = endMs - 12 * 3_600_000; // 05:00Z
 		const asOfSec = Math.floor(asOfMs / 1000);
 		const calls: string[] = [];
+		const makeExpCode = (ms: number): string => {
+			const d = new Date(ms);
+			const mons = [
+				"JAN",
+				"FEB",
+				"MAR",
+				"APR",
+				"MAY",
+				"JUN",
+				"JUL",
+				"AUG",
+				"SEP",
+				"OCT",
+				"NOV",
+				"DEC",
+			];
+			return `${d.getUTCDate()}${mons[d.getUTCMonth()]}${String(d.getUTCFullYear()).slice(-2)}`;
+		};
+		const lowerExp = makeExpCode(Date.UTC(2026, 11, 15, 8, 0, 0));
+		const upperExp = makeExpCode(Date.UTC(2026, 11, 16, 8, 0, 0));
 		const fakeFetch: typeof fetch = async (input) => {
 			const url = String(input);
 			calls.push(url);
@@ -321,7 +343,7 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 								{
 									conditionId: "cid-yes",
 									question:
-										"Will the price of Bitcoin be above $95,000 on Dec 31?",
+										"Will the price of Bitcoin be above $95,000 on Dec 15?",
 									endDate: new Date(endMs).toISOString(),
 									outcomes: '["Yes","No"]',
 									clobTokenIds: '["tok-yes","tok-no"]',
@@ -331,7 +353,7 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 								{
 									conditionId: "cid-no-first",
 									question:
-										"Will the price of Bitcoin be above $90,000 on Dec 31?",
+										"Will the price of Bitcoin be above $90,000 on Dec 15?",
 									endDate: new Date(endMs).toISOString(),
 									outcomes: '["No","Yes"]',
 									clobTokenIds: '["tok-no-2","tok-yes-2"]',
@@ -350,7 +372,6 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 				return new Response(JSON.stringify([]), { status: 200 });
 			}
 			if (url.includes("data-api.polymarket.com/v2/prices-history")) {
-				// First call (bucket_seconds=300) returns empty to prove fallback.
 				if (url.includes("bucket_seconds=300")) {
 					return new Response(JSON.stringify({ data: [] }), { status: 200 });
 				}
@@ -366,21 +387,19 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 				);
 			}
 			if (url.includes("data-api.binance.vision/api/v3/klines")) {
+				const parsed = new URL(url);
+				const winStart = Number(parsed.searchParams.get("startTime"));
+				const winEnd = Number(parsed.searchParams.get("endTime"));
 				const rows: unknown[][] = [];
-				for (let i = 0; i < 40; i += 1) {
-					const closeMs = asOfMs - (39 - i) * 3_600_000;
-					const close = 94_000 + (i % 2 === 0 ? 150 : -100) + i * 20;
-					rows.push([
-						closeMs - 3_600_000,
-						close,
-						close,
-						close,
-						close,
-						10,
-						closeMs,
-					]);
+				const step = 3_600_000;
+				let t = Math.ceil(winStart / step) * step;
+				let i = 0;
+				while (t + step - 1 <= winEnd && i < 120) {
+					const close = 94_000 + (i % 2 === 0 ? 150 : -100) + (i % 24) * 15;
+					rows.push([t, close, close, close, close, 10, t + step - 1]);
+					t += step;
+					i += 1;
 				}
-				rows.push([asOfMs, 99_999, 99_999, 99_999, 99_999, 10, asOfMs + 1000]);
 				return new Response(JSON.stringify(rows), { status: 200 });
 			}
 			if (url.includes("deribit.com/api/v2/public/get_volatility_index_data")) {
@@ -392,6 +411,38 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 					status: 200,
 				});
 			}
+			if (
+				url.includes(
+					"history.deribit.com/api/v2/public/get_last_trades_by_currency_and_time",
+				)
+			) {
+				const strikes = [86000, 90000, 93000, 95000, 97000, 100000, 104000];
+				const trades = [
+					...strikes.map((k, idx) => ({
+						instrument_name: `BTC-${lowerExp}-${k}-C`,
+						timestamp: asOfMs - (idx + 1) * 60_000,
+						iv: 52 + Math.abs(k - 95000) / 2000,
+						index_price: 94_800,
+					})),
+					...strikes.map((k, idx) => ({
+						instrument_name: `BTC-${upperExp}-${k}-C`,
+						timestamp: asOfMs - (idx + 1) * 60_000,
+						iv: 56 + Math.abs(k - 95000) / 2000,
+						index_price: 94_850,
+					})),
+					// Future leak trade strictly after asOfMs must be ignored.
+					{
+						instrument_name: `BTC-${lowerExp}-95000-C`,
+						timestamp: asOfMs + 5_000,
+						iv: 299,
+						index_price: 120_000,
+					},
+				];
+				return new Response(
+					JSON.stringify({ result: { has_more: false, trades } }),
+					{ status: 200 },
+				);
+			}
 			return new Response("not found", { status: 404 });
 		};
 
@@ -402,13 +453,107 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		expect(res.matchedMarkets).toBe(1);
 		expect(res.httpErrors).toBe(0);
 		expect(res.priceTiers.nobucket24h).toBe(1);
+		expect(res.pitSviCoverage.bracketedInterp).toBe(1);
 		expect(calls.some((u) => u.includes("clob.polymarket.com"))).toBe(false);
 		expect(res.summaries).toHaveLength(3);
+		expect(res.summaries[0]?.variant).toBe("binance_rv_5m_diurnal_bs_t3");
+		expect(res.summaries[1]?.variant).toBe("deribit_dvol_diurnal_svi_bl");
+		expect(res.summaries[2]?.variant).toBe("deribit_pit_svi_interp_bl");
 		expect(res.summaries[0]?.marketBrier).toBeCloseTo((0.42 - 1) ** 2, 3);
-		expect(res.summaries[2]?.variant).toBe("deribit_dvol_svi_template_bl");
 	});
 
-	it("runs mocked runWeatherLiveOos with IEM METAR, Open-Meteo prev_day1, and Data API v2 fallback", async () => {
+	it("runs mocked runCryptoDeribitSviLive with bracketing variance interpolation, USDT basis, and creation_timestamp", async () => {
+		const nowMs = Date.UTC(2026, 11, 20, 4, 0, 0);
+		const targetEndMs = Date.UTC(2026, 11, 21, 17, 0, 0);
+		const fakeFetch: typeof fetch = async (input) => {
+			const url = String(input);
+			if (url.includes("data-api.binance.vision/api/v3/klines")) {
+				const sym = url.includes("ETHUSDT") ? "ETH" : "BTC";
+				const spot = sym === "BTC" ? 95_100 : 3_205;
+				return new Response(
+					JSON.stringify([
+						[nowMs - 600_000, spot, spot, spot, spot, 1, nowMs - 300_000],
+						[nowMs - 300_000, spot, spot, spot, spot, 1, nowMs - 1_000],
+					]),
+					{ status: 200 },
+				);
+			}
+			if (
+				url.includes("deribit.com/api/v2/public/get_book_summary_by_currency")
+			) {
+				if (url.includes("currency=ETH")) {
+					return new Response(JSON.stringify({ result: [] }), { status: 200 });
+				}
+				const strikes = [86000, 90000, 93000, 95000, 97000, 100000, 104000];
+				const rows = [
+					...strikes.map((k) => {
+						const intrinsic = Math.max(0, 1 - k / 95000);
+						const tv = 0.008 * Math.exp(-Math.abs(k - 95000) / 8000);
+						const mid = intrinsic + tv;
+						return {
+							instrument_name: `BTC-21DEC26-${k}-C`,
+							bid_price: mid * 0.95,
+							ask_price: mid * 1.05,
+							underlying_price: 95_000,
+							estimated_delivery_price: 95_000,
+							creation_timestamp: nowMs - 10_000,
+						};
+					}),
+					...strikes.map((k) => {
+						const intrinsic = Math.max(0, 1 - k / 95050);
+						const tv = 0.015 * Math.exp(-Math.abs(k - 95050) / 8000);
+						const mid = intrinsic + tv;
+						return {
+							instrument_name: `BTC-22DEC26-${k}-C`,
+							bid_price: mid * 0.95,
+							ask_price: mid * 1.05,
+							underlying_price: 95_050,
+							estimated_delivery_price: 95_000,
+							creation_timestamp: nowMs - 10_000,
+						};
+					}),
+				];
+				return new Response(JSON.stringify({ result: rows }), { status: 200 });
+			}
+			if (
+				url.includes("gamma-api.polymarket.com/events") &&
+				url.includes("series_id=45")
+			) {
+				return new Response(
+					JSON.stringify([
+						{
+							id: "live-btc",
+							endDate: new Date(targetEndMs).toISOString(),
+							markets: [
+								{
+									question:
+										"Will the price of Bitcoin be above $95,000 on December 21?",
+									endDate: new Date(targetEndMs).toISOString(),
+									outcomes: '["Yes","No"]',
+									bestBid: 0.49,
+									bestAsk: 0.51,
+								},
+							],
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("gamma-api.polymarket.com/events")) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const res = await runCryptoDeribitSviLive({ fetchImpl: fakeFetch, nowMs });
+		expect(res.httpErrors).toBe(0);
+		expect(res.fittedExpiries).toBe(2);
+		expect(res.matchedStrikes).toBe(1);
+		expect(res.bracketedStrikes + res.singleScaledStrikes).toBe(1);
+		expect(res.verdict).toBe("UNPROVEN");
+	});
+
+	it("runs mocked runWeatherLiveOos with exact Open-Meteo issuedAtMs, IEM METAR, and Data API v2 fallback", async () => {
 		const dayEndUtcMs = Date.UTC(2026, 11, 29, 0, 0, 0);
 		const fakeFetch: typeof fetch = async (input) => {
 			const url = String(input);
@@ -458,9 +603,9 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 					JSON.stringify({
 						hourly: {
 							time: [
-								"2026-12-28T12:00",
-								"2026-12-28T13:00",
-								"2026-12-28T14:00",
+								"2026-12-28T00:00",
+								"2026-12-28T01:00",
+								"2026-12-28T02:00",
 							],
 							temperature_2m_previous_day1: [null, 7.2, 6.8],
 						},
@@ -489,5 +634,116 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		expect(res.httpErrors).toBe(0);
 		expect(res.summaries).toHaveLength(2);
 		expect(res.summaries[1]?.variant).toBe("metar_synoptic_prev_day1");
+		// Early-hour (02:00) previous_day1 forecast still passes causal maxForecastAgeMs=40h.
+		expect(res.summaries[1]?.nHoldoutObs).toBe(3);
+	});
+
+	it("runs mocked runSportsLiveOos with football-data BST/GMT conversion, parity check, and pregame+halftime prices", async () => {
+		const koUtcMs = Date.UTC(2026, 7, 22, 14, 0, 0); // 22/08/2026 15:00 BST = 14:00Z
+		const koSec = Math.floor(koUtcMs / 1000);
+		const csvE0 = [
+			"\uFEFFDiv,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,HTHG,HTAG,BFEH,BFED,BFEA,B365H,B365D,B365A,BFECH,BFECD,BFECA,B365CH,B365CD,B365CA",
+			"E0,22/08/2026,15:00,Arsenal,Man United,2,1,H,1,0,2.10,3.60,3.80,2.05,3.50,3.60,2.00,3.70,4.00,1.95,3.60,3.80",
+		].join("\n");
+		const fakeFetch: typeof fetch = async (input) => {
+			const url = String(input);
+			if (url.includes("football-data.co.uk/mmz4281/2627/E0.csv")) {
+				return new Response(csvE0, { status: 200 });
+			}
+			if (url.includes("football-data.co.uk")) {
+				return new Response(
+					"Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,HTHG,HTAG\n",
+					{
+						status: 200,
+					},
+				);
+			}
+			if (
+				url.includes("gamma-api.polymarket.com/markets") &&
+				url.includes("tag_id=82")
+			) {
+				return new Response(
+					JSON.stringify([
+						{
+							conditionId: "soc-h",
+							question: "Will Arsenal FC win on 2026-08-22?",
+							groupItemTitle: "Arsenal FC",
+							gameStartTime: "2026-08-22 14:00:00+00",
+							outcomes: '["Yes","No"]',
+							clobTokenIds: '["tok-h","tok-h-no"]',
+							outcomePrices: '["1","0"]',
+							feeSchedule: { rate: 0.05, exponent: 1, takerOnly: true },
+							events: [{ id: "ev-soc-1" }],
+						},
+						{
+							conditionId: "soc-d",
+							question:
+								"Will Arsenal FC vs. Manchester United FC end in a draw?",
+							groupItemTitle: "Draw (Arsenal FC vs. Manchester United FC)",
+							gameStartTime: "2026-08-22 14:00:00+00",
+							outcomes: '["Yes","No"]',
+							clobTokenIds: '["tok-d","tok-d-no"]',
+							outcomePrices: '["0","1"]',
+							feeSchedule: { rate: 0.05, exponent: 1, takerOnly: true },
+							events: [{ id: "ev-soc-1" }],
+						},
+						{
+							conditionId: "soc-a",
+							question: "Will Manchester United FC win on 2026-08-22?",
+							groupItemTitle: "Manchester United FC",
+							gameStartTime: "2026-08-22 14:00:00+00",
+							outcomes: '["Yes","No"]',
+							clobTokenIds: '["tok-a","tok-a-no"]',
+							outcomePrices: '["0","1"]',
+							feeSchedule: { rate: 0.05, exponent: 1, takerOnly: true },
+							events: [{ id: "ev-soc-1" }],
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("gamma-api.polymarket.com/markets")) {
+				return new Response(JSON.stringify([]), { status: 200 });
+			}
+			if (url.includes("data-api.polymarket.com/v2/prices-history")) {
+				const parsed = new URL(url);
+				const end = Number(parsed.searchParams.get("end"));
+				const isHalftime = end > koSec;
+				const ts = isHalftime ? koSec + 50 * 60 : koSec - 4000;
+				const tok = parsed.searchParams.get("token_id");
+				const price =
+					tok === "tok-h"
+						? isHalftime
+							? 0.72
+							: 0.48
+						: tok === "tok-d"
+							? isHalftime
+								? 0.18
+								: 0.27
+							: isHalftime
+								? 0.1
+								: 0.25;
+				return new Response(
+					JSON.stringify({ data: [{ timestamp: ts, price }] }),
+					{ status: 200 },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const res = await runSportsLiveOos(20, {
+			fetchImpl: fakeFetch,
+			nowMs: koUtcMs + 6 * 3_600_000,
+		});
+		expect(res.httpErrors).toBe(0);
+		expect(res.matchedEvents).toBe(1);
+		expect(res.parityMismatches).toBe(0);
+		expect(res.publicSourceCoverage.pregameMatchedEvents).toBe(1);
+		expect(res.publicSourceCoverage.halftimeMatchedEvents).toBe(1);
+		expect(res.publicSourceCoverage.usSportsStatus).toBe("UNPROVEN");
+		expect(res.summaries).toHaveLength(2);
+		expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThanOrEqual(
+			MAX_RESULT_BYTES,
+		);
 	});
 });

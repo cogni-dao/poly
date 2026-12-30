@@ -10,13 +10,18 @@
  *     pregame/halftime sports) synthetic benchmark proving disjoint splits,
  *     proper scoring, and compact `<= 11,800 B` JSON output.
  *   - `--mode crypto-live-oos`: paginated Gamma BTC/ETH daily series (`45`/`42`)
- *     + Binance 1h RV + Deribit historical DVOL + pre-registered SVI BL +
- *     adaptive Data API v2 causal price lookup + net-of-fee calibration.
+ *     + Binance 5m RV & causal diurnal variance + historical PIT Deribit option
+ *     trade SVI (variance-interpolated bracketing expiries) + Deribit DVOL
+ *     diurnal SVI BL + adaptive Data API v2 causal lookup + net-of-fee cal.
  *   - `--mode crypto-deribit-svi-live`: live Deribit bid/ask inverse Black-76
- *     raw SVI fit vs active Polymarket crypto digital-above mids (diagnostic).
+ *     raw SVI fit (bracketing variance interpolation + Binance USDT basis &
+ *     diurnal seasonality) vs active Polymarket crypto digital-above mids.
  *   - `--mode weather-live-oos`: paginated Gamma weather daily-high events +
- *     IEM ASOS routine METAR + Open-Meteo causal `previous_day1` forecast +
- *     adaptive Data API v2 causal price lookup + net-of-fee calibration.
+ *     IEM ASOS routine METAR + Open-Meteo causal `previous_day1` forecast (exact
+ *     `issuedAtMs`) + adaptive Data API v2 causal price lookup.
+ *   - `--mode sports-live-oos`: free 2026/27 football-data.co.uk 6-league
+ *     European soccer Betfair/multi-book pre-closing & closing odds + HT score
+ *     vs closed Gamma 3-way moneyline events (pregame & halftime checkpoints).
  * Scope: Read-only CLI under `scripts/quant/`; relative import of
  *   `../../app/src/features/fair-value` + safe Node builtins (`node:fs`, `node:path`,
  *   `node:url`) + global `fetch` only. Zero wallet/secret/write access.
@@ -34,8 +39,12 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	buildCausalDiurnalVarianceProfile,
 	type CalibrationObservation,
+	computeDiurnalVarianceFraction,
+	computeDiurnalVarianceMultiplier,
 	cryptoDistributionFairValueModel,
+	type DiurnalVarianceProfile,
 	evaluateCryptoDistributionFairValue,
 	evaluateFairValueCalibration,
 	evaluateNegRiskParityFairValue,
@@ -43,8 +52,10 @@ import {
 	evaluateSportsGameStateFairValue,
 	evaluateWeatherMetarDistributionFairValue,
 	type FairValueCalibrationReport,
+	type HourlyVarianceSample,
 	type NetOfFeeCalibrationReport,
 	normCdf,
+	type SharpSportsBookQuote,
 	type SviSliceParams,
 	sportsGameStateFairValueModel,
 	sviDurrlemanG,
@@ -59,6 +70,8 @@ const GAMMA_API = "https://gamma-api.polymarket.com";
 const DATA_API = "https://data-api.polymarket.com";
 const BINANCE_API = "https://data-api.binance.vision";
 const DERIBIT_API = "https://www.deribit.com/api/v2/public";
+const DERIBIT_HISTORY_API = "https://history.deribit.com/api/v2/public";
+const FOOTBALL_DATA_BASE = "https://www.football-data.co.uk/mmz4281/2627";
 const AWC_STATION_API = "https://aviationweather.gov/api/data/stationinfo";
 const IEM_BASE = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py";
 const OPEN_METEO_PREV_RUNS_API =
@@ -78,11 +91,18 @@ const DEFAULT_FEE_DESC: VenueFeeDescriptor = Object.freeze({
 	takerOnly: true,
 });
 
+const DEFAULT_SPORTS_FEE_DESC: VenueFeeDescriptor = Object.freeze({
+	rate: 0.05,
+	exponent: 1,
+	takerOnly: true,
+});
+
 export type EvaluateCliMode =
 	| "fixture"
 	| "crypto-live-oos"
 	| "crypto-deribit-svi-live"
-	| "weather-live-oos";
+	| "weather-live-oos"
+	| "sports-live-oos";
 
 export interface EvaluateCliArgs {
 	readonly mode: EvaluateCliMode;
@@ -544,26 +564,6 @@ function parseFeeDescriptor(raw: unknown): VenueFeeDescriptor {
 	return DEFAULT_FEE_DESC;
 }
 
-function realizedVolFromCloses(
-	closes: readonly number[],
-	barsPerYear: number,
-): number | null {
-	if (closes.length < 12) return null;
-	let sumSq = 0;
-	let used = 0;
-	for (let i = 1; i < closes.length; i += 1) {
-		const prev = closes[i - 1] ?? 0;
-		const cur = closes[i] ?? 0;
-		if (prev <= 0 || cur <= 0) continue;
-		const lr = Math.log(cur / prev);
-		sumSq += lr * lr;
-		used += 1;
-	}
-	if (used < 10) return null;
-	const ann = Math.sqrt((sumSq / used) * barsPerYear);
-	return Number.isFinite(ann) && ann > 0 ? ann : null;
-}
-
 // ---------------------------------------------------------------------------
 // Resilient read-only HTTP & adaptive Data API v2 causal price lookup
 // ---------------------------------------------------------------------------
@@ -578,23 +578,28 @@ async function fetchJsonWithRetry(
 	fetchImpl: typeof fetch,
 	onError: () => void,
 	timeoutMs = 15_000,
+	maxAttempts = 3,
 ): Promise<unknown> {
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+	const backoffs = [400, 1_200, 2_500];
+	for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
 		try {
 			const res = await fetchImpl(url, {
 				headers: { "User-Agent": "CogniPoly-FairValueEval/1.0" },
 				signal: AbortSignal.timeout(timeoutMs),
 			});
 			if (res.ok) return await res.json();
-			if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-				await sleep(400);
+			if (
+				(res.status === 429 || res.status >= 500) &&
+				attempt < maxAttempts - 1
+			) {
+				await sleep(backoffs[attempt] ?? 1_200);
 				continue;
 			}
 			onError();
 			return null;
 		} catch {
-			if (attempt === 0) {
-				await sleep(400);
+			if (attempt < maxAttempts - 1) {
+				await sleep(backoffs[attempt] ?? 1_200);
 				continue;
 			}
 			onError();
@@ -740,37 +745,135 @@ async function fetchCausalMarketPrice(
 	return null;
 }
 
+async function fetchCausalWindowPrice(
+	tokenId: string,
+	minSec: number,
+	maxSec: number,
+	fetchImpl: typeof fetch,
+	onError: () => void,
+): Promise<{ readonly timestamp: number; readonly price: number } | null> {
+	const q1 = new URLSearchParams({
+		token_id: tokenId,
+		start: String(minSec),
+		end: String(maxSec),
+		bucket_seconds: "60",
+	});
+	const r1 = await fetchJsonWithRetry(
+		`${DATA_API}/v2/prices-history?${q1.toString()}`,
+		fetchImpl,
+		onError,
+	);
+	const p1 = pickLatestCausalPoint(r1, minSec, maxSec);
+	if (p1) return p1;
+
+	const q2 = new URLSearchParams({
+		token_id: tokenId,
+		start: String(minSec),
+		end: String(maxSec),
+	});
+	const r2 = await fetchJsonWithRetry(
+		`${DATA_API}/v2/prices-history?${q2.toString()}`,
+		fetchImpl,
+		onError,
+	);
+	return pickLatestCausalPoint(r2, minSec, maxSec);
+}
+
 // ---------------------------------------------------------------------------
-// Binance klines & Deribit historical DVOL loaders (chunked, strictly causal)
+// Binance 5m klines (hourly RV + diurnal profile) & Deribit DVOL/PIT trades
 // ---------------------------------------------------------------------------
 
 interface KlineBar {
+	readonly openMs: number;
 	readonly closeMs: number;
 	readonly close: number;
 }
 
-async function fetchBinanceKlinesRange(
+interface HourlyRvBar {
+	readonly hourStartMs: number;
+	readonly closeMs: number;
+	readonly close: number;
+	readonly rvSumSq: number;
+	readonly barCount: number;
+}
+
+function aggregateKlinesToHourlyRv(bars: readonly KlineBar[]): HourlyRvBar[] {
+	if (bars.length < 2) return [];
+	const byHour = new Map<
+		number,
+		{ closeMs: number; close: number; rvSumSq: number; barCount: number }
+	>();
+	for (let i = 1; i < bars.length; i += 1) {
+		const prev = bars[i - 1] as KlineBar;
+		const cur = bars[i] as KlineBar;
+		if (prev.close <= 0 || cur.close <= 0) continue;
+		if (
+			cur.closeMs <= prev.closeMs ||
+			cur.closeMs - prev.closeMs > 2 * HOUR_MS
+		) {
+			continue;
+		}
+		const lr = Math.log(cur.close / prev.close);
+		if (!Number.isFinite(lr)) continue;
+		const anchorMs =
+			Number.isFinite(cur.openMs) && cur.openMs >= 0
+				? cur.openMs
+				: cur.closeMs - 1;
+		const hourStartMs = Math.floor(anchorMs / HOUR_MS) * HOUR_MS;
+		const existing = byHour.get(hourStartMs);
+		if (!existing) {
+			byHour.set(hourStartMs, {
+				closeMs: cur.closeMs,
+				close: cur.close,
+				rvSumSq: lr * lr,
+				barCount: 1,
+			});
+		} else {
+			existing.rvSumSq += lr * lr;
+			existing.barCount += 1;
+			if (cur.closeMs >= existing.closeMs) {
+				existing.closeMs = cur.closeMs;
+				existing.close = cur.close;
+			}
+		}
+	}
+	return [...byHour.entries()]
+		.sort((a, b) => a[0] - b[0])
+		.map(([hourStartMs, v]) => ({ hourStartMs, ...v }));
+}
+
+function realizedVolFromHourlyRv(hours: readonly HourlyRvBar[]): number | null {
+	if (hours.length < 10) return null;
+	let sumSq = 0;
+	for (const h of hours) sumSq += h.rvSumSq;
+	const ann = Math.sqrt((sumSq / hours.length) * 365 * 24);
+	return Number.isFinite(ann) && ann > 0 ? ann : null;
+}
+
+async function fetchBinance5mKlinesRange(
 	symbol: "BTCUSDT" | "ETHUSDT",
 	startMs: number,
 	endMs: number,
 	fetchImpl: typeof fetch,
 	onError: () => void,
 ): Promise<KlineBar[]> {
-	const byClose = new Map<number, number>();
-	let cur = Math.floor(startMs);
+	const stepMs = 1000 * 5 * 60_000;
+	const start = Math.floor(startMs);
 	const end = Math.floor(endMs);
-	let guards = 0;
-	while (cur < end && guards < 12) {
-		guards += 1;
+	const windows: Array<{ s: number; e: number }> = [];
+	for (let cur = start; cur < end && windows.length < 120; cur += stepMs) {
+		windows.push({ s: cur, e: Math.min(end, cur + stepMs - 1) });
+	}
+	const byClose = new Map<number, KlineBar>();
+	await mapLimit(windows, 6, async (win) => {
 		const url =
-			`${BINANCE_API}/api/v3/klines?symbol=${symbol}&interval=1h` +
-			`&startTime=${cur}&endTime=${end}&limit=1000`;
+			`${BINANCE_API}/api/v3/klines?symbol=${symbol}&interval=5m` +
+			`&startTime=${win.s}&endTime=${win.e}&limit=1000`;
 		const raw = await fetchJsonWithRetry(url, fetchImpl, onError);
 		const rows = Array.isArray(raw) ? raw : [];
-		if (rows.length === 0) break;
-		let maxClose = cur;
 		for (const item of rows) {
 			if (!Array.isArray(item)) continue;
+			const openMs = Number(item[0]);
 			const closeMs = Number(item[6]);
 			const close = Number(item[4]);
 			if (
@@ -779,16 +882,175 @@ async function fetchBinanceKlinesRange(
 				close > 0 &&
 				closeMs <= end
 			) {
-				byClose.set(closeMs, close);
-				if (closeMs > maxClose) maxClose = closeMs;
+				byClose.set(closeMs, {
+					openMs: Number.isFinite(openMs) ? openMs : closeMs - 5 * 60_000,
+					closeMs,
+					close,
+				});
 			}
 		}
-		if (rows.length < 1000 || maxClose <= cur) break;
-		cur = maxClose + 1;
+	});
+	return [...byClose.values()].sort((a, b) => a.closeMs - b.closeMs);
+}
+
+interface FittedPitSviExpiry {
+	readonly expiryMs: number;
+	readonly tYears: number;
+	readonly forward: number;
+	readonly observedAtMs: number;
+	readonly strikeCount: number;
+	readonly svi: SviSliceParams;
+}
+
+interface DeribitHistTrade {
+	readonly instrument_name?: unknown;
+	readonly timestamp?: unknown;
+	readonly iv?: unknown;
+	readonly index_price?: unknown;
+}
+
+function collectDeribitTradesIntoMap(
+	trades: readonly unknown[],
+	minTsMs: number,
+	asOfMs: number,
+	byExpStrike: Map<
+		number,
+		Map<number, { tsMs: number; k: number; w: number; indexPrice: number }>
+	>,
+): number {
+	let minSeenTs = Number.POSITIVE_INFINITY;
+	for (const rawTrade of trades) {
+		if (!rawTrade || typeof rawTrade !== "object") continue;
+		const row = rawTrade as DeribitHistTrade;
+		const tsMs = Number(row.timestamp);
+		if (!Number.isFinite(tsMs) || tsMs > asOfMs || tsMs < minTsMs) continue;
+		if (tsMs < minSeenTs) minSeenTs = tsMs;
+		const name = String(row.instrument_name ?? "");
+		const parts = name.split("-");
+		if (parts.length !== 4 || (parts[3] !== "C" && parts[3] !== "P")) continue;
+		const expiryMs = parseDeribitExpiryMs(parts[1] ?? "");
+		if (!expiryMs || expiryMs <= asOfMs + 30 * 60_000) continue;
+		const strike = Number(parts[2]);
+		const ivPct = Number(row.iv);
+		const indexPrice = Number(row.index_price);
+		if (
+			!Number.isFinite(strike) ||
+			strike <= 0 ||
+			!Number.isFinite(ivPct) ||
+			!Number.isFinite(indexPrice) ||
+			indexPrice <= 0
+		) {
+			continue;
+		}
+		const iv = ivPct / 100;
+		if (iv <= 0.05 || iv >= 3.5) continue;
+		const k = Math.log(strike / indexPrice);
+		if (Math.abs(k) > 0.6) continue;
+		const tYears = (expiryMs - asOfMs) / (365 * DAY_MS);
+		if (!Number.isFinite(tYears) || tYears <= 0) continue;
+		const strikeMap =
+			byExpStrike.get(expiryMs) ??
+			new Map<
+				number,
+				{ tsMs: number; k: number; w: number; indexPrice: number }
+			>();
+		const prev = strikeMap.get(strike);
+		if (!prev || tsMs > prev.tsMs) {
+			strikeMap.set(strike, {
+				tsMs,
+				k,
+				w: iv * iv * tYears,
+				indexPrice,
+			});
+		}
+		byExpStrike.set(expiryMs, strikeMap);
 	}
-	return [...byClose.entries()]
-		.sort((a, b) => a[0] - b[0])
-		.map(([closeMs, close]) => ({ closeMs, close }));
+	return minSeenTs;
+}
+
+function hasBracketingDensity(
+	byExpStrike: Map<
+		number,
+		Map<number, { tsMs: number; k: number; w: number; indexPrice: number }>
+	>,
+	targetEndMs: number,
+): boolean {
+	let hasLower = false;
+	let hasUpper = false;
+	for (const [expMs, strikeMap] of byExpStrike.entries()) {
+		if (strikeMap.size < 5) continue;
+		if (expMs <= targetEndMs) hasLower = true;
+		if (expMs >= targetEndMs && expMs <= targetEndMs + 48 * HOUR_MS) {
+			hasUpper = true;
+		}
+	}
+	return hasLower && hasUpper;
+}
+
+async function fetchDeribitPitSviSnapshot(
+	currency: "BTC" | "ETH",
+	asOfMs: number,
+	targetEndMs: number,
+	fetchImpl: typeof fetch,
+	onError: () => void,
+): Promise<FittedPitSviExpiry[]> {
+	const minTsMs = asOfMs - 6 * HOUR_MS;
+	const byExpStrike = new Map<
+		number,
+		Map<number, { tsMs: number; k: number; w: number; indexPrice: number }>
+	>();
+	let curEndMs = Math.floor(asOfMs);
+	for (let page = 0; page < 2; page += 1) {
+		const url =
+			`${DERIBIT_HISTORY_API}/get_last_trades_by_currency_and_time?currency=${currency}` +
+			`&kind=option&start_timestamp=${Math.floor(minTsMs)}&end_timestamp=${curEndMs}` +
+			`&count=1000&sorting=desc`;
+		const raw = (await fetchJsonWithRetry(url, fetchImpl, onError)) as {
+			result?: { has_more?: boolean; trades?: unknown[] };
+		} | null;
+		const trades = Array.isArray(raw?.result?.trades) ? raw.result.trades : [];
+		if (trades.length === 0) break;
+		const minSeenTs = collectDeribitTradesIntoMap(
+			trades,
+			minTsMs,
+			asOfMs,
+			byExpStrike,
+		);
+		if (
+			raw?.result?.has_more !== true ||
+			!Number.isFinite(minSeenTs) ||
+			minSeenTs <= minTsMs ||
+			hasBracketingDensity(byExpStrike, targetEndMs)
+		) {
+			break;
+		}
+		curEndMs = Math.floor(minSeenTs) - 1;
+	}
+
+	const fitted: FittedPitSviExpiry[] = [];
+	for (const [expiryMs, strikeMap] of byExpStrike.entries()) {
+		if (strikeMap.size < 5) continue;
+		const pts: SviFitPoint[] = [];
+		let minObsMs = Number.POSITIVE_INFINITY;
+		let forwardSum = 0;
+		for (const entry of strikeMap.values()) {
+			pts.push({ k: entry.k, w: entry.w });
+			if (entry.tsMs < minObsMs) minObsMs = entry.tsMs;
+			forwardSum += entry.indexPrice;
+		}
+		const tYears = (expiryMs - asOfMs) / (365 * DAY_MS);
+		const fit = fitRawSviSlice(pts, tYears);
+		if (!fit || !Number.isFinite(minObsMs)) continue;
+		fitted.push({
+			expiryMs,
+			tYears,
+			forward: forwardSum / pts.length,
+			observedAtMs: minObsMs,
+			strikeCount: pts.length,
+			svi: fit.params,
+		});
+	}
+	return fitted.sort((a, b) => a.expiryMs - b.expiryMs);
 }
 
 interface DvolBar {
@@ -876,6 +1138,16 @@ interface CryptoCandidateMarket {
 	readonly dvolNow: number | null;
 	readonly dvol7d: number | null;
 	readonly dvolObsMs: number | null;
+	readonly diurnalProfile: DiurnalVarianceProfile;
+	readonly diurnalMult: number;
+}
+
+interface PitSviCoverageCounts {
+	totalMarkets: number;
+	bracketedInterp: number;
+	singleDiurnalScaled: number;
+	fallbackUnavailable: number;
+	calendarArbRejected: number;
 }
 
 function buildDvolSviTemplate(
@@ -903,7 +1175,9 @@ export async function runCryptoLiveOos(
 	readonly matchedEvents: number;
 	readonly matchedMarkets: number;
 	readonly httpErrors: number;
+	readonly errorsBySource: Readonly<Record<string, number>>;
 	readonly priceTiers: PriceTierCounts;
+	readonly pitSviCoverage: PitSviCoverageCounts;
 	readonly summaries: readonly CompactCalibrationSummary[];
 	readonly sanityNormalCheck: number;
 }> {
@@ -911,14 +1185,29 @@ export async function runCryptoLiveOos(
 	const nowMs = deps.nowMs ?? Date.now();
 	const nowSec = Math.floor(nowMs / 1000);
 	let httpErrors = 0;
-	const recordErr = () => {
+	const errorsBySource: Record<string, number> = {
+		gamma: 0,
+		binance: 0,
+		dvol: 0,
+		deribitHist: 0,
+		dataApi: 0,
+	};
+	const recordErr = (src: keyof typeof errorsBySource) => () => {
 		httpErrors += 1;
+		errorsBySource[src] = (errorsBySource[src] ?? 0) + 1;
 	};
 	const priceTiers: PriceTierCounts = {
 		bucket300: 0,
 		nobucket24h: 0,
 		interval1m: 0,
 		empty: 0,
+	};
+	const pitSviCoverage: PitSviCoverageCounts = {
+		totalMarkets: 0,
+		bracketedInterp: 0,
+		singleDiurnalScaled: 0,
+		fallbackUnavailable: 0,
+		calendarArbRejected: 0,
 	};
 
 	const targetPerSeries = Math.ceil(maxEvents / 2);
@@ -934,7 +1223,11 @@ export async function runCryptoLiveOos(
 			const url =
 				`${GAMMA_API}/events?closed=true&series_id=${sid}&limit=${pageLimit}` +
 				`&offset=${offset}&order=endDate&ascending=false`;
-			const pageRaw = await fetchJsonWithRetry(url, fetchImpl, recordErr);
+			const pageRaw = await fetchJsonWithRetry(
+				url,
+				fetchImpl,
+				recordErr("gamma"),
+			);
 			const page = Array.isArray(pageRaw) ? pageRaw : [];
 			if (page.length === 0) break;
 			collected.push(...page);
@@ -1019,51 +1312,83 @@ export async function runCryptoLiveOos(
 	}
 
 	const klinesBySym = new Map<"BTCUSDT" | "ETHUSDT", KlineBar[]>();
+	const hourlyRvBySym = new Map<"BTCUSDT" | "ETHUSDT", HourlyRvBar[]>();
 	const dvolBySym = new Map<"BTCUSDT" | "ETHUSDT", DvolBar[]>();
 	if (rawMarkets.length > 0 && Number.isFinite(minEndMs)) {
-		const rangeStart = minEndMs - 8 * DAY_MS;
+		const rangeStart = minEndMs - 31 * DAY_MS;
 		const rangeEnd = maxEndMs;
 		const syms = [...new Set(rawMarkets.map((r) => r.symbol))];
 		await Promise.all(
 			syms.map(async (sym) => {
 				const ccy: "BTC" | "ETH" = sym === "BTCUSDT" ? "BTC" : "ETH";
 				const [k, d] = await Promise.all([
-					fetchBinanceKlinesRange(
+					fetchBinance5mKlinesRange(
 						sym,
 						rangeStart,
 						rangeEnd,
 						fetchImpl,
-						recordErr,
+						recordErr("binance"),
 					),
 					fetchDeribitDvolRange(
 						ccy,
-						rangeStart,
+						minEndMs - 8 * DAY_MS,
 						rangeEnd,
 						fetchImpl,
-						recordErr,
+						recordErr("dvol"),
 					),
 				]);
 				klinesBySym.set(sym, k);
+				hourlyRvBySym.set(sym, aggregateKlinesToHourlyRv(k));
 				dvolBySym.set(sym, d);
 			}),
 		);
 	}
 
+	const profileCache = new Map<string, DiurnalVarianceProfile>();
+	const getDiurnalProfile = (
+		sym: "BTCUSDT" | "ETHUSDT",
+		asOfMs: number,
+		hourlyRv: readonly HourlyRvBar[],
+		endIdx: number,
+	): DiurnalVarianceProfile => {
+		const key = `${sym}:${asOfMs}`;
+		const cached = profileCache.get(key);
+		if (cached) return cached;
+		const windowStartMs = asOfMs - 30 * DAY_MS;
+		const samples: HourlyVarianceSample[] = [];
+		for (let i = Math.max(0, endIdx - 720); i <= endIdx; i += 1) {
+			const h = hourlyRv[i];
+			if (!h || h.hourStartMs < windowStartMs) continue;
+			if (h.hourStartMs + HOUR_MS > asOfMs) continue;
+			samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
+		}
+		const prof = buildCausalDiurnalVarianceProfile(samples, asOfMs);
+		profileCache.set(key, prof);
+		return prof;
+	};
+
 	const candidatesByEvent = new Map<string, CryptoCandidateMarket[]>();
 	for (const rm of rawMarkets) {
 		const klines = klinesBySym.get(rm.symbol) ?? [];
-		const lastIdx = causalLastIdx(klines, rm.asOfMs, (k) => k.closeMs);
-		if (lastIdx < 23) continue;
-		const lastBar = klines[lastIdx] as KlineBar;
-		if (rm.asOfMs - lastBar.closeMs > 4 * HOUR_MS) continue;
-		const closes7d = klines
-			.slice(Math.max(0, lastIdx - 168), lastIdx + 1)
-			.map((k) => k.close);
-		const closes24h = closes7d.slice(-25);
-		const sigma7d = realizedVolFromCloses(closes7d, 365 * 24);
-		const sigma24h = realizedVolFromCloses(closes24h, 365 * 24);
-		if (!sigma7d || !sigma24h || lastBar.close <= 0) continue;
-		const absLogMoneyness = Math.abs(Math.log(rm.strike / lastBar.close));
+		const spotIdx = causalLastIdx(klines, rm.asOfMs, (k) => k.closeMs);
+		if (spotIdx < 0) continue;
+		const spotBar = klines[spotIdx] as KlineBar;
+		if (rm.asOfMs - spotBar.closeMs > 4 * HOUR_MS || spotBar.close <= 0) {
+			continue;
+		}
+		const hourlyRv = hourlyRvBySym.get(rm.symbol) ?? [];
+		const hIdx = causalLastIdx(
+			hourlyRv,
+			rm.asOfMs,
+			(h) => h.hourStartMs + HOUR_MS,
+		);
+		if (hIdx < 12) continue;
+		const slice7d = hourlyRv.slice(Math.max(0, hIdx - 167), hIdx + 1);
+		const slice24h = slice7d.slice(-24);
+		const sigma7d = realizedVolFromHourlyRv(slice7d);
+		const sigma24h = realizedVolFromHourlyRv(slice24h);
+		if (!sigma7d || !sigma24h) continue;
+		const absLogMoneyness = Math.abs(Math.log(rm.strike / spotBar.close));
 		if (absLogMoneyness > 0.3) continue;
 
 		const dvolBars = dvolBySym.get(rm.symbol) ?? [];
@@ -1083,17 +1408,31 @@ export async function runCryptoLiveOos(
 			}
 		}
 
+		const diurnalProfile = getDiurnalProfile(
+			rm.symbol,
+			rm.asOfMs,
+			hourlyRv,
+			hIdx,
+		);
+		const diurnalMult = computeDiurnalVarianceMultiplier(
+			rm.asOfMs,
+			rm.endMs,
+			diurnalProfile,
+		);
+
 		const list = candidatesByEvent.get(rm.eventId) ?? [];
 		list.push({
 			...rm,
 			absLogMoneyness,
-			spot: lastBar.close,
-			spotObsMs: lastBar.closeMs,
+			spot: spotBar.close,
+			spotObsMs: spotBar.closeMs,
 			sigma24h,
 			sigma7d,
 			dvolNow,
 			dvol7d,
 			dvolObsMs,
+			diurnalProfile,
+			diurnalMult,
 		});
 		candidatesByEvent.set(rm.eventId, list);
 	}
@@ -1105,6 +1444,42 @@ export async function runCryptoLiveOos(
 		selected.push(...list.slice(0, 3));
 	}
 
+	// Deduplicate unique (currency, asOfMs) PIT Deribit option-trade snapshots.
+	const uniqueSnapshots = new Map<
+		string,
+		{ currency: "BTC" | "ETH"; asOfMs: number; maxEndMs: number }
+	>();
+	for (const cand of selected) {
+		const currency: "BTC" | "ETH" = cand.symbol === "BTCUSDT" ? "BTC" : "ETH";
+		const key = `${currency}:${cand.asOfMs}`;
+		const prev = uniqueSnapshots.get(key);
+		if (!prev) {
+			uniqueSnapshots.set(key, {
+				currency,
+				asOfMs: cand.asOfMs,
+				maxEndMs: cand.endMs,
+			});
+		} else if (cand.endMs > prev.maxEndMs) {
+			prev.maxEndMs = cand.endMs;
+		}
+	}
+	const pitSnapshots = new Map<string, FittedPitSviExpiry[]>();
+	await mapLimit(
+		[...uniqueSnapshots.entries()],
+		3,
+		async ([key, snap], idx) => {
+			if (idx > 0) await sleep(80);
+			const fitted = await fetchDeribitPitSviSnapshot(
+				snap.currency,
+				snap.asOfMs,
+				snap.maxEndMs,
+				fetchImpl,
+				recordErr("deribitHist"),
+			);
+			pitSnapshots.set(key, fitted);
+		},
+	);
+
 	const priced = await mapLimit(selected, 8, async (cand) => {
 		const asOfSec = Math.floor(cand.asOfMs / 1000);
 		const pt = await fetchCausalMarketPrice(
@@ -1112,7 +1487,7 @@ export async function runCryptoLiveOos(
 			asOfSec,
 			nowSec,
 			fetchImpl,
-			recordErr,
+			recordErr("dataApi"),
 			priceTiers,
 		);
 		return { cand, pt };
@@ -1120,7 +1495,7 @@ export async function runCryptoLiveOos(
 
 	const rvObs: CalibrationObservation[] = [];
 	const dvolObs: CalibrationObservation[] = [];
-	const sviObs: CalibrationObservation[] = [];
+	const pitSviObs: CalibrationObservation[] = [];
 	const matchedEventsSet = new Set<string>();
 
 	for (const { cand, pt } of priced) {
@@ -1137,6 +1512,7 @@ export async function runCryptoLiveOos(
 				sigmaObservedAtMs: cand.spotObsMs,
 				expiryAtMs: cand.endMs,
 				asOfMs: cand.asOfMs,
+				diurnalVarianceMultiplier: cand.diurnalMult,
 			},
 			{
 				...cryptoDistributionFairValueModel.defaultParams,
@@ -1156,46 +1532,15 @@ export async function runCryptoLiveOos(
 			feeDescriptor: cand.feeDescriptor,
 		});
 
+		const rawTYears = (cand.endMs - cand.asOfMs) / (365 * DAY_MS);
 		if (
 			cand.dvolNow !== null &&
 			cand.dvol7d !== null &&
 			cand.dvolObsMs !== null
 		) {
-			const dEst = evaluateCryptoDistributionFairValue(
-				{
-					contractKind: "digital_above",
-					direction: cand.direction,
-					strike: cand.strike,
-					spot: cand.spot,
-					spotObservedAtMs: cand.spotObsMs,
-					sigmaShortAnn: cand.dvolNow,
-					sigmaLongAnn: cand.dvol7d,
-					sigmaObservedAtMs: cand.dvolObsMs,
-					expiryAtMs: cand.endMs,
-					asOfMs: cand.asOfMs,
-				},
-				{
-					...cryptoDistributionFairValueModel.defaultParams,
-					maxSpotAgeMs: 4 * HOUR_MS,
-					maxSigmaAgeMs: 6 * HOUR_MS,
-				},
-			);
-			if (dEst.ok) {
-				dvolObs.push({
-					eventId: cand.eventId,
-					marketId: cand.marketId,
-					eventEndMs: cand.endMs,
-					modelProb: dEst.pStar,
-					marketProb: pt.price,
-					outcome: cand.outcome,
-					feeDescriptor: cand.feeDescriptor,
-				});
-			}
-
-			const rawTYears = (cand.endMs - cand.asOfMs) / (365 * DAY_MS);
 			const sviTemplate = buildDvolSviTemplate(cand.dvolNow, rawTYears);
 			if (sviTemplate) {
-				const sEst = evaluateCryptoDistributionFairValue(
+				const dEst = evaluateCryptoDistributionFairValue(
 					{
 						contractKind: "digital_above",
 						direction: cand.direction,
@@ -1207,7 +1552,7 @@ export async function runCryptoLiveOos(
 						sigmaObservedAtMs: cand.dvolObsMs,
 						expiryAtMs: cand.endMs,
 						asOfMs: cand.asOfMs,
-						diurnalVarianceMultiplier: 1,
+						diurnalVarianceMultiplier: cand.diurnalMult,
 						sviSlice: {
 							...sviTemplate,
 							forward: cand.spot,
@@ -1222,12 +1567,12 @@ export async function runCryptoLiveOos(
 						maxSviAgeMs: 6 * HOUR_MS,
 					},
 				);
-				if (sEst.ok) {
-					sviObs.push({
+				if (dEst.ok) {
+					dvolObs.push({
 						eventId: cand.eventId,
 						marketId: cand.marketId,
 						eventEndMs: cand.endMs,
-						modelProb: sEst.pStar,
+						modelProb: dEst.pStar,
 						marketProb: pt.price,
 						outcome: cand.outcome,
 						feeDescriptor: cand.feeDescriptor,
@@ -1235,46 +1580,180 @@ export async function runCryptoLiveOos(
 				}
 			}
 		}
+
+		pitSviCoverage.totalMarkets += 1;
+		const ccy: "BTC" | "ETH" = cand.symbol === "BTCUSDT" ? "BTC" : "ETH";
+		const fittedList = pitSnapshots.get(`${ccy}:${cand.asOfMs}`) ?? [];
+		const lowers = fittedList.filter((f) => f.expiryMs <= cand.endMs);
+		const uppers = fittedList.filter((f) => f.expiryMs >= cand.endMs);
+		const lower = lowers[lowers.length - 1] ?? null;
+		const upper = uppers[0] ?? null;
+		let pitAccepted = false;
+
+		if (lower && upper && lower.expiryMs < upper.expiryMs) {
+			const alpha = computeDiurnalVarianceFraction(
+				cand.asOfMs,
+				lower.expiryMs,
+				cand.endMs,
+				upper.expiryMs,
+				cand.diurnalProfile,
+			);
+			const bEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "digital_above",
+					direction: cand.direction,
+					strike: cand.strike,
+					spot: cand.spot,
+					spotObservedAtMs: cand.spotObsMs,
+					sigmaShortAnn: cand.sigma24h,
+					sigmaLongAnn: cand.sigma7d,
+					sigmaObservedAtMs: cand.spotObsMs,
+					expiryAtMs: cand.endMs,
+					asOfMs: cand.asOfMs,
+					sviBracketingSlices: {
+						lower: {
+							...lower.svi,
+							forward: lower.forward,
+							tYears: lower.tYears,
+							observedAtMs: lower.observedAtMs,
+						},
+						upper: {
+							...upper.svi,
+							forward: upper.forward,
+							tYears: upper.tYears,
+							observedAtMs: upper.observedAtMs,
+						},
+						varianceFraction: alpha,
+						targetForward: cand.spot,
+					},
+				},
+				{
+					...cryptoDistributionFairValueModel.defaultParams,
+					maxSpotAgeMs: 4 * HOUR_MS,
+					maxSigmaAgeMs: 6 * HOUR_MS,
+					maxSviAgeMs: 6 * HOUR_MS,
+				},
+			);
+			if (bEst.ok) {
+				pitSviCoverage.bracketedInterp += 1;
+				pitSviObs.push({
+					eventId: cand.eventId,
+					marketId: cand.marketId,
+					eventEndMs: cand.endMs,
+					modelProb: bEst.pStar,
+					marketProb: pt.price,
+					outcome: cand.outcome,
+					feeDescriptor: cand.feeDescriptor,
+				});
+				pitAccepted = true;
+			} else if (bEst.detail === "svi_calendar_arbitrage_violation") {
+				pitSviCoverage.calendarArbRejected += 1;
+			}
+		}
+
+		if (!pitAccepted && upper) {
+			const relDiurnal =
+				computeDiurnalVarianceMultiplier(
+					cand.asOfMs,
+					cand.endMs,
+					cand.diurnalProfile,
+				) /
+				Math.max(
+					1e-6,
+					computeDiurnalVarianceMultiplier(
+						cand.asOfMs,
+						upper.expiryMs,
+						cand.diurnalProfile,
+					),
+				);
+			const sEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "digital_above",
+					direction: cand.direction,
+					strike: cand.strike,
+					spot: cand.spot,
+					spotObservedAtMs: cand.spotObsMs,
+					sigmaShortAnn: cand.sigma24h,
+					sigmaLongAnn: cand.sigma7d,
+					sigmaObservedAtMs: cand.spotObsMs,
+					expiryAtMs: cand.endMs,
+					asOfMs: cand.asOfMs,
+					diurnalVarianceMultiplier: relDiurnal,
+					sviSlice: {
+						...upper.svi,
+						forward: cand.spot,
+						tYears: upper.tYears,
+						observedAtMs: upper.observedAtMs,
+					},
+				},
+				{
+					...cryptoDistributionFairValueModel.defaultParams,
+					maxSpotAgeMs: 4 * HOUR_MS,
+					maxSigmaAgeMs: 6 * HOUR_MS,
+					maxSviAgeMs: 6 * HOUR_MS,
+					maxSviTimeRatio: 4.0,
+				},
+			);
+			if (sEst.ok) {
+				pitSviCoverage.singleDiurnalScaled += 1;
+				pitSviObs.push({
+					eventId: cand.eventId,
+					marketId: cand.marketId,
+					eventEndMs: cand.endMs,
+					modelProb: sEst.pStar,
+					marketProb: pt.price,
+					outcome: cand.outcome,
+					feeDescriptor: cand.feeDescriptor,
+				});
+				pitAccepted = true;
+			}
+		}
+		if (!pitAccepted) {
+			pitSviCoverage.fallbackUnavailable += 1;
+		}
 	}
 
 	const notTested =
-		"full-smile live Deribit option surface, one-touch barriers, live L2 queue fills";
+		"orderbook bid/ask historical option quotes, one-touch barriers, live L2 queue fills";
 	const summaries: CompactCalibrationSummary[] = [
 		compactReport(
 			evaluateFairValueCalibration(rvObs, {
 				modelId: cryptoDistributionFairValueModel.modelId,
 				modelSemver: cryptoDistributionFairValueModel.modelSemver,
-				testedScope: "Gamma BTC/ETH daily T-12h Binance 24h/7d RV BS+t3",
+				testedScope:
+					"Gamma BTC/ETH daily T-12h Binance 5m RV + causal diurnal BS+t3",
 				notTested,
 				trialCount: 3,
 				minEvents: 100,
 			}),
 			evaluateNetOfFeeCalibration(rvObs),
-			"binance_rv_bs_t3",
+			"binance_rv_5m_diurnal_bs_t3",
 		),
 		compactReport(
 			evaluateFairValueCalibration(dvolObs, {
 				modelId: cryptoDistributionFairValueModel.modelId,
 				modelSemver: cryptoDistributionFairValueModel.modelSemver,
-				testedScope: "Gamma BTC/ETH daily T-12h Deribit DVOL BS+t3",
+				testedScope:
+					"Gamma BTC/ETH daily T-12h Deribit DVOL + causal diurnal SVI template BL",
 				notTested,
 				trialCount: 3,
 				minEvents: 100,
 			}),
 			evaluateNetOfFeeCalibration(dvolObs),
-			"deribit_dvol_bs_t3",
+			"deribit_dvol_diurnal_svi_bl",
 		),
 		compactReport(
-			evaluateFairValueCalibration(sviObs, {
+			evaluateFairValueCalibration(pitSviObs, {
 				modelId: cryptoDistributionFairValueModel.modelId,
 				modelSemver: cryptoDistributionFairValueModel.modelSemver,
-				testedScope: "Gamma BTC/ETH daily T-12h Deribit DVOL SVI template BL",
+				testedScope:
+					"Gamma BTC/ETH daily T-12h PIT Deribit trade SVI interp BL + diurnal",
 				notTested,
 				trialCount: 3,
 				minEvents: 100,
 			}),
-			evaluateNetOfFeeCalibration(sviObs),
-			"deribit_dvol_svi_template_bl",
+			evaluateNetOfFeeCalibration(pitSviObs),
+			"deribit_pit_svi_interp_bl",
 		),
 	];
 
@@ -1284,7 +1763,9 @@ export async function runCryptoLiveOos(
 		matchedEvents: matchedEventsSet.size,
 		matchedMarkets: rvObs.length,
 		httpErrors,
+		errorsBySource,
 		priceTiers,
+		pitSviCoverage,
 		summaries,
 		sanityNormalCheck: Math.round(normCdf(0) * 100) / 100,
 	};
@@ -1494,6 +1975,8 @@ export async function runCryptoDeribitSviLive(
 	readonly verdict: "UNPROVEN";
 	readonly fittedExpiries: number;
 	readonly matchedStrikes: number;
+	readonly bracketedStrikes: number;
+	readonly singleScaledStrikes: number;
 	readonly durrlemanPassRate: number | null;
 	readonly sviFitRmseVol: number | null;
 	readonly maeVsPolyMid: number | null;
@@ -1507,11 +1990,37 @@ export async function runCryptoDeribitSviLive(
 		httpErrors += 1;
 	};
 
+	const spotByCcy = new Map<"BTC" | "ETH", { spot: number; obsMs: number }>();
+	const profileByCcy = new Map<"BTC" | "ETH", DiurnalVarianceProfile>();
+	await Promise.all(
+		(["BTC", "ETH"] as const).map(async (ccy) => {
+			const sym: "BTCUSDT" | "ETHUSDT" = ccy === "BTC" ? "BTCUSDT" : "ETHUSDT";
+			const klines = await fetchBinance5mKlinesRange(
+				sym,
+				nowMs - 14 * DAY_MS,
+				nowMs,
+				fetchImpl,
+				recordErr,
+			);
+			const last = klines[klines.length - 1];
+			if (last && last.close > 0 && last.closeMs <= nowMs) {
+				spotByCcy.set(ccy, { spot: last.close, obsMs: last.closeMs });
+			}
+			const hourly = aggregateKlinesToHourlyRv(klines);
+			const samples: HourlyVarianceSample[] = hourly
+				.filter((h) => h.hourStartMs + HOUR_MS <= nowMs)
+				.map((h) => ({ hourStartMs: h.hourStartMs, variance: h.rvSumSq }));
+			profileByCcy.set(ccy, buildCausalDiurnalVarianceProfile(samples, nowMs));
+		}),
+	);
+
 	interface FittedExpiry {
 		currency: "BTC" | "ETH";
 		expiryMs: number;
 		tYears: number;
 		forward: number;
+		indexPrice: number;
+		observedAtMs: number;
 		svi: SviSliceParams;
 		rmseW: number;
 		rmseVol: number;
@@ -1526,7 +2035,15 @@ export async function runCryptoDeribitSviLive(
 			recordErr,
 		)) as { result?: Array<Record<string, unknown>> } | null;
 		const rows = Array.isArray(raw?.result) ? raw.result : [];
-		const byExp = new Map<number, { forward: number; pts: SviFitPoint[] }>();
+		const byExp = new Map<
+			number,
+			{
+				forward: number;
+				indexPrice: number;
+				minCreationMs: number;
+				pts: SviFitPoint[];
+			}
+		>();
 		for (const row of rows) {
 			const name = String(row.instrument_name ?? "");
 			const parts = name.split("-");
@@ -1539,6 +2056,14 @@ export async function runCryptoDeribitSviLive(
 			const bid = Number(row.bid_price);
 			const ask = Number(row.ask_price);
 			const forward = Number(row.underlying_price);
+			const rawIndex = Number(row.estimated_delivery_price);
+			const indexPrice =
+				Number.isFinite(rawIndex) && rawIndex > 0 ? rawIndex : forward;
+			const rawCreation = Number(row.creation_timestamp);
+			const creationMs =
+				Number.isFinite(rawCreation) && rawCreation > 0
+					? Math.min(nowMs, rawCreation)
+					: nowMs;
 			if (
 				!Number.isFinite(strike) ||
 				strike <= 0 ||
@@ -1558,7 +2083,13 @@ export async function runCryptoDeribitSviLive(
 			const tYears = (expiryMs - nowMs) / (365 * DAY_MS);
 			const iv = invertCoinBlack76Iv(coinMid, strike, forward, tYears, isCall);
 			if (!iv || iv <= 0.05 || iv >= 3.5) continue;
-			const bucket = byExp.get(expiryMs) ?? { forward, pts: [] };
+			const bucket = byExp.get(expiryMs) ?? {
+				forward,
+				indexPrice,
+				minCreationMs: creationMs,
+				pts: [],
+			};
+			if (creationMs < bucket.minCreationMs) bucket.minCreationMs = creationMs;
 			bucket.pts.push({ k, w: iv * iv * tYears });
 			byExp.set(expiryMs, bucket);
 		}
@@ -1571,6 +2102,8 @@ export async function runCryptoDeribitSviLive(
 				expiryMs,
 				tYears,
 				forward: data.forward,
+				indexPrice: data.indexPrice,
+				observedAtMs: data.minCreationMs,
 				svi: fit.params,
 				rmseW: fit.rmseW,
 				rmseVol: fit.rmseVol,
@@ -1586,6 +2119,8 @@ export async function runCryptoDeribitSviLive(
 		ETH_HOURLY_SERIES_ID,
 	];
 	let matchedStrikes = 0;
+	let bracketedStrikes = 0;
+	let singleScaledStrikes = 0;
 	let sumAbsErr = 0;
 	let sumPass = 0;
 	let sumRmseVol = 0;
@@ -1632,47 +2167,135 @@ export async function runCryptoDeribitSviLive(
 					continue;
 				}
 				const ccy: "BTC" | "ETH" = spec.symbol === "BTCUSDT" ? "BTC" : "ETH";
+				const ccyFitted = fitted
+					.filter((f) => f.currency === ccy)
+					.sort((a, b) => a.expiryMs - b.expiryMs);
+				const lowers = ccyFitted.filter((f) => f.expiryMs <= endMs);
+				const uppers = ccyFitted.filter((f) => f.expiryMs >= endMs);
+				const lower = lowers[lowers.length - 1] ?? null;
+				const upper = uppers[0] ?? null;
+				const profile = profileByCcy.get(ccy) ?? {
+					weekdayWeights: Array.from({ length: 24 }, () => 1),
+					weekendWeights: Array.from({ length: 24 }, () => 1),
+					weekendToWeekdayRatio: 1,
+				};
+				const liveSpot = spotByCcy.get(ccy);
 				const tPoly = (endMs - nowMs) / (365 * DAY_MS);
-				const candidates = fitted
-					.filter((f) => {
-						if (f.currency !== ccy) return false;
-						const ratio = f.tYears / tPoly;
-						return ratio >= 1 / 1.5 && ratio <= 1.5;
-					})
-					.sort(
-						(a, b) =>
-							Math.abs(a.expiryMs - endMs) - Math.abs(b.expiryMs - endMs),
+
+				let est: ReturnType<typeof evaluateCryptoDistributionFairValue> | null =
+					null;
+				let usedBracket = false;
+				if (lower && upper && lower.expiryMs < upper.expiryMs) {
+					const alpha = computeDiurnalVarianceFraction(
+						nowMs,
+						lower.expiryMs,
+						endMs,
+						upper.expiryMs,
+						profile,
 					);
-				const match = candidates[0];
-				if (!match) continue;
-				const est = evaluateCryptoDistributionFairValue(
-					{
-						contractKind: "digital_above",
-						direction: spec.direction,
-						strike: spec.strike,
-						spot: match.forward,
-						spotObservedAtMs: nowMs,
-						sigmaShortAnn: 0.5,
-						sigmaObservedAtMs: nowMs,
-						expiryAtMs: endMs,
-						asOfMs: nowMs,
-						diurnalVarianceMultiplier: 1,
-						sviSlice: {
-							...match.svi,
-							forward: match.forward,
-							tYears: match.tYears,
-							observedAtMs: nowMs,
+					const refIndex =
+						lower.indexPrice * (upper.indexPrice / lower.indexPrice) ** alpha;
+					const basis =
+						liveSpot && refIndex > 0
+							? Math.min(1.05, Math.max(0.95, liveSpot.spot / refIndex))
+							: 1;
+					const targetForward =
+						lower.forward * (upper.forward / lower.forward) ** alpha * basis;
+					const bEst = evaluateCryptoDistributionFairValue(
+						{
+							contractKind: "digital_above",
+							direction: spec.direction,
+							strike: spec.strike,
+							spot: liveSpot?.spot ?? targetForward,
+							spotObservedAtMs: liveSpot?.obsMs ?? nowMs,
+							sigmaShortAnn: 0.5,
+							sigmaObservedAtMs: liveSpot?.obsMs ?? nowMs,
+							expiryAtMs: endMs,
+							asOfMs: nowMs,
+							sviBracketingSlices: {
+								lower: {
+									...lower.svi,
+									forward: lower.forward,
+									tYears: lower.tYears,
+									observedAtMs: lower.observedAtMs,
+								},
+								upper: {
+									...upper.svi,
+									forward: upper.forward,
+									tYears: upper.tYears,
+									observedAtMs: upper.observedAtMs,
+								},
+								varianceFraction: alpha,
+								targetForward,
+							},
 						},
-					},
-					{
-						...cryptoDistributionFairValueModel.defaultParams,
-						maxSpotAgeMs: 60_000,
-						maxSigmaAgeMs: 60_000,
-						maxSviAgeMs: 60_000,
-					},
-				);
-				if (!est.ok) continue;
+						{
+							...cryptoDistributionFairValueModel.defaultParams,
+							maxSpotAgeMs: 600_000,
+							maxSigmaAgeMs: 600_000,
+							maxSviAgeMs: 300_000,
+						},
+					);
+					if (bEst.ok) {
+						est = bEst;
+						usedBracket = true;
+					}
+				}
+
+				if (!est) {
+					const match = ccyFitted
+						.filter((f) => {
+							const ratio = f.tYears / tPoly;
+							return ratio >= 1 / 3 && ratio <= 3;
+						})
+						.sort(
+							(a, b) =>
+								Math.abs(a.expiryMs - endMs) - Math.abs(b.expiryMs - endMs),
+						)[0];
+					if (!match) continue;
+					const basis =
+						liveSpot && match.indexPrice > 0
+							? Math.min(1.05, Math.max(0.95, liveSpot.spot / match.indexPrice))
+							: 1;
+					const relDiurnal =
+						computeDiurnalVarianceMultiplier(nowMs, endMs, profile) /
+						Math.max(
+							1e-6,
+							computeDiurnalVarianceMultiplier(nowMs, match.expiryMs, profile),
+						);
+					const sEst = evaluateCryptoDistributionFairValue(
+						{
+							contractKind: "digital_above",
+							direction: spec.direction,
+							strike: spec.strike,
+							spot: liveSpot?.spot ?? match.forward * basis,
+							spotObservedAtMs: liveSpot?.obsMs ?? nowMs,
+							sigmaShortAnn: 0.5,
+							sigmaObservedAtMs: liveSpot?.obsMs ?? nowMs,
+							expiryAtMs: endMs,
+							asOfMs: nowMs,
+							diurnalVarianceMultiplier: relDiurnal,
+							sviSlice: {
+								...match.svi,
+								forward: match.forward * basis,
+								tYears: match.tYears,
+								observedAtMs: match.observedAtMs,
+							},
+						},
+						{
+							...cryptoDistributionFairValueModel.defaultParams,
+							maxSpotAgeMs: 600_000,
+							maxSigmaAgeMs: 600_000,
+							maxSviAgeMs: 300_000,
+							maxSviTimeRatio: 3,
+						},
+					);
+					if (!sEst.ok) continue;
+					est = sEst;
+				}
 				matchedStrikes += 1;
+				if (usedBracket) bracketedStrikes += 1;
+				else singleScaledStrikes += 1;
 				sumAbsErr += Math.abs(est.pStar - polyMid);
 			}
 		}
@@ -1683,11 +2306,13 @@ export async function runCryptoDeribitSviLive(
 		verdict: "UNPROVEN",
 		fittedExpiries: fitted.length,
 		matchedStrikes,
+		bracketedStrikes,
+		singleScaledStrikes,
 		durrlemanPassRate: fitted.length > 0 ? r4(sumPass / fitted.length) : null,
 		sviFitRmseVol: fitted.length > 0 ? r4(sumRmseVol / fitted.length) : null,
 		maeVsPolyMid: matchedStrikes > 0 ? r4(sumAbsErr / matchedStrikes) : null,
 		httpErrors,
-		note: "Live cross-sectional Deribit bid/ask inverse Black-76 SVI diagnostic only; UNPROVEN for edge until settled event-clustered holdout.",
+		note: "Live cross-sectional Deribit bid/ask inverse Black-76 SVI diagnostic (bracketing variance interpolation + Binance USDT basis/diurnal); UNPROVEN for edge until settled event-clustered holdout.",
 	};
 }
 
@@ -2367,7 +2992,10 @@ export async function runWeatherLiveOos(
 	});
 
 	// Fetch Open-Meteo strictly causal previous_day1 hourly forecasts (concurrency 2, paced).
-	const forecastDailyMaxC = new Map<string, Map<string, number>>();
+	const forecastDailyMaxC = new Map<
+		string,
+		Map<string, { maxTempC: number; latestHourIdx: number }>
+	>();
 	await mapLimit(uniqueIcaos, 2, async (icao) => {
 		const range = stationRanges.get(icao);
 		const ll = coords.get(icao);
@@ -2388,20 +3016,32 @@ export async function runWeatherLiveOos(
 		const temps = Array.isArray(raw?.hourly?.temperature_2m_previous_day1)
 			? raw.hourly.temperature_2m_previous_day1
 			: [];
-		const byDate = new Map<string, number>();
+		const byDate = new Map<
+			string,
+			{ maxTempC: number; latestHourIdx: number }
+		>();
 		for (let i = 0; i < Math.min(times.length, temps.length); i += 1) {
 			const ts = String(times[i] ?? "");
 			const dateKey = ts.slice(0, 10);
+			const hourIdx = Number(ts.slice(11, 13));
 			const rawTemp = temps[i];
 			if (
 				dateKey.length !== 10 ||
+				!Number.isInteger(hourIdx) ||
+				hourIdx < 0 ||
+				hourIdx > 23 ||
 				typeof rawTemp !== "number" ||
 				!Number.isFinite(rawTemp)
 			) {
 				continue;
 			}
 			const prev = byDate.get(dateKey);
-			if (prev === undefined || rawTemp > prev) byDate.set(dateKey, rawTemp);
+			if (!prev) {
+				byDate.set(dateKey, { maxTempC: rawTemp, latestHourIdx: hourIdx });
+			} else {
+				if (rawTemp > prev.maxTempC) prev.maxTempC = rawTemp;
+				if (hourIdx > prev.latestHourIdx) prev.latestHourIdx = hourIdx;
+			}
 		}
 		forecastDailyMaxC.set(icao, byDate);
 	});
@@ -2414,6 +3054,7 @@ export async function runWeatherLiveOos(
 		obsWindow: ParsedMetarObs[];
 		metarReceiptAtMs: number;
 		forecastHighNative: number | null;
+		forecastIssuedAtMs: number | null;
 	}
 
 	const selectedBrackets: SelectedWeatherBracket[] = [];
@@ -2436,9 +3077,18 @@ export async function runWeatherLiveOos(
 		const highWhole = causalObservedHighWhole(obsWindow, we.unit);
 		if (highWhole === null) continue;
 
-		const fcC = forecastDailyMaxC.get(we.icao)?.get(we.localDateStr) ?? null;
+		const fcEntry =
+			forecastDailyMaxC.get(we.icao)?.get(we.localDateStr) ?? null;
 		const fcNative =
-			fcC !== null ? (we.unit === "C" ? fcC : (fcC * 9) / 5 + 32) : null;
+			fcEntry !== null
+				? we.unit === "C"
+					? fcEntry.maxTempC
+					: (fcEntry.maxTempC * 9) / 5 + 32
+				: null;
+		const fcIssuedAtMs =
+			fcEntry !== null
+				? we.dayStartUtcMs + fcEntry.latestHourIdx * HOUR_MS - 24 * HOUR_MS
+				: null;
 
 		const sorted = [...we.brackets].sort(
 			(a, b) =>
@@ -2454,6 +3104,7 @@ export async function runWeatherLiveOos(
 				obsWindow,
 				metarReceiptAtMs: lastObs + 180_000,
 				forecastHighNative: fcNative,
+				forecastIssuedAtMs: fcIssuedAtMs,
 			});
 		}
 	}
@@ -2502,19 +3153,19 @@ export async function runWeatherLiveOos(
 			feeDescriptor: item.bracket.feeDescriptor,
 		});
 
-		if (item.forecastHighNative !== null) {
+		if (item.forecastHighNative !== null && item.forecastIssuedAtMs !== null) {
 			const mSyn = evaluateWeatherMetarDistributionFairValue(
 				{
 					...baseState,
 					forecast: {
 						forecastHigh: item.forecastHighNative,
 						forecastSigma: item.event.unit === "C" ? 1.5 : 2.7,
-						issuedAtMs: item.event.dayStartUtcMs - 6 * HOUR_MS,
+						issuedAtMs: item.forecastIssuedAtMs,
 					},
 				},
 				{
 					...weatherMetarDistributionFairValueModel.defaultParams,
-					maxForecastAgeMs: 24 * HOUR_MS,
+					maxForecastAgeMs: 40 * HOUR_MS,
 				},
 			);
 			if (mSyn.ok) {
@@ -2573,6 +3224,770 @@ export async function runWeatherLiveOos(
 }
 
 // ---------------------------------------------------------------------------
+// Priority 2 sports OOS runner (football-data.co.uk 2026/27 soccer 3-way)
+// ---------------------------------------------------------------------------
+
+interface SoccerLeagueSpec {
+	readonly code: "E0" | "E1" | "SP1" | "D1" | "I1" | "F1";
+	readonly tagId: number;
+	readonly slugPrefix: string;
+}
+
+const SOCCER_LEAGUES: readonly SoccerLeagueSpec[] = [
+	{ code: "E0", tagId: 82, slugPrefix: "epl" },
+	{ code: "E1", tagId: 102643, slugPrefix: "elc" },
+	{ code: "SP1", tagId: 780, slugPrefix: "lal" },
+	{ code: "D1", tagId: 1494, slugPrefix: "bun" },
+	{ code: "I1", tagId: 101962, slugPrefix: "sea" },
+	{ code: "F1", tagId: 102070, slugPrefix: "fl1" },
+];
+
+const TEAM_ALIASES: Readonly<Record<string, string>> = {
+	"man united": "manchester united",
+	"man city": "manchester city",
+	"nott m forest": "nottingham forest",
+	"nottm forest": "nottingham forest",
+	wolves: "wolverhampton wanderers",
+	spurs: "tottenham",
+	"sheff utd": "sheffield",
+	"sheff wed": "sheffield wednesday",
+	qpr: "queens park rangers",
+	"west brom": "west bromwich",
+	"ath madrid": "atletico madrid",
+	"ath bilbao": "athletic club",
+	sociedad: "real sociedad",
+	espanol: "espanyol",
+	vallecano: "rayo vallecano",
+	"ein frankfurt": "eintracht frankfurt",
+	mgladbach: "borussia monchengladbach",
+	monchengladbach: "borussia monchengladbach",
+	leverkusen: "bayer leverkusen",
+	dortmund: "borussia dortmund",
+	"bayern munich": "bayern munchen",
+	"bayern munchen": "bayern munchen",
+	inter: "internazionale",
+	milan: "ac milan",
+	verona: "hellas verona",
+	psg: "paris saint germain",
+	"paris sg": "paris saint germain",
+	"st etienne": "saint etienne",
+};
+
+const TEAM_STOP_TOKENS = new Set([
+	"fc",
+	"afc",
+	"cf",
+	"sc",
+	"ac",
+	"sv",
+	"fsv",
+	"tsv",
+	"vfb",
+	"vfl",
+	"ssc",
+	"us",
+	"ud",
+	"cd",
+	"rc",
+	"rcd",
+	"as",
+	"ogc",
+	"rb",
+	"bsc",
+	"fk",
+	"sk",
+	"ss",
+	"calcio",
+	"club",
+	"de",
+	"la",
+	"el",
+	"balompie",
+	"united",
+	"city",
+	"town",
+	"albion",
+	"wanderers",
+	"athletic",
+	"rovers",
+	"hotspur",
+	"04",
+	"05",
+	"07",
+	"09",
+	"98",
+	"1846",
+	"1899",
+	"1904",
+	"1907",
+	"1909",
+	"1913",
+]);
+
+function normalizeTeamName(raw: string): string {
+	const ascii = raw
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/&/g, " and ")
+		.replace(/[^a-z0-9]+/g, " ")
+		.trim();
+	if (TEAM_ALIASES[ascii]) return TEAM_ALIASES[ascii] as string;
+	return ascii;
+}
+
+function teamCoreTokens(raw: string): string[] {
+	const norm = normalizeTeamName(raw);
+	const toks = norm.split(" ").filter((t) => t.length > 0);
+	const filtered = toks.filter((t) => !TEAM_STOP_TOKENS.has(t));
+	return filtered.length > 0 ? filtered : toks;
+}
+
+function teamsMatch(fdName: string, polyName: string): boolean {
+	const nFd = normalizeTeamName(fdName);
+	const nPoly = normalizeTeamName(polyName);
+	if (!nFd || !nPoly) return false;
+	if (nFd === nPoly || nPoly.includes(nFd) || nFd.includes(nPoly)) return true;
+	const tFd = teamCoreTokens(fdName);
+	const tPoly = teamCoreTokens(polyName);
+	const setPoly = new Set(tPoly);
+	if (tFd.every((tok) => setPoly.has(tok))) return true;
+	const setFd = new Set(tFd);
+	if (tPoly.every((tok) => setFd.has(tok))) return true;
+	if (tFd.length > 0 && tPoly.length > 0) {
+		const mainFd = tFd[0] as string;
+		const mainPoly = tPoly[0] as string;
+		if (
+			mainFd.length >= 4 &&
+			mainPoly.length >= 4 &&
+			(mainPoly.startsWith(mainFd) || mainFd.startsWith(mainPoly))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function resolveLondonLocalUtcMs(
+	year: number,
+	month: number,
+	day: number,
+	hour: number,
+	minute: number,
+): number | null {
+	const midnight = resolveLocalMidnightUtcMs(year, month, day, "Europe/London");
+	if (midnight === null) return null;
+	const target = Date.UTC(year, month - 1, day, hour, minute, 0);
+	let cand = midnight + hour * HOUR_MS + minute * 60_000;
+	for (let i = 0; i < 3; i += 1) {
+		const p = getLocalParts(cand, "Europe/London");
+		if (!p) return null;
+		const asUtc = Date.UTC(
+			p.year,
+			p.month - 1,
+			p.day,
+			p.hour,
+			p.minute,
+			p.second,
+		);
+		const step = target - (asUtc - cand);
+		if (step === cand) break;
+		cand = step;
+	}
+	return cand;
+}
+
+interface ParsedSoccerCsvRow {
+	readonly league: SoccerLeagueSpec["code"];
+	readonly kickoffMs: number;
+	readonly homeTeam: string;
+	readonly awayTeam: string;
+	readonly fthg: number;
+	readonly ftag: number;
+	readonly ftr: "H" | "D" | "A";
+	readonly hthg: number;
+	readonly htag: number;
+	readonly preCloseQuotes: readonly SharpSportsBookQuote[];
+	readonly closingQuotes: readonly SharpSportsBookQuote[];
+}
+
+function parseBookQuote(
+	bookId: string,
+	weight: number,
+	oh: string | undefined,
+	od: string | undefined,
+	oa: string | undefined,
+	observedAtMs: number,
+): SharpSportsBookQuote | null {
+	const h = Number(oh);
+	const d = Number(od);
+	const a = Number(oa);
+	if (
+		!Number.isFinite(h) ||
+		!Number.isFinite(d) ||
+		!Number.isFinite(a) ||
+		h <= 1.01 ||
+		d <= 1.01 ||
+		a <= 1.01
+	) {
+		return null;
+	}
+	return {
+		bookId,
+		homeImpliedProb: 1 / h,
+		drawImpliedProb: 1 / d,
+		awayImpliedProb: 1 / a,
+		weight,
+		observedAtMs,
+	};
+}
+
+function parseFootballDataCsv(
+	csv: string,
+	league: SoccerLeagueSpec["code"],
+): ParsedSoccerCsvRow[] {
+	const cleaned = csv.replace(/^\uFEFF/, "");
+	const lines = cleaned.split(/\r?\n/);
+	if (lines.length < 2) return [];
+	const headers = (lines[0] ?? "").split(",").map((h) => h.trim());
+	const col = (name: string): number => headers.indexOf(name);
+	const iDate = col("Date");
+	const iTime = col("Time");
+	const iHome = col("HomeTeam");
+	const iAway = col("AwayTeam");
+	const iFthg = col("FTHG");
+	const iFtag = col("FTAG");
+	const iFtr = col("FTR");
+	const iHthg = col("HTHG");
+	const iHtag = col("HTAG");
+	if (
+		iDate < 0 ||
+		iHome < 0 ||
+		iAway < 0 ||
+		iFthg < 0 ||
+		iFtag < 0 ||
+		iFtr < 0 ||
+		iHthg < 0 ||
+		iHtag < 0
+	) {
+		return [];
+	}
+
+	const preSpecs = [
+		{ id: "bfe", w: 2, h: col("BFEH"), d: col("BFED"), a: col("BFEA") },
+		{ id: "b365", w: 1, h: col("B365H"), d: col("B365D"), a: col("B365A") },
+		{ id: "bv", w: 1, h: col("BVH"), d: col("BVD"), a: col("BVA") },
+		{ id: "bw", w: 1, h: col("BWH"), d: col("BWD"), a: col("BWA") },
+	];
+	const closeSpecs = [
+		{ id: "bfe", w: 2, h: col("BFECH"), d: col("BFECD"), a: col("BFECA") },
+		{ id: "b365", w: 1, h: col("B365CH"), d: col("B365CD"), a: col("B365CA") },
+		{ id: "bv", w: 1, h: col("BVCH"), d: col("BVCD"), a: col("BVCA") },
+		{ id: "bw", w: 1, h: col("BWCH"), d: col("BWCD"), a: col("BWCA") },
+	];
+
+	const out: ParsedSoccerCsvRow[] = [];
+	for (let r = 1; r < lines.length; r += 1) {
+		const line = lines[r]?.trim();
+		if (!line) continue;
+		const cells = line.split(",");
+		const dateRaw = cells[iDate]?.trim() ?? "";
+		const dMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/.exec(dateRaw);
+		if (!dMatch) continue;
+		const day = Number(dMatch[1]);
+		const mon = Number(dMatch[2]);
+		const rawYr = Number(dMatch[3]);
+		const year = rawYr < 100 ? 2000 + rawYr : rawYr;
+		const timeRaw = (iTime >= 0 ? cells[iTime]?.trim() : "") || "15:00";
+		const tMatch = /^(\d{1,2}):(\d{2})$/.exec(timeRaw);
+		const hour = tMatch ? Number(tMatch[1]) : 15;
+		const min = tMatch ? Number(tMatch[2]) : 0;
+		const kickoffMs = resolveLondonLocalUtcMs(year, mon, day, hour, min);
+		if (kickoffMs === null) continue;
+
+		const homeTeam = cells[iHome]?.trim() ?? "";
+		const awayTeam = cells[iAway]?.trim() ?? "";
+		const fthg = Number(cells[iFthg]);
+		const ftag = Number(cells[iFtag]);
+		const hthg = Number(cells[iHthg]);
+		const htag = Number(cells[iHtag]);
+		const ftr = (cells[iFtr]?.trim() ?? "").toUpperCase();
+		if (
+			!homeTeam ||
+			!awayTeam ||
+			!Number.isInteger(fthg) ||
+			!Number.isInteger(ftag) ||
+			!Number.isInteger(hthg) ||
+			!Number.isInteger(htag) ||
+			fthg < 0 ||
+			ftag < 0 ||
+			hthg < 0 ||
+			htag < 0 ||
+			(ftr !== "H" && ftr !== "D" && ftr !== "A")
+		) {
+			continue;
+		}
+
+		const preCloseQuotes: SharpSportsBookQuote[] = [];
+		for (const sp of preSpecs) {
+			if (sp.h < 0 || sp.d < 0 || sp.a < 0) continue;
+			const q = parseBookQuote(
+				sp.id,
+				sp.w,
+				cells[sp.h],
+				cells[sp.d],
+				cells[sp.a],
+				kickoffMs - 7 * HOUR_MS,
+			);
+			if (q) preCloseQuotes.push(q);
+		}
+		const closingQuotes: SharpSportsBookQuote[] = [];
+		for (const sp of closeSpecs) {
+			if (sp.h < 0 || sp.d < 0 || sp.a < 0) continue;
+			const q = parseBookQuote(
+				sp.id,
+				sp.w,
+				cells[sp.h],
+				cells[sp.d],
+				cells[sp.a],
+				kickoffMs,
+			);
+			if (q) closingQuotes.push(q);
+		}
+		const hasBfePre = preCloseQuotes.some((q) => q.bookId === "bfe");
+		const hasBfeClose = closingQuotes.some((q) => q.bookId === "bfe");
+		if (!hasBfePre && !hasBfeClose) continue;
+
+		out.push({
+			league,
+			kickoffMs,
+			homeTeam,
+			awayTeam,
+			fthg,
+			ftag,
+			ftr,
+			hthg,
+			htag,
+			preCloseQuotes,
+			closingQuotes,
+		});
+	}
+	return out;
+}
+
+interface GammaSoccerLeg {
+	readonly marketId: string;
+	readonly yesTokenId: string;
+	readonly outcome: 0 | 1;
+	readonly teamName: string | null;
+	readonly isDraw: boolean;
+	readonly feeDescriptor: VenueFeeDescriptor;
+}
+
+interface GammaSoccerEvent {
+	readonly eventId: string;
+	readonly league: SoccerLeagueSpec["code"];
+	readonly kickoffMs: number;
+	readonly homeLeg: GammaSoccerLeg;
+	readonly drawLeg: GammaSoccerLeg;
+	readonly awayLeg: GammaSoccerLeg;
+	readonly polyResult: "H" | "D" | "A";
+}
+
+function parseGammaDateMs(raw: unknown): number {
+	const s = String(raw ?? "").trim();
+	if (!s) return Number.NaN;
+	const norm = s.includes("T") ? s : s.replace(" ", "T").replace(/\+00$/, "Z");
+	return Date.parse(norm);
+}
+
+export async function runSportsLiveOos(
+	maxEvents: number,
+	deps: { readonly fetchImpl?: typeof fetch; readonly nowMs?: number } = {},
+): Promise<{
+	readonly mode: "sports-live-oos";
+	readonly scannedEvents: number;
+	readonly matchedEvents: number;
+	readonly footballDataCsvRows: number;
+	readonly parityMismatches: number;
+	readonly unmatchedGammaEvents: number;
+	readonly httpErrors: number;
+	readonly errorsBySource: Readonly<Record<string, number>>;
+	readonly publicSourceCoverage: {
+		readonly matchedByLeague: Readonly<Record<string, number>>;
+		readonly pregameMatchedEvents: number;
+		readonly halftimeMatchedEvents: number;
+		readonly usSportsStatus: "UNPROVEN";
+		readonly gaps: string;
+	};
+	readonly summaries: readonly CompactCalibrationSummary[];
+}> {
+	const fetchImpl = deps.fetchImpl ?? fetch;
+	const nowMs = deps.nowMs ?? Date.now();
+	const nowSec = Math.floor(nowMs / 1000);
+	let httpErrors = 0;
+	const errorsBySource: Record<string, number> = {
+		footballData: 0,
+		gamma: 0,
+		dataApi: 0,
+	};
+	const recordErr = (src: keyof typeof errorsBySource) => () => {
+		httpErrors += 1;
+		errorsBySource[src] = (errorsBySource[src] ?? 0) + 1;
+	};
+
+	const csvRowsByLeague = new Map<
+		SoccerLeagueSpec["code"],
+		ParsedSoccerCsvRow[]
+	>();
+	let footballDataCsvRows = 0;
+	await mapLimit(SOCCER_LEAGUES, 3, async (lg) => {
+		const csv = await fetchTextWithRetry(
+			`${FOOTBALL_DATA_BASE}/${lg.code}.csv`,
+			fetchImpl,
+			recordErr("footballData"),
+			20_000,
+			3,
+		);
+		const rows = csv ? parseFootballDataCsv(csv, lg.code) : [];
+		csvRowsByLeague.set(lg.code, rows);
+		footballDataCsvRows += rows.length;
+	});
+
+	const matchedByLeague: Record<string, number> = {};
+	const matchedPairs: Array<{
+		readonly ev: GammaSoccerEvent;
+		readonly fd: ParsedSoccerCsvRow;
+	}> = [];
+	let scannedEvents = 0;
+	let parityMismatches = 0;
+	let unmatchedGammaEvents = 0;
+
+	const perLeagueLimit = Math.max(120, Math.ceil((maxEvents * 3) / 6));
+	for (const lg of SOCCER_LEAGUES) {
+		matchedByLeague[lg.code] = 0;
+		const csvRows = csvRowsByLeague.get(lg.code) ?? [];
+		if (csvRows.length === 0) continue;
+
+		const grouped = new Map<
+			string,
+			{ kickoffMs: number; legs: GammaSoccerLeg[] }
+		>();
+		for (let offset = 0; offset < 1200; offset += 100) {
+			const url =
+				`${GAMMA_API}/markets?closed=true&sports_market_types=moneyline` +
+				`&tag_id=${lg.tagId}&limit=100&offset=${offset}&order=closedTime&ascending=false`;
+			const raw = await fetchJsonWithRetry(url, fetchImpl, recordErr("gamma"));
+			const markets = Array.isArray(raw) ? raw : [];
+			if (markets.length === 0) break;
+			for (const mkt of markets) {
+				const m = mkt as Record<string, unknown>;
+				const evs = Array.isArray(m.events) ? m.events : [];
+				const evRec = (evs[0] ?? null) as Record<string, unknown> | null;
+				const eventId = String(evRec?.id ?? "");
+				const marketId = String(m.conditionId ?? m.id ?? "");
+				if (!eventId || !marketId) continue;
+				const kickoffMs = parseGammaDateMs(m.gameStartTime ?? evRec?.endDate);
+				if (!Number.isFinite(kickoffMs) || kickoffMs > nowMs - 2 * HOUR_MS) {
+					continue;
+				}
+				const outcomes = parseJsonStringArray(m.outcomes);
+				const tokens = parseJsonStringArray(m.clobTokenIds);
+				const prices = parseJsonStringArray(m.outcomePrices).map(Number);
+				if (
+					outcomes.length < 2 ||
+					outcomes[0]?.trim().toLowerCase() !== "yes" ||
+					tokens.length < 2 ||
+					prices.length < 2 ||
+					!tokens[0]
+				) {
+					continue;
+				}
+				const p0 = prices[0] ?? 0.5;
+				const p1 = prices[1] ?? 0.5;
+				if (!(p0 >= 0.99 && p1 <= 0.01) && !(p1 >= 0.99 && p0 <= 0.01)) {
+					continue;
+				}
+				const outcome: 0 | 1 = p0 >= 0.99 ? 1 : 0;
+				const q = String(m.question ?? "");
+				const gTitle = String(m.groupItemTitle ?? "");
+				const isDraw =
+					/\bend in a draw\b/i.test(q) || /^draw\b/i.test(gTitle.trim());
+				const winMatch = /^will\s+(.+?)\s+win\b/i.exec(q);
+				const teamName = isDraw
+					? null
+					: winMatch?.[1]?.trim() || gTitle.trim() || null;
+				if (!isDraw && !teamName) continue;
+
+				const entry = grouped.get(eventId) ?? { kickoffMs, legs: [] };
+				entry.legs.push({
+					marketId,
+					yesTokenId: tokens[0],
+					outcome,
+					teamName,
+					isDraw,
+					feeDescriptor: parseFeeDescriptor(
+						m.feeSchedule ?? DEFAULT_SPORTS_FEE_DESC,
+					),
+				});
+				grouped.set(eventId, entry);
+			}
+			if (grouped.size >= perLeagueLimit || markets.length < 100) break;
+		}
+
+		for (const [eventId, entry] of grouped.entries()) {
+			if (entry.legs.length !== 3) continue;
+			const drawLegs = entry.legs.filter((l) => l.isDraw);
+			const teamLegs = entry.legs.filter((l) => !l.isDraw && l.teamName);
+			const winners = entry.legs.filter((l) => l.outcome === 1);
+			if (
+				drawLegs.length !== 1 ||
+				teamLegs.length !== 2 ||
+				winners.length !== 1
+			) {
+				continue;
+			}
+			scannedEvents += 1;
+			const drawLeg = drawLegs[0] as GammaSoccerLeg;
+			const t0 = teamLegs[0] as GammaSoccerLeg;
+			const t1 = teamLegs[1] as GammaSoccerLeg;
+
+			const matches = csvRows.filter((row) => {
+				if (Math.abs(row.kickoffMs - entry.kickoffMs) > 20 * 60_000) {
+					return false;
+				}
+				const direct =
+					teamsMatch(row.homeTeam, t0.teamName ?? "") &&
+					teamsMatch(row.awayTeam, t1.teamName ?? "");
+				const swapped =
+					teamsMatch(row.homeTeam, t1.teamName ?? "") &&
+					teamsMatch(row.awayTeam, t0.teamName ?? "");
+				return direct || swapped;
+			});
+			if (matches.length !== 1) {
+				unmatchedGammaEvents += 1;
+				continue;
+			}
+			const fd = matches[0] as ParsedSoccerCsvRow;
+			const t0IsHome =
+				teamsMatch(fd.homeTeam, t0.teamName ?? "") &&
+				teamsMatch(fd.awayTeam, t1.teamName ?? "");
+			const homeLeg = t0IsHome ? t0 : t1;
+			const awayLeg = t0IsHome ? t1 : t0;
+			const polyResult: "H" | "D" | "A" =
+				homeLeg.outcome === 1 ? "H" : drawLeg.outcome === 1 ? "D" : "A";
+			if (polyResult !== fd.ftr) {
+				parityMismatches += 1;
+				continue;
+			}
+			matchedByLeague[lg.code] = (matchedByLeague[lg.code] ?? 0) + 1;
+			matchedPairs.push({
+				ev: {
+					eventId,
+					league: lg.code,
+					kickoffMs: fd.kickoffMs,
+					homeLeg,
+					drawLeg,
+					awayLeg,
+					polyResult,
+				},
+				fd,
+			});
+		}
+	}
+
+	matchedPairs.sort((a, b) => b.fd.kickoffMs - a.fd.kickoffMs);
+	const capped = matchedPairs.slice(0, maxEvents);
+	const priceTiers: PriceTierCounts = {
+		bucket300: 0,
+		nobucket24h: 0,
+		interval1m: 0,
+		empty: 0,
+	};
+
+	const preObs: CalibrationObservation[] = [];
+	const htObs: CalibrationObservation[] = [];
+	const preEvents = new Set<string>();
+	const htEvents = new Set<string>();
+
+	await mapLimit(capped, 6, async ({ ev, fd }) => {
+		const legs = [
+			{
+				kind: "regulation_three_way_home" as const,
+				leg: ev.homeLeg,
+			},
+			{
+				kind: "regulation_three_way_draw" as const,
+				leg: ev.drawLeg,
+			},
+			{
+				kind: "regulation_three_way_away" as const,
+				leg: ev.awayLeg,
+			},
+		];
+
+		if (fd.preCloseQuotes.some((q) => q.bookId === "bfe")) {
+			const asOfMs = fd.kickoffMs - HOUR_MS;
+			const asOfSec = Math.floor(asOfMs / 1000);
+			const prices = await Promise.all(
+				legs.map((x) =>
+					fetchCausalMarketPrice(
+						x.leg.yesTokenId,
+						asOfSec,
+						nowSec,
+						fetchImpl,
+						recordErr("dataApi"),
+						priceTiers,
+					),
+				),
+			);
+			const localObs: CalibrationObservation[] = [];
+			for (let i = 0; i < 3; i += 1) {
+				const pt = prices[i];
+				const item = legs[i];
+				if (!pt || !item) break;
+				const est = evaluateSportsGameStateFairValue(
+					{
+						sport: "soccer",
+						checkpoint: "pregame",
+						marketKind: item.kind,
+						sharpQuotes: fd.preCloseQuotes,
+						asOfMs,
+					},
+					{
+						...sportsGameStateFairValueModel.defaultParams,
+						maxPriorAgeMs: 24 * HOUR_MS,
+					},
+				);
+				if (!est.ok) break;
+				localObs.push({
+					eventId: ev.eventId,
+					marketId: item.leg.marketId,
+					eventEndMs: fd.kickoffMs + 2 * HOUR_MS,
+					modelProb: est.pStar,
+					marketProb: pt.price,
+					outcome: item.leg.outcome,
+					feeDescriptor: item.leg.feeDescriptor,
+				});
+			}
+			if (localObs.length === 3) {
+				preEvents.add(ev.eventId);
+				preObs.push(...localObs);
+			}
+		}
+
+		if (fd.closingQuotes.some((q) => q.bookId === "bfe")) {
+			const asOfMs = fd.kickoffMs + 55 * 60_000;
+			const minSec = Math.floor((fd.kickoffMs + 45 * 60_000) / 1000);
+			const maxSec = Math.floor(asOfMs / 1000);
+			const prices = await Promise.all(
+				legs.map((x) =>
+					fetchCausalWindowPrice(
+						x.leg.yesTokenId,
+						minSec,
+						maxSec,
+						fetchImpl,
+						recordErr("dataApi"),
+					),
+				),
+			);
+			const localObs: CalibrationObservation[] = [];
+			for (let i = 0; i < 3; i += 1) {
+				const pt = prices[i];
+				const item = legs[i];
+				if (!pt || !item) break;
+				const est = evaluateSportsGameStateFairValue(
+					{
+						sport: "soccer",
+						checkpoint: "halftime",
+						marketKind: item.kind,
+						sharpQuotes: fd.closingQuotes,
+						scoreClock: {
+							homeScore: fd.hthg,
+							awayScore: fd.htag,
+							remainingRegulationMin: 45,
+							observedAtMs: fd.kickoffMs + 50 * 60_000,
+						},
+						asOfMs,
+					},
+					{
+						...sportsGameStateFairValueModel.defaultParams,
+						maxPriorAgeMs: 2 * HOUR_MS,
+						maxGameStateAgeMs: 15 * 60_000,
+					},
+				);
+				if (!est.ok) break;
+				localObs.push({
+					eventId: ev.eventId,
+					marketId: item.leg.marketId,
+					eventEndMs: fd.kickoffMs + 2 * HOUR_MS,
+					modelProb: est.pStar,
+					marketProb: pt.price,
+					outcome: item.leg.outcome,
+					feeDescriptor: item.leg.feeDescriptor,
+				});
+			}
+			if (localObs.length === 3) {
+				htEvents.add(ev.eventId);
+				htObs.push(...localObs);
+			}
+		}
+	});
+
+	const notTested =
+		"US NBA/NHL/NFL historical multi-book sharp/halftime odds (paid feeds unavailable), exact per-row book scrape timestamps, live L2 queue fills";
+	return {
+		mode: "sports-live-oos",
+		scannedEvents,
+		matchedEvents: capped.length,
+		footballDataCsvRows,
+		parityMismatches,
+		unmatchedGammaEvents,
+		httpErrors,
+		errorsBySource,
+		publicSourceCoverage: {
+			matchedByLeague,
+			pregameMatchedEvents: preEvents.size,
+			halftimeMatchedEvents: htEvents.size,
+			usSportsStatus: "UNPROVEN",
+			gaps: "football-data.co.uk lacks per-row pre-close scrape timestamps & HT whistle UTC (assumed KO+50m); US NBA/NHL/NFL multi-book historical sharp & halftime odds unavailable without paid feeds (zero spend).",
+		},
+		summaries: [
+			compactReport(
+				evaluateFairValueCalibration(preObs, {
+					modelId: sportsGameStateFairValueModel.modelId,
+					modelSemver: sportsGameStateFairValueModel.modelSemver,
+					testedScope:
+						"2026/27 EU soccer 6-league T-60m Betfair+multi-book Shin 3-way",
+					notTested,
+					trialCount: 2,
+					minEvents: 100,
+				}),
+				evaluateNetOfFeeCalibration(preObs, {
+					defaultFee: DEFAULT_SPORTS_FEE_DESC,
+				}),
+				"soccer_pregame_betfair_shin",
+			),
+			compactReport(
+				evaluateFairValueCalibration(htObs, {
+					modelId: sportsGameStateFairValueModel.modelId,
+					modelSemver: sportsGameStateFairValueModel.modelSemver,
+					testedScope:
+						"2026/27 EU soccer 6-league halftime Skellam + closing Betfair+multi-book",
+					notTested,
+					trialCount: 2,
+					minEvents: 100,
+				}),
+				evaluateNetOfFeeCalibration(htObs, {
+					defaultFee: DEFAULT_SPORTS_FEE_DESC,
+				}),
+				"soccer_halftime_skellam_betfair",
+			),
+		],
+	};
+}
+
+// ---------------------------------------------------------------------------
 // CLI argument parsing & entrypoint
 // ---------------------------------------------------------------------------
 
@@ -2589,7 +4004,8 @@ export function parseArgs(argv: readonly string[]): EvaluateCliArgs {
 				val !== "fixture" &&
 				val !== "crypto-live-oos" &&
 				val !== "crypto-deribit-svi-live" &&
-				val !== "weather-live-oos"
+				val !== "weather-live-oos" &&
+				val !== "sports-live-oos"
 			) {
 				throw new Error(`invalid --mode: ${String(val)}`);
 			}
@@ -2630,7 +4046,9 @@ async function main(): Promise<void> {
 				? await runCryptoLiveOos(args.maxEvents)
 				: args.mode === "crypto-deribit-svi-live"
 					? await runCryptoDeribitSviLive()
-					: await runWeatherLiveOos(args.maxEvents);
+					: args.mode === "sports-live-oos"
+						? await runSportsLiveOos(args.maxEvents)
+						: await runWeatherLiveOos(args.maxEvents);
 	const serialized = serializeCompact(payload);
 	const target = args.outFile ?? process.env.POLY_RESEARCH_RESULT_FILE ?? null;
 	if (target) {

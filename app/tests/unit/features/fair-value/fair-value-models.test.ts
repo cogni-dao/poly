@@ -13,6 +13,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	buildCausalDiurnalVarianceProfile,
+	computeDiurnalVarianceFraction,
+	computeDiurnalVarianceMultiplier,
 	cryptoDistributionFairValueModel,
 	digitalAboveProb,
 	digitalBucketProb,
@@ -21,6 +24,7 @@ import {
 	evaluateSportsGameStateFairValue,
 	evaluateWeatherMetarDistributionFairValue,
 	FAIR_VALUE_MODEL_REGISTRY,
+	integrateDiurnalVarianceHours,
 	logit,
 	negriskParityFairValueModel,
 	normCdf,
@@ -38,6 +42,8 @@ import {
 	sviBlack76CallNormalized,
 	sviBreedenLitzenbergerAboveProb,
 	sviDurrlemanG,
+	sviInterpolatedBlack76CallNormalized,
+	sviInterpolatedBreedenLitzenbergerAboveProb,
 	toExternalFairFact,
 	validateCausalTimestamp,
 	weatherMetarDistributionFairValueModel,
@@ -230,6 +236,140 @@ describe("Closed-form probability, NaN hygiene, SVI BL, Shin devig, and Skellam 
 		expect(
 			sviBreedenLitzenbergerAboveProb(0.01, butterflyBad, 0),
 		).toMatchObject({ ok: false });
+
+		// Linear total-variance interpolation across bracketing SVI slices.
+		const lowerSlice = { a: 0.02, b: 0.2, rho: -0.25, m: 0.01, sigma: 0.2 };
+		const upperSlice = { a: 0.06, b: 0.3, rho: -0.2, m: 0.02, sigma: 0.22 };
+		const alpha = 0.35;
+		const interpBl = sviInterpolatedBreedenLitzenbergerAboveProb(
+			k,
+			lowerSlice,
+			upperSlice,
+			alpha,
+			0,
+		);
+		expect(interpBl.ok).toBe(true);
+		if (interpBl.ok) {
+			const cIPlus = sviInterpolatedBlack76CallNormalized(
+				k + h,
+				lowerSlice,
+				upperSlice,
+				alpha,
+			) as number;
+			const cIMinus = sviInterpolatedBlack76CallNormalized(
+				k - h,
+				lowerSlice,
+				upperSlice,
+				alpha,
+			) as number;
+			const fdInterp = -Math.exp(-k) * ((cIPlus - cIMinus) / (2 * h));
+			expect(interpBl.prob).toBeCloseTo(fdInterp, 5);
+		}
+		// Endpoint identities at alpha=0 and alpha=1.
+		const blLow = sviBreedenLitzenbergerAboveProb(k, lowerSlice, 0);
+		const blAlpha0 = sviInterpolatedBreedenLitzenbergerAboveProb(
+			k,
+			lowerSlice,
+			upperSlice,
+			0,
+			0,
+		);
+		const blHigh = sviBreedenLitzenbergerAboveProb(k, upperSlice, 0);
+		const blAlpha1 = sviInterpolatedBreedenLitzenbergerAboveProb(
+			k,
+			lowerSlice,
+			upperSlice,
+			1,
+			0,
+		);
+		expect(blLow.ok && blAlpha0.ok && blHigh.ok && blAlpha1.ok).toBe(true);
+		if (blLow.ok && blAlpha0.ok && blHigh.ok && blAlpha1.ok) {
+			expect(blAlpha0.prob).toBeCloseTo(blLow.prob, 12);
+			expect(blAlpha1.prob).toBeCloseTo(blHigh.prob, 12);
+		}
+		// Calendar arbitrage rejection when upper total variance falls below lower.
+		expect(
+			sviInterpolatedBreedenLitzenbergerAboveProb(
+				k,
+				upperSlice,
+				lowerSlice,
+				0.5,
+				0,
+			),
+		).toEqual({ ok: false, detail: "svi_calendar_arbitrage_violation" });
+		expect(
+			sviInterpolatedBreedenLitzenbergerAboveProb(
+				k,
+				lowerSlice,
+				upperSlice,
+				1.2,
+				0,
+			),
+		).toEqual({ ok: false, detail: "svi_invalid_alpha" });
+	});
+
+	it("builds strictly causal diurnal realized-variance profiles with O(1) week integration", () => {
+		const startUtc = Date.UTC(2026, 11, 7, 0, 0, 0); // Monday 00:00Z
+		const asOfMs = startUtc + 14 * DAY_MS;
+		const samples = [];
+		for (let h = 0; h < 14 * 24; h += 1) {
+			const hourStartMs = startUtc + h * HOUR_MS;
+			const utcHour = h % 24;
+			const dayIdx = Math.floor(h / 24);
+			const isWeekend = dayIdx % 7 === 5 || dayIdx % 7 === 6;
+			const baseVar = isWeekend ? 0.5 : 1.0;
+			const variance = utcHour >= 13 && utcHour <= 17 ? baseVar * 3.0 : baseVar;
+			samples.push({ hourStartMs, variance });
+		}
+		// Inject huge future spike & incomplete current hour (must be ignored).
+		samples.push({ hourStartMs: asOfMs - 30 * 60_000, variance: 999_999 });
+		samples.push({ hourStartMs: asOfMs + HOUR_MS, variance: 999_999 });
+
+		const profile = buildCausalDiurnalVarianceProfile(samples, asOfMs);
+		const profileClean = buildCausalDiurnalVarianceProfile(
+			samples.slice(0, 14 * 24),
+			asOfMs,
+		);
+		expect(profile.weekdayWeights).toEqual(profileClean.weekdayWeights);
+		expect(profile.weekendToWeekdayRatio).toBeLessThan(0.8);
+		expect(profile.weekdayWeights[15] as number).toBeGreaterThan(
+			profile.weekdayWeights[3] as number,
+		);
+
+		// Weekly normalization equals 168 variance-hours and additivity holds across week boundary.
+		const a = asOfMs;
+		const b = asOfMs + 19 * HOUR_MS;
+		const c = asOfMs + 17 * DAY_MS + 7 * HOUR_MS;
+		expect(
+			integrateDiurnalVarianceHours(a, a + 7 * DAY_MS, profile),
+		).toBeCloseTo(168, 9);
+		expect(
+			integrateDiurnalVarianceHours(a, b, profile) +
+				integrateDiurnalVarianceHours(b, c, profile),
+		).toBeCloseTo(integrateDiurnalVarianceHours(a, c, profile), 9);
+
+		const peakStart = Date.UTC(2026, 11, 21, 13, 0, 0); // Monday US open
+		const multPeak = computeDiurnalVarianceMultiplier(
+			peakStart,
+			peakStart + 4 * HOUR_MS,
+			profile,
+		);
+		const multOffPeak = computeDiurnalVarianceMultiplier(
+			Date.UTC(2026, 11, 20, 1, 0, 0), // Sunday overnight
+			Date.UTC(2026, 11, 20, 5, 0, 0),
+			profile,
+		);
+		expect(multPeak).toBeGreaterThan(multOffPeak);
+
+		const frac = computeDiurnalVarianceFraction(
+			peakStart,
+			peakStart + 1 * HOUR_MS,
+			peakStart + 4 * HOUR_MS,
+			peakStart + 12 * HOUR_MS,
+			profile,
+		);
+		expect(frac).toBeGreaterThan(0);
+		expect(frac).toBeLessThan(1);
 	});
 
 	it("solves unique power-law, Shin devig, Poisson PMF, and Skellam outcome probabilities", () => {
@@ -400,6 +540,117 @@ describe("Priority 1 domain models", () => {
 				},
 			),
 		).toMatchObject({ ok: false, reason: "invalid_params" });
+
+		// Single-slice time scaling adjusts total variance when svi.tYears != rawTYears.
+		const scaledSingle = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "digital_above",
+			strike: 97_000,
+			diurnalVarianceMultiplier: 1.0,
+			sviSlice: { ...validSvi, tYears: 10 / 365 },
+		});
+		expect(scaledSingle.ok).toBe(true);
+		if (scaledSingle.ok) {
+			expect(scaledSingle.diagnostics.timeScale).toBeCloseTo(0.7, 5);
+			expect(scaledSingle.diagnostics.totalVarianceScale).toBeCloseTo(0.7, 5);
+			expect(scaledSingle.diagnostics.issuedAtMs).toBe(AS_OF_MS);
+			expect(scaledSingle.diagnostics.spotObservedAtMs).toBe(
+				base.spotObservedAtMs,
+			);
+			expect(scaledSingle.diagnostics.sviObservedAtMs).toBe(
+				validSvi.observedAtMs,
+			);
+		}
+
+		// Bracketing SVI slices across digital_above, digital_bucket, and one_touch_barrier.
+		const bracketSlices = {
+			lower: {
+				a: 0.02,
+				b: 0.2,
+				rho: -0.25,
+				m: 0.01,
+				sigma: 0.2,
+				forward: 95_100,
+				tYears: 5 / 365,
+				observedAtMs: AS_OF_MS - 2_000,
+			},
+			upper: {
+				a: 0.06,
+				b: 0.3,
+				rho: -0.2,
+				m: 0.015,
+				sigma: 0.22,
+				forward: 95_400,
+				tYears: 10 / 365,
+				observedAtMs: AS_OF_MS - 1_500,
+			},
+			varianceFraction: 0.4,
+			targetForward: 95_250,
+		};
+		const bDigital = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "digital_above",
+			strike: 97_000,
+			sviBracketingSlices: bracketSlices,
+		});
+		expect(bDigital.ok).toBe(true);
+		if (bDigital.ok) {
+			expect(bDigital.regime).toBe("svi_interpolated_breeden_litzenberger");
+			expect(bDigital.diagnostics.issuedAtMs).toBe(AS_OF_MS);
+			expect(bDigital.diagnostics.sviLowerObservedAtMs).toBe(
+				bracketSlices.lower.observedAtMs,
+			);
+			expect(bDigital.diagnostics.sviUpperObservedAtMs).toBe(
+				bracketSlices.upper.observedAtMs,
+			);
+			expect(bDigital.diagnostics.varianceFraction).toBeCloseTo(0.4, 6);
+		}
+		const bBucket = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "digital_bucket",
+			lowStrike: 90_000,
+			highStrike: 100_000,
+			sviBracketingSlices: bracketSlices,
+		});
+		expect(bBucket.ok).toBe(true);
+		const bBarrier = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "one_touch_barrier",
+			touchDir: "up",
+			barrier: 105_000,
+			sviBracketingSlices: bracketSlices,
+		});
+		expect(bBarrier.ok).toBe(true);
+		if (bBarrier.ok) {
+			expect(bBarrier.regime).toBe("svi_interpolated_zero_drift_reflection");
+		}
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "digital_above",
+				strike: 97_000,
+				sviBracketingSlices: {
+					...bracketSlices,
+					lower: { ...bracketSlices.lower, tYears: 8 / 365 },
+				},
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "svi_bracket_order_invalid",
+		});
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "one_touch_barrier",
+				touchDir: "up",
+				barrier: 94_000,
+				sviBracketingSlices: {
+					...bracketSlices,
+					upper: { ...bracketSlices.upper, observedAtMs: AS_OF_MS + 100 },
+				},
+			}),
+		).toMatchObject({ ok: false, reason: "future_observation_leak" });
 	});
 
 	it("handles weather F half-up rounding, negative C, glitch confirmation, dedup, and stale post-peak forecast decay", () => {
@@ -490,6 +741,10 @@ describe("Priority 1 domain models", () => {
 			if (res.ok && lo === 21) {
 				expect(res.regime).toBe("post_peak_cooling_lock");
 				expect(res.diagnostics.muRem as number).toBeLessThan(22);
+				expect(res.diagnostics.issuedAtMs).toBe(lateAsOf);
+				expect(res.diagnostics.forecastIssuedAtMs).toBe(lateAsOf - 5 * HOUR_MS);
+				expect(res.diagnostics.metarReceiptAtMs).toBe(lateAsOf - 60_000);
+				expect(res.diagnostics.latestRoutineObsAtMs).toBe(lateAsOf - 600_000);
 			}
 			return res.ok ? res.pStar : -1;
 		});
@@ -880,6 +1135,100 @@ describe("Priority 2 sports-pregame-halftime-state model", () => {
 			ok: false,
 			reason: "unsupported_contract",
 			detail: "at_or_past_regulation_end",
+		});
+
+		// 3-way softmax numerical stability under 300 stacked +2.5 and -2.5 shocks.
+		const posShocks = Array.from({ length: 300 }, (_, i) => ({
+			shockId: `pos-${i}`,
+			deltaLogOdds: 2.5,
+			observedAtMs: AS_OF_MS - 1_000,
+		}));
+		const negShocks = Array.from({ length: 300 }, (_, i) => ({
+			shockId: `neg-${i}`,
+			deltaLogOdds: -2.5,
+			observedAtMs: AS_OF_MS - 60_000, // predates quote (AS_OF_MS - 30_000)
+		}));
+		for (const shocks of [posShocks, negShocks]) {
+			const probs = (
+				[
+					"regulation_three_way_home",
+					"regulation_three_way_draw",
+					"regulation_three_way_away",
+				] as const
+			).map((marketKind) => {
+				const r = evaluateSportsGameStateFairValue({
+					sport: "soccer",
+					checkpoint: "pregame",
+					marketKind,
+					sharpQuotes: threeWayQuote,
+					shocks,
+					asOfMs: AS_OF_MS,
+				});
+				expect(r.ok).toBe(true);
+				if (r.ok) {
+					expect(Number.isFinite(r.pStar)).toBe(true);
+					expect(r.diagnostics.issuedAtMs).toBe(AS_OF_MS);
+					if (shocks === negShocks) {
+						expect(r.diagnostics.shockPredatesQuoteCount).toBe(300);
+					}
+				}
+				return r.ok ? r.pStar : Number.NaN;
+			});
+			expect(probs.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 5);
+			if (shocks === posShocks) expect(probs[0]).toBeGreaterThan(0.99);
+			else expect(probs[0]).toBeLessThan(0.01);
+		}
+
+		// Empirical pOtHome parameterization and state override.
+		const otDefault = evaluateSportsGameStateFairValue({
+			sport: "nhl",
+			checkpoint: "pregame",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			asOfMs: AS_OF_MS,
+		});
+		const otParam = evaluateSportsGameStateFairValue(
+			{
+				sport: "nhl",
+				checkpoint: "pregame",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
+				asOfMs: AS_OF_MS,
+			},
+			{
+				...sportsGameStateFairValueModel.defaultParams,
+				otHomeBaseProb: 0.62,
+				otPriorShrinkageWeight: 0,
+			},
+		);
+		const otOverride = evaluateSportsGameStateFairValue({
+			sport: "nhl",
+			checkpoint: "pregame",
+			marketKind: "moneyline_home",
+			sharpQuotes: twoWayQuote,
+			otHomeWinProbOverride: 0.68,
+			asOfMs: AS_OF_MS,
+		});
+		expect(otDefault.ok && otParam.ok && otOverride.ok).toBe(true);
+		if (otDefault.ok && otParam.ok && otOverride.ok) {
+			expect(otDefault.diagnostics.pOtHomeSource).toBe("param_shrinkage");
+			expect(otParam.diagnostics.pOtHome).toBeCloseTo(0.62, 4);
+			expect(otOverride.diagnostics.pOtHome).toBeCloseTo(0.68, 4);
+			expect(otOverride.diagnostics.pOtHomeSource).toBe("state_override");
+		}
+		expect(
+			evaluateSportsGameStateFairValue({
+				sport: "nhl",
+				checkpoint: "pregame",
+				marketKind: "moneyline_home",
+				sharpQuotes: twoWayQuote,
+				otHomeWinProbOverride: 1.0,
+				asOfMs: AS_OF_MS,
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "invalid_ot_home_win_prob",
 		});
 	});
 });

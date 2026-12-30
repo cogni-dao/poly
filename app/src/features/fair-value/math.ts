@@ -292,12 +292,71 @@ export function sviDurrlemanG(k: number, params: SviSliceParams): number {
 	return term1 * term1 - wp * wp * 0.25 * (1 / w + 0.25) + 0.5 * wpp;
 }
 
+export interface DiurnalVarianceProfile {
+	readonly weekdayWeights: readonly number[];
+	readonly weekendWeights: readonly number[];
+	readonly weekendToWeekdayRatio: number;
+}
+
+export interface HourlyVarianceSample {
+	readonly hourStartMs: number;
+	readonly variance: number;
+}
+
+const HOUR_MS_MATH = 3_600_000;
+const DAY_MS_MATH = 86_400_000;
+const WEEK_HOURS_MATH = 168;
+const WEEK_MS_MATH = WEEK_HOURS_MATH * HOUR_MS_MATH;
+
 /** Normalized forward Black-76 call price C(k)/F = Phi(d1) - e^k Phi(d2). */
 export function sviBlack76CallNormalized(
 	k: number,
 	params: SviSliceParams,
 ): number | null {
 	const w = sviTotalVariance(k, params);
+	if (!Number.isFinite(w) || w <= 0) return null;
+	const sqW = Math.sqrt(w);
+	const d1 = -k / sqW + 0.5 * sqW;
+	const d2 = d1 - sqW;
+	return normCdf(d1) - Math.exp(k) * normCdf(d2);
+}
+
+/**
+ * Normalized forward Black-76 call price C(k)/F using calendar-free linear
+ * total-variance interpolation `w(k) = (1 - alpha)*w1(k) + alpha*w2(k)` between
+ * bracketing raw SVI slices. Rejects calendar inversions `w2 < w1 - EPS`.
+ */
+export function sviInterpolatedBlack76CallNormalized(
+	k: number,
+	lower: SviSliceParams,
+	upper: SviSliceParams,
+	alpha: number,
+): number | null {
+	if (
+		!Number.isFinite(k) ||
+		!Number.isFinite(alpha) ||
+		alpha < 0 ||
+		alpha > 1 ||
+		!Number.isFinite(lower.a) ||
+		!Number.isFinite(lower.b) ||
+		!Number.isFinite(lower.rho) ||
+		!Number.isFinite(lower.m) ||
+		!Number.isFinite(lower.sigma) ||
+		!Number.isFinite(upper.a) ||
+		!Number.isFinite(upper.b) ||
+		!Number.isFinite(upper.rho) ||
+		!Number.isFinite(upper.m) ||
+		!Number.isFinite(upper.sigma)
+	) {
+		return null;
+	}
+	const w1 = sviTotalVariance(k, lower);
+	const w2 = sviTotalVariance(k, upper);
+	if (!Number.isFinite(w1) || !Number.isFinite(w2) || w1 <= 0 || w2 <= 0) {
+		return null;
+	}
+	if (w2 < w1 - EPS) return null;
+	const w = (1 - alpha) * w1 + alpha * w2;
 	if (!Number.isFinite(w) || w <= 0) return null;
 	const sqW = Math.sqrt(w);
 	const d1 = -k / sqW + 0.5 * sqW;
@@ -368,6 +427,334 @@ export function sviBreedenLitzenbergerAboveProb(
 		durrlemanG: gCenter,
 		wingMomentSlope,
 	};
+}
+
+/**
+ * Exact Breeden-Litzenberger digital P(S_T > K) from linearly interpolated
+ * total variance `w(k) = (1 - alpha)*w1(k) + alpha*w2(k)` between two bracketing
+ * raw SVI slices, enforcing endpoint Lee/vertex validity, calendar no-arbitrage
+ * (`w2 >= w1 - EPS`), and Durrleman `g(k) >= minDurrlemanG` on the stencil.
+ */
+export function sviInterpolatedBreedenLitzenbergerAboveProb(
+	k: number,
+	lower: SviSliceParams,
+	upper: SviSliceParams,
+	alpha: number,
+	minDurrlemanG = 0,
+): SviDigitalResult {
+	if (
+		!Number.isFinite(k) ||
+		!Number.isFinite(alpha) ||
+		!Number.isFinite(minDurrlemanG) ||
+		!Number.isFinite(lower.a) ||
+		!Number.isFinite(lower.b) ||
+		!Number.isFinite(lower.rho) ||
+		!Number.isFinite(lower.m) ||
+		!Number.isFinite(lower.sigma) ||
+		!Number.isFinite(upper.a) ||
+		!Number.isFinite(upper.b) ||
+		!Number.isFinite(upper.rho) ||
+		!Number.isFinite(upper.m) ||
+		!Number.isFinite(upper.sigma)
+	) {
+		return { ok: false, detail: "svi_non_finite_param" };
+	}
+	if (alpha < 0 || alpha > 1) {
+		return { ok: false, detail: "svi_invalid_alpha" };
+	}
+	if (
+		lower.b < 0 ||
+		Math.abs(lower.rho) >= 1 ||
+		lower.sigma <= 0 ||
+		upper.b < 0 ||
+		Math.abs(upper.rho) >= 1 ||
+		upper.sigma <= 0
+	) {
+		return { ok: false, detail: "svi_invalid_domain" };
+	}
+	const lowerWing = lower.b * (1 + Math.abs(lower.rho));
+	const upperWing = upper.b * (1 + Math.abs(upper.rho));
+	if (lowerWing > 2 + EPS || upperWing > 2 + EPS) {
+		return { ok: false, detail: "svi_lee_wing_bound_exceeded" };
+	}
+	const wMinLow = sviVertexMinVariance(lower);
+	const wMinHigh = sviVertexMinVariance(upper);
+	if (
+		!Number.isFinite(wMinLow) ||
+		wMinLow <= 0 ||
+		!Number.isFinite(wMinHigh) ||
+		wMinHigh <= 0
+	) {
+		return { ok: false, detail: "svi_vertex_non_positive_variance" };
+	}
+
+	let gCenter = Number.NEGATIVE_INFINITY;
+	let wCenter = 0;
+	let wpCenter = 0;
+	for (const offset of [-SVI_STENCIL_STEP, 0, SVI_STENCIL_STEP]) {
+		const ks = k + offset;
+		const w1 = sviTotalVariance(ks, lower);
+		const w2 = sviTotalVariance(ks, upper);
+		if (!Number.isFinite(w1) || !Number.isFinite(w2) || w1 <= 0 || w2 <= 0) {
+			return { ok: false, detail: "svi_non_positive_stencil_variance" };
+		}
+		if (w2 < w1 - EPS) {
+			return { ok: false, detail: "svi_calendar_arbitrage_violation" };
+		}
+		const wp1 = sviTotalVarianceDerivative(ks, lower);
+		const wp2 = sviTotalVarianceDerivative(ks, upper);
+		const wpp1 = sviTotalVarianceSecondDerivative(ks, lower);
+		const wpp2 = sviTotalVarianceSecondDerivative(ks, upper);
+		const w = (1 - alpha) * w1 + alpha * w2;
+		const wp = (1 - alpha) * wp1 + alpha * wp2;
+		const wpp = (1 - alpha) * wpp1 + alpha * wpp2;
+		const term1 = 1 - (ks * wp) / (2 * w);
+		const gs = term1 * term1 - wp * wp * 0.25 * (1 / w + 0.25) + 0.5 * wpp;
+		if (!Number.isFinite(gs) || gs < minDurrlemanG) {
+			return { ok: false, detail: "svi_durrleman_butterfly_violation" };
+		}
+		if (offset === 0) {
+			gCenter = gs;
+			wCenter = w;
+			wpCenter = wp;
+		}
+	}
+
+	const sqW = Math.sqrt(wCenter);
+	const d2 = -k / sqW - 0.5 * sqW;
+	const pAbove = normCdf(d2) - (normPdf(d2) * wpCenter) / (2 * sqW);
+	if (!Number.isFinite(pAbove) || pAbove < -EPS || pAbove > 1 + EPS) {
+		return { ok: false, detail: "svi_bl_probability_out_of_bounds" };
+	}
+	return {
+		ok: true,
+		prob: clampProb(pAbove),
+		totalVariance: wCenter,
+		durrlemanG: gCenter,
+		wingMomentSlope: (1 - alpha) * lowerWing + alpha * upperWing,
+	};
+}
+
+function flatDiurnalVarianceProfile(): DiurnalVarianceProfile {
+	return {
+		weekdayWeights: Array.from({ length: 24 }, () => 1),
+		weekendWeights: Array.from({ length: 24 }, () => 1),
+		weekendToWeekdayRatio: 1,
+	};
+}
+
+function diurnalBucketForHourIdx(hourIdx: number): {
+	readonly utcHour: number;
+	readonly isWeekend: boolean;
+} {
+	const utcHour = ((hourIdx % 24) + 24) % 24;
+	const dayIdx = Math.floor(hourIdx / 24);
+	// Unix epoch 1970-01-01 was Thursday (day 4, with 0=Sun, 6=Sat).
+	const utcDow = (((dayIdx + 4) % 7) + 7) % 7;
+	return { utcHour, isWeekend: utcDow === 0 || utcDow === 6 };
+}
+
+/**
+ * Build a strictly causal 48-bucket (24 weekday x 24 weekend UTC hours) diurnal
+ * realized-variance profile using integer epoch arithmetic only (zero `Date` I/O).
+ * Ignores non-finite/negative samples and any hour not completed by `asOfMs`.
+ * Normalized so `(5 * sum(weekdayWeights) + 2 * sum(weekendWeights)) / 168 === 1`.
+ */
+export function buildCausalDiurnalVarianceProfile(
+	samples: readonly HourlyVarianceSample[],
+	asOfMs: number,
+	options: {
+		readonly priorWeightDays?: number;
+		readonly minWeight?: number;
+		readonly maxWeight?: number;
+	} = {},
+): DiurnalVarianceProfile {
+	if (!Number.isFinite(asOfMs) || samples.length === 0) {
+		return flatDiurnalVarianceProfile();
+	}
+	const priorWeightDays =
+		options.priorWeightDays !== undefined &&
+		Number.isFinite(options.priorWeightDays) &&
+		options.priorWeightDays >= 0
+			? options.priorWeightDays
+			: 3;
+	const minWeight =
+		options.minWeight !== undefined &&
+		Number.isFinite(options.minWeight) &&
+		options.minWeight > 0
+			? options.minWeight
+			: 0.25;
+	const maxWeight =
+		options.maxWeight !== undefined &&
+		Number.isFinite(options.maxWeight) &&
+		options.maxWeight >= minWeight
+			? options.maxWeight
+			: Math.max(minWeight, 4.0);
+
+	const wkSum = new Array<number>(24).fill(0);
+	const wkCnt = new Array<number>(24).fill(0);
+	const weSum = new Array<number>(24).fill(0);
+	const weCnt = new Array<number>(24).fill(0);
+	let totalSum = 0;
+	let totalCnt = 0;
+
+	for (const sample of samples) {
+		if (
+			!Number.isFinite(sample.hourStartMs) ||
+			!Number.isFinite(sample.variance) ||
+			sample.variance < 0
+		) {
+			continue;
+		}
+		if (sample.hourStartMs + HOUR_MS_MATH > asOfMs) continue;
+		const hourIdx = Math.floor(sample.hourStartMs / HOUR_MS_MATH);
+		const dayIdx = Math.floor(sample.hourStartMs / DAY_MS_MATH);
+		const utcHour = ((hourIdx % 24) + 24) % 24;
+		const utcDow = (((dayIdx + 4) % 7) + 7) % 7;
+		if (utcDow === 0 || utcDow === 6) {
+			weSum[utcHour] = (weSum[utcHour] as number) + sample.variance;
+			weCnt[utcHour] = (weCnt[utcHour] as number) + 1;
+		} else {
+			wkSum[utcHour] = (wkSum[utcHour] as number) + sample.variance;
+			wkCnt[utcHour] = (wkCnt[utcHour] as number) + 1;
+		}
+		totalSum += sample.variance;
+		totalCnt += 1;
+	}
+
+	if (totalCnt === 0 || totalSum <= 0) {
+		return flatDiurnalVarianceProfile();
+	}
+	const globalMean = totalSum / totalCnt;
+	const rawWk = new Array<number>(24);
+	const rawWe = new Array<number>(24);
+	let wkRawTotal = 0;
+	let weRawTotal = 0;
+	for (let h = 0; h < 24; h += 1) {
+		const estWk =
+			((wkSum[h] as number) + priorWeightDays * globalMean) /
+			((wkCnt[h] as number) + priorWeightDays);
+		const wWk = Math.min(maxWeight, Math.max(minWeight, estWk / globalMean));
+		rawWk[h] = wWk;
+		wkRawTotal += wWk;
+
+		const estWe =
+			((weSum[h] as number) + priorWeightDays * globalMean) /
+			((weCnt[h] as number) + priorWeightDays);
+		const wWe = Math.min(maxWeight, Math.max(minWeight, estWe / globalMean));
+		rawWe[h] = wWe;
+		weRawTotal += wWe;
+	}
+	const normMean = (5 * wkRawTotal + 2 * weRawTotal) / WEEK_HOURS_MATH;
+	if (!Number.isFinite(normMean) || normMean <= 0) {
+		return flatDiurnalVarianceProfile();
+	}
+	const weekdayWeights = rawWk.map((w) => (w as number) / normMean);
+	const weekendWeights = rawWe.map((w) => (w as number) / normMean);
+	const wkNormSum = weekdayWeights.reduce((acc, w) => acc + w, 0);
+	const weNormSum = weekendWeights.reduce((acc, w) => acc + w, 0);
+	return {
+		weekdayWeights,
+		weekendWeights,
+		weekendToWeekdayRatio: wkNormSum > 0 ? weNormSum / wkNormSum : 1,
+	};
+}
+
+/**
+ * Integrate diurnal variance-hours over `[startMs, endMs]` in `O(1)` full weeks
+ * plus the remainder hour segments using integer UTC epoch math.
+ */
+export function integrateDiurnalVarianceHours(
+	startMs: number,
+	endMs: number,
+	profile: DiurnalVarianceProfile,
+): number {
+	if (
+		!Number.isFinite(startMs) ||
+		!Number.isFinite(endMs) ||
+		endMs <= startMs
+	) {
+		return 0;
+	}
+	const spanMs = endMs - startMs;
+	const fullWeeks = Math.floor(spanMs / WEEK_MS_MATH);
+	let acc = fullWeeks * WEEK_HOURS_MATH;
+	let curMs = startMs + fullWeeks * WEEK_MS_MATH;
+	while (curMs < endMs) {
+		const hourIdx = Math.floor(curMs / HOUR_MS_MATH);
+		const nextHourMs = (hourIdx + 1) * HOUR_MS_MATH;
+		const segEndMs = nextHourMs < endMs ? nextHourMs : endMs;
+		const fracHour = (segEndMs - curMs) / HOUR_MS_MATH;
+		const { utcHour, isWeekend } = diurnalBucketForHourIdx(hourIdx);
+		const weight = isWeekend
+			? (profile.weekendWeights[utcHour] ?? 1)
+			: (profile.weekdayWeights[utcHour] ?? 1);
+		acc += fracHour * (Number.isFinite(weight) && weight > 0 ? weight : 1);
+		curMs = segEndMs;
+	}
+	return acc;
+}
+
+/** Ratio of diurnal variance-hours to calendar hours over `[asOfMs, expiryAtMs]`. */
+export function computeDiurnalVarianceMultiplier(
+	asOfMs: number,
+	expiryAtMs: number,
+	profile: DiurnalVarianceProfile,
+): number {
+	if (
+		!Number.isFinite(asOfMs) ||
+		!Number.isFinite(expiryAtMs) ||
+		expiryAtMs <= asOfMs
+	) {
+		return 1;
+	}
+	const calHours = (expiryAtMs - asOfMs) / HOUR_MS_MATH;
+	const varHours = integrateDiurnalVarianceHours(asOfMs, expiryAtMs, profile);
+	return Number.isFinite(varHours) && varHours > 0 && calHours > 0
+		? varHours / calHours
+		: 1;
+}
+
+/**
+ * Diurnal variance fraction `(V(asOf, target) - V(asOf, lower)) / (V(asOf, upper) - V(asOf, lower))`
+ * clamped to `[0, 1]`, falling back to calendar fraction when denominator is non-positive.
+ */
+export function computeDiurnalVarianceFraction(
+	asOfMs: number,
+	lowerExpiryMs: number,
+	targetExpiryMs: number,
+	upperExpiryMs: number,
+	profile: DiurnalVarianceProfile,
+): number {
+	if (
+		!Number.isFinite(asOfMs) ||
+		!Number.isFinite(lowerExpiryMs) ||
+		!Number.isFinite(targetExpiryMs) ||
+		!Number.isFinite(upperExpiryMs) ||
+		upperExpiryMs <= lowerExpiryMs
+	) {
+		return 0;
+	}
+	if (targetExpiryMs <= lowerExpiryMs) return 0;
+	if (targetExpiryMs >= upperExpiryMs) return 1;
+	const vLow = integrateDiurnalVarianceHours(asOfMs, lowerExpiryMs, profile);
+	const vTarget = integrateDiurnalVarianceHours(
+		asOfMs,
+		targetExpiryMs,
+		profile,
+	);
+	const vHigh = integrateDiurnalVarianceHours(asOfMs, upperExpiryMs, profile);
+	const denom = vHigh - vLow;
+	if (!Number.isFinite(denom) || denom <= 0) {
+		return Math.min(
+			1,
+			Math.max(
+				0,
+				(targetExpiryMs - lowerExpiryMs) / (upperExpiryMs - lowerExpiryMs),
+			),
+		);
+	}
+	return Math.min(1, Math.max(0, (vTarget - vLow) / denom));
 }
 
 /**

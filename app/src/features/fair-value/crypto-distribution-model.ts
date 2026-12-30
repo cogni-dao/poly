@@ -30,6 +30,7 @@ import {
 	oneTouchReflectionProb,
 	type SviSliceParams,
 	sviBreedenLitzenbergerAboveProb,
+	sviInterpolatedBreedenLitzenbergerAboveProb,
 } from "./math";
 
 export const CRYPTO_DISTRIBUTION_MODEL_ID = "crypto-distribution" as const;
@@ -55,6 +56,19 @@ export interface CryptoSviSliceInput extends SviSliceParams {
 	readonly observedAtMs: number;
 }
 
+/**
+ * Bracketing raw SVI slices straddling `expiryAtMs` (`lower.tYears <= rawTYears <= upper.tYears`).
+ * Total variance is interpolated linearly with `varianceFraction` (default: calendar time
+ * fraction); `diurnalVarianceMultiplier` is NOT applied on top so diurnal seasonality is
+ * never double-counted.
+ */
+export interface CryptoSviBracketingSlicesInput {
+	readonly lower: CryptoSviSliceInput;
+	readonly upper: CryptoSviSliceInput;
+	readonly varianceFraction?: number | null;
+	readonly targetForward?: number | null;
+}
+
 export interface CryptoDistributionState {
 	readonly contractKind: CryptoContractKind;
 	readonly direction?: "above" | "below";
@@ -73,6 +87,7 @@ export interface CryptoDistributionState {
 	readonly asOfMs: number;
 	readonly diurnalVarianceMultiplier?: number;
 	readonly sviSlice?: CryptoSviSliceInput | null;
+	readonly sviBracketingSlices?: CryptoSviBracketingSlicesInput | null;
 }
 
 export interface CryptoDistributionParams {
@@ -173,12 +188,24 @@ function evaluateSviPath(
 	) {
 		return fail("invalid_state", "svi_expiry_mismatch", state.asOfMs);
 	}
+	const timeScale = rawTYears / svi.tYears;
+	const totalVarianceScale = timeScale * diurnalMult;
 	const scaledParams: SviSliceParams = {
-		a: svi.a * diurnalMult,
-		b: svi.b * diurnalMult,
+		a: svi.a * totalVarianceScale,
+		b: svi.b * totalVarianceScale,
 		rho: svi.rho,
 		m: svi.m,
 		sigma: svi.sigma,
+	};
+	const baseProvenance = {
+		issuedAtMs: state.asOfMs,
+		spotObservedAtMs: state.spotObservedAtMs,
+		sigmaObservedAtMs: state.sigmaObservedAtMs,
+		sviObservedAtMs: svi.observedAtMs,
+		sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
+		timeScale: Number(timeScale.toFixed(6)),
+		totalVarianceScale: Number(totalVarianceScale.toFixed(6)),
+		diurnalVarianceMultiplier: diurnalMult,
 	};
 
 	if (state.contractKind === "digital_above") {
@@ -211,8 +238,7 @@ function evaluateSviPath(
 				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 				totalVariance: Number(bl.totalVariance.toFixed(6)),
-				sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
-				diurnalVarianceMultiplier: diurnalMult,
+				...baseProvenance,
 			},
 		});
 	}
@@ -263,8 +289,7 @@ function evaluateSviPath(
 				rawBucketMass: Number(rawBucket.toFixed(6)),
 				durrlemanGLow: Number(blLow.durrlemanG.toFixed(6)),
 				durrlemanGHigh: Number(blHigh.durrlemanG.toFixed(6)),
-				sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
-				diurnalVarianceMultiplier: diurnalMult,
+				...baseProvenance,
 			},
 		});
 	}
@@ -299,8 +324,214 @@ function evaluateSviPath(
 			durrlemanG: Number(bl.durrlemanG.toFixed(6)),
 			wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
 			zeroDriftApproximation: true,
-			sviTimeRatio: Number(sviTimeRatio.toFixed(4)),
-			diurnalVarianceMultiplier: diurnalMult,
+			...baseProvenance,
+		},
+	});
+}
+
+function evaluateBracketingSviPath(
+	state: CryptoDistributionState,
+	params: CryptoDistributionParams,
+	rawTYears: number,
+	bsReference: number,
+): FairValueResult {
+	const bracket = state.sviBracketingSlices as CryptoSviBracketingSlicesInput;
+	const { lower, upper } = bracket;
+	if (
+		!Number.isFinite(lower.forward) ||
+		lower.forward <= 0 ||
+		!Number.isFinite(upper.forward) ||
+		upper.forward <= 0 ||
+		!Number.isFinite(lower.tYears) ||
+		lower.tYears <= 0 ||
+		!Number.isFinite(upper.tYears) ||
+		upper.tYears <= 0
+	) {
+		return fail("invalid_state", "invalid_svi_forward_or_time", state.asOfMs);
+	}
+	if (
+		upper.tYears <= lower.tYears ||
+		lower.tYears > rawTYears + EPS ||
+		rawTYears > upper.tYears + EPS
+	) {
+		return fail("invalid_state", "svi_bracket_order_invalid", state.asOfMs);
+	}
+	let alpha: number;
+	if (
+		bracket.varianceFraction !== undefined &&
+		bracket.varianceFraction !== null
+	) {
+		if (
+			!Number.isFinite(bracket.varianceFraction) ||
+			bracket.varianceFraction < 0 ||
+			bracket.varianceFraction > 1
+		) {
+			return fail(
+				"invalid_state",
+				"invalid_svi_variance_fraction",
+				state.asOfMs,
+			);
+		}
+		alpha = bracket.varianceFraction;
+	} else {
+		alpha = Math.min(
+			1,
+			Math.max(0, (rawTYears - lower.tYears) / (upper.tYears - lower.tYears)),
+		);
+	}
+	let targetForward: number;
+	if (bracket.targetForward !== undefined && bracket.targetForward !== null) {
+		if (!Number.isFinite(bracket.targetForward) || bracket.targetForward <= 0) {
+			return fail("invalid_state", "invalid_svi_target_forward", state.asOfMs);
+		}
+		targetForward = bracket.targetForward;
+	} else {
+		targetForward = lower.forward * (upper.forward / lower.forward) ** alpha;
+	}
+
+	const obsAtMs = Math.min(
+		state.spotObservedAtMs,
+		lower.observedAtMs,
+		upper.observedAtMs,
+	);
+	const baseProvenance = {
+		issuedAtMs: state.asOfMs,
+		spotObservedAtMs: state.spotObservedAtMs,
+		sigmaObservedAtMs: state.sigmaObservedAtMs,
+		sviLowerObservedAtMs: lower.observedAtMs,
+		sviUpperObservedAtMs: upper.observedAtMs,
+		lowerTYears: Number(lower.tYears.toFixed(6)),
+		upperTYears: Number(upper.tYears.toFixed(6)),
+		rawTYears: Number(rawTYears.toFixed(6)),
+		varianceFraction: Number(alpha.toFixed(6)),
+		targetForward: Number(targetForward.toFixed(4)),
+	};
+
+	if (state.contractKind === "digital_above") {
+		const strike = state.strike as number;
+		const k = Math.log(strike / targetForward);
+		const bl = sviInterpolatedBreedenLitzenbergerAboveProb(
+			k,
+			lower,
+			upper,
+			alpha,
+			params.minDurrlemanG,
+		);
+		if (!bl.ok) {
+			return fail("arbitrage_surface_violation", bl.detail, state.asOfMs);
+		}
+		const dir = state.direction ?? "above";
+		const pStar = dir === "above" ? bl.prob : 1 - bl.prob;
+		return buildFairValueEstimate({
+			modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+			modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+			vertical: "crypto",
+			pStar,
+			uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+			sigmaLogit: Math.sqrt(bl.totalVariance),
+			observedAtMs: obsAtMs,
+			asOfMs: state.asOfMs,
+			sourceId: "fair_value:crypto_svi_interpolated_bl",
+			regime: "svi_interpolated_breeden_litzenberger",
+			diagnostics: {
+				contractKind: state.contractKind,
+				logMoneyness: Number(k.toFixed(6)),
+				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
+				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
+				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				...baseProvenance,
+			},
+		});
+	}
+
+	if (state.contractKind === "digital_bucket") {
+		const lowStrike = state.lowStrike as number;
+		const highStrike = state.highStrike as number;
+		const kLow = Math.log(lowStrike / targetForward);
+		const kHigh = Math.log(highStrike / targetForward);
+		const blLow = sviInterpolatedBreedenLitzenbergerAboveProb(
+			kLow,
+			lower,
+			upper,
+			alpha,
+			params.minDurrlemanG,
+		);
+		if (!blLow.ok) {
+			return fail("arbitrage_surface_violation", blLow.detail, state.asOfMs);
+		}
+		const blHigh = sviInterpolatedBreedenLitzenbergerAboveProb(
+			kHigh,
+			lower,
+			upper,
+			alpha,
+			params.minDurrlemanG,
+		);
+		if (!blHigh.ok) {
+			return fail("arbitrage_surface_violation", blHigh.detail, state.asOfMs);
+		}
+		const rawBucket = blLow.prob - blHigh.prob;
+		if (!Number.isFinite(rawBucket) || rawBucket < -EPS) {
+			return fail(
+				"arbitrage_surface_violation",
+				"svi_negative_bucket_mass",
+				state.asOfMs,
+			);
+		}
+		const pStar = clampProb(rawBucket);
+		return buildFairValueEstimate({
+			modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+			modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+			vertical: "crypto",
+			pStar,
+			uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+			sigmaLogit: Math.sqrt(0.5 * (blLow.totalVariance + blHigh.totalVariance)),
+			observedAtMs: obsAtMs,
+			asOfMs: state.asOfMs,
+			sourceId: "fair_value:crypto_svi_interpolated_bl",
+			regime: "svi_interpolated_breeden_litzenberger",
+			diagnostics: {
+				contractKind: state.contractKind,
+				rawBucketMass: Number(rawBucket.toFixed(6)),
+				durrlemanGLow: Number(blLow.durrlemanG.toFixed(6)),
+				durrlemanGHigh: Number(blHigh.durrlemanG.toFixed(6)),
+				...baseProvenance,
+			},
+		});
+	}
+
+	const barrier = state.barrier as number;
+	const touchDir = state.touchDir as "up" | "down";
+	const k = Math.log(barrier / targetForward);
+	const bl = sviInterpolatedBreedenLitzenbergerAboveProb(
+		k,
+		lower,
+		upper,
+		alpha,
+		params.minDurrlemanG,
+	);
+	if (!bl.ok) {
+		return fail("arbitrage_surface_violation", bl.detail, state.asOfMs);
+	}
+	const pTouchSide = touchDir === "up" ? bl.prob : 1 - bl.prob;
+	const pStar = clampProb(2 * pTouchSide);
+	return buildFairValueEstimate({
+		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+		vertical: "crypto",
+		pStar,
+		uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+		sigmaLogit: Math.sqrt(bl.totalVariance),
+		observedAtMs: obsAtMs,
+		asOfMs: state.asOfMs,
+		sourceId: "fair_value:crypto_svi_interpolated_reflection",
+		regime: "svi_interpolated_zero_drift_reflection",
+		diagnostics: {
+			contractKind: state.contractKind,
+			logMoneyness: Number(k.toFixed(6)),
+			durrlemanG: Number(bl.durrlemanG.toFixed(6)),
+			wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
+			zeroDriftApproximation: true,
+			...baseProvenance,
 		},
 	});
 }
@@ -364,6 +595,29 @@ export function evaluateCryptoDistributionFairValue(
 			return fail(sviCheck.reason, sviCheck.detail, state.asOfMs);
 		}
 	}
+	if (
+		state.sviBracketingSlices !== undefined &&
+		state.sviBracketingSlices !== null
+	) {
+		const lowerCheck = validateCausalTimestamp(
+			state.sviBracketingSlices.lower.observedAtMs,
+			state.asOfMs,
+			params.maxSviAgeMs,
+			"svi_lower",
+		);
+		if (!lowerCheck.ok) {
+			return fail(lowerCheck.reason, lowerCheck.detail, state.asOfMs);
+		}
+		const upperCheck = validateCausalTimestamp(
+			state.sviBracketingSlices.upper.observedAtMs,
+			state.asOfMs,
+			params.maxSviAgeMs,
+			"svi_upper",
+		);
+		if (!upperCheck.ok) {
+			return fail(upperCheck.reason, upperCheck.detail, state.asOfMs);
+		}
+	}
 
 	if (state.contractKind === "digital_above") {
 		if (
@@ -422,6 +676,9 @@ export function evaluateCryptoDistributionFairValue(
 					contractKind: state.contractKind,
 					alreadyTouchedFlag: state.alreadyTouched === true,
 					spotCrossedBarrier: crossed,
+					issuedAtMs: state.asOfMs,
+					spotObservedAtMs: state.spotObservedAtMs,
+					sigmaObservedAtMs: state.sigmaObservedAtMs,
 				},
 			});
 		}
@@ -564,6 +821,12 @@ export function evaluateCryptoDistributionFairValue(
 		regime = "gbm_reflection_t3_blend";
 	}
 
+	if (
+		state.sviBracketingSlices !== undefined &&
+		state.sviBracketingSlices !== null
+	) {
+		return evaluateBracketingSviPath(state, params, rawTYears, bsPoint);
+	}
 	if (state.sviSlice !== undefined && state.sviSlice !== null) {
 		return evaluateSviPath(state, params, rawTYears, diurnalMult, bsPoint);
 	}
@@ -586,6 +849,9 @@ export function evaluateCryptoDistributionFairValue(
 			tEffYears: Number(tEffYears.toFixed(6)),
 			diurnalVarianceMultiplier: diurnalMult,
 			blendWeightT3: params.blendWeightT3,
+			issuedAtMs: state.asOfMs,
+			spotObservedAtMs: state.spotObservedAtMs,
+			sigmaObservedAtMs: state.sigmaObservedAtMs,
 		},
 	});
 }
