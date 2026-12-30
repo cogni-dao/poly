@@ -288,6 +288,13 @@ async function main() {
 		"algorithms",
 		"market-trace-position.ts",
 	);
+	const marketFeaturesReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"market-features",
+	);
 
 	const boundaryPlugin = {
 		name: "candidate-boundary",
@@ -347,6 +354,9 @@ async function main() {
 				const fromMetarWeatherRanker = impReal.startsWith(
 					metarWeatherRankerReal + path.sep,
 				);
+				const fromMarketFeatures = impReal.startsWith(
+					marketFeaturesReal + path.sep,
+				);
 				const fromZod = impReal.startsWith(zodReal + path.sep);
 
 				if (spec === "zod" || spec.startsWith("zod/")) {
@@ -364,6 +374,11 @@ async function main() {
 					if (fromMetarWeatherRanker) {
 						return policyError(
 							`metar-weather-ranker disallowed zod import: ${spec}`,
+						);
+					}
+					if (fromMarketFeatures) {
+						return policyError(
+							`market-features disallowed zod import: ${spec}`,
 						);
 					}
 					const resolvedZod = await build.resolve(spec, {
@@ -423,6 +438,11 @@ async function main() {
 							`metar-weather-ranker disallowed builtin import: ${spec}`,
 						);
 					}
+					if (fromMarketFeatures) {
+						return policyError(
+							`market-features disallowed builtin import: ${spec}`,
+						);
+					}
 					return {
 						path: spec.startsWith("node:") ? spec : `node:${spec}`,
 						external: true,
@@ -456,6 +476,7 @@ async function main() {
 				if (fromMarketMaker) {
 					if (
 						!targetReal.startsWith(marketMakerReal + path.sep) &&
+						!targetReal.startsWith(marketFeaturesReal + path.sep) &&
 						targetReal !== contractReal &&
 						targetReal !== marketTracePositionReal
 					) {
@@ -466,11 +487,18 @@ async function main() {
 				} else if (fromRewardsMaker) {
 					if (
 						!targetReal.startsWith(rewardsMakerReal + path.sep) &&
+						!targetReal.startsWith(marketFeaturesReal + path.sep) &&
 						targetReal !== contractReal &&
 						targetReal !== marketTracePositionReal
 					) {
 						return policyError(
 							`rewards-maker import escapes allowlist: ${spec}`,
+						);
+					}
+				} else if (fromMarketFeatures) {
+					if (!targetReal.startsWith(marketFeaturesReal + path.sep)) {
+						return policyError(
+							`market-features import escapes allowlist: ${spec}`,
 						);
 					}
 				} else if (fromMetarLock) {

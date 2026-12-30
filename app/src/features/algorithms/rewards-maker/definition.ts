@@ -9,6 +9,7 @@
  */
 
 import { z } from "zod";
+import type { StreamingFeatureSnapshot } from "../../market-features";
 import {
 	type AlgorithmDefinition,
 	type AlgorithmPlugin,
@@ -28,12 +29,14 @@ import {
 	splitRewardsMakerInput,
 } from "./planner/input-split";
 import {
-	planRewardsMakerQuotes,
 	REWARDS_MAKER_ALGORITHM_ID,
 	type RewardsMakerConfig,
-	type RewardsMakerInput,
 } from "./planner/plan";
 import { REWARDS_MAKER_REASON_CLASSES } from "./reason-classes";
+import {
+	planRewardsMakerWithFeatures,
+	type RewardsMakerFeatureInput,
+} from "./regime-gate";
 
 const finiteNumber = z.number().finite();
 const nullableFinite = finiteNumber.nullable();
@@ -50,6 +53,7 @@ export const RewardsMakerConfigSchema = z
 		minMid: z.number().gt(0).lt(0.5),
 		maxMid: z.number().gt(0.5).lt(1),
 		minHoursToExpiry: z.number().positive().max(72),
+		regimeFreezeEnabled: z.boolean().optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -66,6 +70,67 @@ const RewardsMakerBookTopSchema = z
 	.object({
 		bestBid: finiteNumber,
 		bestAsk: finiteNumber,
+	})
+	.strict();
+
+const PricingRegimeSchema = z
+	.object({
+		regime: z.enum([
+			"stationary_chop",
+			"post_shock_overshoot",
+			"momentum_continuation",
+			"lead_flip_inflection",
+			"one_way_blowout",
+		]),
+		warmedUp: z.boolean(),
+		trendScore: finiteNumber.optional(),
+		reversionScore: finiteNumber.optional(),
+		shockProb: finiteNumber.optional(),
+		confidence: finiteNumber.optional(),
+		externalFairBasisCents: nullableFinite.optional(),
+	})
+	.strict();
+
+const StreamingFeatureSnapshotSchema = z
+	.object({
+		observedAtMs: nullableFinite,
+		mid: nullableFinite,
+		spreadCents: nullableFinite,
+		microPrice: nullableFinite,
+		obiL1: nullableFinite,
+		obiL5: nullableFinite,
+		obiL5Levels: nullableFinite,
+		ofi1s: nullableFinite,
+		ofi5s: nullableFinite,
+		ofi30s: nullableFinite,
+		bidDepthWithin2c: nullableFinite,
+		askDepthWithin2c: nullableFinite,
+		depthImbalance2c: nullableFinite,
+		lastTradePrice: nullableFinite,
+		lastTradeSide: z.enum(["BUY", "SELL"]).nullable(),
+		lastTradeSize: nullableFinite,
+		lastTradeAgeMs: nullableFinite,
+		logitReturn1s: nullableFinite,
+		logitReturn5s: nullableFinite,
+		logitReturn30s: nullableFinite,
+		logitReturn2m: nullableFinite,
+		logitReturn10m: nullableFinite,
+		logitReturn60m: nullableFinite,
+		rv: nullableFinite,
+		bv: nullableFinite,
+		jumpRatio: nullableFinite,
+		efficiencyRatio: nullableFinite,
+		varianceRatio5: nullableFinite,
+		zDislocation: nullableFinite,
+		hawkesLambda: nullableFinite,
+		pinGamma: nullableFinite,
+		cusumUp: finiteNumber,
+		cusumDown: finiteNumber,
+		sampleCount: finiteNumber,
+		spanMs: finiteNumber,
+		warmedUp: z.boolean(),
+		externalFairBasisCents: nullableFinite,
+		externalFairAgeMs: nullableFinite,
 	})
 	.strict();
 
@@ -118,14 +183,54 @@ export const RewardsMakerInputSchema = z
 		metadataObservedAtMs: nullableFinite,
 		accountObservedAtMs: nullableFinite,
 		weatherObservedAtMs: nullableFinite.optional().default(null),
+		pricingRegime: PricingRegimeSchema.nullable().optional(),
+		yesFeatures: StreamingFeatureSnapshotSchema.nullable().optional(),
+		noFeatures: StreamingFeatureSnapshotSchema.nullable().optional(),
 	})
 	.strict();
 
+type RewardsMakerDefinitionRunFacts = RewardsMakerRunFacts & {
+	readonly yesFeatures?: StreamingFeatureSnapshot | null;
+	readonly noFeatures?: StreamingFeatureSnapshot | null;
+};
+
+function splitRewardsMakerFeatureInput(input: RewardsMakerFeatureInput): {
+	facts: RewardsMakerSplitFacts;
+	runFacts: RewardsMakerDefinitionRunFacts;
+} {
+	const { yesFeatures, noFeatures, ...baseInput } = input;
+	const base = splitRewardsMakerInput(baseInput);
+	if (yesFeatures === undefined && noFeatures === undefined) {
+		return base;
+	}
+	return {
+		facts: base.facts,
+		runFacts: {
+			...base.runFacts,
+			...(yesFeatures !== undefined ? { yesFeatures } : {}),
+			...(noFeatures !== undefined ? { noFeatures } : {}),
+		},
+	};
+}
+
+function joinRewardsMakerFeatureInput(
+	facts: RewardsMakerSplitFacts,
+	runFacts: RewardsMakerDefinitionRunFacts,
+): RewardsMakerFeatureInput {
+	const { yesFeatures, noFeatures, ...baseRunFacts } = runFacts;
+	const base = joinRewardsMakerInput(facts, baseRunFacts);
+	return {
+		...base,
+		...(yesFeatures !== undefined ? { yesFeatures } : {}),
+		...(noFeatures !== undefined ? { noFeatures } : {}),
+	};
+}
+
 function rewardsMakerDecision(
-	input: RewardsMakerInput,
+	input: RewardsMakerFeatureInput,
 	config: RewardsMakerConfig,
 ): CanonicalAlgorithmDecision {
-	const plan = planRewardsMakerQuotes({ input, config });
+	const plan = planRewardsMakerWithFeatures({ input, config });
 	const orders: CanonicalAlgorithmOrder[] = plan.orders.map((order) => ({
 		market_id: `prediction-market:polymarket:${input.conditionId}`,
 		condition_id: input.conditionId,
@@ -152,7 +257,7 @@ function rewardsMakerDecision(
 }
 
 export const rewardsMakerDefinition: AlgorithmDefinition<
-	RewardsMakerInput,
+	RewardsMakerFeatureInput,
 	RewardsMakerConfig
 > = Object.freeze({
 	algorithmId: REWARDS_MAKER_ALGORITHM_ID,
@@ -161,7 +266,7 @@ export const rewardsMakerDefinition: AlgorithmDefinition<
 	configSchemaVersion: "rewards-maker-config-v1",
 	nativeTrigger: "book_change",
 	parseInput: schemaParser(
-		RewardsMakerInputSchema as z.ZodType<RewardsMakerInput>,
+		RewardsMakerInputSchema as z.ZodType<RewardsMakerFeatureInput>,
 	),
 	parseConfig: schemaParser(
 		RewardsMakerConfigSchema as z.ZodType<RewardsMakerConfig>,
@@ -172,11 +277,11 @@ export const rewardsMakerDefinition: AlgorithmDefinition<
 			const parsed = RewardsMakerConfigSchema.safeParse(raw);
 			return parsed.success ? (parsed.data as RewardsMakerConfig) : null;
 		}),
-	splitInput: splitRewardsMakerInput,
+	splitInput: splitRewardsMakerFeatureInput,
 	joinInput(facts: unknown, runFacts: unknown) {
-		return joinRewardsMakerInput(
+		return joinRewardsMakerFeatureInput(
 			facts as RewardsMakerSplitFacts,
-			runFacts as RewardsMakerRunFacts,
+			runFacts as RewardsMakerDefinitionRunFacts,
 		);
 	},
 	reasonClasses: REWARDS_MAKER_REASON_CLASSES,

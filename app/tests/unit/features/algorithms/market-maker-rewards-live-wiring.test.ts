@@ -1295,5 +1295,90 @@ describe("P2 Slice B live rewards wiring (task.1791071367)", () => {
 			expect(blankSpy).not.toHaveBeenCalled();
 			blankFeed.stop();
 		});
+
+		it("skips StreamingFeatureEngine.observeBook on idle 15s REST fallback when top-of-book is unchanged (R2-B1)", async () => {
+			let nowMs = NOW;
+			let bookCb: ((u: any) => void) | null = null;
+			let restTimer: (() => void) | null = null;
+			let restTop = {
+				bestBid: 0.49,
+				bestBidShares: 100,
+				bestAsk: 0.51,
+				bestAskShares: 80,
+			};
+			const feed = createRewardsFactsFeed({
+				assignment: BASE_ASSIGNMENT,
+				rewardsMeta: { maxSpreadCents: 4, minSizeShares: 5 },
+				endDateMs: FUTURE_END,
+				books: {
+					subscribe: (_tokens, cb) => {
+						bookCb = cb;
+						return () => {};
+					},
+				},
+				readRestBookTop: () => Promise.resolve(restTop),
+				readMetadata: () => Promise.resolve(null),
+				now: () => nowMs,
+				setInterval: ((fn: () => void, ms: number) => {
+					if (ms === 15_000) restTimer = fn;
+					return 1;
+				}) as unknown as typeof globalThis.setInterval,
+				clearInterval: (() => {}) as unknown as typeof globalThis.clearInterval,
+			});
+
+			// Deliver valid WS book with full L2 depth & top-5 levels.
+			bookCb?.({
+				tokenId: "yes-1",
+				observedAtMs: nowMs,
+				book: {
+					bestBid: 0.49,
+					bestBidShares: 100,
+					bestAsk: 0.51,
+					bestAskShares: 80,
+					observedAtMs: nowMs,
+				},
+				bidDepthWithin2c: 250,
+				askDepthWithin2c: 210,
+				topBids: [
+					{ price: 0.49, size: 100 },
+					{ price: 0.48, size: 150 },
+				],
+				topAsks: [
+					{ price: 0.51, size: 80 },
+					{ price: 0.52, size: 130 },
+				],
+				unavailableReason: null,
+			});
+			const afterWs = feed.current()?.streamingFeatures?.["yes-1"];
+			expect(afterWs?.sampleCount).toBe(1);
+			expect(afterWs?.askDepthWithin2c).toBe(210);
+			expect(afterWs?.obiL5).not.toBeNull();
+
+			// Idle 15s REST fallback poll with unchanged top-of-book must NOT pollute features.
+			nowMs += 15_000;
+			restTimer?.();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			const afterIdleRest = feed.current()?.streamingFeatures?.["yes-1"];
+			expect(afterIdleRest?.sampleCount).toBe(1);
+			expect(afterIdleRest?.askDepthWithin2c).toBe(210);
+			expect(afterIdleRest?.bidDepthWithin2c).toBe(250);
+			expect(afterIdleRest?.obiL5).toBe(afterWs?.obiL5);
+
+			// Genuine REST top-of-book change advances sampleCount and fails closed on L2.
+			nowMs += 15_000;
+			restTop = { ...restTop, bestBid: 0.5 };
+			restTimer?.();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			const afterChangedRest = feed.current()?.streamingFeatures?.["yes-1"];
+			expect(afterChangedRest?.sampleCount).toBe(2);
+			expect(afterChangedRest?.askDepthWithin2c).toBeNull();
+			expect(afterChangedRest?.bidDepthWithin2c).toBeNull();
+			expect(afterChangedRest?.obiL5).toBeNull();
+			feed.stop();
+		});
 	});
 });

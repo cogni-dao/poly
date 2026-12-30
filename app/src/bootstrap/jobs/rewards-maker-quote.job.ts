@@ -36,6 +36,10 @@ import {
 	type RewardsMakerRewardParamsUpdate,
 } from "@/features/algorithms/rewards-maker/runtime";
 import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureEngine,
+} from "@/features/market-features";
+import {
 	type DecisionRowWriter,
 	type OrderLedger,
 	type QuoteSessionState,
@@ -97,6 +101,10 @@ export function createRewardsMakerSources(args: {
 
 			let yesBook: RewardsMakerBookTop | null = null;
 			let noBook: RewardsMakerBookTop | null = null;
+			let yesBidShares: number | null = null;
+			let yesAskShares: number | null = null;
+			let noBidShares: number | null = null;
+			let noAskShares: number | null = null;
 			let yesBookAtMs: number | null = null;
 			let noBookAtMs: number | null = null;
 			let yesBookGen = 0;
@@ -110,6 +118,17 @@ export function createRewardsMakerSources(args: {
 			let rewardsMaxSpreadCents = init.rewardsMaxSpreadCents;
 			let rewardsMinSizeShares = init.rewardsMinSizeShares;
 			let endDateMs = init.endDateMs;
+
+			const initialEndDateMs =
+				init.endDateMs !== null && Number.isFinite(init.endDateMs)
+					? init.endDateMs
+					: null;
+			const yesEngine: StreamingFeatureEngine = createStreamingFeatureEngine({
+				endDateMs: initialEndDateMs,
+			});
+			const noEngine: StreamingFeatureEngine = createStreamingFeatureEngine({
+				endDateMs: initialEndDateMs,
+			});
 
 			const notify = (observedAtMs: number) => {
 				if (stopped) return;
@@ -130,11 +149,43 @@ export function createRewardsMakerSources(args: {
 					if (isYes) {
 						yesBookGen += 1;
 						yesBook = book;
+						yesBidShares = top.bestBidSize;
+						yesAskShares = top.bestAskSize;
 						yesBookAtMs = top.receivedAtWallMs;
+						yesEngine.observeBook(
+							{
+								observedAtMs: top.receivedAtWallMs,
+								bestBid: top.bestBid,
+								bestBidShares: top.bestBidSize,
+								bestAsk: top.bestAsk,
+								bestAskShares: top.bestAskSize,
+								bidDepthWithin2c: top.bidDepthWithin2c ?? null,
+								askDepthWithin2c: top.askDepthWithin2c ?? null,
+								topBids: top.topBids ?? null,
+								topAsks: top.topAsks ?? null,
+							},
+							top.receivedAtWallMs,
+						);
 					} else {
 						noBookGen += 1;
 						noBook = book;
+						noBidShares = top.bestBidSize;
+						noAskShares = top.bestAskSize;
 						noBookAtMs = top.receivedAtWallMs;
+						noEngine.observeBook(
+							{
+								observedAtMs: top.receivedAtWallMs,
+								bestBid: top.bestBid,
+								bestBidShares: top.bestBidSize,
+								bestAsk: top.bestAsk,
+								bestAskShares: top.bestAskSize,
+								bidDepthWithin2c: top.bidDepthWithin2c ?? null,
+								askDepthWithin2c: top.askDepthWithin2c ?? null,
+								topBids: top.topBids ?? null,
+								topAsks: top.topAsks ?? null,
+							},
+							top.receivedAtWallMs,
+						);
 					}
 					notify(top.receivedAtWallMs);
 					return;
@@ -147,11 +198,17 @@ export function createRewardsMakerSources(args: {
 					if (isYes) {
 						yesBookGen += 1;
 						yesBook = null;
+						yesBidShares = null;
+						yesAskShares = null;
 						yesBookAtMs = null;
+						yesEngine.observeBook(null, read.receivedAtWallMs);
 					} else {
 						noBookGen += 1;
 						noBook = null;
+						noBidShares = null;
+						noAskShares = null;
 						noBookAtMs = null;
+						noEngine.observeBook(null, read.receivedAtWallMs);
 					}
 					notify(read.receivedAtWallMs);
 				}
@@ -169,13 +226,63 @@ export function createRewardsMakerSources(args: {
 				const atMs = now();
 				let changed = false;
 				if (nextYes !== null && yesBookGen === startYesGen) {
+					const topUnchanged =
+						yesBook !== null &&
+						yesBook.bestBid === nextYes.bestBid &&
+						yesBook.bestAsk === nextYes.bestAsk &&
+						yesBidShares === nextYes.bestBidShares &&
+						yesAskShares === nextYes.bestAskShares;
 					yesBook = { bestBid: nextYes.bestBid, bestAsk: nextYes.bestAsk };
+					yesBidShares = nextYes.bestBidShares;
+					yesAskShares = nextYes.bestAskShares;
 					yesBookAtMs = atMs;
+					// R2-B1: skip idle REST fallback polls when top-of-book is unchanged.
+					if (!topUnchanged) {
+						yesEngine.observeBook(
+							{
+								observedAtMs: atMs,
+								bestBid: nextYes.bestBid,
+								bestBidShares: nextYes.bestBidShares,
+								bestAsk: nextYes.bestAsk,
+								bestAskShares: nextYes.bestAskShares,
+								bidDepthWithin2c: null,
+								askDepthWithin2c: null,
+								topBids: null,
+								topAsks: null,
+							},
+							atMs,
+						);
+					}
 					changed = true;
 				}
 				if (nextNo !== null && noBookGen === startNoGen) {
+					const topUnchanged =
+						noBook !== null &&
+						noBook.bestBid === nextNo.bestBid &&
+						noBook.bestAsk === nextNo.bestAsk &&
+						noBidShares === nextNo.bestBidShares &&
+						noAskShares === nextNo.bestAskShares;
 					noBook = { bestBid: nextNo.bestBid, bestAsk: nextNo.bestAsk };
+					noBidShares = nextNo.bestBidShares;
+					noAskShares = nextNo.bestAskShares;
 					noBookAtMs = atMs;
+					// R2-B1: skip idle REST fallback polls when top-of-book is unchanged.
+					if (!topUnchanged) {
+						noEngine.observeBook(
+							{
+								observedAtMs: atMs,
+								bestBid: nextNo.bestBid,
+								bestBidShares: nextNo.bestBidShares,
+								bestAsk: nextNo.bestAsk,
+								bestAskShares: nextNo.bestAskShares,
+								bidDepthWithin2c: null,
+								askDepthWithin2c: null,
+								topBids: null,
+								topAsks: null,
+							},
+							atMs,
+						);
+					}
 					changed = true;
 				}
 				if (changed) notify(atMs);
@@ -215,6 +322,26 @@ export function createRewardsMakerSources(args: {
 			};
 
 			const offBook = stream.onBook(applyBookRead);
+			const offTrade = stream.onTrade((ev) => {
+				if (stopped) return;
+				const engine =
+					ev.asset_id === init.yesTokenId
+						? yesEngine
+						: ev.asset_id === init.noTokenId
+							? noEngine
+							: null;
+				if (!engine) return;
+				const observedAtMs =
+					Number.isFinite(ev.timestamp) && ev.timestamp > 0
+						? ev.timestamp
+						: now();
+				engine.observeTrade({
+					observedAtMs,
+					price: ev.price,
+					size: ev.size,
+					side: ev.side,
+				});
+			});
 			stream.subscribeAsset(init.yesTokenId);
 			stream.subscribeAsset(init.noTokenId);
 
@@ -272,6 +399,8 @@ export function createRewardsMakerSources(args: {
 								: null,
 						metadataObservedAtMs,
 						weatherObservedAtMs: weatherState?.observedAtMs ?? null,
+						yesFeatures: yesEngine.snapshot(now()),
+						noFeatures: noEngine.snapshot(now()),
 					};
 				},
 				subscribe(onChange) {
@@ -284,6 +413,12 @@ export function createRewardsMakerSources(args: {
 					rewardsMaxSpreadCents = update.rewardsMaxSpreadCents;
 					rewardsMinSizeShares = update.rewardsMinSizeShares;
 					endDateMs = update.endDateMs;
+					const validEnd =
+						update.endDateMs !== null && Number.isFinite(update.endDateMs)
+							? update.endDateMs
+							: null;
+					yesEngine.setEndDateMs(validEnd);
+					noEngine.setEndDateMs(validEnd);
 					notify(now());
 				},
 				stop() {
@@ -292,6 +427,7 @@ export function createRewardsMakerSources(args: {
 					clearInterval(restTimer);
 					clearInterval(metaTimer);
 					offBook();
+					offTrade();
 					metarSub?.stop();
 					stream.unsubscribeAsset(init.yesTokenId);
 					stream.unsubscribeAsset(init.noTokenId);

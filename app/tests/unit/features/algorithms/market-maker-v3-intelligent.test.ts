@@ -46,6 +46,10 @@ import {
 	DEFAULT_NET_EXPOSURE_CAP,
 	flooredSellSizeUsdc,
 } from "@/features/algorithms/market-maker/v3-intelligent";
+import {
+	createStreamingFeatureEngine,
+	type StreamingFeatureSnapshot,
+} from "@/features/market-features";
 import { flooredSellSizeUsdc as quoteSessionFlooredSellSizeUsdc } from "@/features/trading/quote-session";
 
 const NOW_MS = 1_760_000_000_000;
@@ -205,11 +209,12 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"0196285d1aef424d1488591d50930ba3e7d954a8",
+			"329e5ab2856a8b9dfd3b3aba9747e23d9f63b9b1",
 		);
 		const expectedV3Digest = computeFlatGitTreeSha1([
 			path.join(ALGO_DIR, "market-maker/planner"),
 			path.join(ALGO_DIR, "market-maker/v3-intelligent.ts"),
+			path.join(ALGO_DIR, "../market-features/pricing-regime-classifier.ts"),
 			path.join(ALGO_DIR, "selectors/market-ranker/rules"),
 		]);
 		expect(MARKET_MAKER_V3_PLANNER_DIGEST).toMatch(/^[a-f0-9]{40}$/);
@@ -226,7 +231,7 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 		expect(plannerDigestForPolicy({ engineVersion: "v3" })).toBe(
 			MARKET_MAKER_V3_PLANNER_DIGEST,
 		);
-		expect(MARKET_MAKER_V3_REASONS).toHaveLength(6);
+		expect(MARKET_MAKER_V3_REASONS).toHaveLength(7);
 		expect(MARKET_MAKER_V3_REASON_CLASSES.external_fair_missing).toBe(
 			"failure",
 		);
@@ -1920,5 +1925,193 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 				(cancel) => cancel.orderId === "s-resting-after-qs",
 			),
 		).toBe(false);
+	});
+});
+
+function makeV3StreamingSnapshot(
+	nowMs: number,
+	mode: "chop" | "warmup" | "toxic",
+): StreamingFeatureSnapshot {
+	const eng = createStreamingFeatureEngine();
+	const n = mode === "warmup" ? 6 : 20;
+	for (let i = 0; i < n; i++) {
+		const t = nowMs - (n - 1 - i) * (mode === "toxic" ? 500 : 5_000);
+		const bid = mode === "toxic" ? (i % 2 === 0 ? 0.44 : 0.5) : 0.49;
+		eng.observeBook(
+			{
+				observedAtMs: t,
+				bestBid: bid,
+				bestBidShares: 100,
+				bestAsk: bid + 0.02,
+				bestAskShares: 100,
+			},
+			t,
+		);
+	}
+	return eng.snapshot(nowMs);
+}
+
+describe("v3-intelligent Layer 2 regimeFreezeEnabled & Gate 5 parity (task.1791071432)", () => {
+	it("preserves ABSENT_IS_OLD split/join and stores features strictly in runFacts", () => {
+		const bare = makeInput();
+		const sBare = splitMarketMakerV3Input(bare);
+		expect("features" in sBare.facts).toBe(false);
+		expect("features" in sBare.runFacts).toBe(false);
+		expect(joinMarketMakerV3Input(sBare.facts, sBare.runFacts)).toEqual(bare);
+
+		const snap = makeV3StreamingSnapshot(NOW_MS, "chop");
+		const withFeat = makeInput({
+			features: { [TOKEN_A]: snap, [TOKEN_B]: snap },
+		});
+		const sFeat = splitMarketMakerV3Input(withFeat);
+		expect("features" in sFeat.facts).toBe(false);
+		expect(sFeat.runFacts.features).toEqual({
+			[TOKEN_A]: snap,
+			[TOKEN_B]: snap,
+		});
+		expect(joinMarketMakerV3Input(sFeat.facts, sFeat.runFacts)).toEqual(
+			withFeat,
+		);
+	});
+
+	it("rejects regimeFreezeEnabled + cycleMode=logit_oscillator in both Zod and validV3Config", () => {
+		const combined = makeConfig({
+			cycleMode: "logit_oscillator",
+			regimeFreezeEnabled: true,
+		});
+		expect(MarketMakerConfigSchema.safeParse(combined).success).toBe(false);
+		// Non-logit_oscillator direct call with regimeFreezeEnabled=true and missing features refuses.
+		const directInvalid = planV3Intelligent(
+			makeInput(),
+			makeConfig({ regimeFreezeEnabled: true }),
+		);
+		expect(directInvalid.status).toBe("refused");
+		expect(directInvalid.reason).toBe("regime_freeze");
+		expect(directInvalid.detail).toBe("streaming_features_missing");
+	});
+
+	it("withholds opening legs on toxic/stale/warming snapshots while preserving light-leg hedge and SELL unwinds + eager staleOwnedV3Bids", () => {
+		const chopSnap = makeV3StreamingSnapshot(NOW_MS, "chop");
+		const warmSnap = makeV3StreamingSnapshot(NOW_MS, "warmup");
+		const staleSnap = makeV3StreamingSnapshot(NOW_MS - 10_000, "chop");
+		const toxicSnap = makeV3StreamingSnapshot(NOW_MS, "toxic");
+		const cfg = makeConfig({
+			regimeFreezeEnabled: true,
+			sellUnwindEnabled: true,
+		});
+
+		expect(
+			planV3Intelligent(
+				makeInput({ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: warmSnap } }),
+				cfg,
+			).detail,
+		).toBe("regime_warming_up");
+		expect(
+			planV3Intelligent(
+				makeInput({ features: { [TOKEN_A]: staleSnap, [TOKEN_B]: chopSnap } }),
+				cfg,
+			).detail,
+		).toBe("streaming_features_stale");
+
+		// Heavy TOKEN_A holding keeps TOKEN_B hedge and TOKEN_A SELL unwind live.
+		const hedgeInp = makeInput({
+			account: {
+				holdings: [
+					{
+						tokenId: TOKEN_A,
+						shares: 6,
+						costUsdc: 3.0,
+						lots: [{ shares: 6, costUsdc: 3.0 }],
+					},
+				],
+				foreignExposure: [],
+				observedAtMs: NOW_MS - 500,
+			},
+			ownOrders: [
+				{
+					orderId: "open-buy-a",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.45,
+					shares: 5,
+					side: "BUY",
+				},
+				{
+					orderId: "open-buy-b",
+					tokenId: TOKEN_B,
+					level: 0,
+					limitPrice: 0.45,
+					shares: 5,
+					side: "BUY",
+				},
+				{
+					orderId: "open-sell-a",
+					tokenId: TOKEN_A,
+					level: 0,
+					limitPrice: 0.55,
+					shares: 5,
+					side: "SELL",
+				},
+			],
+			features: { [TOKEN_A]: toxicSnap, [TOKEN_B]: chopSnap },
+		});
+		const hedgePlan = planV3Intelligent(hedgeInp, cfg);
+		expect(hedgePlan.status).toBe("quoted");
+		expect(hedgePlan.reason).toBe("regime_freeze");
+		expect(hedgePlan.quotes.map((q) => q.tokenId)).toEqual([TOKEN_B]);
+		expect(hedgePlan.sellIntents.map((s) => s.tokenId)).toEqual([TOKEN_A]);
+		expect(hedgePlan.diagnostics.regimeSignal?.warmedUp).toBe(true);
+
+		// Partial hedge-only without SELL emits reason "regime_freeze".
+		const hedgeOnlyNoSell = planV3Intelligent(hedgeInp, {
+			...cfg,
+			sellUnwindEnabled: false,
+		});
+		expect(hedgeOnlyNoSell.status).toBe("quoted");
+		expect(hedgeOnlyNoSell.reason).toBe("regime_freeze");
+
+		// Eager staleOwnedV3Bids cancels opening BUY A with regime_freeze, keeps light hedge B and SELL A.
+		const eager = staleOwnedV3Bids(hedgeInp, cfg);
+		expect(eager.map((c) => [c.orderId, c.reason])).toEqual([
+			["open-buy-a", "regime_freeze"],
+		]);
+		// UNKNOWN_IS_NOT_STALE when features absent.
+		expect(staleOwnedV3Bids({ ...hedgeInp, features: undefined }, cfg)).toEqual(
+			[],
+		);
+		// Unknown account cancels both BUYs (does not exempt light leg without fresh account).
+		expect(
+			staleOwnedV3Bids({ ...hedgeInp, account: undefined }, cfg).map((c) => [
+				c.orderId,
+				c.reason,
+			]),
+		).toEqual([
+			["open-buy-a", "regime_freeze"],
+			["open-buy-b", "regime_freeze"],
+		]);
+	});
+
+	it("preserves Gate 5 parity at scale=100 (tick=0.01) and scale=1000 (tick=0.001)", () => {
+		const chopSnap = makeV3StreamingSnapshot(NOW_MS, "chop");
+		const cfg = makeConfig({ regimeFreezeEnabled: true });
+		const p100 = planV3Intelligent(
+			makeInput(
+				{ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } },
+				0.01,
+			),
+			cfg,
+		);
+		const p1000 = planV3Intelligent(
+			makeInput(
+				{ features: { [TOKEN_A]: chopSnap, [TOKEN_B]: chopSnap } },
+				0.001,
+			),
+			cfg,
+		);
+		expect(p100.status).toBe("quoted");
+		expect(p1000.status).toBe("quoted");
+		expect(p100.quotes.map((q) => q.limitPrice)).toEqual(
+			p1000.quotes.map((q) => q.limitPrice),
+		);
 	});
 });

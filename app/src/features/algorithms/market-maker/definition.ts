@@ -56,6 +56,7 @@ type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly ownOrders: readonly MarketMakerV3OwnOrder[];
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly features?: MarketMakerV3Input["features"];
+	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -72,6 +73,7 @@ type MarketMakerCombinedConfig = Omit<
 		| "adverseFreezeCents"
 		| "sellUnwindEnabled"
 		| "netExposureCap"
+		| "regimeFreezeEnabled"
 	> &
 	LogitOscillatorCycleConfig;
 
@@ -85,6 +87,7 @@ const MarketMakerRewardsBandSchema = z
 		skewEnabled: z.boolean().optional(),
 		dropCancelEager: z.boolean().optional(),
 		maxEventSumProb: z.number().gt(0).lte(2).optional(),
+		regimeFreezeEnabled: z.boolean().optional(),
 	})
 	.strict();
 
@@ -145,6 +148,8 @@ export const MarketMakerConfigSchema = z
 		sellUnwindEnabled: z.boolean().optional(),
 		// Opt-in FIFO matched-pair decoupling for marketCapUsd (task.1791071408); no Zod default (ABSENT_IS_OLD).
 		netExposureCap: z.boolean().optional(),
+		// Opt-in Layer 2 pricing-regime defensive freeze (task.1791071432); no Zod default (ABSENT_IS_OLD).
+		regimeFreezeEnabled: z.boolean().optional(),
 		// Opt-in logit oscillator cycle knobs (ABSENT_IS_OLD, no defaults).
 		cycleMode: z.literal("logit_oscillator").optional(),
 		anchorMode: z.enum(["external_only", "micro_hybrid"]).optional(),
@@ -248,6 +253,7 @@ export const MarketMakerConfigSchema = z
 			"adverseFreezeCents",
 			"sellUnwindEnabled",
 			"netExposureCap",
+			"regimeFreezeEnabled",
 		] as const;
 		if (cfg.engineVersion !== "v3") {
 			for (const key of v3OnlyKeys) {
@@ -259,6 +265,17 @@ export const MarketMakerConfigSchema = z
 					});
 				}
 			}
+		}
+		if (
+			cfg.regimeFreezeEnabled !== undefined &&
+			cfg.cycleMode === "logit_oscillator"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["regimeFreezeEnabled"],
+				message:
+					'regimeFreezeEnabled cannot be combined with cycleMode "logit_oscillator"',
+			});
 		}
 		if (cfg.engineVersion === "v2" || cfg.engineVersion === "v3") {
 			const purged = [
@@ -542,13 +559,15 @@ export const marketMakerDefinition: AlgorithmDefinition<
 	splitInput(input: MarketMakerCombinedInput) {
 		if (
 			input.externalFair !== undefined ||
+			input.features !== undefined ||
 			input.ownOrders.some((order) => order.side !== undefined)
 		) {
 			return splitMarketMakerV3Input(input);
 		}
 		return input.rewards !== undefined ||
 			input.externalSignals !== undefined ||
-			input.endDateMs !== undefined
+			input.endDateMs !== undefined ||
+			input.streamingFeatures !== undefined
 			? splitMarketMakerRewardsInput(input)
 			: splitMarketMakerInput(input);
 	},
@@ -558,7 +577,8 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		if (
 			f.externalFairFact !== undefined ||
 			f.ownOrderSides !== undefined ||
-			r.externalFairObservedAtMs !== undefined
+			r.externalFairObservedAtMs !== undefined ||
+			r.features !== undefined
 		) {
 			return joinMarketMakerV3Input(f, r) as MarketMakerInput;
 		}
@@ -568,7 +588,8 @@ export const marketMakerDefinition: AlgorithmDefinition<
 			f.eventSumProb !== undefined ||
 			r.endDateMs !== undefined ||
 			r.weatherObservedAtMs !== undefined ||
-			r.eventSumProbObservedAtMs !== undefined
+			r.eventSumProbObservedAtMs !== undefined ||
+			r.streamingFeatures !== undefined
 			? joinMarketMakerRewardsInput(f, r)
 			: joinMarketMakerInput(f, r);
 	},

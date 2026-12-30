@@ -27,6 +27,12 @@
  * @public
  */
 
+import {
+	classifyPricingRegimeFromSnapshot,
+	isPricingRegimeToxic,
+	type PricingRegimeSignal,
+	type StreamingFeatureSnapshot,
+} from "../../market-features";
 import type { AlgorithmReasonClass } from "../contract";
 import {
 	joinMarketMakerInput,
@@ -61,6 +67,7 @@ export interface MarketMakerRewardsBandConfig {
 	readonly skewEnabled?: boolean | undefined;
 	readonly dropCancelEager?: boolean | undefined;
 	readonly maxEventSumProb?: number | undefined;
+	readonly regimeFreezeEnabled?: boolean | undefined;
 }
 
 export interface MarketMakerWeatherFloorConfig {
@@ -92,6 +99,9 @@ export type MarketMakerRewardsInput = MarketMakerInput & {
 	readonly rewards?: MarketMakerRewardsFacts | undefined;
 	readonly externalSignals?: MarketMakerExternalSignals | undefined;
 	readonly endDateMs?: number | null | undefined;
+	readonly streamingFeatures?:
+		| Readonly<Record<string, StreamingFeatureSnapshot>>
+		| undefined;
 };
 
 /** Extended config accepted by `market-maker/definition.ts` when `rewardsBand`/`weatherFloor` are set. */
@@ -105,6 +115,7 @@ export const MARKET_MAKER_REWARDS_REASONS = [
 	"weather_floor_unavailable",
 	"near_expiry",
 	"spread_outside_rewards_band",
+	"regime_freeze",
 	"quote_hold",
 ] as const;
 
@@ -116,6 +127,7 @@ export const MARKET_MAKER_REWARDS_REASON_CLASSES = Object.freeze({
 	weather_floor_unavailable: "failure",
 	near_expiry: "expected_hold",
 	spread_outside_rewards_band: "expected_hold",
+	regime_freeze: "expected_hold",
 	quote_hold: "expected_hold",
 } as const satisfies Record<MarketMakerRewardsReason, AlgorithmReasonClass>);
 
@@ -202,6 +214,76 @@ function refuse(
 		cancels: cancelAll(input, reason),
 		diagnostics: emptyDiagnostics(extra),
 	};
+}
+
+interface RewardsRegimeFreezeEvaluation {
+	readonly frozen: boolean;
+	readonly detail: string | null;
+	readonly signal: PricingRegimeSignal | null;
+}
+
+function evaluateRewardsRegimeFreeze(
+	tokens: readonly [MarketMakerTokenFacts, MarketMakerTokenFacts],
+	streamingFeatures: MarketMakerRewardsInput["streamingFeatures"],
+	nowMs: number,
+	staleBookMs: number,
+): RewardsRegimeFreezeEvaluation {
+	let fallbackSignal: PricingRegimeSignal | null = null;
+	for (const token of tokens) {
+		const snap = streamingFeatures?.[token.tokenId];
+		if (!snap) {
+			return {
+				frozen: true,
+				detail: "streaming_features_missing",
+				signal: fallbackSignal,
+			};
+		}
+		if (
+			snap.observedAtMs === null ||
+			!ageIsFresh(snap.observedAtMs, nowMs, staleBookMs)
+		) {
+			return {
+				frozen: true,
+				detail: "streaming_features_stale",
+				signal: fallbackSignal,
+			};
+		}
+		const sig = classifyPricingRegimeFromSnapshot(snap);
+		if (!sig.warmedUp) {
+			return { frozen: true, detail: "regime_warming_up", signal: sig };
+		}
+		if (isPricingRegimeToxic(sig)) {
+			return { frozen: true, detail: sig.regime, signal: sig };
+		}
+		if (fallbackSignal === null || sig.confidence < fallbackSignal.confidence) {
+			fallbackSignal = sig;
+		}
+	}
+	return { frozen: false, detail: null, signal: fallbackSignal };
+}
+
+function isRewardsRegimeToxicForStale(
+	tokens: readonly [MarketMakerTokenFacts, MarketMakerTokenFacts],
+	streamingFeatures: MarketMakerRewardsInput["streamingFeatures"],
+	nowMs: number,
+	staleBookMs: number,
+): boolean {
+	if (!streamingFeatures) return false;
+	for (const token of tokens) {
+		const snap = streamingFeatures[token.tokenId];
+		if (!snap) continue;
+		if (
+			snap.observedAtMs === null ||
+			!ageIsFresh(snap.observedAtMs, nowMs, staleBookMs)
+		) {
+			continue;
+		}
+		const sig = classifyPricingRegimeFromSnapshot(snap);
+		if (sig.warmedUp && isPricingRegimeToxic(sig)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function isWeatherFloorEliminated(
@@ -544,7 +626,25 @@ export function planRewardsOverlay(
 		heavyIdx !== null &&
 		hedgeCapTicks !== null &&
 		!hedgeLotsUnknown;
-	const hedgeOnly = extremeOddsHedgeOnly || overroundHedgeOnly;
+	const regimeEval: RewardsRegimeFreezeEvaluation | null =
+		band.regimeFreezeEnabled === true
+			? evaluateRewardsRegimeFreeze(
+					[tokenA, tokenB],
+					input.streamingFeatures,
+					nowMs,
+					band.staleBookMs,
+				)
+			: null;
+	const isRegimeFrozen = regimeEval?.frozen === true;
+	const regimeFreezeHedgeOnly =
+		isRegimeFrozen &&
+		heavyIdx !== null &&
+		hedgeCapTicks !== null &&
+		!hedgeLotsUnknown;
+	const regimeDiag: Readonly<Record<string, unknown>> =
+		regimeEval !== null ? { regimeSignal: regimeEval.signal } : {};
+	const hedgeOnly =
+		extremeOddsHedgeOnly || overroundHedgeOnly || regimeFreezeHedgeOnly;
 
 	if (isExtreme && !extremeOddsHedgeOnly) {
 		return refuse(input, "refused", "extreme_odds", "fair_outside_band", {
@@ -553,6 +653,7 @@ export function planRewardsOverlay(
 			maxFair,
 			heldCostUsdc,
 			unmatchedShares: unmatched,
+			...regimeDiag,
 		});
 	}
 
@@ -568,6 +669,27 @@ export function planRewardsOverlay(
 				fairA,
 				heldCostUsdc,
 				unmatchedShares: unmatched,
+				...regimeDiag,
+			},
+		);
+	}
+
+	if (
+		isRegimeFrozen &&
+		!regimeFreezeHedgeOnly &&
+		!extremeOddsHedgeOnly &&
+		!overroundHedgeOnly
+	) {
+		return refuse(
+			input,
+			"refused",
+			"regime_freeze",
+			regimeEval?.detail ?? "regime_freeze",
+			{
+				fairA,
+				heldCostUsdc,
+				unmatchedShares: unmatched,
+				...regimeDiag,
 			},
 		);
 	}
@@ -648,13 +770,18 @@ export function planRewardsOverlay(
 			return refuse(
 				input,
 				"refused",
-				extremeOddsHedgeOnly ? "extreme_odds" : "spread_outside_rewards_band",
+				extremeOddsHedgeOnly
+					? "extreme_odds"
+					: overroundHedgeOnly
+						? "spread_outside_rewards_band"
+						: "regime_freeze",
 				"hedge_lots_unknown",
 				{
 					fairA,
 					heldCostUsdc,
 					unmatchedShares: unmatched,
 					hedgeLotsUnknown: true,
+					...regimeDiag,
 				},
 			);
 		}
@@ -714,7 +841,9 @@ export function planRewardsOverlay(
 		? "extreme_odds_hedge_only"
 		: overroundHedgeOnly
 			? "event_overround_hedge_only"
-			: null;
+			: regimeFreezeHedgeOnly
+				? "regime_freeze_hedge_only"
+				: null;
 
 	// Hard inventoryCapShares check on heavy leg (0.05-sh CLOB rounding dust).
 	// Also withhold heavy leg when hedgeLotsUnknown is true so unknown cost
@@ -790,7 +919,9 @@ export function planRewardsOverlay(
 				? "extreme_odds"
 				: overroundHedgeOnly
 					? "spread_outside_rewards_band"
-					: "pair_too_dear",
+					: regimeFreezeHedgeOnly
+						? "regime_freeze"
+						: "pair_too_dear",
 			hedgeLotsUnknown ? "hedge_lots_unknown" : "no_valid_side",
 			{
 				fairA,
@@ -798,6 +929,7 @@ export function planRewardsOverlay(
 				unmatchedShares: unmatched,
 				hedgeCapBound,
 				hedgeLotsUnknown,
+				...regimeDiag,
 			},
 		);
 	}
@@ -958,6 +1090,7 @@ export function planRewardsOverlay(
 			inventoryCapShares: config.inventoryCapShares,
 			hedgeCapBound,
 			hedgeLotsUnknown,
+			...regimeDiag,
 		}),
 	};
 }
@@ -1028,12 +1161,20 @@ export function staleOwnedRewardsBids(
 		band.maxEventSumProb !== undefined &&
 		effectiveEventSumProb !== null &&
 		effectiveEventSumProb > band.maxEventSumProb + EPS;
+	const isRegimeToxic =
+		band.regimeFreezeEnabled === true &&
+		isRewardsRegimeToxicForStale(
+			[tokenA, tokenB],
+			input.streamingFeatures,
+			input.nowMs,
+			band.staleBookMs,
+		);
 	if (
-		isEventOverround &&
+		(isEventOverround || isRegimeToxic) &&
 		heavyIdx !== null &&
 		(hedgeLotsUnknown || hedgeCapTicks === null)
 	) {
-		return cancelAll(input, "stale_bid");
+		return cancelAll(input, isEventOverround ? "stale_bid" : "regime_freeze");
 	}
 
 	const halfSpread = (topA.ask - topA.bid) / (2 * scale);
@@ -1053,43 +1194,44 @@ export function staleOwnedRewardsBids(
 		scale,
 	);
 
-	return input.ownOrders
-		.filter((order) => {
-			const idx = order.tokenId === tokenA.tokenId ? 0 : 1;
-			const top = idx === 0 ? topA : topB;
-			const mid = idx === 0 ? fairA : fairB;
-			const orderTicks = toTicks(order.limitPrice, scale);
-			if (orderTicks === null) return false;
-			if (orderTicks >= top.ask) return true;
-			if (isEventOverround && idx !== lightIdx) return true;
-			if (idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) {
-				return true;
-			}
-			if (
-				band.dropCancelEager === true &&
+	const cancels: MarketMakerCancel[] = [];
+	for (const order of input.ownOrders) {
+		const idx = order.tokenId === tokenA.tokenId ? 0 : 1;
+		const top = idx === 0 ? topA : topB;
+		const mid = idx === 0 ? fairA : fairB;
+		const orderTicks = toTicks(order.limitPrice, scale);
+		if (orderTicks === null) continue;
+		const isNonRegimeStale =
+			orderTicks >= top.ask ||
+			(isEventOverround && idx !== lightIdx) ||
+			(idx !== lightIdx && mid - order.limitPrice >= maxSpreadUsd - EPS) ||
+			(band.dropCancelEager === true &&
 				idx !== lightIdx &&
-				orderTicks > (idx === 0 ? baseTargetBidTicksA : baseTargetBidTicksB)
-			) {
-				return true;
-			}
-			if (
-				idx === lightIdx &&
+				orderTicks > (idx === 0 ? baseTargetBidTicksA : baseTargetBidTicksB)) ||
+			(idx === lightIdx &&
 				hedgeCapTicks !== null &&
-				orderTicks > hedgeCapTicks
-			) {
-				return true;
-			}
-			return false;
-		})
-		.sort((a, b) =>
-			a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
-		)
-		.map((order) => ({
-			orderId: order.orderId,
-			tokenId: order.tokenId,
-			level: order.level,
-			reason: "stale_bid" as const,
-		}));
+				orderTicks > hedgeCapTicks);
+		if (isNonRegimeStale) {
+			cancels.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "stale_bid",
+			});
+			continue;
+		}
+		if (isRegimeToxic && idx !== lightIdx) {
+			cancels.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "regime_freeze" as MarketMakerReason,
+			});
+		}
+	}
+	return cancels.sort((a, b) =>
+		a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0,
+	);
 }
 
 export type MarketMakerRewardsFactsV2 = MarketMakerFactsV2 & {
@@ -1103,6 +1245,7 @@ export type MarketMakerRewardsRunFactsV2 = MarketMakerRunFactsV2 & {
 	readonly endDateMs?: number | null;
 	readonly weatherObservedAtMs?: number | null;
 	readonly eventSumProbObservedAtMs?: number | null;
+	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
 };
 
 /** Wrapper split preserving `planner/input-split.ts` untouched when rewards/weather fields are absent. */
@@ -1113,9 +1256,10 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 	const hasRewards = input.rewards !== undefined;
 	const hasSignals = input.externalSignals !== undefined;
 	const hasEndDate = input.endDateMs !== undefined;
+	const hasStreamingFeatures = input.streamingFeatures !== undefined;
 	const signals = input.externalSignals;
 	const base = splitMarketMakerInput(input);
-	if (!hasRewards && !hasSignals && !hasEndDate) {
+	if (!hasRewards && !hasSignals && !hasEndDate && !hasStreamingFeatures) {
 		return base;
 	}
 	const facts: MarketMakerRewardsFactsV2 = {
@@ -1140,6 +1284,9 @@ export function splitMarketMakerRewardsInput(input: MarketMakerRewardsInput): {
 		...(hasSignals && signals?.eventSumProbObservedAtMs !== undefined
 			? { eventSumProbObservedAtMs: signals.eventSumProbObservedAtMs }
 			: {}),
+		...(hasStreamingFeatures
+			? { streamingFeatures: input.streamingFeatures }
+			: {}),
 	};
 	return { facts, runFacts };
 }
@@ -1160,6 +1307,7 @@ export function joinMarketMakerRewardsInput(
 		endDateMs,
 		weatherObservedAtMs,
 		eventSumProbObservedAtMs,
+		streamingFeatures,
 		...baseRunFacts
 	} = runFacts;
 	const base = joinMarketMakerInput(baseFacts, baseRunFacts);
@@ -1173,6 +1321,7 @@ export function joinMarketMakerRewardsInput(
 		...base,
 		...(rewards !== undefined ? { rewards } : {}),
 		...(endDateMs !== undefined ? { endDateMs } : {}),
+		...(streamingFeatures !== undefined ? { streamingFeatures } : {}),
 		...(hasSignals
 			? {
 					externalSignals: {

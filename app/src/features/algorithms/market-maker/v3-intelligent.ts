@@ -33,6 +33,13 @@
  * @public
  */
 
+import {
+	classifyPricingRegimeFromSnapshot,
+	DEFAULT_PRICING_REGIME_CONFIG,
+	isPricingRegimeToxic,
+	type PricingRegimeSignal,
+	type StreamingFeatureSnapshot,
+} from "../../market-features";
 import type { AlgorithmReasonClass } from "../contract";
 import {
 	type LogitOscillatorCycleConfig,
@@ -94,6 +101,7 @@ export const MARKET_MAKER_V3_REASONS = [
 	"external_fair_stale",
 	"feed_jump_cancel",
 	"adverse_freeze",
+	"regime_freeze",
 	"quoted_v3_normal",
 	"sell_unwind_post_only",
 ] as const;
@@ -109,6 +117,7 @@ export const MARKET_MAKER_V3_REASON_CLASSES = Object.freeze({
 	external_fair_stale: "failure",
 	feed_jump_cancel: "acting",
 	adverse_freeze: "expected_hold",
+	regime_freeze: "expected_hold",
 	quoted_v3_normal: "acting",
 	sell_unwind_post_only: "acting",
 } as const satisfies Record<MarketMakerV3Reason, AlgorithmReasonClass>);
@@ -131,7 +140,12 @@ export type MarketMakerV3Input = Omit<MarketMakerInput, "ownOrders"> & {
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly endDateMs?: number | null | undefined;
 	readonly features?:
-		| Readonly<Record<string, LogitOscillatorFeatureSnapshot>>
+		| Readonly<
+				Record<
+					string,
+					StreamingFeatureSnapshot | LogitOscillatorFeatureSnapshot
+				>
+		  >
 		| undefined;
 };
 
@@ -146,6 +160,7 @@ export type MarketMakerV3Config = Omit<MarketMakerConfig, "engineVersion"> &
 		readonly adverseFreezeCents?: number | undefined;
 		readonly sellUnwindEnabled?: boolean | undefined;
 		readonly netExposureCap?: boolean | undefined;
+		readonly regimeFreezeEnabled?: boolean | undefined;
 	};
 
 export interface MarketMakerV3SellQuote {
@@ -201,6 +216,7 @@ export interface MarketMakerV3Diagnostics {
 	readonly netExposureLotsUnknown?: true;
 	readonly sourceId: string | null;
 	readonly externalFairAgeMs: number | null;
+	readonly regimeSignal?: PricingRegimeSignal | null;
 }
 
 export interface V3IntelligentPlan {
@@ -227,6 +243,7 @@ export type MarketMakerV3FactsV2 = MarketMakerRewardsFactsV2 & {
 
 export type MarketMakerV3RunFactsV2 = MarketMakerRewardsRunFactsV2 & {
 	readonly externalFairObservedAtMs?: number;
+	readonly features?: MarketMakerV3Input["features"];
 };
 
 const EMPTY_V3_DIAGNOSTICS: MarketMakerV3Diagnostics = Object.freeze({
@@ -445,6 +462,18 @@ function validV3Config(config: MarketMakerV3Config): boolean {
 	if (
 		config.netExposureCap !== undefined &&
 		typeof config.netExposureCap !== "boolean"
+	) {
+		return false;
+	}
+	if (
+		config.regimeFreezeEnabled !== undefined &&
+		typeof config.regimeFreezeEnabled !== "boolean"
+	) {
+		return false;
+	}
+	if (
+		config.regimeFreezeEnabled !== undefined &&
+		config.cycleMode === "logit_oscillator"
 	) {
 		return false;
 	}
@@ -730,6 +759,118 @@ function validExternalFair(
 	return { ok: true, value: fair };
 }
 
+function isFullStreamingFeatureSnapshot(
+	value: unknown,
+): value is StreamingFeatureSnapshot {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		"sampleCount" in value &&
+		"cusumUp" in value &&
+		"cusumDown" in value
+	);
+}
+
+interface RegimeFreezeEvaluation {
+	readonly frozen: boolean;
+	readonly detail: string | null;
+	readonly signal: PricingRegimeSignal | null;
+}
+
+function evaluateV3RegimeFreeze(
+	tokens: readonly [MarketMakerTokenFacts, MarketMakerTokenFacts],
+	features: MarketMakerV3Input["features"],
+	nowMs: number,
+	externalFair: MarketMakerExternalFairFact | null,
+): RegimeFreezeEvaluation {
+	const [tokenA, tokenB] = tokens;
+	const entries: ReadonlyArray<readonly [string, number]> = [
+		[tokenA.tokenId, 0],
+		[tokenB.tokenId, 1],
+	];
+	let fallbackSignal: PricingRegimeSignal | null = null;
+	for (const [tokenId, idx] of entries) {
+		const raw = features?.[tokenId];
+		if (!isFullStreamingFeatureSnapshot(raw)) {
+			return {
+				frozen: true,
+				detail: "streaming_features_missing",
+				signal: fallbackSignal,
+			};
+		}
+		if (
+			raw.observedAtMs === null ||
+			!ageIsFresh(
+				raw.observedAtMs,
+				nowMs,
+				DEFAULT_PRICING_REGIME_CONFIG.snapshotMaxAgeMs,
+			)
+		) {
+			return {
+				frozen: true,
+				detail: "streaming_features_stale",
+				signal: fallbackSignal,
+			};
+		}
+		const legFair =
+			externalFair !== null
+				? {
+						pHat: idx === 0 ? externalFair.pStar : 1 - externalFair.pStar,
+						sigmaModel: externalFair.sigmaModel ?? 0,
+						observedAtMs: externalFair.observedAtMs,
+					}
+				: null;
+		const sig = classifyPricingRegimeFromSnapshot(raw, legFair);
+		if (!sig.warmedUp) {
+			return { frozen: true, detail: "regime_warming_up", signal: sig };
+		}
+		if (isPricingRegimeToxic(sig)) {
+			return { frozen: true, detail: sig.regime, signal: sig };
+		}
+		if (fallbackSignal === null || sig.confidence < fallbackSignal.confidence) {
+			fallbackSignal = sig;
+		}
+	}
+	return { frozen: false, detail: null, signal: fallbackSignal };
+}
+
+function isAnyTokenRegimeToxicForStale(
+	tokens: readonly [MarketMakerTokenFacts, MarketMakerTokenFacts],
+	features: MarketMakerV3Input["features"],
+	nowMs: number,
+	externalFair: MarketMakerExternalFairFact | null,
+): boolean {
+	if (!features) return false;
+	for (const idx of [0, 1] as const) {
+		const token = tokens[idx];
+		const raw = features[token.tokenId];
+		if (!isFullStreamingFeatureSnapshot(raw)) continue;
+		if (
+			raw.observedAtMs === null ||
+			!ageIsFresh(
+				raw.observedAtMs,
+				nowMs,
+				DEFAULT_PRICING_REGIME_CONFIG.snapshotMaxAgeMs,
+			)
+		) {
+			continue;
+		}
+		const legFair =
+			externalFair !== null
+				? {
+						pHat: idx === 0 ? externalFair.pStar : 1 - externalFair.pStar,
+						sigmaModel: externalFair.sigmaModel ?? 0,
+						observedAtMs: externalFair.observedAtMs,
+					}
+				: null;
+		const sig = classifyPricingRegimeFromSnapshot(raw, legFair);
+		if (sig.warmedUp && isPricingRegimeToxic(sig)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Moallemi–Yuan (2017) queue-value stale cancel check for `engineVersion: "v3"`.
  * Returns `[]` on missing/stale `externalFair`, book, or metadata
@@ -739,7 +880,8 @@ export function staleOwnedV3Bids(
 	input: Pick<
 		MarketMakerV3Input,
 		"nowMs" | "tokens" | "ownOrders" | "externalFair"
-	>,
+	> &
+		Partial<Pick<MarketMakerV3Input, "features" | "account">>,
 	config: Pick<MarketMakerV3Config, "pairSum" | "maxSpreadCents"> &
 		Partial<
 			Pick<
@@ -749,6 +891,9 @@ export function staleOwnedV3Bids(
 				| "cycleMode"
 				| "driftFreezeLogit"
 				| "jumpFreezeThreshold"
+				| "regimeFreezeEnabled"
+				| "maxHedgePairSum"
+				| "hedgeCapBasis"
 			>
 		>,
 ): MarketMakerV3Cancel[] {
@@ -812,6 +957,54 @@ export function staleOwnedV3Bids(
 	const pStarB = 1 - pStarA;
 	const cQueue = (config.queueCostCents ?? DEFAULT_V3_QUEUE_COST_CENTS) / 100;
 
+	const regimeToxic =
+		config.regimeFreezeEnabled === true &&
+		isAnyTokenRegimeToxicForStale(
+			[tokenA, tokenB],
+			input.features,
+			input.nowMs,
+			fairCheck.value,
+		);
+	let regimeFreezeLightTokenId: string | null = null;
+	if (
+		regimeToxic &&
+		input.account !== undefined &&
+		input.account !== null &&
+		ageIsFresh(
+			input.account.observedAtMs,
+			input.nowMs,
+			MARKET_MAKER_STALE_AFTER_MS.account,
+		)
+	) {
+		const held: readonly [PairHeldSide, PairHeldSide] = [
+			sumHoldings(input as MarketMakerV3Input, tokenA.tokenId),
+			sumHoldings(input as MarketMakerV3Input, tokenB.tokenId),
+		];
+		const unmatched: readonly [number, number] = [
+			Math.max(0, held[0].shares - held[1].shares),
+			Math.max(0, held[1].shares - held[0].shares),
+		];
+		const heavyIdx: -1 | 0 | 1 =
+			unmatched[0] > CAP_DUST_SHARES
+				? 0
+				: unmatched[1] > CAP_DUST_SHARES
+					? 1
+					: -1;
+		if (heavyIdx !== -1) {
+			const lightIdx: 0 | 1 = heavyIdx === 0 ? 1 : 0;
+			const needsLots =
+				config.maxHedgePairSum !== undefined &&
+				config.hedgeCapBasis === "unmatched";
+			const lotsOk =
+				!needsLots ||
+				unmatchedHeavyBasis(held[heavyIdx], unmatched[heavyIdx]) !== null;
+			if (lotsOk) {
+				regimeFreezeLightTokenId =
+					lightIdx === 0 ? tokenA.tokenId : tokenB.tokenId;
+			}
+		}
+	}
+
 	const cancels: MarketMakerV3Cancel[] = [];
 	for (const order of input.ownOrders) {
 		const isA = order.tokenId === tokenA.tokenId;
@@ -842,6 +1035,19 @@ export function staleOwnedV3Bids(
 				tokenId: order.tokenId,
 				level: order.level,
 				reason: "feed_jump_cancel",
+			});
+			continue;
+		}
+		if (
+			regimeToxic &&
+			side === "BUY" &&
+			order.tokenId !== regimeFreezeLightTokenId
+		) {
+			cancels.push({
+				orderId: order.orderId,
+				tokenId: order.tokenId,
+				level: order.level,
+				reason: "regime_freeze",
 			});
 		}
 	}
@@ -1274,6 +1480,21 @@ export function planV3Intelligent(
 		}
 	}
 
+	// Step 4b: Opt-in Layer 2 pricing-regime defensive freeze (task.1791071432).
+	// Withholds opening legs on missing/stale/warming/toxic snapshots while
+	// keeping FIFO-capped risk-reducing light-leg hedges and post-only SELL unwinds.
+	const regimeEval: RegimeFreezeEvaluation | null =
+		config.regimeFreezeEnabled === true
+			? evaluateV3RegimeFreeze(tokens, input.features, nowMs, externalFair)
+			: null;
+	if (regimeEval?.frozen) {
+		for (const idx of [0, 1] as const) {
+			if (isOpeningLeg(idx) && withholdReasons[idx] === null) {
+				withholdReasons[idx] = "regime_freeze";
+			}
+		}
+	}
+
 	// Sizing BEFORE inventoryCapShares / maxUnhedgedCostUsd / marketCapUsd (§7).
 	const reqSharesFor = (idx: 0 | 1): number => {
 		const price = fromTicks(bidTicks[idx], scale);
@@ -1625,6 +1846,7 @@ export function planV3Intelligent(
 			: {}),
 		sourceId: externalFair.sourceId,
 		externalFairAgeMs,
+		...(regimeEval !== null ? { regimeSignal: regimeEval.signal } : {}),
 	};
 
 	if (desiredBuyQuotes.length === 0 && desiredSellQuotes.length === 0) {
@@ -1632,10 +1854,14 @@ export function planV3Intelligent(
 			adverseFrozenTokenId !== null
 				? "adverse_freeze"
 				: (withholdReasons[0] ?? withholdReasons[1] ?? "below_floor");
+		const detail =
+			reason === "regime_freeze" && regimeEval?.detail
+				? regimeEval.detail
+				: reason;
 		return {
 			status: "refused",
 			reason,
-			detail: reason,
+			detail,
 			quotes: [],
 			intents: [],
 			sellIntents: [],
@@ -1650,10 +1876,12 @@ export function planV3Intelligent(
 			? "sell_unwind_post_only"
 			: adverseFrozenTokenId !== null
 				? "adverse_freeze"
-				: withholdReasons[0] === "inventory_cap" ||
-						withholdReasons[1] === "inventory_cap"
-					? "inventory_cap"
-					: "quoted_v3_normal";
+				: regimeEval?.frozen
+					? "regime_freeze"
+					: withholdReasons[0] === "inventory_cap" ||
+							withholdReasons[1] === "inventory_cap"
+						? "inventory_cap"
+						: "quoted_v3_normal";
 
 	return {
 		status: "quoted",
@@ -1674,13 +1902,17 @@ export function planV3Intelligent(
  */
 export function splitMarketMakerV3Input(
 	input: MarketMakerV3Input &
-		Pick<MarketMakerRewardsInput, "rewards" | "externalSignals">,
+		Pick<
+			MarketMakerRewardsInput,
+			"rewards" | "externalSignals" | "streamingFeatures"
+		>,
 ): {
 	readonly facts: MarketMakerV3FactsV2;
 	readonly runFacts: MarketMakerV3RunFactsV2;
 } {
 	const externalFair = input.externalFair;
 	const hasExternalFair = externalFair !== undefined;
+	const hasFeatures = input.features !== undefined;
 	const hasAnySide = input.ownOrders.some((order) => order.side !== undefined);
 	const strippedInput: MarketMakerRewardsInput = hasAnySide
 		? {
@@ -1689,7 +1921,7 @@ export function splitMarketMakerV3Input(
 			}
 		: input;
 	const base = splitMarketMakerRewardsInput(strippedInput);
-	if (!hasExternalFair && !hasAnySide) {
+	if (!hasExternalFair && !hasAnySide && !hasFeatures) {
 		return base;
 	}
 	const facts: MarketMakerV3FactsV2 = {
@@ -1719,6 +1951,7 @@ export function splitMarketMakerV3Input(
 		...(externalFair !== undefined && externalFair !== null
 			? { externalFairObservedAtMs: externalFair.observedAtMs }
 			: {}),
+		...(hasFeatures ? { features: input.features } : {}),
 	};
 	return { facts, runFacts };
 }
@@ -1728,9 +1961,12 @@ export function joinMarketMakerV3Input(
 	facts: MarketMakerV3FactsV2,
 	runFacts: MarketMakerV3RunFactsV2,
 ): MarketMakerV3Input &
-	Pick<MarketMakerRewardsInput, "rewards" | "externalSignals"> {
+	Pick<
+		MarketMakerRewardsInput,
+		"rewards" | "externalSignals" | "streamingFeatures"
+	> {
 	const { externalFairFact, ownOrderSides, ...baseFacts } = facts;
-	const { externalFairObservedAtMs, ...baseRunFacts } = runFacts;
+	const { externalFairObservedAtMs, features, ...baseRunFacts } = runFacts;
 	const base = joinMarketMakerRewardsInput(baseFacts, baseRunFacts);
 	if (
 		ownOrderSides !== undefined &&
@@ -1764,5 +2000,6 @@ export function joinMarketMakerV3Input(
 		...base,
 		ownOrders,
 		...(externalFair !== undefined ? { externalFair } : {}),
+		...(features !== undefined ? { features } : {}),
 	};
 }
