@@ -771,8 +771,6 @@ export function fitDevLogOddsBlend(
 		modelProb: obs.probA,
 		marketProb: obs.marketProb,
 		outcome: obs.outcome,
-		feeDescriptor: obs.feeDescriptor,
-		halfSpreadPenalty: obs.halfSpreadPenalty,
 	}));
 	const { assigned, overlapCount } = assignChronologicalEventSplits(
 		splitSeeds,
@@ -910,8 +908,12 @@ export function fitDevLogOddsBlend(
 			modelProb,
 			marketProb: obs.marketProb,
 			outcome: obs.outcome,
-			feeDescriptor: obs.feeDescriptor,
-			halfSpreadPenalty: obs.halfSpreadPenalty,
+			...(obs.feeDescriptor !== undefined
+				? { feeDescriptor: obs.feeDescriptor }
+				: {}),
+			...(obs.halfSpreadPenalty !== undefined
+				? { halfSpreadPenalty: obs.halfSpreadPenalty }
+				: {}),
 		};
 	});
 
