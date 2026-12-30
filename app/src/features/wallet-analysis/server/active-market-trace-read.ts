@@ -117,6 +117,7 @@ const DECISION_TAPE_SCAN_LIMIT = 500;
 const SUPPORTED_DECISION_ALGORITHMS = [
 	"poly.market-maker.two-sided",
 	"poly.rewards-maker",
+	"poly.metar-lock",
 ] as const;
 
 /**
@@ -656,7 +657,8 @@ export async function getActiveMarketTraceForAccount(
 	const canQueryDecisions =
 		resolvedAlgorithmId === null ||
 		resolvedAlgorithmId === "poly.market-maker.two-sided" ||
-		resolvedAlgorithmId === "poly.rewards-maker";
+		resolvedAlgorithmId === "poly.rewards-maker" ||
+		resolvedAlgorithmId === "poly.metar-lock";
 	if (canQueryDecisions) {
 		const decisions = rowsOf<DecisionRow>(
 			await tx.execute(

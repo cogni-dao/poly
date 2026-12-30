@@ -4,9 +4,9 @@
 /**
  * Module: `@features/algorithms/metar-lock/control`
  * Purpose: Pure control capability descriptor for the `metar-lock` family.
- *   Slice 1 registers as `planner_only` (`supportsAccountWrite: false`) until
- *   Slice 1b (`risk.*` caps) and Slice 2 (runtime, DB CHECK, multi-family
- *   dispatch, and `>=30d` R2 replay) prove controllability.
+ *   Slice 2 registers `account_algorithm_control` for multi-family control
+ *   dispatch; preview paper activation remains gated on `>=30d` R2 replay
+ *   and live `diagnostic_cross` stays hard-blocked outside paper/non-prod.
  * Scope: Pure metadata only. Zero I/O, zero runtime/trading imports.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/poly-algorithm-contract,
@@ -18,8 +18,11 @@ import type { AlgorithmControlDescriptor } from "../contract";
 
 export const METAR_LOCK_CONTROL: AlgorithmControlDescriptor = Object.freeze({
 	family: "metar-lock",
-	controlSurface: "planner_only",
-	capabilityIds: [],
+	controlSurface: "account_algorithm_control",
+	capabilityIds: [
+		"poly.account.algorithms.v1",
+		"poly.account.algorithms-apply.v1",
+	],
 	targetMode: "independent",
-	supportsAccountWrite: false,
+	supportsAccountWrite: true,
 });

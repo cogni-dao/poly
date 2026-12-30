@@ -48,7 +48,10 @@ export function isValidPlannerDigest(
 	if (algorithmId === "poly.market-maker.two-sided") {
 		return MARKET_MAKER_PLANNER_DIGEST_RE.test(value);
 	}
-	if (algorithmId === "poly.rewards-maker") {
+	if (
+		algorithmId === "poly.rewards-maker" ||
+		algorithmId === "poly.metar-lock"
+	) {
 		return REWARDS_MAKER_PLANNER_DIGEST_RE.test(value);
 	}
 	return UNION_PLANNER_DIGEST_RE.test(value);

@@ -23,9 +23,11 @@ import { z } from "zod";
 
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const REWARDS_MAKER_ALGORITHM_ID = "poly.rewards-maker" as const;
+export const METAR_LOCK_ALGORITHM_ID = "poly.metar-lock" as const;
 export const PolyAccountAlgorithmIdSchema = z.enum([
 	MARKET_MAKER_ALGORITHM_ID,
 	REWARDS_MAKER_ALGORITHM_ID,
+	METAR_LOCK_ALGORITHM_ID,
 ]);
 export type PolyAccountAlgorithmId = z.infer<
 	typeof PolyAccountAlgorithmIdSchema
@@ -425,6 +427,100 @@ export type RewardsMakerControlPolicy = z.infer<
 	typeof RewardsMakerControlPolicySchema
 >;
 
+export const METAR_LOCK_MAX_LIVE_SLOTS = 32;
+export const METAR_LOCK_HARD_UPPER_TAIL_BAN_PRICE = 0.96;
+
+export const MetarLockExecutionModeSchema = z.enum([
+	"maker_only",
+	"diagnostic_cross",
+]);
+export type MetarLockExecutionMode = z.infer<
+	typeof MetarLockExecutionModeSchema
+>;
+
+export const MetarLockPlannerConfigSchema = z
+	.object({
+		executionMode: MetarLockExecutionModeSchema,
+		enableEliminatedNo: z.boolean(),
+		enablePostPeakAboveNo: z.boolean(),
+		enablePostPeakWinnerYes: z.boolean(),
+		postPeakMinLocalHour: z.number().finite().min(0).max(23),
+		postPeakMinHoursSinceHigh: z.number().finite().min(0).max(12),
+		postPeakMinDropC: z.number().finite().positive(),
+		postPeakMinDropF: z.number().finite().positive(),
+		postPeakAboveMargin: z.number().int().min(1),
+		minEntryPrice: z.number().finite().min(0.5).max(0.95),
+		maxEntryPrice: z
+			.number()
+			.finite()
+			.gt(0.5)
+			.lt(METAR_LOCK_HARD_UPPER_TAIL_BAN_PRICE),
+		maxLockAgeSec: z.number().finite().positive(),
+		maxQuoteHoldSec: z.number().finite().positive(),
+		sizeShares: z.number().finite().positive(),
+		crossSlippageCents: z.number().finite().min(0).max(10),
+	})
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.minEntryPrice >= cfg.maxEntryPrice) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxEntryPrice"],
+				message: "maxEntryPrice must be strictly greater than minEntryPrice",
+			});
+		}
+	});
+export type MetarLockPlannerConfig = z.infer<
+	typeof MetarLockPlannerConfigSchema
+>;
+
+export const MetarLockMarketSelectorSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("metar_weather_ranked_universe"),
+			version: z.string().trim().min(1).max(64).optional(),
+		})
+		.strict(),
+	z
+		.object({
+			kind: z.literal("condition"),
+			conditionId: z.string().min(1).max(128),
+		})
+		.strict(),
+]);
+export type MetarLockMarketSelectorConfig = z.infer<
+	typeof MetarLockMarketSelectorSchema
+>;
+
+export const MetarLockControlPolicySchema = z
+	.object({
+		market: MetarLockMarketSelectorSchema,
+		config: MetarLockPlannerConfigSchema,
+		maxMarkets: z.number().int().min(1).max(METAR_LOCK_MAX_LIVE_SLOTS),
+		risk: MarketMakerRiskPolicySchema,
+	})
+	.strict();
+export type MetarLockControlPolicy = z.infer<
+	typeof MetarLockControlPolicySchema
+>;
+
+export const PolyAccountAlgorithmsConfigureMetarLockInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(METAR_LOCK_ALGORITHM_ID),
+		action: z.literal("configure"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+		config: MetarLockControlPolicySchema,
+		canary_start_ms: z
+			.number()
+			.int()
+			.nonnegative()
+			.max(8_640_000_000_000_000)
+			.optional(),
+	})
+	.strict();
+
 export const PolyAccountAlgorithmsConfigureRewardsInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
@@ -486,6 +582,7 @@ export const PolyAccountAlgorithmsApplyInputSchema = z.discriminatedUnion(
 		z.discriminatedUnion("algorithm_id", [
 			PolyAccountAlgorithmsConfigureInputSchema,
 			PolyAccountAlgorithmsConfigureRewardsInputSchema,
+			PolyAccountAlgorithmsConfigureMetarLockInputSchema,
 		]),
 		PolyAccountAlgorithmsEnableInputSchema,
 		PolyAccountAlgorithmsDisableInputSchema,

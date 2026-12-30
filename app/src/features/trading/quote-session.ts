@@ -248,6 +248,8 @@ export interface QuoteOrderIntent {
 		| "market_maker_take"
 		| "market_maker_unwind"
 		| "rewards_maker"
+		| "metar_lock_maker"
+		| "metar_lock_diagnostic_cross"
 		| undefined;
 	/** Optional ISO expiry timestamp for bounded `findStaleOpen` grace (`rewards_maker`, task.1791071363). */
 	readonly endDate?: string | undefined;

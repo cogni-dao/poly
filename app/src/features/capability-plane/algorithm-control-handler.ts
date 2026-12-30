@@ -5,6 +5,8 @@ import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared/constants";
 import {
 	MAKER_OBSERVATION_TTL_MS,
 	MarketMakerControlPolicySchema,
+	METAR_LOCK_ALGORITHM_ID,
+	MetarLockControlPolicySchema,
 	PolyAlgorithmSlateSchema,
 	type polyAccountReadAlgorithmsOperation,
 	type polyAccountWriteAlgorithmsOperation,
@@ -16,6 +18,7 @@ import type { z } from "zod";
 import { ALGORITHM_DEFINITIONS, hashCanonical } from "@/features/algorithms";
 import {
 	resolveMarketRankerVersion,
+	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
 } from "@/features/algorithms/selectors";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
@@ -49,9 +52,45 @@ export type RawMakerControlRow = {
 };
 
 function parseControlPolicyForAlgorithm(algorithmId: string, config: unknown) {
-	return algorithmId === REWARDS_MAKER_ALGORITHM_ID
-		? RewardsMakerControlPolicySchema.safeParse(config)
-		: MarketMakerControlPolicySchema.safeParse(config);
+	if (algorithmId === REWARDS_MAKER_ALGORITHM_ID) {
+		return RewardsMakerControlPolicySchema.safeParse(config);
+	}
+	if (algorithmId === METAR_LOCK_ALGORITHM_ID) {
+		return MetarLockControlPolicySchema.safeParse(config);
+	}
+	return MarketMakerControlPolicySchema.safeParse(config);
+}
+
+async function rejectDiagnosticCrossOutsidePaperNonProd(
+	tx: AlgorithmWriteTx,
+	accountId: string,
+	environment: string,
+): Promise<AlgorithmWriteResult | null> {
+	if (environment === "production") {
+		return {
+			status: "invalid_input",
+			code: "diagnostic_cross_blocked_on_production",
+			message:
+				"metar-lock diagnostic_cross (TAKER — PAYS FEE) is hard-blocked on production; use maker_only",
+		};
+	}
+	const connectionRows = (await tx.execute(
+		sql`select kind from poly_wallet_connections where billing_account_id=${accountId} and revoked_at is null limit 8`,
+	)) as unknown as Array<{ kind: string }>;
+	const kinds = connectionRows.map((row) => row.kind);
+	const isStrictlyPaperOnly =
+		kinds.length > 0 &&
+		!kinds.includes("privy_live") &&
+		kinds.every((kind) => kind === "paper");
+	if (!isStrictlyPaperOnly) {
+		return {
+			status: "invalid_input",
+			code: "diagnostic_cross_requires_paper_venue",
+			message:
+				"metar-lock diagnostic_cross (TAKER — PAYS FEE) requires an active paper-only wallet connection",
+		};
+	}
+	return null;
 }
 
 /**
@@ -109,7 +148,9 @@ export function mapMakerControlRow(
 		assignmentId:
 			row.algorithm_id === REWARDS_MAKER_ALGORITHM_ID
 				? `rewards-maker:${row.environment}`
-				: `market-maker:${row.environment}`,
+				: row.algorithm_id === METAR_LOCK_ALGORITHM_ID
+					? `metar-lock:${row.environment}`
+					: `market-maker:${row.environment}`,
 		algorithmId: row.algorithm_id,
 		codeVersion:
 			(
@@ -436,6 +477,26 @@ const applyAlgorithmCommand = async (
 				code: "config_invalid",
 				message: "Unknown rewards selector version",
 			};
+		if (
+			input.config.market.kind === "metar_weather_ranked_universe" &&
+			!resolveMetarWeatherRankerVersion(input.config.market.version)
+		)
+			return {
+				status: "invalid_input",
+				code: "unknown_selector_version",
+				message: "Unknown METAR weather selector version",
+			};
+		if (
+			input.algorithm_id === METAR_LOCK_ALGORITHM_ID &&
+			input.config.config.executionMode === "diagnostic_cross"
+		) {
+			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+				tx,
+				accountId,
+				environment,
+			);
+			if (rejected) return rejected;
+		}
 		if (input.expected_revision === 0) {
 			if (control)
 				return {
@@ -724,14 +785,30 @@ const applyAlgorithmCommand = async (
 			code: "wallet_connection_missing",
 			message: "Connect an active trading wallet before enabling",
 		};
-	if (
-		!parseControlPolicyForAlgorithm(input.algorithm_id, control.config).success
-	)
+	const parsedEnablePolicy = parseControlPolicyForAlgorithm(
+		input.algorithm_id,
+		control.config,
+	);
+	if (!parsedEnablePolicy.success)
 		return {
 			status: "conflict",
 			code: "config_invalid",
 			message: "Configure a valid policy before enabling",
 		};
+	if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
+		const metarPolicy = MetarLockControlPolicySchema.safeParse(control.config);
+		if (
+			metarPolicy.success &&
+			metarPolicy.data.config.executionMode === "diagnostic_cross"
+		) {
+			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+				tx,
+				accountId,
+				environment,
+			);
+			if (rejected) return rejected;
+		}
+	}
 	if (control.stop_status === "STOPPING" && control.observation_fresh)
 		return {
 			status: "conflict",
