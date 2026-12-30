@@ -47,6 +47,11 @@ vi.mock("next/headers", () => ({ headers: async () => mocks.headers }));
 vi.mock("@/lib/auth/server", () => ({
   getServerSessionUser: async () => mocks.cookie,
 }));
+vi.mock("@/bootstrap/agent-credentials", () => ({
+  getAgentCredentialStore: () => ({ everConfirmed: async () => false }),
+  admitCredentialLookup: () => true,
+  recordCredentialMiss: () => {},
+}));
 vi.mock("@/shared/env/server", () => ({
   serverEnv: () => ({ AUTH_SECRET: "test-secret-123456789012345678901234" }),
 }));

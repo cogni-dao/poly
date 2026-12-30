@@ -19,16 +19,16 @@
  */
 
 import {
-	GoalsProgressSchema,
-	MetricComputeInputSchema,
-	MetricHistoryInputSchema,
-	MetricHistorySchema,
-	MetricListInputSchema,
-	MetricListResponseSchema,
-	MetricObservationSchema,
-	MetricSnapshotSchema,
-	MetricViewSchema,
-} from "@cogni-dao/metrics/contracts";
+	confirmAgentCredentialOperation,
+	REVOCABLE_KEY_PREFIX,
+	revokeAgentCredentialOperation,
+	rotateAgentCredentialOperation,
+	upgradeAgentCredentialOperation,
+} from "@cogni/agent-grants/credentials";
+import {
+	agentAccessRequestCreateOperation,
+	agentAccessRequestListOperation,
+} from "@cogni/agent-grants/http";
 import {
 	knowledgeHistoryOperation,
 	workItemsArtifactGetOperation,
@@ -45,9 +45,16 @@ import {
 	workItemsReleaseOperation,
 } from "@cogni/node-contracts";
 import {
-	agentAccessRequestCreateOperation,
-	agentAccessRequestListOperation,
-} from "@cogni/agent-grants/http";
+	GoalsProgressSchema,
+	MetricComputeInputSchema,
+	MetricHistoryInputSchema,
+	MetricHistorySchema,
+	MetricListInputSchema,
+	MetricListResponseSchema,
+	MetricObservationSchema,
+	MetricSnapshotSchema,
+	MetricViewSchema,
+} from "@cogni-dao/metrics/contracts";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 // Imported from the discovery module directly, not the feature barrel: this
@@ -110,7 +117,11 @@ export async function GET(request: Request) {
 			},
 		},
 		registrationUrl: `${origin}/api/v1/agent/register`,
-		auth: { type: "bearer", keyPrefix: "cogni_ag_sk_v1_" },
+		auth: {
+			type: "bearer",
+			keyPrefix: "cogni_ag_sk_v1_",
+			revocableKeyPrefix: REVOCABLE_KEY_PREFIX,
+		},
 		workMergeReadinessContract: "work.merge-readiness.v1",
 		endpoints: {
 			openapi: `${origin}/openapi.json`,
@@ -188,6 +199,34 @@ export async function GET(request: Request) {
 					MetricComputeInputSchema.extend({ id: z.string() }),
 				),
 				outputSchema: z.toJSONSchema(MetricObservationSchema),
+			},
+			upgradeCredential: {
+				method: "POST",
+				endpoint: `${origin}/api/v1/agent/credentials/upgrade`,
+				auth: { type: "bearer" },
+				inputSchema: z.toJSONSchema(z.strictObject({})),
+				outputSchema: z.toJSONSchema(upgradeAgentCredentialOperation.output),
+			},
+			confirmCredential: {
+				method: "POST",
+				endpoint: `${origin}/api/v1/agent/credentials/confirm`,
+				auth: { type: "bearer" },
+				inputSchema: z.toJSONSchema(z.strictObject({})),
+				outputSchema: z.toJSONSchema(confirmAgentCredentialOperation.output),
+			},
+			rotateCredential: {
+				method: "POST",
+				endpoint: `${origin}/api/v1/agent/credentials/rotate`,
+				auth: { type: "bearer" },
+				inputSchema: z.toJSONSchema(z.strictObject({})),
+				outputSchema: z.toJSONSchema(rotateAgentCredentialOperation.output),
+			},
+			revokeCredential: {
+				method: "POST",
+				endpoint: `${origin}/api/v1/agent/credentials/revoke`,
+				auth: { type: "bearer" },
+				inputSchema: z.toJSONSchema(revokeAgentCredentialOperation.input),
+				outputSchema: z.toJSONSchema(revokeAgentCredentialOperation.output),
 			},
 			listOwnAgentAccessRequests: {
 				method: "GET",

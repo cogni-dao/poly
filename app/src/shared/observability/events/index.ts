@@ -76,6 +76,17 @@ export const EVENT_NAMES = {
 	AGENT_ROLE_REQUESTED: "agent_role.requested",
 	AGENT_ROLE_DENIED: "agent_role.denied",
 	AGENT_ROLES_UNAVAILABLE: "agent.roles.unavailable",
+	// Revocable v2 agent credentials (task.1791071437): userId/credentialId/routeId only; never keys, prefixes, hashes, or SQL messages.
+	AGENT_CREDENTIAL_UPGRADED: "agent.credential.upgraded",
+	AGENT_CREDENTIAL_ROTATED: "agent.credential.rotated",
+	AGENT_CREDENTIAL_CONFIRMED: "agent.credential.confirmed",
+	AGENT_CREDENTIAL_REVOKED: "agent.credential.revoked",
+	AGENT_CREDENTIAL_REFUSED: "agent.credential.refused",
+	AGENT_CREDENTIAL_STORE_UNAVAILABLE: "agent.credential.store_unavailable",
+	AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED:
+		"agent.credential.v1_superseded_denied",
+	AGENT_CREDENTIAL_INVALID_DENIED: "agent.credential.invalid_denied",
+	AGENT_CREDENTIAL_RATE_LIMITED: "agent.credential.rate_limited",
 	// Payer bindings and org accounts (AGENT_HOST_EVENTS since agent-grants 0.14.0). Poly wires neither yet, so neither emits today.
 	PAYER_BOUND: "payer.bound",
 	PAYER_REVOKED: "payer.revoked",

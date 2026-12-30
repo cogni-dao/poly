@@ -11,6 +11,7 @@
  * @public
  */
 
+import { formatRevocableKey } from "@cogni/agent-grants/credentials";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -324,6 +325,34 @@ describe("proxy — API route protection", () => {
 
 		expect(res.status).toBe(200);
 		expect(mockGetToken).not.toHaveBeenCalled();
+	});
+
+	it("allows well-formed v2 bearer (case-insensitive scheme) and rejects bad-checksum v2 bearer at perimeter", async () => {
+		mockGetToken.mockResolvedValue(null);
+		const validV2 = formatRevocableKey("a".repeat(43));
+		const okRes = await proxy(
+			new NextRequest(new URL("/api/v1/agent/me", "http://localhost:3000"), {
+				headers: { authorization: `bEaReR   ${validV2}` },
+			}),
+		);
+		expect(okRes.status).toBe(200);
+		expect(mockGetToken).not.toHaveBeenCalled();
+
+		const badV2 = `${validV2.slice(0, -1)}${validV2.endsWith("A") ? "B" : "A"}`;
+		const badRes = await proxy(
+			new NextRequest(new URL("/api/v1/agent/me", "http://localhost:3000"), {
+				headers: { authorization: `Bearer ${badV2}` },
+			}),
+		);
+		expect(badRes.status).toBe(401);
+		expect(mockLoggerInfo).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "auth.perimeter.denied",
+				reason: "bad_key_format",
+				status: 401,
+			}),
+			"auth.perimeter.denied",
+		);
 	});
 });
 

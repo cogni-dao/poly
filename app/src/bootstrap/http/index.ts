@@ -18,9 +18,11 @@ import { publicApiLimiter } from "./rateLimiter";
 import { makeWrapPublicRoute, type PublicRouteConfig } from "./wrapPublicRoute";
 
 export {
-  extractClientIp,
-  publicApiLimiter,
-  TokenBucketRateLimiter,
+	credentialLookupLimiter,
+	extractClientIp,
+	extractEdgeClientIp,
+	publicApiLimiter,
+	TokenBucketRateLimiter,
 } from "./rateLimiter";
 export { wrapRouteHandlerWithLogging } from "./wrapRouteHandlerWithLogging";
 
@@ -44,59 +46,59 @@ let _initPromise: Promise<void> | null = null;
  * );
  */
 export function wrapPublicRoute<TContext = unknown>(
-  config: PublicRouteConfig,
-  handler: Parameters<ReturnType<typeof makeWrapPublicRoute>>[1]
+	config: PublicRouteConfig,
+	handler: Parameters<ReturnType<typeof makeWrapPublicRoute>>[1],
 ): (request: NextRequest, context?: TContext) => Promise<Response> {
-  // Return handler that defers container init to first request
-  return async (
-    request: NextRequest,
-    context?: TContext
-  ): Promise<Response> => {
-    // Concurrency-safe lazy init
-    if (!_wrapPublicRoute) {
-      _initPromise ??= (async () => {
-        // Dynamic import: breaks Turbopack's per-route static module graph tracing (spike.0203)
-        const { getContainer } = await import("@/bootstrap/container");
-        const container = getContainer();
-        _wrapPublicRoute = makeWrapPublicRoute({
-          rateLimitBypass: container.config.rateLimitBypass,
-          rateLimiter: publicApiLimiter,
-          DEPLOY_ENVIRONMENT: container.config.DEPLOY_ENVIRONMENT,
-        });
-      })();
-      try {
-        await _initPromise;
-      } catch (bootError) {
-        // Reset promise so next request retries init (container may recover)
-        _initPromise = null;
-        const fallbackLog = makeLogger({ component: "wrapPublicRoute" });
-        fallbackLog.error(
-          {
-            errorCode: "CONTAINER_INIT_FAILED",
-            err:
-              bootError instanceof Error
-                ? bootError.message
-                : String(bootError),
-          },
-          "container initialization failed — returning 503"
-        );
-        return new NextResponse(
-          JSON.stringify({
-            status: "error",
-            reason: "CONTAINER_INIT_FAILED",
-            message:
-              bootError instanceof Error
-                ? bootError.message
-                : "Unknown container initialization error",
-          }),
-          {
-            status: 503,
-            headers: { "content-type": "application/json" },
-          }
-        );
-      }
-    }
-    if (!_wrapPublicRoute) throw new Error("wrapPublicRoute init failed");
-    return _wrapPublicRoute(config, handler)(request, context);
-  };
+	// Return handler that defers container init to first request
+	return async (
+		request: NextRequest,
+		context?: TContext,
+	): Promise<Response> => {
+		// Concurrency-safe lazy init
+		if (!_wrapPublicRoute) {
+			_initPromise ??= (async () => {
+				// Dynamic import: breaks Turbopack's per-route static module graph tracing (spike.0203)
+				const { getContainer } = await import("@/bootstrap/container");
+				const container = getContainer();
+				_wrapPublicRoute = makeWrapPublicRoute({
+					rateLimitBypass: container.config.rateLimitBypass,
+					rateLimiter: publicApiLimiter,
+					DEPLOY_ENVIRONMENT: container.config.DEPLOY_ENVIRONMENT,
+				});
+			})();
+			try {
+				await _initPromise;
+			} catch (bootError) {
+				// Reset promise so next request retries init (container may recover)
+				_initPromise = null;
+				const fallbackLog = makeLogger({ component: "wrapPublicRoute" });
+				fallbackLog.error(
+					{
+						errorCode: "CONTAINER_INIT_FAILED",
+						err:
+							bootError instanceof Error
+								? bootError.message
+								: String(bootError),
+					},
+					"container initialization failed — returning 503",
+				);
+				return new NextResponse(
+					JSON.stringify({
+						status: "error",
+						reason: "CONTAINER_INIT_FAILED",
+						message:
+							bootError instanceof Error
+								? bootError.message
+								: "Unknown container initialization error",
+					}),
+					{
+						status: 503,
+						headers: { "content-type": "application/json" },
+					},
+				);
+			}
+		}
+		if (!_wrapPublicRoute) throw new Error("wrapPublicRoute init failed");
+		return _wrapPublicRoute(config, handler)(request, context);
+	};
 }

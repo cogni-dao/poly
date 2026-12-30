@@ -6,8 +6,9 @@
  * Purpose: Next.js 16 proxy (formerly middleware) for route protection.
  * Scope: Root-level proxy. Enforces session auth on /api/v1/* routes and page-level routing (redirect unauthenticated users away from app routes, redirect authenticated users from landing to /chat). Does not handle public infrastructure endpoints (e.g., /api/metrics, /api/health).
  * Invariants: /api/v1/public/* accessible without auth; /api/v1/* with cogni_ag_sk_v1_ bearer
- *   passes through (route handler validates token); other /api/v1/* require session.
- *   Single authority for auth routing — no client-side redirect logic.
+ *   passes through (route handler validates token); a revocable-key bearer (`cogni_ag_sk_v2_`) passes
+ *   only when its shape and checksum hold (else 401 `bad_key_format` here before any DB read);
+ *   other /api/v1/* require session. Single authority for auth routing — no client-side redirect logic.
  * Side-effects: none
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md
  * @public
@@ -16,6 +17,10 @@
 /* eslint-disable boundaries/no-unknown-files */
 
 import { randomUUID } from "node:crypto";
+import {
+	isRevocableKey,
+	isWellFormedRevocableKey,
+} from "@cogni/agent-grants/credentials";
 import { type NextRequest, NextResponse } from "next/server";
 import { getToken } from "next-auth/jwt";
 
@@ -64,7 +69,13 @@ function isAppRoute(pathname: string): boolean {
 	);
 }
 
-const AGENT_BEARER_PREFIX = "Bearer cogni_ag_sk_v1_";
+const SIGNED_AGENT_KEY_PREFIX = "cogni_ag_sk_v1_";
+
+function extractBearerToken(authHeader: string | null): string | null {
+	if (!authHeader?.toLowerCase().startsWith("bearer ")) return null;
+	const token = authHeader.slice(7).trimStart();
+	return token || null;
+}
 
 function isPublicApiRoute(pathname: string): boolean {
 	// Agent register is the one bootstrap seam left open: register → key →
@@ -94,18 +105,30 @@ function isAgentApiRoute(pathname: string): boolean {
 }
 
 /**
- * A service assertion is a compact JWT (three base64url segments after `Bearer `).
+ * A service assertion is a compact JWT (three base64url segments).
  * The route's identity resolver verifies it against trusted homes in `.cogni/service-links.yaml`.
  */
-const SERVICE_ASSERTION_BEARER =
-	/^Bearer [A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
+const SERVICE_ASSERTION_TOKEN =
+	/^[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
+
+/**
+ * A revocable-key bearer whose shape or checksum fails (CHECKSUM_BEFORE_DB).
+ * Refused at the perimeter before reaching any route handler or DB pool.
+ */
+function hasMalformedRevocableBearer(req: NextRequest): boolean {
+	const token = extractBearerToken(req.headers.get("authorization"));
+	return (
+		token !== null && isRevocableKey(token) && !isWellFormedRevocableKey(token)
+	);
+}
 
 function hasAgentBearer(req: NextRequest): boolean {
-	const authorization = req.headers.get("authorization");
+	const token = extractBearerToken(req.headers.get("authorization"));
 	return (
-		authorization !== null &&
-		(authorization.startsWith(AGENT_BEARER_PREFIX) ||
-			SERVICE_ASSERTION_BEARER.test(authorization))
+		token !== null &&
+		(token.startsWith(SIGNED_AGENT_KEY_PREFIX) ||
+			isRevocableKey(token) ||
+			SERVICE_ASSERTION_TOKEN.test(token))
 	);
 }
 
@@ -129,7 +152,7 @@ function perimeterLog(): ReturnType<typeof makeLogger> {
 }
 
 /** Why an unauthenticated /api/v1 request was rejected at the perimeter. */
-type PerimeterDenyReason = "no_session" | "no_auth_secret";
+type PerimeterDenyReason = "no_session" | "no_auth_secret" | "bad_key_format";
 
 function logPerimeterDenial(
 	req: NextRequest,
@@ -398,6 +421,10 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	// Allow public namespace without authentication
 	if (isPublicApi) {
 		return passNext();
+	}
+
+	if (isAgentApiRoute(pathname) && hasMalformedRevocableBearer(req)) {
+		return denyAtPerimeter(req, "bad_key_format", started);
 	}
 
 	// Resolve token once — reused for both page and API checks.
