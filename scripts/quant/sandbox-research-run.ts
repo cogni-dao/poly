@@ -36,7 +36,7 @@ import {
 const DEFAULT_ORIGIN = "https://poly.cognidao.org";
 const DEFAULT_POLL_MS = 5_000;
 const DEFAULT_MAX_WAIT_S = 1_200;
-const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 55_000;
 const MAX_HTTP_BYTES = 2 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
@@ -286,7 +286,18 @@ async function readBoundedJson(res: Response): Promise<unknown> {
 		if (Buffer.byteLength(text, "utf8") > MAX_HTTP_BYTES) {
 			throw new ResearchCliError("response body exceeds size cap");
 		}
-		return text.length > 0 ? JSON.parse(text) : {};
+		if (text.length === 0) return {};
+		try {
+			return JSON.parse(text);
+		} catch (err) {
+			if (!res.ok) {
+				return {
+					error: `http_${res.status}`,
+					message: scrubBacktestOutput(text, 256),
+				};
+			}
+			throw err;
+		}
 	}
 	const reader = res.body.getReader();
 	const chunks: Uint8Array[] = [];
@@ -308,7 +319,18 @@ async function readBoundedJson(res: Response): Promise<unknown> {
 	const text = Buffer.concat(
 		chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
 	).toString("utf8");
-	return text.length > 0 ? JSON.parse(text) : {};
+	if (text.length === 0) return {};
+	try {
+		return JSON.parse(text);
+	} catch (err) {
+		if (!res.ok) {
+			return {
+				error: `http_${res.status}`,
+				message: scrubBacktestOutput(text, 256),
+			};
+		}
+		throw err;
+	}
 }
 
 function extractHttpError(body: unknown, status: number): string {
@@ -339,6 +361,9 @@ function printStatusSummary(
 		`runId=${s.runId} status=${s.status} phase=${s.phase} slot=${s.slot ?? "-"} exitCode=${s.exitCode ?? "-"} durationS=${s.durationSeconds ?? "-"} peakRssMb=${s.peakRssMb ?? "-"}${s.errorCode ? ` errorCode=${s.errorCode}` : ""}`,
 	);
 	if (s.message) stdout(`message=${s.message}`);
+	if (s.resultTruncated) {
+		stdout(`resultTruncated=true resultBytes=${s.resultBytes ?? "-"}`);
+	}
 	if (s.resultJson !== null && s.resultJson !== undefined) {
 		stdout(`resultJson=${JSON.stringify(s.resultJson)}`);
 	}

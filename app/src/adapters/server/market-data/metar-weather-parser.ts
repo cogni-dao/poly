@@ -93,6 +93,38 @@ export function getVerifiedIcaoTimezone(icao: string): string | null {
 	return VERIFIED_ICAO_TIMEZONES[key] ?? null;
 }
 
+/**
+ * Returns the verified station UTC offset in integer minutes (`-720..840`) at
+ * `utcMs` (DST-aware), or `null` for unverified ICAOs or invalid timestamps.
+ * Never guesses UTC+0 for unknown stations.
+ */
+export function getVerifiedIcaoUtcOffsetMin(
+	icao: string,
+	utcMs: number,
+): number | null {
+	if (!Number.isFinite(utcMs)) return null;
+	const key = icao.trim().toUpperCase();
+	if (!Object.hasOwn(VERIFIED_ICAO_TIMEZONES, key)) return null;
+	const timeZone = VERIFIED_ICAO_TIMEZONES[key];
+	if (!timeZone) return null;
+	const secMs = Math.floor(utcMs / 1_000) * 1_000;
+	const parts = getLocalDateParts(secMs, timeZone);
+	if (!parts) return null;
+	const localAsUtc = Date.UTC(
+		parts.year,
+		parts.month - 1,
+		parts.day,
+		parts.hour,
+		parts.minute,
+		parts.second,
+	);
+	const offsetMin = Math.round((localAsUtc - secMs) / 60_000);
+	if (!Number.isInteger(offsetMin) || offsetMin < -720 || offsetMin > 840) {
+		return null;
+	}
+	return offsetMin === 0 ? 0 : offsetMin;
+}
+
 interface LocalDateParts {
 	readonly year: number;
 	readonly month: number;
@@ -231,6 +263,7 @@ function computeStationDayStartUtcMs(
 }
 
 export type WeatherTempUnit = "C" | "F";
+export type WeatherBracketKind = "below" | "range" | "exact" | "above";
 export type MetarFeedSource = "awc" | "tgftp";
 
 export interface WeatherLocalDayWindow {
@@ -255,6 +288,18 @@ export interface MetarRawObservation {
 	readonly tempC: number;
 	readonly isSpeci: boolean;
 }
+
+export interface WeatherBracketBounds {
+	readonly unit: WeatherTempUnit;
+	readonly kind: WeatherBracketKind;
+	readonly bracketLabel: string;
+	readonly bracketMinInclusive: number | null;
+	readonly bracketMaxInclusive: number | null;
+}
+
+export interface WeatherFullMarketSpec
+	extends WeatherLocalDayWindow,
+		WeatherBracketBounds {}
 
 export interface RawMetarRecord {
 	readonly icaoId?: string | null;
@@ -302,15 +347,144 @@ const TO_RANGE_RE =
 const STRICT_BELOW_RE = /\b(?:below|under)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const INCLUSIVE_BELOW_RE =
 	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:below|less|lower))\b/i;
+const STRICT_ABOVE_RE = /\b(?:above|over)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const INCLUSIVE_ABOVE_RE =
+	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:higher|above|more)|\+)/i;
+const METAR_INCLUSIVE_ABOVE_RE =
 	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:higher|above|more)|\+)|\bat\s+least\s+(-?\d+)\s*°?\s*([CF])\b/i;
-const STRICT_ABOVE_RE =
+const METAR_STRICT_ABOVE_RE =
 	/\b(?:above|over|higher\s+than)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const STANDALONE_TEMP_RE =
 	/^\s*(-?\d+)\s*°?\s*([CF])\s*$|(?:\bbe\s+)(-?\d+)\s*°?\s*([CF])\b/i;
 
 function normalizeMinus(text: string): string {
 	return text.replace(/[−–—]/g, "-");
+}
+
+/**
+ * Parses all four Polymarket daily airport-METAR bracket kinds (`below`,
+ * `range`, `exact`, and top-tail `above`). Distinct from `parseBracketUpperBound`
+ * so `parseWeatherMarketSpec()` keeps returning `null` for top-tail markets.
+ */
+export function parseWeatherBracketBounds(
+	rawText: string,
+): WeatherBracketBounds | null {
+	const label = rawText.trim();
+	const text = normalizeMinus(label);
+	if (!text) return null;
+
+	const betweenMatch = BETWEEN_RANGE_RE.exec(text);
+	if (betweenMatch) {
+		const low = Number(betweenMatch[1]);
+		const unit1 = betweenMatch[2]?.toUpperCase() as WeatherTempUnit | undefined;
+		const high = Number(betweenMatch[3]);
+		const unit2 = betweenMatch[4]?.toUpperCase() as WeatherTempUnit;
+		if (unit1 && unit1 !== unit2) return null;
+		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
+			return null;
+		}
+		return {
+			unit: unit2,
+			kind: "range",
+			bracketLabel: label,
+			bracketMinInclusive: low,
+			bracketMaxInclusive: high,
+		};
+	}
+
+	const toMatch = TO_RANGE_RE.exec(text);
+	if (toMatch) {
+		const low = Number(toMatch[1]);
+		const unit1 = toMatch[2]?.toUpperCase() as WeatherTempUnit | undefined;
+		const high = Number(toMatch[3]);
+		const unit2 = toMatch[4]?.toUpperCase() as WeatherTempUnit;
+		if (unit1 && unit1 !== unit2) return null;
+		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
+			return null;
+		}
+		return {
+			unit: unit2,
+			kind: "range",
+			bracketLabel: label,
+			bracketMinInclusive: low,
+			bracketMaxInclusive: high,
+		};
+	}
+
+	const strictBelow = STRICT_BELOW_RE.exec(text);
+	if (strictBelow) {
+		const val = Number(strictBelow[1]);
+		const unit = strictBelow[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return {
+			unit,
+			kind: "below",
+			bracketLabel: label,
+			bracketMinInclusive: null,
+			bracketMaxInclusive: val - 1,
+		};
+	}
+
+	const inclusiveBelow = INCLUSIVE_BELOW_RE.exec(text);
+	if (inclusiveBelow) {
+		const val = Number(inclusiveBelow[1]);
+		const unit = inclusiveBelow[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return {
+			unit,
+			kind: "below",
+			bracketLabel: label,
+			bracketMinInclusive: null,
+			bracketMaxInclusive: val,
+		};
+	}
+
+	const inclusiveAbove = INCLUSIVE_ABOVE_RE.exec(text);
+	if (inclusiveAbove) {
+		const val = Number(inclusiveAbove[1]);
+		const unit = inclusiveAbove[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return {
+			unit,
+			kind: "above",
+			bracketLabel: label,
+			bracketMinInclusive: val,
+			bracketMaxInclusive: null,
+		};
+	}
+
+	const strictAbove = STRICT_ABOVE_RE.exec(text);
+	if (strictAbove) {
+		const val = Number(strictAbove[1]);
+		const unit = strictAbove[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return {
+			unit,
+			kind: "above",
+			bracketLabel: label,
+			bracketMinInclusive: val + 1,
+			bracketMaxInclusive: null,
+		};
+	}
+
+	const standalone = STANDALONE_TEMP_RE.exec(text);
+	if (standalone) {
+		const rawVal = standalone[1] ?? standalone[3];
+		const rawUnit = (standalone[2] ?? standalone[4])?.toUpperCase() as
+			| WeatherTempUnit
+			| undefined;
+		const val = Number(rawVal);
+		if (!Number.isFinite(val) || !rawUnit) return null;
+		return {
+			unit: rawUnit,
+			kind: "exact",
+			bracketLabel: label,
+			bracketMinInclusive: val,
+			bracketMaxInclusive: val,
+		};
+	}
+
+	return null;
 }
 
 function parseBracketUpperBound(
@@ -429,7 +603,7 @@ export function parseMetarBracketBounds(
 		return { unit, minInclusive: null, maxInclusive: val };
 	}
 
-	const inclusiveAbove = INCLUSIVE_ABOVE_RE.exec(text);
+	const inclusiveAbove = METAR_INCLUSIVE_ABOVE_RE.exec(text);
 	if (inclusiveAbove) {
 		const rawVal = inclusiveAbove[1] ?? inclusiveAbove[3];
 		const rawUnit = (inclusiveAbove[2] ?? inclusiveAbove[4])?.toUpperCase() as
@@ -440,7 +614,7 @@ export function parseMetarBracketBounds(
 		return { unit: rawUnit, minInclusive: val, maxInclusive: null };
 	}
 
-	const strictAbove = STRICT_ABOVE_RE.exec(text);
+	const strictAbove = METAR_STRICT_ABOVE_RE.exec(text);
 	if (strictAbove) {
 		const val = Number(strictAbove[1]);
 		const unit = strictAbove[2]?.toUpperCase() as WeatherTempUnit;
@@ -574,11 +748,37 @@ export function parseWeatherMarketSpec(args: {
 	};
 }
 
-export function parseRoutineMetarTenthsC(obs: RawMetarRecord): number | null {
-	if (obs.metarType?.trim().toUpperCase() === "SPECI") return null;
-	const rawOb = obs.rawOb ?? "";
-	if (rawOb && SPECI_PREFIX_RE.test(rawOb)) return null;
+/**
+ * Parses a Polymarket daily METAR weather market including top-tail `above`
+ * brackets for `poly.metar-lock` and `metar-weather-ranker`. Leaves
+ * `parseWeatherMarketSpec()` unchanged for rewards floor consumers.
+ */
+export function parseWeatherFullMarketSpec(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}): WeatherFullMarketSpec | null {
+	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
+	if (!dayWindow) return null;
 
+	const title = args.groupItemTitle?.trim();
+	const bracket =
+		(title ? parseWeatherBracketBounds(title) : null) ??
+		(args.question ? parseWeatherBracketBounds(args.question) : null);
+	if (!bracket) return null;
+
+	return {
+		...dayWindow,
+		...bracket,
+	};
+}
+
+/**
+ * Extracts METAR temperature in integer tenths of °C (RMK `T`-group > body temp
+ * > numeric `obs.temp`) without dropping `SPECI` records.
+ */
+export function parseMetarTempTenthsC(obs: RawMetarRecord): number | null {
+	const rawOb = obs.rawOb ?? "";
 	if (rawOb) {
 		const rmkIdx = rawOb.search(RMK_SPLIT_RE);
 		const body = rmkIdx >= 0 ? rawOb.slice(0, rmkIdx) : rawOb;
@@ -614,6 +814,13 @@ export function parseRoutineMetarTenthsC(obs: RawMetarRecord): number | null {
 		return tenths === 0 ? 0 : tenths;
 	}
 	return null;
+}
+
+export function parseRoutineMetarTenthsC(obs: RawMetarRecord): number | null {
+	if (obs.metarType?.trim().toUpperCase() === "SPECI") return null;
+	const rawOb = obs.rawOb ?? "";
+	if (rawOb && SPECI_PREFIX_RE.test(rawOb)) return null;
+	return parseMetarTempTenthsC(obs);
 }
 
 /**

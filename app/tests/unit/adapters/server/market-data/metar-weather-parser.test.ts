@@ -17,8 +17,14 @@ import {
 	detectFixedCadenceMinutes,
 	filterRoutineCadenceRecords,
 	getVerifiedIcaoTimezone,
+	getVerifiedIcaoUtcOffsetMin,
+	parseMetarTempTenthsC,
+	parseRoutineMetarTenthsC,
 	parseTgftpMetar,
+	parseWeatherBracketBounds,
+	parseWeatherFullMarketSpec,
 	parseWeatherLocalDayWindow,
+	parseWeatherMarketSpec,
 	type RawMetarRecord,
 	VERIFIED_ICAO_TIMEZONES,
 } from "@/adapters/server/market-data/metar-weather-parser";
@@ -424,5 +430,117 @@ describe("METAR 61-ICAO map, MMMX-safe cadence filter, TGFTP & snapshot (task.17
 			priorAcceptedHighTenthsC: 140,
 		});
 		expect(glitch).toBeNull();
+	});
+});
+
+describe("metar-lock shared parser additions (task.1791071430)", () => {
+	it("parses all 4 bracket kinds incl. top-tail above & negative ranges while keeping parseWeatherMarketSpec unchanged", () => {
+		expect(parseWeatherBracketBounds("10°C or below")).toEqual({
+			unit: "C",
+			kind: "below",
+			bracketLabel: "10°C or below",
+			bracketMinInclusive: null,
+			bracketMaxInclusive: 10,
+		});
+		expect(parseWeatherBracketBounds("below 40°F")).toEqual({
+			unit: "F",
+			kind: "below",
+			bracketLabel: "below 40°F",
+			bracketMinInclusive: null,
+			bracketMaxInclusive: 39,
+		});
+		expect(parseWeatherBracketBounds("−5 to −1°C")).toEqual({
+			unit: "C",
+			kind: "range",
+			bracketLabel: "−5 to −1°C",
+			bracketMinInclusive: -5,
+			bracketMaxInclusive: -1,
+		});
+		expect(parseWeatherBracketBounds("12°C")).toEqual({
+			unit: "C",
+			kind: "exact",
+			bracketLabel: "12°C",
+			bracketMinInclusive: 12,
+			bracketMaxInclusive: 12,
+		});
+		expect(parseWeatherBracketBounds("20°C or higher")).toEqual({
+			unit: "C",
+			kind: "above",
+			bracketLabel: "20°C or higher",
+			bracketMinInclusive: 20,
+			bracketMaxInclusive: null,
+		});
+		expect(parseWeatherBracketBounds("above 20°C")).toEqual({
+			unit: "C",
+			kind: "above",
+			bracketLabel: "above 20°C",
+			bracketMinInclusive: 21,
+			bracketMaxInclusive: null,
+		});
+		expect(parseWeatherBracketBounds("85°F+")).toEqual({
+			unit: "F",
+			kind: "above",
+			bracketLabel: "85°F+",
+			bracketMinInclusive: 85,
+			bracketMaxInclusive: null,
+		});
+
+		const aboveArgs = {
+			resolutionSource: metarUrl("KLGA", "2026-12-27T08:00:00Z"),
+			groupItemTitle: "44°F or higher",
+			question: "Will the highest temperature in NYC be 44°F or higher?",
+		};
+		// ABSENT_IS_OLD: rewards floor parser still returns null on top-tail brackets.
+		expect(parseWeatherMarketSpec(aboveArgs)).toBeNull();
+		expect(parseWeatherFullMarketSpec(aboveArgs)).toEqual({
+			icao: "KLGA",
+			dayStartUtcMs: Date.parse("2026-12-26T05:00:00.000Z"),
+			dayEndUtcMs: Date.parse("2026-12-27T05:00:00.000Z"),
+			unit: "F",
+			kind: "above",
+			bracketLabel: "44°F or higher",
+			bracketMinInclusive: 44,
+			bracketMaxInclusive: null,
+		});
+	});
+
+	it("returns DST-aware verified ICAO UTC offsets and fails closed for unknown ICAOs", () => {
+		expect(
+			getVerifiedIcaoUtcOffsetMin("KLGA", Date.parse("2026-12-26T18:00:00Z")),
+		).toBe(-300);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("klga", Date.parse("2026-07-15T18:00:00Z")),
+		).toBe(-240);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("VILK", Date.parse("2026-12-26T18:00:00Z")),
+		).toBe(330);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("EGLC", Date.parse("2026-12-26T12:00:00Z")),
+		).toBe(0);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("EGLC", Date.parse("2026-07-15T12:00:00Z")),
+		).toBe(60);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("NZWN", Date.parse("2026-12-26T12:00:00Z")),
+		).toBe(780);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("NZWN", Date.parse("2026-07-15T12:00:00Z")),
+		).toBe(720);
+		expect(
+			getVerifiedIcaoUtcOffsetMin("ZZZZ", Date.parse("2026-12-26T12:00:00Z")),
+		).toBeNull();
+		expect(getVerifiedIcaoUtcOffsetMin("__proto__", 0)).toBeNull();
+		expect(getVerifiedIcaoUtcOffsetMin("KLGA", Number.NaN)).toBeNull();
+	});
+
+	it("parses SPECI temp in parseMetarTempTenthsC while parseRoutineMetarTenthsC still drops SPECI", () => {
+		const speci: RawMetarRecord = {
+			icaoId: "KLGA",
+			obsTime: Math.floor(Date.parse("2026-12-26T18:55:00Z") / 1_000),
+			metarType: "SPECI",
+			rawOb: "SPECI KLGA 261855Z 09/02 RMK AO2 T00940022",
+		};
+		expect(parseMetarTempTenthsC(speci)).toBe(94);
+		expect(parseRoutineMetarTenthsC(speci)).toBeNull();
 	});
 });
