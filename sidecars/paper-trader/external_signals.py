@@ -68,6 +68,7 @@ BINANCE_SUPPORTED_SYMBOLS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT
 
 DEFAULT_DERIBIT_BASE_URL = "https://www.deribit.com"
 DERIBIT_POLL_SECONDS = 60.0
+DERIBIT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DERIBIT_MAX_EXPIRIES = 3
 DERIBIT_MAX_STRIKES_PER_EXPIRY = 25
 DERIBIT_MIN_EXPIRY_LEAD_MS = 30 * 60_000
@@ -753,6 +754,8 @@ def _parse_deribit_option_surface_records(
         parts = name.split("-")
         if len(parts) != 4:
             continue
+        if parts[0].strip().upper() != currency.strip().upper():
+            continue
         exp = parts[1].strip().upper()
         cp = parts[3].strip().upper()
         if cp not in ("C", "P"):
@@ -808,8 +811,9 @@ def _parse_deribit_option_surface_records(
         chain = by_exp[exp]
         if not chain:
             continue
-        spot = chain[0]["spot"]
-        underlying_index = chain[0]["underlying_index"]
+        ref_row = max(chain, key=lambda r: r["creation_ms"] or 0)
+        spot = ref_row["spot"]
+        underlying_index = ref_row["underlying_index"]
         # Pick one OTM-convention contract per strike (P for K < F, C for K >= F; fallback to other side).
         by_strike: dict[float, dict[str, dict[str, Any]]] = {}
         for row in chain:
@@ -880,12 +884,14 @@ class DeribitOptionsSignalSource:
         poll_seconds: float = DERIBIT_POLL_SECONDS,
         max_expiries: int = DERIBIT_MAX_EXPIRIES,
         max_strikes: int = DERIBIT_MAX_STRIKES_PER_EXPIRY,
+        max_response_bytes: int = DERIBIT_MAX_RESPONSE_BYTES,
         wall_ms: Optional[Callable[[], int]] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.poll_seconds = poll_seconds
         self.max_expiries = max(1, int(max_expiries))
         self.max_strikes = max(1, int(max_strikes))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
         self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
 
     @classmethod
@@ -929,7 +935,8 @@ class DeribitOptionsSignalSource:
             url = f"{self.base_url}/api/v2/public/get_book_summary_by_currency?{qs}"
             raw: Optional[bytes] = None
             try:
-                raw = await _read_bounded_bytes(client, url, max_bytes, label="deribit_options")
+                bound = min(max_bytes, self.max_response_bytes)
+                raw = await _read_bounded_bytes(client, url, bound, label="deribit_options")
                 receipt_ms = self._wall_ms()
                 parsed = await asyncio.to_thread(
                     _parse_deribit_option_surface_records,
@@ -1031,10 +1038,11 @@ class ExternalSignalManager:
     def _source_key(self, source: Any) -> str:
         return f"{source.name}:{source.signal_type}"
 
-    def _control_rows_under_pressure(self) -> bool:
+    def _control_rows_under_pressure(self, *, force: bool = False) -> bool:
         now = self._mono()
         if (
-            self._last_row_check_mono is not None
+            not force
+            and self._last_row_check_mono is not None
             and now - self._last_row_check_mono < self._control_row_check_interval_s
         ):
             return self._rows_pressured
@@ -1062,8 +1070,8 @@ class ExternalSignalManager:
             self._rows_pressured = False
         return self._rows_pressured
 
-    def _is_under_pressure(self) -> bool:
-        return self._feed_under_pressure() or self._control_rows_under_pressure()
+    def _is_under_pressure(self, *, force_row_check: bool = False) -> bool:
+        return self._feed_under_pressure() or self._control_rows_under_pressure(force=force_row_check)
 
     def _emit_stream_record(self, skey: str, rec: ExternalSignalRecord) -> bool:
         """Event-loop-thread emit hook for `StreamingExternalSignalSource`."""
@@ -1163,8 +1171,8 @@ class ExternalSignalManager:
             )
             return {"active_keys": len(active), "emitted": 0, "deduped": 0, "error": state.last_error}
 
-        # Re-check pressure post-fetch so control rows never overflow; do not warm or dedupe skipped rows.
-        if self._is_under_pressure():
+        # Re-check pressure post-fetch (bypassing 1s WS cache) so control rows never overflow.
+        if self._is_under_pressure(force_row_check=True):
             state.skipped_pressure += 1
             state.next_poll_mono = self._mono() + min(15.0, float(source.poll_seconds))
             return {"active_keys": len(active), "emitted": 0, "deduped": 0, "skipped_pressure": True}

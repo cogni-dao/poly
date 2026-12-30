@@ -608,24 +608,27 @@ def test_binance_spot_source_validation_dedupe_and_control_row_pressure() -> Non
         called_urls.append(url)
         return _FakeResponse(json.dumps(raw_rows[:1]).encode(), status_code=200)
 
+    mono_t = [10.0]
     mgr = ext.ExternalSignalManager(
         sources=[bsrc],
         slate=_CryptoSlate(["BTCUSDT"]),
         recorder=p_rec,
         client_factory=lambda: _FakeClient(responder),
+        mono=lambda: mono_t[0],
     )
     pre = asyncio.run(mgr.poll_once(bsrc))
     assert pre.get("skipped_pressure") is True and pre["emitted"] == 0 and called_urls == []
     assert mgr.status()["sources"]["binance_spot:spot_ticker"]["skipped_pressure"] == 1
 
-    # Post-fetch pressure spike: fetch happens, emission skipped, key stays cold & undeduped.
+    # Post-fetch pressure spike within 1.0s cache window: force_row_check bypasses cache,
+    # fetch happens, emission skipped, key stays cold & undeduped.
     p_rec._row_bytes = 0
-    mgr._last_row_check_mono = None
+    mono_t[0] = 12.0  # advance past pre-check cache before this cycle
 
     def spike_responder(url: str) -> _FakeResponse:
         called_urls.append(url)
+        mono_t[0] = 12.4  # still < 1.0s since pre-fetch check
         p_rec._row_bytes = 4_500_000
-        mgr._last_row_check_mono = None
         return _FakeResponse(json.dumps(raw_rows[:1]).encode(), status_code=200)
 
     mgr._client_factory = lambda: _FakeClient(spike_responder)
@@ -661,9 +664,12 @@ def test_deribit_options_source_single_digit_expiry_otm_strikes_and_isolation() 
     now_ms = int(ext.datetime(2026, 12, 30, 7, 45, tzinfo=ext.timezone.utc).timestamp()) * 1000
     btc_chain = [
         # Valid 1JAN27 OTM put (< 50000) and call (>= 50000) + ITM counterparts + null bid/ask/oi.
-        {"instrument_name": "BTC-1JAN27-48000-P", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 65.0, "bid_price": None, "ask_price": 0.01, "mark_price": 0.009, "open_interest": None, "creation_timestamp": now_ms - 1000},
-        {"instrument_name": "BTC-1JAN27-48000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 66.0, "bid_price": 0.05, "ask_price": 0.06, "mark_price": 0.055, "open_interest": 10.0, "creation_timestamp": now_ms - 500},
-        {"instrument_name": "BTC-1JAN27-50000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 60.0, "bid_price": 0.02, "ask_price": 0.022, "mark_price": 0.021, "open_interest": 50.0, "creation_timestamp": now_ms - 200},
+        # Older row carries stale spot (49000.0); freshest creation_timestamp carries 50000.0.
+        {"instrument_name": "BTC-1JAN27-48000-P", "underlying_price": 49000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 65.0, "bid_price": None, "ask_price": 0.01, "mark_price": 0.009, "open_interest": None, "creation_timestamp": now_ms - 1000},
+        {"instrument_name": "BTC-1JAN27-48000-C", "underlying_price": 49500.0, "underlying_index": "BTC-1JAN27", "mark_iv": 66.0, "bid_price": 0.05, "ask_price": 0.06, "mark_price": 0.055, "open_interest": 10.0, "creation_timestamp": now_ms - 500},
+        {"instrument_name": "BTC-1JAN27-50000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 60.0, "bid_price": 0.02, "ask_price": 0.022, "mark_price": 0.021, "open_interest": 50.0, "creation_timestamp": now_ms - 50},
+        # Mismatched currency row must be ignored.
+        {"instrument_name": "ETH-1JAN27-50000-C", "underlying_price": 3000.0, "underlying_index": "ETH-1JAN27", "mark_iv": 70.0, "bid_price": 0.01, "ask_price": 0.02, "mark_price": 0.015, "open_interest": 99.0, "creation_timestamp": now_ms},
         # Crossed strike must be rejected.
         {"instrument_name": "BTC-1JAN27-52000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 62.0, "bid_price": 0.03, "ask_price": 0.02, "mark_price": 0.025, "open_interest": 5.0, "creation_timestamp": now_ms - 100},
         # Invalid date + too-soon expiry rejected.
@@ -716,3 +722,17 @@ def test_deribit_options_source_single_digit_expiry_otm_strikes_and_isolation() 
 
     iso_recs, iso_ok = asyncio.run(run_iso())
     assert len(iso_recs) == 1 and iso_ok == {"BTC"}
+    # Also verify DeribitOptionsSignalSource clamps max_bytes to self.max_response_bytes.
+    dsrc_small = ext.DeribitOptionsSignalSource(max_response_bytes=1024, wall_ms=lambda: now_ms)
+    big_body = json.dumps({"result": btc_chain}).encode()
+    assert len(big_body) > 1024
+
+    async def run_clamp() -> tuple[list[ext.ExternalSignalRecord], set[str]]:
+        async with _FakeClient(lambda _url: _FakeResponse(big_body, status_code=200)) as client:
+            return await dsrc_small.fetch(["BTC"], client, cold_keys=set(), max_bytes=10 * 1024 * 1024)
+
+    try:
+        asyncio.run(run_clamp())
+        raise AssertionError("expected oversized Deribit payload failure")
+    except RuntimeError as exc:
+        assert "deribit_options_all_failed" in str(exc)

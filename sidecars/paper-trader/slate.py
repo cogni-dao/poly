@@ -194,14 +194,14 @@ _CRYPTO_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("XRPUSDT", re.compile(r"\b(?:xrp|ripple)\b")),
 )
 _CRYPTO_UPDOWN_RE = re.compile(
-    r"\b(?:up or down|updown|5m|15m|1h|4h|5-minute|15-minute|5 min|15 min|1 hour|4 hour)\b"
+    r"\b(?:up[\s-]or[\s-]down|updown|5m|15m|1h|4h|5[\s-]minutes?|15[\s-]minutes?|5[\s-]min|15[\s-]min|1[\s-]hour|4[\s-]hour)\b"
 )
 _CRYPTO_HOURLY_RE = re.compile(
     r"(?:\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*(?:et|est|edt|utc|pt|pst|pdt)?\b|-\d{1,2}(?:am|pm)-et\b)",
     re.IGNORECASE,
 )
 _CRYPTO_BARRIER_RE = re.compile(
-    r"(?:\b(?:reach|hit|dip to|dip below|touch|drop to|fall to|pump to|above .* by |below .* by |all[\s-]time high|ath)\b"
+    r"(?:\b(?:reach|hit|dip to|dip below|touch|drop to|fall to|pump to|all[\s-]time high|ath)\b"
     r"|\b(?:what price will .* hit|hit-on-|dip-to-|reach-)\b|[↑↓]\s*\$?[\d,])",
     re.IGNORECASE,
 )
@@ -215,12 +215,16 @@ _CRYPTO_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _CRYPTO_ABOVE_RE = re.compile(
-    r"\b(?:above|below|greater than|less than|over|under)\s+\$?([\d,]+(?:\.\d+)?[kKmM]?)",
+    r"\b(?:above|below|greater than|less than|over|under)\s+\$([\d,]+(?:\.\d+)?[kKmM]?)(?!\s*%)",
+    re.IGNORECASE,
+)
+_CRYPTO_NON_PRICE_RE = re.compile(
+    r"\b(?:dominance|etf|inflows?|outflows?|market cap|tvl|tps|transactions?|hashrate|volume|fdv|supply|holders?|addresses?)\b",
     re.IGNORECASE,
 )
 _TWEET_TAG_SLUGS = frozenset({"tweets-markets", "tweets", "twitter", "x-posts"})
 _TWEET_MARKET_RE = re.compile(
-    r"(?:\btweets?\b|\btruth social\b|\bposts? on x\b|\belon[\s-]+musk[\s-]+(?:of[\s-]+)?tweets?\b)",
+    r"(?:\btweets?\b|\btruth social\b|\bposts?\b.{0,30}\bon x\b|\belon[\s-]+musk[\s-]+(?:of[\s-]+)?tweets?\b)",
     re.IGNORECASE,
 )
 _SPORTS_TAG_SLUGS = frozenset(
@@ -232,12 +236,17 @@ _SPORTS_TAG_SLUGS = frozenset(
     }
 )
 _ETHICS_BLOCK_RE = re.compile(
-    r"\b(?:ceasefire|military strike|airstrike|invade|invasion|bomb\b|missile|nuclear weapon|war with|"
-    r"assassinat|coup\b|fda\b|approval.*drug|phase [23] trial|merger|acquire|acquisition|takeover|buyout|"
-    r"ceo (?:step|resign|fire|leave|out|named)|indict|indictment|arrested|criminal charge|guilty|"
-    r"scotus|supreme court (?:rule|ruling|decision|overturn)|bachelor|bachelorette|survivor\b|big brother|"
-    r"love island|american idol|masked singer|rupaul|reality tv|grammy winner pre|oscars? leaked|"
-    r"pre-taped|spoiler|iran|israel|ukraine|russia|gaza|hamas|hezbollah|taiwan invasion|north korea)\b",
+    r"\b(?:"
+    r"ceasefires?|military strikes?|airstrikes?|invad(?:e|es|ed|ing)|invasions?|bomb(?:s|ed|ing|ings)?|"
+    r"missiles?|nuclear weapons?|war with|assassinat\w*|coups?|fda|approval.{0,40}drug|phase [23] trials?|"
+    r"mergers?|acquir(?:e|es|ed|ing)|acquisitions?|takeovers?|buyouts?|"
+    r"ceo (?:steps?|stepped|stepping|resigns?|resigned|resigning|fires?|fired|firing|leaves?|left|leaving|ousted|out|named)|"
+    r"indict\w*|arrest(?:s|ed|ing)?|criminal charges?|guilty|"
+    r"scotus|supreme court (?:rules?|ruled|ruling|rulings|decisions?|overturns?|overturned|overturning)|"
+    r"bachelor|bachelorette|survivor|big brother|love island|american idol|masked singer|rupaul|"
+    r"reality tv|grammy winners? pre|oscars? leaked|pre-taped|spoilers?|"
+    r"iran|israel|ukraine|russia|gaza|hamas|hezbollah|taiwan invasion|north korea"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -690,8 +699,12 @@ def classify_crypto_market(
     if horizon <= 0:
         return None
     combined_title = f"{question} {group_item_title}".strip()
+    if _CRYPTO_NON_PRICE_RE.search(combined_title):
+        return None
     text = f"{combined_title} {market_slug} {event_slug}".lower()
-    sym = _match_crypto_symbol(text)
+    sym = _match_crypto_symbol(f"{combined_title} {market_slug}")
+    if sym is None and not re.search(r"\bwill\b", question.lower()):
+        sym = _match_crypto_symbol(event_slug)
     if sym is None:
         return None
     if _CRYPTO_UPDOWN_RE.search(text) or _CRYPTO_HOURLY_RE.search(f"{question} {market_slug} {event_slug}"):
@@ -1255,6 +1268,10 @@ def negrisk_candidates_from_events(events: list[Any]) -> list[Candidate]:
         ev_tags = _extract_tag_slugs(event.get("tags"))
         if any(t in _SPORTS_TAG_SLUGS for t in ev_tags):
             continue
+        if any(t in {"weather", "temperature"} for t in ev_tags):
+            continue
+        if _WEATHER_CATEGORY_RE.search(_normalize_text(f"{ev_title} {ev_slug}")):
+            continue
         if is_tweet_market(ev_slug, ev_title, "", "", ev_tags):
             continue
         ev_desc_prefix = str(event.get("description") or "")[:MAX_ETHICS_DESC_CHARS]
@@ -1295,6 +1312,8 @@ def negrisk_candidates_from_events(events: list[Any]) -> list[Candidate]:
             if is_sports_market(ev_slug, mkt_slug, question, market.get("sportsMarketType")):
                 continue
             if _extract_awc_icao(market.get("resolutionSource")) is not None:
+                continue
+            if _WEATHER_CATEGORY_RE.search(_normalize_text(f"{question} {mkt_slug}")):
                 continue
             if is_tweet_market(ev_slug, ev_title, mkt_slug, question, ev_tags):
                 continue
@@ -1363,7 +1382,7 @@ def choose_negrisk(
     def event_sort_key(item: tuple[str, list[Candidate]]) -> tuple[int, int, int, float, str]:
         ev_slug, group = item
         sample = group[0]
-        end_s = sample.start_s
+        end_s = min((c.start_s for c in group if c.start_s > 0), default=0.0)
         unexpired = end_s > now_s
         near = unexpired and (end_s - now_s) <= NEGRISK_NEAR_HORIZON_SECONDS
         complete = sample.neg_risk_augmented is not True
@@ -1870,6 +1889,7 @@ def gamma_crypto_fetcher(
                     f"{cfg.gamma_url}/events?active=true&closed=false&tag_slug={tag}"
                     f"&limit={CRYPTO_EVENTS_PAGE_LIMIT}&order=volume24hr&ascending=false"
                 )
+                raw: Optional[bytes] = None
                 try:
                     if fetch_lock is not None:
                         async with fetch_lock:
@@ -1878,13 +1898,14 @@ def gamma_crypto_fetcher(
                         raw = await _read_bounded_bytes(client, url, cfg.crypto_events_max_bytes, label="gamma_crypto")
                     meta["bytes"] += len(raw)
                     page_events = await asyncio.to_thread(_slim_crypto_events_page, raw)
-                    del raw
                     slim_events.extend(page_events)
                     meta["pages"] += 1
-                    gc.collect()
-                    release_glibc_memory()
                 except Exception:  # noqa: BLE001 - isolate bad tag; keep already-slimmed events
                     meta["errors"] += 1
+                finally:
+                    raw = None
+                    gc.collect()
+                    release_glibc_memory()
         if meta["pages"] == 0 and not meta["cgroup_backoff"]:
             raise RuntimeError("gamma_crypto_unreachable")
         return slim_events, meta
@@ -1919,6 +1940,7 @@ def gamma_negrisk_fetcher(
                     f"{cfg.gamma_url}/events?active=true&closed=false&exclude_tag_id={GAMMA_SPORTS_TAG_ID}"
                     f"&limit={NEGRISK_EVENTS_PAGE_LIMIT}&offset={offset}&order=volume24hr&ascending=false"
                 )
+                raw: Optional[bytes] = None
                 try:
                     if fetch_lock is not None:
                         async with fetch_lock:
@@ -1927,14 +1949,15 @@ def gamma_negrisk_fetcher(
                         raw = await _read_bounded_bytes(client, url, cfg.negrisk_events_max_bytes, label="gamma_negrisk")
                     meta["bytes"] += len(raw)
                     page_events, page_len = await asyncio.to_thread(_slim_negrisk_events_page, raw)
-                    del raw
                     slim_events.extend(page_events)
                     meta["pages"] += 1
-                    gc.collect()
-                    release_glibc_memory()
                 except Exception:  # noqa: BLE001 - isolate bad page; keep already-slimmed pages
                     meta["errors"] += 1
                     break
+                finally:
+                    raw = None
+                    gc.collect()
+                    release_glibc_memory()
                 if page_len < NEGRISK_EVENTS_PAGE_LIMIT:
                     break
         if meta["pages"] == 0 and not meta["cgroup_backoff"]:
@@ -2384,7 +2407,12 @@ class Slate:
         now = self._wall()
         self._prune_released(now)
         held_weather = {c for c in self.weather_markets if self.venue.recorder.holds(c)}
-        held_rewards = {c for c in self.rewards_markets if self.venue.recorder.holds(c)}
+        held_other = (
+            set(self.rewards_markets)
+            | set(self.crypto_markets)
+            | set(self.negrisk_markets)
+            | set(self.sports_markets)
+        )
         pool_full = cfg.weather_max_markets <= 0 or len(held_weather) >= cfg.weather_max_markets
         discovery_fresh = (
             bool(self._discovered_weather_stations)
@@ -2417,7 +2445,7 @@ class Slate:
                 to_add, capped = choose_weather(
                     candidates,
                     held_weather,
-                    held_rewards,
+                    held_other,
                     self.released,
                     cfg.weather_max_markets,
                     held_event_counts=held_event_counts,
@@ -2538,16 +2566,17 @@ class Slate:
                             "ratio": cfg.cgroup_backoff_ratio,
                         },
                     )
-                candidates, symbols = await asyncio.to_thread(crypto_candidates_and_symbols_from_events, events, now)
-                del events
-                if symbols:
-                    self._discovered_crypto_symbols = symbols
-                held_event_counts = Counter(
-                    self._crypto_event_slugs[c] for c in held_crypto if c in self._crypto_event_slugs
-                )
-                if cgroup_backoff:
+                    del events
+                    candidates = []
                     to_add, capped = [], 0
                 else:
+                    candidates, symbols = await asyncio.to_thread(crypto_candidates_and_symbols_from_events, events, now)
+                    del events
+                    if symbols:
+                        self._discovered_crypto_symbols = symbols
+                    held_event_counts = Counter(
+                        self._crypto_event_slugs[c] for c in held_crypto if c in self._crypto_event_slugs
+                    )
                     to_add, capped = choose_crypto(
                         candidates,
                         held_crypto,
@@ -2689,14 +2718,15 @@ class Slate:
                             "ratio": cfg.cgroup_backoff_ratio,
                         },
                     )
-                candidates = await asyncio.to_thread(negrisk_candidates_from_events, events)
-                del events
-                held_event_counts = Counter(
-                    self._negrisk_event_slugs[c] for c in held_negrisk if c in self._negrisk_event_slugs
-                )
-                if cgroup_backoff:
+                    del events
+                    candidates = []
                     to_add, capped = [], 0
                 else:
+                    candidates = await asyncio.to_thread(negrisk_candidates_from_events, events)
+                    del events
+                    held_event_counts = Counter(
+                        self._negrisk_event_slugs[c] for c in held_negrisk if c in self._negrisk_event_slugs
+                    )
                     to_add, capped = choose_negrisk(
                         candidates,
                         held_negrisk,

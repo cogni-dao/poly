@@ -892,7 +892,20 @@ def test_crypto_and_negrisk_config_filters_and_orphan_prevention():
                 _crypto_market(406, question="Bitcoin Up or Down 15m", slug="btc-updown-15m"),  # 15m rejected
                 _crypto_market(407, neg_risk=True),  # negRisk rejected
                 _crypto_market(408, end_date="2027-02-01T12:00:00Z"),  # >7d daily_above rejected
-                _crypto_market(409, question="Will Dogecoin be above $1?", slug="doge-above"),  # unsupported rejected
+                _crypto_market(409, question="Will Dogecoin be above $1?", slug="doge-above"),  # unsupported rejected even inside BTC event
+                _crypto_market(411, question="Will Bitcoin dominance be above 60%?", slug="btc-dominance-60"),  # non-price rejected
+                _crypto_market(412, question="Will Bitcoin ETF inflows be over $500M?", slug="btc-etf-inflows"),  # non-price rejected
+                _crypto_market(413, question="Will Bitcoin move tomorrow?", slug="btc-up-or-down-dec-30"),  # hyphenated up-or-down rejected
+                _crypto_market(414, question="Will Bitcoin be above $50,000 by December 31, 2026?", slug="btc-above-50k-by-dec-31", best_bid=0.45, best_ask=0.47),  # daily_above (not barrier)
+            ],
+        },
+        {
+            "slug": "dogecoin-above-on-december-31-2026",
+            "title": "Dogecoin above on Dec 31",
+            "negRisk": False,
+            "volume24hr": 5000.0,
+            "markets": [
+                _crypto_market(415, question="Will Dogecoin be above $1?", slug="doge-above-1"),
             ],
         },
         {
@@ -915,23 +928,49 @@ def test_crypto_and_negrisk_config_filters_and_orphan_prevention():
     slim_crypto = sl._slim_crypto_events_page(json.dumps(crypto_events).encode())
     cands_c, syms_c = sl.crypto_candidates_and_symbols_from_events(slim_crypto, now_s)
     assert syms_c == {"BTCUSDT", "ETHUSDT"}
-    assert {c.condition_id for c in cands_c} == {f"0x{401:064x}", f"0x{402:064x}", f"0x{410:064x}"}
+    assert {c.condition_id for c in cands_c} == {
+        f"0x{401:064x}",
+        f"0x{402:064x}",
+        f"0x{410:064x}",
+        f"0x{414:064x}",
+    }
+    by_cid_c = {c.condition_id: c for c in cands_c}
+    assert by_cid_c[f"0x{414:064x}"].kind == "daily_above"
     picked_c, _ = sl.choose_crypto(cands_c, set(), set(), {}, 3)
     # Interleaves daily_above and barrier deterministically.
     assert [c.kind for c in picked_c] == ["daily_above", "barrier", "daily_above"]
 
-    # Non-tweet NegRisk filters: reject tweets, sports, ethics, weather, <2 legs.
+    # Ethics & tweet regex inflection checks.
+    for blocked in (
+        "Will X be assassinated in 2027?",
+        "Assassination attempt on leader",
+        "Will X be indicted before March?",
+        "CEO resigns in January?",
+        "CEO fired by board?",
+        "CEO steps down?",
+        "Airstrikes in region?",
+        "Missiles launched overnight?",
+        "Supreme Court rules on tariffs?",
+        "Supreme Court overturns mandate?",
+    ):
+        assert sl.is_ethics_blocked(blocked) is True, f"expected blocked: {blocked}"
+    for allowed in ("Fed decision in January?", "Next top AI model by March?"):
+        assert sl.is_ethics_blocked(allowed) is False, f"unexpected blocked: {allowed}"
+    assert sl.is_tweet_market("", "Elon Musk", "", "Will Elon post 200-219 times on X?") is True
+
+    # Non-tweet NegRisk filters: reject tweets, sports, ethics, weather (tag/text & AWC-only), <2 legs.
     nr_events = [
         _negrisk_event("elon-musk-of-tweets-dec-30", [_nr_market(501, "t"), _nr_market(502, "t")], tags=[{"slug": "tweets-markets"}]),
         _negrisk_event("nba-2027-champion", [_nr_market(503, "nba"), _nr_market(504, "nba")], tags=[{"slug": "sports"}]),
         _negrisk_event("ceasefire-deal", [_nr_market(505, "cf"), _nr_market(506, "cf")], title="Peace deal", description="Military strike ceasefire terms."),
-        _negrisk_event("weather-nr", [_nr_market(507, "w", resolutionSource="https://aviationweather.gov/api/data/metar?ids=KLGA"), _nr_market(508, "w")]),
+        _negrisk_event("klga-station-brackets", [_nr_market(507, "w", resolutionSource="https://aviationweather.gov/api/data/metar?ids=KLGA"), _nr_market(508, "w")], title="Station bracket outcomes"),
+        _negrisk_event("nyc-rainfall-jan-2027", [_nr_market(515, "rf"), _nr_market(516, "rf")], title="NYC rainfall in January", tags=[{"slug": "weather"}]),
         _negrisk_event("far-2028-election", [_nr_market(509, "e28", endDate="2028-11-08T12:00:00Z"), _nr_market(510, "e28", endDate="2028-11-08T12:00:00Z")], end_date="2028-11-08T12:00:00Z", augmented=True, volume_24hr=999999.0),
         _negrisk_event("fed-jan-2027", [_nr_market(511, "fed-jan-2027"), _nr_market(512, "fed-jan-2027")], augmented=False, volume_24hr=1000.0),
         _negrisk_event("ai-model-jan-2027", [_nr_market(513, "ai-model-jan-2027"), _nr_market(514, "ai-model-jan-2027")], augmented=False, volume_24hr=500.0),
     ]
     slim_nr, raw_len = sl._slim_negrisk_events_page(json.dumps(nr_events).encode())
-    assert raw_len == 7
+    assert raw_len == 8
     cands_nr = sl.negrisk_candidates_from_events(slim_nr)
     assert {c.event_slug for c in cands_nr} == {"fed-jan-2027", "ai-model-jan-2027", "far-2028-election"}
     # Near-term complete partition precedes far 2028 augmented event; cap=3 skips 1-leg orphan!
