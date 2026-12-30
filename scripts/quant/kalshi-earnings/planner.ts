@@ -41,6 +41,7 @@ export const PASSIVE_NO_MENTION_REASONS = [
 	"shield_call_imminent_cancel",
 	"flatten_exit_posted",
 	"toxic_flow_freeze",
+	"no_price_out_of_band",
 	"no_edge_or_thin_book",
 	"holding_existing_quote",
 	"quoted_passive_no_bid",
@@ -57,6 +58,7 @@ export const PASSIVE_NO_MENTION_REASON_CLASSES = Object.freeze({
 	shield_call_imminent_cancel: "acting",
 	flatten_exit_posted: "acting",
 	toxic_flow_freeze: "expected_hold",
+	no_price_out_of_band: "expected_hold",
 	no_edge_or_thin_book: "expected_hold",
 	holding_existing_quote: "expected_hold",
 	quoted_passive_no_bid: "acting",
@@ -83,6 +85,8 @@ export interface PassiveNoMentionConfig {
 	readonly toxicYesFlowShares: number;
 	readonly toxicMidJumpCents: number;
 	readonly tickSize: 0.01 | 0.001;
+	readonly minNoBidPrice?: number;
+	readonly maxNoBidPrice?: number;
 }
 
 export interface OwnMentionOrder {
@@ -150,6 +154,8 @@ const CONFIG_KEYS = [
 	"toxicYesFlowShares",
 	"toxicMidJumpCents",
 	"tickSize",
+	"minNoBidPrice",
+	"maxNoBidPrice",
 ] as const;
 
 const INPUT_KEYS = [
@@ -223,6 +229,8 @@ export function parsePassiveNoMentionConfig(
 		toxicYesFlowShares,
 		toxicMidJumpCents,
 		tickSize,
+		minNoBidPrice,
+		maxNoBidPrice,
 	} = value;
 	if (
 		!inRange(wordCapUsd, Number.MIN_VALUE, 10_000) ||
@@ -249,8 +257,13 @@ export function parsePassiveNoMentionConfig(
 		!inRange(structuralYesBiasLogit, -0.5, 0.5) ||
 		!inRange(toxicYesFlowShares, Number.MIN_VALUE, 100_000) ||
 		!inRange(toxicMidJumpCents, Number.MIN_VALUE, 50) ||
-		(tickSize !== 0.01 && tickSize !== 0.001)
+		(tickSize !== 0.01 && tickSize !== 0.001) ||
+		(minNoBidPrice !== undefined && !inRange(minNoBidPrice, 0, 0.95)) ||
+		(maxNoBidPrice !== undefined && !inRange(maxNoBidPrice, 0.05, 1))
 	) {
+		return { success: false };
+	}
+	if ((minNoBidPrice ?? 0) >= (maxNoBidPrice ?? 1)) {
 		return { success: false };
 	}
 	if (preCallCancelHours >= entryWindowMaxHours) {
@@ -282,6 +295,8 @@ export function parsePassiveNoMentionConfig(
 			toxicYesFlowShares,
 			toxicMidJumpCents,
 			tickSize,
+			...(minNoBidPrice !== undefined ? { minNoBidPrice } : {}),
+			...(maxNoBidPrice !== undefined ? { maxNoBidPrice } : {}),
 		},
 	};
 }
@@ -727,6 +742,25 @@ export function planPassiveNoMention(
 	);
 	const targetEdgeCents = (baseFair.pHatNo - targetBid) * 100;
 
+	// 6b. Optional NO price-band gate (e.g. minNoBidPrice=0.11 excludes 1c-10c longshots).
+	const minNoBid = config.minNoBidPrice ?? 0;
+	const maxNoBid = config.maxNoBidPrice ?? 1;
+	if (targetBid < minNoBid - TICK_EPS || targetBid > maxNoBid + TICK_EPS) {
+		return {
+			status: "skipped",
+			reason: "no_price_out_of_band",
+			orders: [],
+			cancellations: cancelAllOwned(input, "no_price_out_of_band"),
+			diagnostics: {
+				hoursToCallStart,
+				pHatNo: baseFair.pHatNo,
+				targetBid,
+				minNoBidPrice: minNoBid,
+				maxNoBidPrice: maxNoBid,
+			},
+		};
+	}
+
 	// 7. Entry window, visible depth, and minimum edge gates.
 	const remainingBudgetUsd = Math.max(
 		0,
@@ -836,7 +870,7 @@ export const PASSIVE_NO_MENTION_DEFINITION: EarningsAlgorithmDefinition<
 	PassiveNoMentionConfig
 > = Object.freeze({
 	algorithmId: EARNINGS_ALGORITHM_ID,
-	codeVersion: "kalshi-earnings-passive-no/0.1.0",
+	codeVersion: "kalshi-earnings-passive-no/0.2.0",
 	inputContractVersion: "passive-no-mention-input/0.1.0",
 	configSchemaVersion: "passive-no-mention-config/0.1.0",
 	nativeTrigger: "book_change",

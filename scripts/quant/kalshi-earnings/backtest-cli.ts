@@ -4,24 +4,24 @@
 
 /**
  * Module: scripts/quant/kalshi-earnings/backtest-cli.ts
- * Purpose: Full historical trade-through backtest, Dev/Val/Lockbox split, ablations, capacity curve, and 3-layer intelligence scorecard generator for spike.5037.
- * Scope: Standalone read-only CLI under scripts/quant/kalshi-earnings/. Fetches and caches Kalshi historical/settled markets, tick-by-tick trades, hourly candlesticks, and SEC EDGAR 8-K/6-K timestamps.
+ * Purpose: Full historical trade-through backtest, Dev-only logit shrinkage calibration, topic-cap isolation & longshot-gate ablations, Dev/Val/Lockbox split, capacity curve, and scorecard generator for spike.5037.
+ * Scope: Standalone read-only CLI under scripts/quant/kalshi-earnings/. Zero child_process or cross-package imports so it runs natively on hosted EU poly-sandbox via /api/v1/poly/backtest/research.
  * Invariants:
  *   - READ_ONLY — never calls write endpoints or logs credentials.
  *   - NO_WON_MID — evaluates passive NO maker fills strictly via chronological trade-through simulation.
+ *   - DEV_ONLY_FIT — fits logit peer shrinkage weight strictly on chronological Dev split before running Val/Lockbox.
  *   - CHRONO_SPLIT — event-grouped chronological Dev (50%) / Val (25%) / Lockbox (25%) splits.
- *   - TRIAL_ACCOUNTING — records total trial count N for Bonferroni and Deflated Sharpe Ratio checks.
- * Side-effects: Read-only HTTP GET calls to Kalshi and SEC EDGAR; writes cache under --cache-dir and report JSON/MD under --out-dir.
+ *   - TRIAL_ACCOUNTING — records total trial count N (calibration grid + executed evaluations) for Bonferroni and Deflated Sharpe Ratio checks.
+ * Side-effects: Read-only HTTP GET calls to Kalshi and SEC EDGAR; writes report JSON/MD under --out-dir and compact JSON to POLY_RESEARCH_RESULT_FILE when set.
  * Links: https://poly.cognidao.org/work/items/spike.5037, https://poly.cognidao.org/knowledge/quant-proof-checklist, https://poly.cognidao.org/knowledge/algo-intelligence-reviewer
  * @internal
  */
 
 // biome-ignore-all lint/suspicious/noConsole: CLI script
 
-import { execSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import type { EarningsGuardLimits } from "./assignment-guard";
+import { dirname, join, resolve } from "node:path";
+import type { EarningsGuardLimits, TopicCapMode } from "./assignment-guard";
 import {
 	classifyTopicFactor,
 	type EdgarFilingStamp,
@@ -30,24 +30,30 @@ import {
 	parseIsoMs,
 	resolveVerifiedCallClock,
 } from "./calendar";
-import type { SettledMentionObservation } from "./fair-value";
+import {
+	createSettledMentionIndex,
+	fitLogitPeerShrinkageOnDev,
+	type SettledMentionObservation,
+} from "./fair-value";
 import {
 	DEFAULT_EARNINGS_CACHE_DIR,
+	type KalshiCandleRow,
 	type KalshiMarketRow,
 	KalshiReadOnlyClient,
-	loadKalshiReadCredentials,
+	loadOptionalKalshiReadCredentials,
 } from "./kalshi-client";
 import type { PassiveNoMentionConfig } from "./planner";
 import {
 	type BacktestSummaryStats,
 	bonferroniThreshold,
 	computeDeflatedSharpeRatio,
+	extractDevCalibrationObservations,
 	type HistoricalCandlePoint,
 	type HistoricalMentionMarketTape,
 	type HistoricalTradePrint,
 	type MarketSimulationOutcome,
 	type SimExecutionOptions,
-	simulateHistoricalMentionMarket,
+	simulateMentionPortfolio,
 	summarizeSimulationOutcomes,
 } from "./trade-through-sim";
 
@@ -57,13 +63,11 @@ function parseFlag(args: string[], flag: string): string | undefined {
 	return args[idx + 1];
 }
 
-function getGitSha40(): string {
-	try {
-		const out = execSync("git rev-parse HEAD", { encoding: "utf8" }).trim();
-		if (/^[a-f0-9]{40}$/.test(out)) return out;
-	} catch {
-		// fall through
-	}
+function resolveGitSha40(args: string[]): string {
+	const fromFlag = parseFlag(args, "--git-sha")?.trim();
+	if (fromFlag && /^[a-f0-9]{40}$/.test(fromFlag)) return fromFlag;
+	const fromEnv = process.env.POLY_RESEARCH_COMMIT_SHA?.trim();
+	if (fromEnv && /^[a-f0-9]{40}$/.test(fromEnv)) return fromEnv;
 	return "0".repeat(40);
 }
 
@@ -82,6 +86,18 @@ function extractWord(m: KalshiMarketRow): string {
 			? m.custom_strike.Word
 			: null;
 	return (customWord ?? m.yes_sub_title ?? m.no_sub_title ?? m.ticker).trim();
+}
+
+function parseCandleClose(
+	side:
+		| {
+				readonly close?: string | number | null;
+				readonly close_dollars?: string | number | null;
+		  }
+		| undefined,
+): number | null {
+	if (!side) return null;
+	return toNum(side.close_dollars ?? side.close);
 }
 
 async function mapPool<T, R>(
@@ -112,9 +128,14 @@ interface TrialResultRow {
 	readonly dsr: number | null;
 }
 
-function buildBaseConfig(clipUsd: number): PassiveNoMentionConfig {
+function buildBaseConfig(args: {
+	readonly clipUsd: number;
+	readonly peerWeight: number;
+	readonly minNoBidPrice?: number;
+	readonly maxNoBidPrice?: number;
+}): PassiveNoMentionConfig {
 	return {
-		wordCapUsd: clipUsd,
+		wordCapUsd: args.clipUsd,
 		minNoEdgeCents: 0,
 		maxSpreadCents: 18,
 		minBookDepthShares: 25,
@@ -126,11 +147,17 @@ function buildBaseConfig(clipUsd: number): PassiveNoMentionConfig {
 		flattenBeforeCallHours: 12,
 		quoteMode: "join_best_no_bid",
 		fairMarginCents: 0,
-		peerWeight: 0.25,
+		peerWeight: args.peerWeight,
 		structuralYesBiasLogit: 0,
 		toxicYesFlowShares: 2_500,
 		toxicMidJumpCents: 20,
 		tickSize: 0.01,
+		...(args.minNoBidPrice !== undefined
+			? { minNoBidPrice: args.minNoBidPrice }
+			: {}),
+		...(args.maxNoBidPrice !== undefined
+			? { maxNoBidPrice: args.maxNoBidPrice }
+			: {}),
 	};
 }
 
@@ -155,21 +182,24 @@ function runBatch(args: {
 	readonly label: string;
 	readonly tapes: readonly HistoricalMentionMarketTape[];
 	readonly settledHistory: readonly SettledMentionObservation[];
+	readonly settledIndex: ReturnType<typeof createSettledMentionIndex>;
 	readonly config: PassiveNoMentionConfig;
 	readonly guardLimits: EarningsGuardLimits;
 	readonly options: SimExecutionOptions;
+	readonly topicCapMode: TopicCapMode;
 	readonly trialCountForDsr: number;
 	readonly split: TrialResultRow["split"];
 }): { row: TrialResultRow; outcomes: MarketSimulationOutcome[] } {
-	const outcomes = args.tapes.map((tape) =>
-		simulateHistoricalMentionMarket({
-			tape,
-			settledHistory: args.settledHistory,
-			config: args.config,
-			guardLimits: args.guardLimits,
-			options: args.options,
-		}),
-	);
+	const outcomes = simulateMentionPortfolio({
+		tapes: args.tapes,
+		settledHistory: args.settledHistory,
+		settledIndex: args.settledIndex,
+		config: args.config,
+		guardLimits: args.guardLimits,
+		options: args.options,
+		topicCapMode: args.topicCapMode,
+		enforcePortfolioCaps: true,
+	});
 	const stats = summarizeSimulationOutcomes({
 		outcomes,
 		guardLimits: args.guardLimits,
@@ -205,11 +235,83 @@ function usdStr(v: number): string {
 	return `${v >= 0 ? "+" : "-"}$${Math.abs(v).toFixed(2)}`;
 }
 
+function compactRow(r: TrialResultRow, includeBands = false) {
+	const s = r.stats;
+	return {
+		label: r.label,
+		split: r.split,
+		eligibleCalls: s.eligibleCalls,
+		filledCalls: s.filledCalls,
+		totalMarkets: s.totalMarkets,
+		filledMarkets: s.filledMarkets,
+		fillRateMarkets: Number(s.fillRateMarkets.toFixed(4)),
+		totalOrdersPlaced: s.totalOrdersPlaced,
+		totalShieldCancels: s.totalShieldCancels,
+		guardHaltedMarkets: s.guardHaltedMarkets,
+		topicCapHaltedMarkets: s.topicCapHaltedMarkets,
+		longshotGatedMarkets: s.longshotGatedMarkets,
+		totalBoughtUsd: Number(s.totalBoughtUsd.toFixed(2)),
+		totalFeesUsd: Number(s.totalFeesUsd.toFixed(2)),
+		totalNetPnlUsd: Number(s.totalNetPnlUsd.toFixed(2)),
+		roiPct: Number(s.roiPct.toFixed(3)),
+		callReturnMeanPct: Number((s.callReturn.mean * 100).toFixed(3)),
+		callReturnTStat: Number(s.callReturn.tStat.toFixed(3)),
+		exBest2Pct: Number((s.callReturn.exBest2Mean * 100).toFixed(3)),
+		exWorst2Pct: Number((s.callReturn.exWorst2Mean * 100).toFixed(3)),
+		positiveShare: Number(s.callReturn.positiveShare.toFixed(3)),
+		avgHalfSpreadCents: Number(s.avgHalfSpreadCents.toFixed(3)),
+		avgInstantTox60sCents: Number(s.avgInstantTox60sCents.toFixed(3)),
+		avgMacroDrift60sCents: Number(s.avgMacroDrift60sCents.toFixed(3)),
+		avgFeesCents: Number(s.avgFeesCents.toFixed(3)),
+		avgNetPerShCents: Number(s.avgNetPerShCents.toFixed(3)),
+		avgMarkout60sCents: Number(s.avgMarkout60sCents.toFixed(3)),
+		avgMarkout60mCents: Number(s.avgMarkout60mCents.toFixed(3)),
+		maxTelescopeErr: s.maxTelescopeErr,
+		brierDeltaVsMkt: s.brierDelta
+			? {
+					mean: Number(s.brierDelta.mean.toFixed(6)),
+					tStat: Number(s.brierDelta.tStat.toFixed(3)),
+				}
+			: null,
+		brierDeltaVsLinear25: s.brierDeltaVsLinear25
+			? {
+					mean: Number(s.brierDeltaVsLinear25.mean.toFixed(6)),
+					tStat: Number(s.brierDeltaVsLinear25.tStat.toFixed(3)),
+				}
+			: null,
+		brierLinear25VsMkt: s.brierLinear25VsMarket
+			? {
+					mean: Number(s.brierLinear25VsMarket.mean.toFixed(6)),
+					tStat: Number(s.brierLinear25VsMarket.tStat.toFixed(3)),
+				}
+			: null,
+		logLossDeltaVsMkt: s.logLossDelta
+			? {
+					mean: Number(s.logLossDelta.mean.toFixed(6)),
+					tStat: Number(s.logLossDelta.tStat.toFixed(3)),
+				}
+			: null,
+		dsr: r.dsr !== null ? Number(r.dsr.toFixed(4)) : null,
+		eProcess: s.eProcess
+			? {
+					settledCalls: s.eProcess.settledCalls,
+					edgeWealth: Number(s.eProcess.edgeWealth.toFixed(5)),
+					killWealth: Number(s.eProcess.killWealth.toFixed(5)),
+					edgeThreshold: s.eProcess.edgeThreshold,
+					killThreshold: s.eProcess.killThreshold,
+					edgeProven: s.eProcess.edgeProven,
+					killTriggered: s.eProcess.killTriggered,
+				}
+			: null,
+		...(includeBands ? { priceBandBreakdown: s.priceBandBreakdown } : {}),
+	};
+}
+
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	if (args.includes("--help") || args.includes("-h")) {
 		console.log(
-			"Usage: backtest-cli.ts [--out-dir PATH] [--cache-dir PATH] [--max-series N] [--max-markets-per-event N] [--clip-usd N] [--skip-edgar]",
+			"Usage: backtest-cli.ts [--out-dir PATH] [--cache-dir PATH] [--no-cache] [--git-sha SHA40] [--max-series N] [--max-markets-per-event N] [--clip-usd N] [--skip-edgar]",
 		);
 		return;
 	}
@@ -227,18 +329,22 @@ async function main(): Promise<void> {
 	);
 	const clipUsd = Number(parseFlag(args, "--clip-usd") ?? 50);
 	const skipEdgar = args.includes("--skip-edgar");
+	const disableCache = args.includes("--no-cache");
 	mkdirSync(outDir, { recursive: true });
 
-	const gitSha = getGitSha40();
-	const creds = loadKalshiReadCredentials();
+	const gitSha = resolveGitSha40(args);
+	const creds = loadOptionalKalshiReadCredentials();
 	const client = new KalshiReadOnlyClient(creds, {
 		cacheDir,
-		minIntervalMs: 12,
+		disableCache,
+		minIntervalMs: creds ? 15 : 25,
 	});
 	const nowMs = Date.now();
-	const cutoffMs = Date.parse("2026-11-23T00:00:00Z");
+	const cutoffMs = await client.getHistoricalCutoffMs();
 
-	console.log("[backtest-cli] Loading KXEARNINGSMENTION* series...");
+	console.log(
+		`[backtest-cli] auth=${creds ? "rsa" : "public"} cache=${disableCache ? "off" : "on"} cutoff=${new Date(cutoffMs).toISOString()} Loading KXEARNINGSMENTION* series...`,
+	);
 	const allSeries = (await client.listEarningsMentionSeries()).slice(
 		0,
 		maxSeries,
@@ -304,38 +410,94 @@ async function main(): Promise<void> {
 		`[backtest-cli] Raw settled=${rawSettledCount} scalarExcluded=${scalarExcludedCount} unresultedExcluded=${unresultedExcludedCount} binaryEvents=${eventsMap.size}`,
 	);
 
-	// Step 2: Fetch SEC EDGAR 8-K / 6-K release timestamps by issuer ticker.
+	// Step 2: Prepare preliminary market list and run SEC EDGAR + batch candlesticks in parallel.
+	const symbols = [
+		...new Set(
+			[...eventsMap.keys()]
+				.map((ev) => ev.replace(/^KXEARNINGSMENTION/, "").split("-")[0])
+				.filter((s): s is string => Boolean(s)),
+		),
+	];
+
 	const edgarBySymbol = new Map<string, EdgarFilingStamp[]>();
-	if (!skipEdgar) {
-		try {
-			const tickerToCik = await client.loadSecTickerToCikMap();
-			const symbols = [
-				...new Set(
-					[...eventsMap.keys()]
-						.map((ev) => ev.replace(/^KXEARNINGSMENTION/, "").split("-")[0])
-						.filter((s): s is string => Boolean(s)),
-				),
-			];
-			console.log(
-				`[backtest-cli] Fetching SEC EDGAR 8-K/6-K filings for ${symbols.length} symbols...`,
-			);
-			await mapPool(symbols, 4, async (sym) => {
-				const cik = tickerToCik.get(sym);
-				if (!cik) return;
-				const filings = await client.getEdgarEarningsFilings(cik);
-				if (filings.length > 0) edgarBySymbol.set(sym, filings);
+	const edgarPromise = skipEdgar
+		? Promise.resolve()
+		: (async () => {
+				try {
+					const tickerToCik = await client.loadSecTickerToCikMap();
+					console.log(
+						`[backtest-cli] Fetching SEC EDGAR 8-K/6-K filings for ${symbols.length} symbols...`,
+					);
+					await mapPool(symbols, 4, async (sym) => {
+						const cik = tickerToCik.get(sym);
+						if (!cik) return;
+						const filings = await client.getEdgarEarningsFilings(cik);
+						if (filings.length > 0) edgarBySymbol.set(sym, filings);
+					});
+					console.log(
+						`[backtest-cli] EDGAR filings loaded for ${edgarBySymbol.size}/${symbols.length} symbols`,
+					);
+				} catch (err) {
+					console.warn(
+						`[backtest-cli] EDGAR load warning: ${err instanceof Error ? err.message : "unknown"}`,
+					);
+				}
+			})();
+
+	// Group markets into 3-day close buckets per event so batch candlesticks stay compact (~13d max span).
+	const candleBatches: Array<{
+		readonly eventTicker: string;
+		readonly tickers: string[];
+		readonly startSec: number;
+		readonly endSec: number;
+	}> = [];
+	const allChosenByEvent = new Map<string, KalshiMarketRow[]>();
+	for (const [eventTicker, ev] of eventsMap.entries()) {
+		const chosen = ev.markets.slice(0, maxMarketsPerEvent);
+		allChosenByEvent.set(eventTicker, chosen);
+		const byBucket = new Map<
+			number,
+			{ tickers: string[]; closeMs: number[] }
+		>();
+		for (const m of chosen) {
+			const cm = parseIsoMs(m.close_time) ?? nowMs;
+			const bucket = Math.floor(cm / (3 * 86_400_000));
+			let grp = byBucket.get(bucket);
+			if (!grp) {
+				grp = { tickers: [], closeMs: [] };
+				byBucket.set(bucket, grp);
+			}
+			grp.tickers.push(m.ticker);
+			grp.closeMs.push(cm);
+		}
+		for (const grp of byBucket.values()) {
+			const minC = Math.min(...grp.closeMs);
+			const maxC = Math.max(...grp.closeMs);
+			candleBatches.push({
+				eventTicker,
+				tickers: grp.tickers,
+				startSec: Math.floor(minC / 1_000) - 10 * 86_400,
+				endSec: Math.floor(maxC / 1_000) + 3_600,
 			});
-			console.log(
-				`[backtest-cli] EDGAR filings loaded for ${edgarBySymbol.size}/${symbols.length} symbols`,
-			);
-		} catch (err) {
-			console.warn(
-				`[backtest-cli] EDGAR load warning: ${err instanceof Error ? err.message : "unknown"}`,
-			);
 		}
 	}
 
-	// Step 3: Build verified call clocks and settled history table.
+	console.log(
+		`[backtest-cli] Fetching batch candlesticks (${candleBatches.length} event-batches)...`,
+	);
+	const candlesByTicker = new Map<string, KalshiCandleRow[]>();
+	const candlePromise = mapPool(candleBatches, 6, async (batch) => {
+		const resMap = await client
+			.getBatchCandlesticks(batch.tickers, batch.startSec, batch.endSec)
+			.catch(() => new Map<string, KalshiCandleRow[]>());
+		for (const [tk, rows] of resMap.entries()) {
+			candlesByTicker.set(tk, rows);
+		}
+	});
+
+	await Promise.all([edgarPromise, candlePromise]);
+
+	// Step 3: Build verified call clocks and settled market jobs.
 	const marketJobs: Array<{
 		market: KalshiMarketRow;
 		seriesTicker: string;
@@ -358,7 +520,7 @@ async function main(): Promise<void> {
 		});
 		clockCounts[clock.clockSource] = (clockCounts[clock.clockSource] ?? 0) + 1;
 		if (clock.callStartMs === null) continue;
-		const chosen = ev.markets.slice(0, maxMarketsPerEvent);
+		const chosen = allChosenByEvent.get(eventTicker) ?? [];
 		for (const m of chosen) {
 			const closeMs = parseIsoMs(m.close_time) ?? clock.callStartMs;
 			marketJobs.push({
@@ -373,42 +535,38 @@ async function main(): Promise<void> {
 	}
 
 	console.log(
-		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} marketJobs=${marketJobs.length}. Fetching trades + hourly candlesticks...`,
+		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} marketJobs=${marketJobs.length}. Fetching tick-by-tick trades...`,
 	);
 
-	// Step 4: Fetch tick-by-tick trades + hourly candlesticks (cached, bounded concurrency).
+	// Step 4: Fetch tick-by-tick trades (skipping zero-volume markets and distant cutoff fallbacks).
 	let fetchedTradesTotal = 0;
 	let fetchedCandlesTotal = 0;
 	let doneCount = 0;
+	let zeroVolumeSkipped = 0;
 
-	const tapes = await mapPool(marketJobs, 12, async (job) => {
-		const {
-			market,
-			clock,
-			seriesTicker,
-			feeType,
-			feeMultiplier,
-			isHistorical,
-		} = job;
+	const tapes = await mapPool(marketJobs, 10, async (job) => {
+		const { market, clock, feeType, feeMultiplier, isHistorical } = job;
 		const closeMs = parseIsoMs(market.close_time) ?? clock.callStartMs ?? nowMs;
 		const settledMs = parseIsoMs(market.settlement_ts) ?? closeMs + 3_600_000;
-		const endSec = Math.floor(closeMs / 1_000) + 3_600;
-		const startSec = endSec - 10 * 86_400;
+		const vol = toNum(market.volume_fp);
+		const allowOppositeFallback =
+			Math.abs(closeMs - cutoffMs) < 14 * 86_400_000;
 
-		const [rawTrades, rawCandles] = await Promise.all([
-			client
-				.listTradesForMarket(market.ticker, isHistorical, 3)
-				.catch(() => []),
-			client
-				.getCandlesticks(
-					seriesTicker,
+		let rawTrades: Awaited<ReturnType<typeof client.listTradesForMarket>>;
+		if (vol !== null && vol <= 0) {
+			zeroVolumeSkipped += 1;
+			rawTrades = [];
+		} else {
+			rawTrades = await client
+				.listTradesForMarket(
 					market.ticker,
-					startSec,
-					endSec,
 					isHistorical,
+					3,
+					allowOppositeFallback,
 				)
-				.catch(() => []),
-		]);
+				.catch(() => []);
+		}
+		const rawCandles = candlesByTicker.get(market.ticker) ?? [];
 
 		const trades: HistoricalTradePrint[] = [];
 		for (const t of rawTrades) {
@@ -444,10 +602,10 @@ async function main(): Promise<void> {
 			if (!Number.isFinite(c.end_period_ts)) continue;
 			candles.push({
 				endTsMs: c.end_period_ts * 1_000,
-				yesBidClose: toNum(c.yes_bid?.close),
-				yesAskClose: toNum(c.yes_ask?.close),
-				tradeClose: toNum(c.price?.close),
-				volume: toNum(c.volume) ?? 0,
+				yesBidClose: parseCandleClose(c.yes_bid),
+				yesAskClose: parseCandleClose(c.yes_ask),
+				tradeClose: parseCandleClose(c.price),
+				volume: toNum(c.volume_fp ?? c.volume) ?? 0,
 			});
 		}
 		candles.sort((a, b) => a.endTsMs - b.endTsMs);
@@ -455,9 +613,9 @@ async function main(): Promise<void> {
 		fetchedTradesTotal += trades.length;
 		fetchedCandlesTotal += candles.length;
 		doneCount += 1;
-		if (doneCount % 500 === 0 || doneCount === marketJobs.length) {
+		if (doneCount % 1000 === 0 || doneCount === marketJobs.length) {
 			console.log(
-				`[backtest-cli] Fetched ${doneCount}/${marketJobs.length} markets (trades=${fetchedTradesTotal}, candles=${fetchedCandlesTotal})`,
+				`[backtest-cli] Processed ${doneCount}/${marketJobs.length} markets (trades=${fetchedTradesTotal}, candles=${fetchedCandlesTotal}, zeroVolSkipped=${zeroVolumeSkipped})`,
 			);
 		}
 
@@ -492,6 +650,7 @@ async function main(): Promise<void> {
 		settledAtMs: t.settledAtMs,
 		resultYes: t.resultYes,
 	}));
+	const settledIndex = createSettledMentionIndex(settledHistory);
 
 	// Step 5: Event-grouped chronological Dev (50%) / Val (25%) / Lockbox (25%) split.
 	const eventDates = new Map<string, number>();
@@ -517,7 +676,7 @@ async function main(): Promise<void> {
 		(t) => t.clockSource === "sec_edgar_8k_release",
 	);
 
-	// Step 6: Run pre-registered trials (exact trial count N recorded).
+	// Step 6: Fit small logit peer shrinkage weight strictly on Dev (zero Val/Lockbox peek).
 	const baseOpts: SimExecutionOptions = {
 		fillMode: "strict_trade_through",
 		queueAheadShares: 50,
@@ -529,12 +688,41 @@ async function main(): Promise<void> {
 		flattenMode: "hold_to_settlement",
 		flattenHoursBeforeCall: 12,
 		implementationRevision: gitSha,
-		assignmentId: "spike-5037-backtest",
+		assignmentId: "spike-5037-v2-backtest",
 	};
 
-	// Total planned variants counted transparently for Bonferroni / DSR.
-	const trialCount = 17;
-	const baseCfg = buildBaseConfig(clipUsd);
+	const devCalCfg = buildBaseConfig({
+		clipUsd,
+		peerWeight: 0,
+		minNoBidPrice: 0,
+	});
+	const devCalObs = extractDevCalibrationObservations({
+		tapes: devTapes,
+		settledHistory,
+		settledIndex,
+		config: devCalCfg,
+		peerWindowDays: baseOpts.peerWindowDays,
+		edgarShieldEnabled: baseOpts.edgarShieldEnabled,
+	});
+	const devFit = fitLogitPeerShrinkageOnDev({ devObservations: devCalObs });
+	const devFittedPeerWeight = devFit.fittedPeerWeight;
+	console.log(
+		`[backtest-cli] Dev-only logit shrinkage fit: fittedPeerWeight=${devFittedPeerWeight} bestPositive=${devFit.bestPositivePeerWeight} devCalls=${devFit.devCalls} devMarkets=${devFit.devMarkets}`,
+	);
+
+	// Step 7: Execute full trial suite transparently counting calibration grid + portfolio runs.
+	const executedTrialCount = 24;
+	const trialCount = devFit.grid.length + executedTrialCount;
+	const primaryCfg = buildBaseConfig({
+		clipUsd,
+		peerWeight: devFittedPeerWeight,
+		minNoBidPrice: 0.11,
+	});
+	const ungatedCfg = buildBaseConfig({
+		clipUsd,
+		peerWeight: devFittedPeerWeight,
+		minNoBidPrice: 0,
+	});
 	const baseGuard = buildGuardLimits(clipUsd);
 
 	const results: TrialResultRow[] = [];
@@ -545,75 +733,163 @@ async function main(): Promise<void> {
 		cfg: PassiveNoMentionConfig,
 		guard: EarningsGuardLimits,
 		opts: SimExecutionOptions,
+		topicCapMode: TopicCapMode = "isolated_other_by_word",
 	) => {
 		const { row } = runBatch({
 			label,
 			tapes: subset,
 			settledHistory,
+			settledIndex,
 			config: cfg,
 			guardLimits: guard,
 			options: opts,
+			topicCapMode,
 			trialCountForDsr: trialCount,
 			split,
 		});
 		results.push(row);
 		console.log(
-			`[trial] ${label} [${split}]: calls=${row.stats.filledCalls}/${row.stats.eligibleCalls} fillRate=${pct(row.stats.fillRateMarkets * 100, 1)} net=${usdStr(row.stats.totalNetPnlUsd)} roi=${pct(row.stats.roiPct)} t=${row.stats.callReturn.tStat.toFixed(2)} m60=${cStr(row.stats.avgMarkout60sCents)}`,
+			`[trial] ${label} [${split}] cap=${topicCapMode}: calls=${row.stats.filledCalls}/${row.stats.eligibleCalls} fill=${pct(row.stats.fillRateMarkets * 100, 1)} guardHalt=${row.stats.guardHaltedMarkets} topicHalt=${row.stats.topicCapHaltedMarkets} lsGate=${row.stats.longshotGatedMarkets} net=${usdStr(row.stats.totalNetPnlUsd)} roi=${pct(row.stats.roiPct)} t=${row.stats.callReturn.tStat.toFixed(2)} m60=${cStr(row.stats.avgMarkout60sCents)}`,
 		);
 		return row;
 	};
 
-	// Primary baseline (strict trade-through, join best NO bid, 90d peer, EDGAR shield ON, hold to settlement).
+	// Primary: isolated "other" topic-cap + Dev-fitted logit shrinkage + 1c-10c longshot gate ON (minNoBidPrice=0.11).
 	const primaryAll = push(
-		"primary_strict_join_peer90_edgar_on",
+		"primary_logit_isolated_gated",
 		tapes,
 		"all",
-		baseCfg,
+		primaryCfg,
 		baseGuard,
 		baseOpts,
 	);
-	push("split_dev", devTapes, "dev", baseCfg, baseGuard, baseOpts);
-	push("split_val", valTapes, "val", baseCfg, baseGuard, baseOpts);
+	push("split_dev", devTapes, "dev", primaryCfg, baseGuard, baseOpts);
+	push("split_val", valTapes, "val", primaryCfg, baseGuard, baseOpts);
 	const lockboxRow = push(
 		"split_lockbox_holdout",
 		lockboxTapes,
 		"lockbox",
-		baseCfg,
+		primaryCfg,
 		baseGuard,
 		baseOpts,
 	);
-
-	// Verified 8-K clock slice only (zero conservative-bound calls).
 	const verifiedClockRow = push(
 		"slice_sec_edgar_8k_clock_only",
 		edgarVerifiedTapes,
 		"all",
-		baseCfg,
+		primaryCfg,
 		baseGuard,
 		baseOpts,
 	);
 
-	// Touch-queue fill assumption comparison.
-	push("fill_mode_touch_queue_q50", tapes, "all", baseCfg, baseGuard, {
+	// Topic-cap isolation ablation (legacy shared "other" vs isolated "other:<word>").
+	const legacySharedCapRow = push(
+		"ablation_legacy_shared_other_cap",
+		tapes,
+		"all",
+		primaryCfg,
+		baseGuard,
+		baseOpts,
+		"legacy_shared_other",
+	);
+
+	// 1c-10c NO longshot gate ablation (clean gated vs ungated across splits).
+	const ungatedAllRow = push(
+		"ablation_longshot_ungated",
+		tapes,
+		"all",
+		ungatedCfg,
+		baseGuard,
+		baseOpts,
+	);
+	push(
+		"ablation_longshot_ungated_dev",
+		devTapes,
+		"dev",
+		ungatedCfg,
+		baseGuard,
+		baseOpts,
+	);
+	push(
+		"ablation_longshot_ungated_val",
+		valTapes,
+		"val",
+		ungatedCfg,
+		baseGuard,
+		baseOpts,
+	);
+	push(
+		"ablation_longshot_ungated_lockbox",
+		lockboxTapes,
+		"lockbox",
+		ungatedCfg,
+		baseGuard,
+		baseOpts,
+	);
+	push(
+		"ablation_longshot_band_20_85c",
+		tapes,
+		"all",
+		buildBaseConfig({
+			clipUsd,
+			peerWeight: devFittedPeerWeight,
+			minNoBidPrice: 0.2,
+			maxNoBidPrice: 0.85,
+		}),
+		baseGuard,
+		baseOpts,
+	);
+
+	// Peer shrinkage comparisons: vs w=0 (or best positive logit shrinkage when fitted=0) and legacy 0.25.
+	if (devFittedPeerWeight > 0) {
+		push(
+			"ablation_peer_none_w0",
+			tapes,
+			"all",
+			buildBaseConfig({ clipUsd, peerWeight: 0, minNoBidPrice: 0.11 }),
+			baseGuard,
+			baseOpts,
+		);
+	} else {
+		push(
+			"ablation_peer_logit_best_pos",
+			tapes,
+			"all",
+			buildBaseConfig({
+				clipUsd,
+				peerWeight: devFit.bestPositivePeerWeight,
+				minNoBidPrice: 0.11,
+			}),
+			baseGuard,
+			baseOpts,
+		);
+	}
+	push(
+		"ablation_peer_025_legacy_weight",
+		tapes,
+		"all",
+		buildBaseConfig({ clipUsd, peerWeight: 0.25, minNoBidPrice: 0.11 }),
+		baseGuard,
+		baseOpts,
+	);
+	for (const days of [30, 60, 180]) {
+		push(`ablation_peer_${days}d`, tapes, "all", primaryCfg, baseGuard, {
+			...baseOpts,
+			peerWindowDays: days,
+		});
+	}
+
+	// Execution, EDGAR 8-K cancel shield, quote mode, and capacity curve checks.
+	push("fill_mode_touch_queue_q50", tapes, "all", primaryCfg, baseGuard, {
 		...baseOpts,
 		fillMode: "touch_queue",
 		queueAheadShares: 50,
 	});
-
-	// 8-K cancel-shield ablation (on verified-8K subset so delta is apples-to-apples).
-	push(
-		"ablation_edgar_shield_off",
-		edgarVerifiedTapes,
-		"all",
-		baseCfg,
-		baseGuard,
-		{ ...baseOpts, edgarShieldEnabled: false },
-	);
 	push(
 		"ablation_edgar_shield_on_p15m",
 		edgarVerifiedTapes,
 		"all",
-		{ ...baseCfg, preCallCancelHours: 0.25 },
+		{ ...primaryCfg, preCallCancelHours: 0.25 },
 		baseGuard,
 		{ ...baseOpts, edgarShieldEnabled: true },
 	);
@@ -621,37 +897,15 @@ async function main(): Promise<void> {
 		"ablation_edgar_shield_off_p15m",
 		edgarVerifiedTapes,
 		"all",
-		{ ...baseCfg, preCallCancelHours: 0.25 },
+		{ ...primaryCfg, preCallCancelHours: 0.25 },
 		baseGuard,
 		{ ...baseOpts, edgarShieldEnabled: false },
 	);
-
-	// Exit ablation: T-12h taker flatten (centicent fee) vs passive T-12h vs hold-to-settlement.
-	push("ablation_flatten_taker_t12h", tapes, "all", baseCfg, baseGuard, {
-		...baseOpts,
-		flattenMode: "taker_t12h",
-		flattenHoursBeforeCall: 12,
-	});
-	push("ablation_flatten_passive_t12h", tapes, "all", baseCfg, baseGuard, {
-		...baseOpts,
-		flattenMode: "passive_t12h",
-		flattenHoursBeforeCall: 12,
-	});
-
-	// Rolling PIT peer window ablation (30/60/90/180d).
-	for (const days of [30, 60, 180]) {
-		push(`ablation_peer_${days}d`, tapes, "all", baseCfg, baseGuard, {
-			...baseOpts,
-			peerWindowDays: days,
-		});
-	}
-
-	// Quote placement ablation.
 	push(
 		"ablation_quote_improve_one_tick",
 		tapes,
 		"all",
-		{ ...baseCfg, quoteMode: "improve_one_tick" },
+		{ ...primaryCfg, quoteMode: "improve_one_tick" },
 		baseGuard,
 		baseOpts,
 	);
@@ -659,24 +913,26 @@ async function main(): Promise<void> {
 		"ablation_quote_fair_minus_2c",
 		tapes,
 		"all",
-		{ ...baseCfg, quoteMode: "fair_minus_margin", fairMarginCents: 2 },
+		{ ...primaryCfg, quoteMode: "fair_minus_margin", fairMarginCents: 2 },
 		baseGuard,
 		baseOpts,
 	);
-
-	// Capacity curve ($25 / $50 / $100 / $250 per word).
 	for (const cap of [25, 100, 250]) {
 		push(
 			`capacity_clip_${cap}usd`,
 			tapes,
 			"all",
-			buildBaseConfig(cap),
+			buildBaseConfig({
+				clipUsd: cap,
+				peerWeight: devFittedPeerWeight,
+				minNoBidPrice: 0.11,
+			}),
 			buildGuardLimits(cap),
 			baseOpts,
 		);
 	}
 
-	// Compute verdict gates.
+	// Honest verdict discipline (keep UNPROVEN unless clearing Bonferroni, DSR, sample, and lockbox).
 	const tBonf = bonferroniThreshold(trialCount, 0.05);
 	const lockboxPass =
 		lockboxRow.stats.filledCalls >= 30 &&
@@ -695,37 +951,61 @@ async function main(): Promise<void> {
 			? "BASELINE_REJECTED"
 			: "UNPROVEN";
 
+	const guardHaltedReduction = {
+		isolatedOtherGuardHalted: primaryAll.stats.guardHaltedMarkets,
+		isolatedOtherTopicCapHalted: primaryAll.stats.topicCapHaltedMarkets,
+		legacySharedOtherGuardHalted: legacySharedCapRow.stats.guardHaltedMarkets,
+		legacySharedOtherTopicCapHalted:
+			legacySharedCapRow.stats.topicCapHaltedMarkets,
+		deltaGuardHalted:
+			primaryAll.stats.guardHaltedMarkets -
+			legacySharedCapRow.stats.guardHaltedMarkets,
+		deltaTopicCapHalted:
+			primaryAll.stats.topicCapHaltedMarkets -
+			legacySharedCapRow.stats.topicCapHaltedMarkets,
+	};
+
+	const corpus = {
+		seriesCount: allSeries.length,
+		feeScheduleAudit,
+		rawSettledMarkets: rawSettledCount,
+		scalarExcluded: scalarExcludedCount,
+		unresultedExcluded: unresultedExcludedCount,
+		binaryEvents: eventsMap.size,
+		binaryMarketsSimulated: tapes.length,
+		marketsWithTrades: tapes.filter((t) => t.trades.length > 0).length,
+		marketsWithCandles: tapes.filter((t) => t.candles.length > 0).length,
+		zeroVolumeSkipped,
+		totalTrades: fetchedTradesTotal,
+		totalCandles: fetchedCandlesTotal,
+		edgarSymbolsMatched: edgarBySymbol.size,
+		cutoffIso: new Date(cutoffMs).toISOString(),
+		clockCounts,
+		splits: {
+			devEvents: devSet.size,
+			valEvents: valSet.size,
+			lockboxEvents: lockboxSet.size,
+			edgarVerifiedMarkets: edgarVerifiedTapes.length,
+		},
+	};
+
 	const report = {
 		generatedAt: new Date().toISOString(),
 		gitSha,
 		workItem: "spike.5037",
 		trialCount,
-		bonferroniT: tBonf,
+		devCalibrationGridCount: devFit.grid.length,
+		executedTrialCount,
+		bonferroniT: Number(tBonf.toFixed(4)),
 		verdict,
-		corpus: {
-			seriesCount: allSeries.length,
-			feeScheduleAudit,
-			rawSettledMarkets: rawSettledCount,
-			scalarExcluded: scalarExcludedCount,
-			unresultedExcluded: unresultedExcludedCount,
-			binaryEvents: eventsMap.size,
-			binaryMarketsSimulated: tapes.length,
-			marketsWithTrades: tapes.filter((t) => t.trades.length > 0).length,
-			marketsWithCandles: tapes.filter((t) => t.candles.length > 0).length,
-			totalTrades: fetchedTradesTotal,
-			totalCandles: fetchedCandlesTotal,
-			edgarSymbolsMatched: edgarBySymbol.size,
-			clockCounts,
-			splits: {
-				devEvents: devSet.size,
-				valEvents: valSet.size,
-				lockboxEvents: lockboxSet.size,
-				edgarVerifiedMarkets: edgarVerifiedTapes.length,
-			},
-		},
+		devLogitShrinkageFit: devFit,
+		guardHaltedReduction,
+		corpus,
 		primaryAll,
 		lockboxRow,
 		verifiedClockRow,
+		legacySharedCapRow,
+		ungatedAllRow,
 		results,
 	};
 
@@ -733,44 +1013,73 @@ async function main(): Promise<void> {
 	writeFileSync(jsonPath, JSON.stringify(report, null, 2), "utf8");
 
 	const mdLines = [
-		"# Kalshi Earnings Passive NO-Maker Historical Trade-Through Backtest (`spike.5037`)",
+		"# Kalshi Earnings Passive NO-Maker Historical Trade-Through Backtest v2 (`spike.5037`)",
 		"",
 		`- Generated: \`${report.generatedAt}\``,
 		`- Commit: \`${gitSha}\``,
-		`- Corpus: \`${allSeries.length}\` series (\`${feeScheduleAudit.quadraticUnitFee}/${feeScheduleAudit.total}\` quadratic mult=1, \`$0\` maker fee), \`${tapes.length}\` settled binary markets (\`${eventsMap.size}\` calls; \`${scalarExcludedCount}\` scalar excluded), \`${fetchedTradesTotal}\` tick-by-tick trades, \`${fetchedCandlesTotal}\` hourly candles, \`${edgarBySymbol.size}\` SEC EDGAR issuers matched`,
-		`- Clocks: \`${JSON.stringify(clockCounts)}\``,
-		`- Splits (event-grouped chronological): Dev \`${devSet.size}\` calls / Val \`${valSet.size}\` calls / Lockbox \`${lockboxSet.size}\` calls`,
-		`- Trials: \`N=${trialCount}\`, Bonferroni \`t_bonf=${tBonf.toFixed(2)}\``,
+		`- Corpus: \`${allSeries.length}\` series (\`${feeScheduleAudit.quadraticUnitFee}/${feeScheduleAudit.total}\` quadratic mult=1, \`$0\` maker fee), \`${tapes.length}\` settled binary markets (\`${eventsMap.size}\` calls; \`${scalarExcludedCount}\` scalar excluded), \`${fetchedTradesTotal}\` trades, \`${fetchedCandlesTotal}\` hourly candles, \`${edgarBySymbol.size}\` SEC EDGAR issuers matched`,
+		`- Dev-only logit shrinkage fit: \`peerWeight=${devFittedPeerWeight}\` (best positive=\`${devFit.bestPositivePeerWeight}\`, \`devCalls=${devFit.devCalls}\`, \`devMarkets=${devFit.devMarkets}\`)`,
+		`- Guard halt reduction (\`isolated_other_by_word\` vs \`legacy_shared_other\`): \`${guardHaltedReduction.isolatedOtherGuardHalted}\` vs \`${guardHaltedReduction.legacySharedOtherGuardHalted}\` (\`topic_cap=${guardHaltedReduction.isolatedOtherTopicCapHalted}\` vs \`${guardHaltedReduction.legacySharedOtherTopicCapHalted}\`)`,
+		`- Trials: \`N=${trialCount}\` (\`${devFit.grid.length}\` Dev calibration + \`${executedTrialCount}\` portfolio trials), Bonferroni \`t_bonf=${tBonf.toFixed(3)}\``,
 		`- Verdict: **\`${verdict}\`**`,
 		"",
 		"## Summary Table",
 		"",
-		"| Trial | Split | Calls (Fill/Elig) | Fill Rate | Bought $ | Net $ | ROI | Call `t` | `exBest2` | `exWorst2` | `m60` | `m60m` | `ΔBrier` (`t`) | `DSR` |",
-		"| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
+		"| Trial | Split | Calls | Fill | GuardHalt | LSGate | Bought $ | Net $ | ROI | `t` | `exBest2` | `m60` | `ΔBrier vs mkt` | `ΔBrier vs lin25` | `DSR` |",
+		"| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |",
 	];
 	for (const r of results) {
 		const s = r.stats;
-		const bd = s.brierDelta
+		const bdm = s.brierDelta
 			? `${s.brierDelta.mean.toFixed(5)} (${s.brierDelta.tStat.toFixed(2)})`
 			: "n/a";
+		const bdl = s.brierDeltaVsLinear25
+			? `${s.brierDeltaVsLinear25.mean.toFixed(5)} (${s.brierDeltaVsLinear25.tStat.toFixed(2)})`
+			: "n/a";
 		mdLines.push(
-			`| \`${r.label}\` | ${r.split} | ${s.filledCalls}/${s.eligibleCalls} | ${pct(s.fillRateMarkets * 100, 1)} | $${s.totalBoughtUsd.toFixed(0)} | ${usdStr(s.totalNetPnlUsd)} | ${pct(s.roiPct)} | ${s.callReturn.tStat.toFixed(2)} | ${pct(s.callReturn.exBest2Mean * 100)} | ${pct(s.callReturn.exWorst2Mean * 100)} | ${cStr(s.avgMarkout60sCents)} | ${cStr(s.avgMarkout60mCents)} | ${bd} | ${r.dsr !== null ? r.dsr.toFixed(3) : "n/a"} |`,
+			`| \`${r.label}\` | ${r.split} | ${s.filledCalls}/${s.eligibleCalls} | ${pct(s.fillRateMarkets * 100, 1)} | ${s.guardHaltedMarkets} | ${s.longshotGatedMarkets} | $${s.totalBoughtUsd.toFixed(0)} | ${usdStr(s.totalNetPnlUsd)} | ${pct(s.roiPct)} | ${s.callReturn.tStat.toFixed(2)} | ${pct(s.callReturn.exBest2Mean * 100)} | ${cStr(s.avgMarkout60sCents)} | ${bdm} | ${bdl} | ${r.dsr !== null ? r.dsr.toFixed(3) : "n/a"} |`,
 		);
 	}
 	const ps = primaryAll.stats;
 	mdLines.push(
 		"",
-		"## 5-Term Markout Decomposition (Primary Strict Trade-Through)",
+		"## 5-Term Markout Decomposition (Primary)",
 		"",
 		"| Half-Spread | Incentives | +Instant Tox (60s) | +Macro Drift (60s->Y) | -Fees | Net/sh | Max Telescope Err |",
 		"| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
 		`| ${cStr(ps.avgHalfSpreadCents)} | ${cStr(ps.avgIncentivesCents)} | ${cStr(ps.avgInstantTox60sCents)} | ${cStr(ps.avgMacroDrift60sCents)} | ${cStr(-ps.avgFeesCents)} | ${cStr(ps.avgNetPerShCents)} | \`${ps.maxTelescopeErr.toExponential(2)}\` |`,
 		"",
 	);
-
 	const mdPath = join(outDir, "report.md");
 	writeFileSync(mdPath, mdLines.join("\n"), "utf8");
 	console.log(`[backtest-cli] Wrote ${jsonPath} and ${mdPath}`);
+
+	// Emit compact result payload for hosted poly-sandbox research runner (<= 200 KiB).
+	const resultFile = process.env.POLY_RESEARCH_RESULT_FILE?.trim();
+	if (resultFile) {
+		const compact = {
+			generatedAt: report.generatedAt,
+			gitSha,
+			workItem: "spike.5037",
+			verdict,
+			trialCount,
+			devCalibrationGridCount: devFit.grid.length,
+			executedTrialCount,
+			bonferroniT: report.bonferroniT,
+			devLogitShrinkageFit: devFit,
+			guardHaltedReduction,
+			corpus,
+			results: results.map((r) =>
+				compactRow(
+					r,
+					r.label === "primary_logit_isolated_gated" ||
+						r.label === "ablation_longshot_ungated",
+				),
+			),
+		};
+		mkdirSync(dirname(resultFile), { recursive: true });
+		writeFileSync(resultFile, JSON.stringify(compact), "utf8");
+	}
 }
 
 main().catch((err) => {

@@ -47,6 +47,30 @@ export const TOPIC_FACTORS = [
 
 export type TopicFactor = (typeof TOPIC_FACTORS)[number];
 
+export const CORRELATED_TOPIC_FACTORS = [
+	"tariff",
+	"china",
+	"inflation",
+	"ai",
+	"recession",
+	"layoff",
+	"crypto",
+	"guidance",
+	"macro",
+] as const;
+
+export type CorrelatedTopicFactor = (typeof CORRELATED_TOPIC_FACTORS)[number];
+
+const CORRELATED_TOPIC_SET: ReadonlySet<string> = new Set(
+	CORRELATED_TOPIC_FACTORS,
+);
+
+export function isCorrelatedTopicFactor(
+	factor: TopicFactor,
+): factor is CorrelatedTopicFactor {
+	return CORRELATED_TOPIC_SET.has(factor);
+}
+
 export type CallClockSource =
 	| "sec_edgar_8k_release"
 	| "kalshi_open_schedule"

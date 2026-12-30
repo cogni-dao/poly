@@ -91,9 +91,19 @@ export interface KalshiTradeRow {
 export interface KalshiCandleRow {
 	readonly end_period_ts: number;
 	readonly volume?: string | number;
-	readonly yes_bid?: { readonly close?: string | number | null };
-	readonly yes_ask?: { readonly close?: string | number | null };
-	readonly price?: { readonly close?: string | number | null };
+	readonly volume_fp?: string | number;
+	readonly yes_bid?: {
+		readonly close?: string | number | null;
+		readonly close_dollars?: string | number | null;
+	};
+	readonly yes_ask?: {
+		readonly close?: string | number | null;
+		readonly close_dollars?: string | number | null;
+	};
+	readonly price?: {
+		readonly close?: string | number | null;
+		readonly close_dollars?: string | number | null;
+	};
 }
 
 export interface KalshiOrderbookFp {
@@ -142,7 +152,7 @@ function parseEnvFileCredentials(
 	return { apiKey, apiSecretPem: pem };
 }
 
-export function loadKalshiReadCredentials(): KalshiReadCredentials {
+export function loadOptionalKalshiReadCredentials(): KalshiReadCredentials | null {
 	const envKey = process.env.KALSHI_API_KEY?.trim();
 	const envSecret = process.env.KALSHI_API_SECRET?.trim();
 	if (envKey && envSecret) {
@@ -151,8 +161,17 @@ export function loadKalshiReadCredentials(): KalshiReadCredentials {
 			return { apiKey: envKey, apiSecretPem: pem };
 		}
 	}
-	const local = parseEnvFileCredentials(resolve(process.cwd(), ".env.local"));
-	if (local) return local;
+	try {
+		return parseEnvFileCredentials(resolve(process.cwd(), ".env.local"));
+	} catch {
+		// Node --permission sandboxes forbid reading .env.local; fall back to unauthenticated public GET.
+		return null;
+	}
+}
+
+export function loadKalshiReadCredentials(): KalshiReadCredentials {
+	const creds = loadOptionalKalshiReadCredentials();
+	if (creds) return creds;
 	throw new Error("kalshi_read_credentials_missing");
 }
 
@@ -219,12 +238,37 @@ function sleep(ms: number): Promise<void> {
 
 class SimpleRateLimiter {
 	private nextAllowedMs = 0;
-	constructor(private readonly minIntervalMs: number) {}
+	private currentIntervalMs: number;
+	private readonly floorIntervalMs: number;
+	private consecutiveOk = 0;
+
+	constructor(minIntervalMs: number) {
+		this.floorIntervalMs = Math.max(0, minIntervalMs);
+		this.currentIntervalMs = this.floorIntervalMs;
+	}
+
 	async acquire(): Promise<void> {
 		const now = Date.now();
 		const waitMs = Math.max(0, this.nextAllowedMs - now);
-		this.nextAllowedMs = Math.max(now, this.nextAllowedMs) + this.minIntervalMs;
+		this.nextAllowedMs =
+			Math.max(now, this.nextAllowedMs) + this.currentIntervalMs;
 		if (waitMs > 0) await sleep(waitMs);
+	}
+
+	recordStatus(status: number): void {
+		if (status === 429) {
+			this.consecutiveOk = 0;
+			this.currentIntervalMs = Math.min(120, this.currentIntervalMs + 5);
+		} else if (status >= 200 && status < 300) {
+			this.consecutiveOk += 1;
+			if (this.consecutiveOk >= 100) {
+				this.consecutiveOk = 0;
+				this.currentIntervalMs = Math.max(
+					this.floorIntervalMs,
+					this.currentIntervalMs - 2,
+				);
+			}
+		}
 	}
 }
 
@@ -233,17 +277,20 @@ export class KalshiReadOnlyClient {
 	private readonly edgarLimiter = new SimpleRateLimiter(210);
 	private readonly baseUrl: string;
 	private readonly cacheDir: string;
+	private readonly disableCache: boolean;
 
 	constructor(
-		private readonly creds: KalshiReadCredentials,
+		private readonly creds: KalshiReadCredentials | null,
 		options?: {
 			readonly baseUrl?: string;
 			readonly cacheDir?: string;
 			readonly minIntervalMs?: number;
+			readonly disableCache?: boolean;
 		},
 	) {
 		this.baseUrl = options?.baseUrl ?? DEFAULT_KALSHI_REST_URL;
 		this.cacheDir = options?.cacheDir ?? DEFAULT_EARNINGS_CACHE_DIR;
+		this.disableCache = options?.disableCache ?? false;
 		this.limiter = new SimpleRateLimiter(options?.minIntervalMs ?? 20);
 	}
 
@@ -258,21 +305,33 @@ export class KalshiReadOnlyClient {
 	): Promise<T | null> {
 		const ns = options?.namespace ?? "kalshi";
 		const ttlMs = options?.ttlMs ?? 7 * 86_400_000;
+		const useCache = !this.disableCache && !options?.bypassCache;
 		const cpath = cacheFilePath(this.cacheDir, ns, pathWithQuery);
-		if (!options?.bypassCache) {
+		if (useCache) {
 			const cached = readJsonCache<T>(cpath, ttlMs);
 			if (cached !== null) return cached;
 		}
 		const url = new URL(`${this.baseUrl}${pathWithQuery}`);
 		let backoffMs = 500;
-		for (let attempt = 0; attempt < 5; attempt++) {
+		for (let attempt = 0; attempt < 8; attempt++) {
 			await this.limiter.acquire();
-			const headers = signKalshiGet(
-				this.creds,
-				Date.now().toString(),
-				url.pathname,
-			);
-			const res = await fetch(url, { method: "GET", headers });
+			const headers: Record<string, string> = this.creds
+				? signKalshiGet(this.creds, Date.now().toString(), url.pathname)
+				: { Accept: "application/json" };
+			let res: Response;
+			try {
+				res = await fetch(url, {
+					method: "GET",
+					headers,
+					signal: AbortSignal.timeout(20_000),
+				});
+			} catch (err) {
+				if (attempt === 7) throw err;
+				await sleep(Math.min(30_000, backoffMs));
+				backoffMs = Math.min(30_000, backoffMs * 2);
+				continue;
+			}
+			this.limiter.recordStatus(res.status);
 			if (res.status === 404 && options?.allow404Null) {
 				return null;
 			}
@@ -292,12 +351,34 @@ export class KalshiReadOnlyClient {
 				throw new Error(`kalshi_get_failed:${res.status}:${url.pathname}`);
 			}
 			const json = (await res.json()) as T;
-			if (!options?.bypassCache) {
+			if (useCache) {
 				writeJsonCache(cpath, json);
 			}
 			return json;
 		}
 		throw new Error(`kalshi_get_exhausted:${url.pathname}`);
+	}
+
+	async getHistoricalCutoffMs(): Promise<number> {
+		const fallback = Date.parse("2026-11-23T00:00:00Z");
+		try {
+			const res = await this.getJson<{
+				market_settled_ts?: string;
+				trades_created_ts?: string;
+			}>("/historical/cutoff", {
+				namespace: "cutoff",
+				ttlMs: 3_600_000,
+				allow404Null: true,
+			});
+			const raw = res?.trades_created_ts ?? res?.market_settled_ts;
+			if (typeof raw === "string") {
+				const parsed = Date.parse(raw);
+				if (Number.isFinite(parsed)) return parsed;
+			}
+		} catch {
+			// Fall back to known historical cutoff.
+		}
+		return fallback;
 	}
 
 	async listEarningsMentionSeries(): Promise<KalshiSeriesRow[]> {
@@ -332,10 +413,10 @@ export class KalshiReadOnlyClient {
 		seriesTicker: string,
 	): Promise<KalshiMarketRow[]> {
 		const byTicker = new Map<string, KalshiMarketRow>();
-		// Live endpoint covers markets settled after historical cutoff (~2026-11-23).
+		// Live endpoint covers markets settled after historical cutoff.
 		let cursor = "";
 		for (let page = 0; page < 10; page++) {
-			const q = `/markets?series_ticker=${encodeURIComponent(seriesTicker)}&status=settled&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+			const q = `/markets?series_ticker=${encodeURIComponent(seriesTicker)}&status=settled&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
 			const res = await this.getJson<{
 				markets?: KalshiMarketRow[];
 				cursor?: string;
@@ -349,7 +430,7 @@ export class KalshiReadOnlyClient {
 		// Historical endpoint covers finalized markets archived before cutoff.
 		cursor = "";
 		for (let page = 0; page < 10; page++) {
-			const q = `/historical/markets?series_ticker=${encodeURIComponent(seriesTicker)}&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+			const q = `/historical/markets?series_ticker=${encodeURIComponent(seriesTicker)}&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
 			const res = await this.getJson<{
 				markets?: KalshiMarketRow[];
 				cursor?: string;
@@ -371,6 +452,7 @@ export class KalshiReadOnlyClient {
 		ticker: string,
 		isHistorical: boolean,
 		maxPages = 5,
+		allowOppositeFallback = true,
 	): Promise<KalshiTradeRow[]> {
 		const endpoint = isHistorical ? "/historical/trades" : "/markets/trades";
 		const out: KalshiTradeRow[] = [];
@@ -395,8 +477,8 @@ export class KalshiReadOnlyClient {
 			cursor = res?.cursor ?? "";
 			if (!cursor) break;
 		}
-		// Fallback to opposite endpoint if empty (markets right around cutoff date).
-		if (out.length === 0) {
+		// Fallback to opposite endpoint only when requested (markets near cutoff date).
+		if (allowOppositeFallback && out.length === 0) {
 			const altEndpoint = isHistorical
 				? "/markets/trades"
 				: "/historical/trades";
@@ -412,6 +494,39 @@ export class KalshiReadOnlyClient {
 				if (t.trade_id && !seen.has(t.trade_id)) {
 					seen.add(t.trade_id);
 					out.push(t);
+				}
+			}
+		}
+		return out;
+	}
+
+	async getBatchCandlesticks(
+		tickers: readonly string[],
+		startTsSec: number,
+		endTsSec: number,
+	): Promise<Map<string, KalshiCandleRow[]>> {
+		const out = new Map<string, KalshiCandleRow[]>();
+		const chunkSize = 50;
+		const sTs = Math.floor(startTsSec);
+		const eTs = Math.floor(endTsSec);
+		for (let i = 0; i < tickers.length; i += chunkSize) {
+			const chunk = tickers.slice(i, i + chunkSize);
+			if (chunk.length === 0) continue;
+			const encoded = chunk.map((t) => encodeURIComponent(t)).join(",");
+			const path = `/markets/candlesticks?market_tickers=${encoded}&start_ts=${sTs}&end_ts=${eTs}&period_interval=60`;
+			const res = await this.getJson<{
+				markets?: Array<{
+					market_ticker?: string;
+					candlesticks?: KalshiCandleRow[];
+				}>;
+			}>(path, {
+				namespace: "batch-candles",
+				ttlMs: 30 * 86_400_000,
+				allow404Null: true,
+			});
+			for (const row of res?.markets ?? []) {
+				if (row.market_ticker && Array.isArray(row.candlesticks)) {
+					out.set(row.market_ticker, row.candlesticks);
 				}
 			}
 		}
@@ -450,9 +565,12 @@ export class KalshiReadOnlyClient {
 
 	async loadSecTickerToCikMap(): Promise<Map<string, string>> {
 		const cpath = cacheFilePath(this.cacheDir, "edgar", "company_tickers.json");
-		let raw = readJsonCache<
-			Record<string, { cik_str: number; ticker: string }>
-		>(cpath, 7 * 86_400_000);
+		let raw = this.disableCache
+			? null
+			: readJsonCache<Record<string, { cik_str: number; ticker: string }>>(
+					cpath,
+					7 * 86_400_000,
+				);
 		if (!raw) {
 			await this.edgarLimiter.acquire();
 			const res = await fetch(
@@ -460,6 +578,7 @@ export class KalshiReadOnlyClient {
 				{
 					method: "GET",
 					headers: { "User-Agent": SEC_USER_AGENT, Accept: "application/json" },
+					signal: AbortSignal.timeout(20_000),
 				},
 			);
 			if (!res.ok) {
@@ -469,7 +588,7 @@ export class KalshiReadOnlyClient {
 				string,
 				{ cik_str: number; ticker: string }
 			>;
-			writeJsonCache(cpath, raw);
+			if (!this.disableCache) writeJsonCache(cpath, raw);
 		}
 		const map = new Map<string, string>();
 		for (const row of Object.values(raw)) {
@@ -489,12 +608,15 @@ export class KalshiReadOnlyClient {
 	): Promise<EdgarFilingStamp[]> {
 		const key = `submissions/CIK${cik10}.json`;
 		const cpath = cacheFilePath(this.cacheDir, "edgar", key);
-		let cached = readJsonCache<EdgarFilingStamp[]>(cpath, ttlMs);
+		let cached = this.disableCache
+			? null
+			: readJsonCache<EdgarFilingStamp[]>(cpath, ttlMs);
 		if (cached) return cached;
 		await this.edgarLimiter.acquire();
 		const res = await fetch(`https://data.sec.gov/${key}`, {
 			method: "GET",
 			headers: { "User-Agent": SEC_USER_AGENT, Accept: "application/json" },
+			signal: AbortSignal.timeout(20_000),
 		});
 		if (!res.ok) {
 			await res.body?.cancel().catch(() => {});
@@ -543,8 +665,159 @@ export class KalshiReadOnlyClient {
 			});
 		}
 		cached = out;
-		writeJsonCache(cpath, cached);
+		if (!this.disableCache) writeJsonCache(cpath, cached);
 		return cached;
+	}
+}
+
+const OB_PRICE_SCALE = 10_000;
+const OB_SIZE_EPS = 1e-9;
+
+function parseObTick(raw: unknown, isCents: boolean): number | null {
+	const v =
+		typeof raw === "number"
+			? raw
+			: typeof raw === "string" && raw.trim()
+				? Number(raw.trim())
+				: Number.NaN;
+	if (!Number.isFinite(v)) return null;
+	const dollars = isCents ? v / 100 : v;
+	if (!(dollars > 0 && dollars < 1)) return null;
+	const tick = Math.round(dollars * OB_PRICE_SCALE);
+	return tick >= 1 && tick <= 9_999 ? tick : null;
+}
+
+function parseObQty(raw: unknown): number | null {
+	const v =
+		typeof raw === "number"
+			? raw
+			: typeof raw === "string" && raw.trim()
+				? Number(raw.trim())
+				: Number.NaN;
+	return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
+ * Self-contained bounded integer-tick Kalshi WS v2 orderbook (`PRICE_SCALE = 10_000`)
+ * avoiding cross-package imports so `sandbox_bundle_research.mjs` can bundle the shadow CLI.
+ */
+export class LiveKalshiOrderbook {
+	private yesBids = new Map<number, number>();
+	private noBids = new Map<number, number>();
+	private snapshotReceived = false;
+
+	constructor(private readonly maxLevels = 100) {}
+
+	private applyLevel(
+		levels: Map<number, number>,
+		tick: number,
+		qty: number,
+	): void {
+		if (qty <= OB_SIZE_EPS) {
+			levels.delete(tick);
+			return;
+		}
+		if (levels.has(tick) || levels.size < this.maxLevels) {
+			levels.set(tick, qty);
+			return;
+		}
+		let floorTick = Number.POSITIVE_INFINITY;
+		for (const k of levels.keys()) {
+			if (k < floorTick) floorTick = k;
+		}
+		if (tick <= floorTick) return;
+		levels.delete(floorTick);
+		levels.set(tick, qty);
+	}
+
+	private extractSide(
+		msg: Readonly<Record<string, unknown>>,
+		side: "yes" | "no",
+	): Array<readonly [number, number]> {
+		const keys: Array<readonly [string, boolean]> = [
+			[`${side}_dollars_fp`, false],
+			[`${side}_dollars`, false],
+			[side, true],
+		];
+		for (const [key, isCents] of keys) {
+			const raw = msg[key];
+			if (!Array.isArray(raw)) continue;
+			const out: Array<readonly [number, number]> = [];
+			for (const entry of raw) {
+				if (!Array.isArray(entry) || entry.length !== 2) continue;
+				const tick = parseObTick(entry[0], isCents);
+				const qty = parseObQty(entry[1]);
+				if (tick !== null && qty !== null && qty > OB_SIZE_EPS) {
+					out.push([tick, qty]);
+				}
+			}
+			return out;
+		}
+		return [];
+	}
+
+	applySnapshot(msg: Readonly<Record<string, unknown>>): void {
+		const nextYes = new Map<number, number>();
+		const nextNo = new Map<number, number>();
+		for (const [tick, qty] of this.extractSide(msg, "yes")) {
+			this.applyLevel(nextYes, tick, qty);
+		}
+		for (const [tick, qty] of this.extractSide(msg, "no")) {
+			this.applyLevel(nextNo, tick, qty);
+		}
+		this.yesBids = nextYes;
+		this.noBids = nextNo;
+		this.snapshotReceived = true;
+	}
+
+	applyDelta(msg: Readonly<Record<string, unknown>>): boolean {
+		if (!this.snapshotReceived) return false;
+		const side = msg.side;
+		if (side !== "yes" && side !== "no") return true;
+		const tick =
+			msg.price_dollars !== null && msg.price_dollars !== undefined
+				? parseObTick(msg.price_dollars, false)
+				: parseObTick(msg.price, true);
+		const deltaRaw =
+			msg.delta_fp !== null && msg.delta_fp !== undefined
+				? msg.delta_fp
+				: msg.delta;
+		const delta =
+			typeof deltaRaw === "number"
+				? deltaRaw
+				: typeof deltaRaw === "string" && deltaRaw.trim()
+					? Number(deltaRaw.trim())
+					: Number.NaN;
+		if (tick === null || !Number.isFinite(delta)) return true;
+		const levels = side === "yes" ? this.yesBids : this.noBids;
+		this.applyLevel(levels, tick, (levels.get(tick) ?? 0) + delta);
+		return true;
+	}
+
+	topOfBook(): {
+		readonly bestBid: number;
+		readonly bestAsk: number;
+		readonly spreadCents: number;
+	} | null {
+		if (
+			!this.snapshotReceived ||
+			this.yesBids.size === 0 ||
+			this.noBids.size === 0
+		) {
+			return null;
+		}
+		let bestYes = Number.NEGATIVE_INFINITY;
+		for (const k of this.yesBids.keys()) if (k > bestYes) bestYes = k;
+		let bestNo = Number.NEGATIVE_INFINITY;
+		for (const k of this.noBids.keys()) if (k > bestNo) bestNo = k;
+		const yesBid = bestYes / OB_PRICE_SCALE;
+		const yesAsk = (OB_PRICE_SCALE - bestNo) / OB_PRICE_SCALE;
+		if (!(yesBid > 0 && yesBid < yesAsk && yesAsk < 1)) return null;
+		return {
+			bestBid: Math.round(yesBid * 10_000) / 10_000,
+			bestAsk: Math.round(yesAsk * 10_000) / 10_000,
+			spreadCents: Math.round((yesAsk - yesBid) * 100 * 10_000) / 10_000,
+		};
 	}
 }
 

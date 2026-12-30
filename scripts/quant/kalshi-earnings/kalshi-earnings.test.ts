@@ -21,22 +21,29 @@ import {
 	type EarningsGuardLimits,
 	evaluateEarningsAssignmentGuard,
 	evaluateSequentialEProcess,
+	resolveTopicCapBucket,
 } from "./assignment-guard";
 import {
 	classifyTopicFactor,
 	isBinaryMentionMarket,
+	isCorrelatedTopicFactor,
 	isEthicsBlockedMention,
 	parseMentionEventTicker,
 	resolveVerifiedCallClock,
 } from "./calendar";
 import {
 	computeNamedContentSha256,
+	deriveEarningsAssignmentIds,
 	evaluateEarningsAlgorithm,
 	hashCanonical,
 } from "./contract";
 import {
 	buildPeerMentionBaseRate,
+	buildPeerMentionBaseRateIndexed,
 	computeMentionFairValue,
+	createSettledMentionIndex,
+	fitLogitPeerShrinkageOnDev,
+	type LogitShrinkageCalibrationObservation,
 	type SettledMentionObservation,
 } from "./fair-value";
 import {
@@ -44,6 +51,7 @@ import {
 	PASSIVE_NO_MENTION_DEFINITION,
 	type PassiveNoMentionConfig,
 	type PassiveNoMentionInput,
+	parsePassiveNoMentionConfig,
 	planPassiveNoMention,
 	splitPassiveNoInput,
 } from "./planner";
@@ -57,6 +65,7 @@ import {
 	computeKalshiTakerFee,
 	type HistoricalMentionMarketTape,
 	simulateHistoricalMentionMarket,
+	simulateMentionPortfolio,
 	summarizeSimulationOutcomes,
 } from "./trade-through-sim";
 
@@ -704,4 +713,488 @@ test("trade-through simulator enforces strict fills, EDGAR shield, Kalshi fees, 
 	assert.equal(computeKalshiTakerFee(100, 0.5, "centicent"), 1.75);
 	assert.equal(computeKalshiTakerFee(10, 0.5, "whole_cent"), 0.18);
 	assert.ok(bonferroniThreshold(15, 0.05) > 2.6);
+});
+
+test("topic-cap narrowing isolates unrelated other words while preserving correlated macro caps", () => {
+	const unrelatedWords = [
+		"Dimon",
+		"Jensen",
+		"iPhone",
+		"Cybertruck",
+		"Prime Day",
+		"AWS",
+		"Azure",
+		"YouTube",
+		"Pixel",
+		"Blackstone",
+		"Fidelity",
+		"Starbucks",
+		"Boeing",
+		"Disney",
+		"Netflix",
+	];
+	const isoExposure = new Map<string, number>();
+	const legacyExposure = new Map<string, number>();
+	let isoTopicHalts = 0;
+	let legacyTopicHalts = 0;
+
+	for (const word of unrelatedWords) {
+		const factor = classifyTopicFactor(word);
+		assert.equal(factor, "other");
+		assert.equal(isCorrelatedTopicFactor(factor), false);
+
+		const isoBucket = resolveTopicCapBucket({
+			topicFactor: factor,
+			word,
+			eventTicker: `KXEARNINGSMENTION${word.replace(/\s+/g, "").toUpperCase()}-27JAN14`,
+			mode: "isolated_other_by_word",
+		});
+		const gIso = evaluateEarningsAssignmentGuard(
+			{
+				eventTicker: `EV-${word}`,
+				topicFactor: factor,
+				topicCapBucket: isoBucket,
+				currentWordExposureUsd: 0,
+				currentCallExposureUsd: 0,
+				currentTopicExposureUsd: isoExposure.get(isoBucket) ?? 0,
+				currentPortfolioExposureUsd: 0,
+				realizedDrawdownUsd: 0,
+				feedAgeMs: 1_000,
+				settledCallReturns: [],
+			},
+			BASE_GUARD,
+		);
+		assert.equal(gIso.status, "allow");
+		assert.equal(gIso.topicCapBucket, isoBucket);
+		if (gIso.haltReason === "topic_factor_cap_exhausted") isoTopicHalts += 1;
+		isoExposure.set(isoBucket, (isoExposure.get(isoBucket) ?? 0) + 50);
+
+		const legBucket = resolveTopicCapBucket({
+			topicFactor: factor,
+			word,
+			mode: "legacy_shared_other",
+		});
+		assert.equal(legBucket, "other");
+		const gLeg = evaluateEarningsAssignmentGuard(
+			{
+				eventTicker: `EV-${word}`,
+				topicFactor: factor,
+				topicCapBucket: legBucket,
+				currentWordExposureUsd: 0,
+				currentCallExposureUsd: 0,
+				currentTopicExposureUsd: legacyExposure.get(legBucket) ?? 0,
+				currentPortfolioExposureUsd: 0,
+				realizedDrawdownUsd: 0,
+				feedAgeMs: 1_000,
+				settledCallReturns: [],
+			},
+			BASE_GUARD,
+		);
+		if (gLeg.haltReason === "topic_factor_cap_exhausted") {
+			legacyTopicHalts += 1;
+		} else {
+			legacyExposure.set(legBucket, (legacyExposure.get(legBucket) ?? 0) + 50);
+		}
+	}
+	assert.equal(isoTopicHalts, 0);
+	assert.equal(legacyTopicHalts, 5);
+
+	// Same uncategorized word across different companies shares "other:<word>".
+	assert.equal(
+		resolveTopicCapBucket({
+			topicFactor: classifyTopicFactor("Cloud"),
+			word: "Cloud",
+			eventTicker: "KXEARNINGSMENTIONMSFT-27JAN28",
+		}),
+		resolveTopicCapBucket({
+			topicFactor: classifyTopicFactor("cloud!"),
+			word: "cloud!",
+			eventTicker: "KXEARNINGSMENTIONORCL-27JAN28",
+		}),
+	);
+
+	// Empty word falls back to event-scoped isolation.
+	const emptyA = resolveTopicCapBucket({
+		topicFactor: "other",
+		word: "   ",
+		eventTicker: "KXEARNINGSMENTIONA-27JAN14",
+	});
+	const emptyB = resolveTopicCapBucket({
+		topicFactor: "other",
+		word: "   ",
+		eventTicker: "KXEARNINGSMENTIONB-27JAN14",
+	});
+	assert.notEqual(emptyA, emptyB);
+
+	// Correlated macro factors continue sharing one $500 cap across synonyms & calls.
+	const tariffWords = ["Reciprocal Tariff", "Section 301", "Tariffs"];
+	for (const w of tariffWords) {
+		const f = classifyTopicFactor(w);
+		assert.equal(f, "tariff");
+		assert.equal(isCorrelatedTopicFactor(f), true);
+		assert.equal(resolveTopicCapBucket({ topicFactor: f, word: w }), "tariff");
+	}
+	const aiWords = ["Agentic AI", "Blackwell"];
+	for (const w of aiWords) {
+		const f = classifyTopicFactor(w);
+		assert.equal(f, "ai");
+		assert.equal(resolveTopicCapBucket({ topicFactor: f, word: w }), "ai");
+	}
+	const gTariffHalted = evaluateEarningsAssignmentGuard(
+		{
+			eventTicker: "KXEARNINGSMENTIONF-27JAN20",
+			topicFactor: "tariff",
+			topicCapBucket: resolveTopicCapBucket({
+				topicFactor: classifyTopicFactor("Section 301"),
+				word: "Section 301",
+			}),
+			currentWordExposureUsd: 0,
+			currentCallExposureUsd: 0,
+			currentTopicExposureUsd: 500,
+			currentPortfolioExposureUsd: 500,
+			realizedDrawdownUsd: 0,
+			feedAgeMs: 1_000,
+			settledCallReturns: [],
+		},
+		BASE_GUARD,
+	);
+	assert.equal(gTariffHalted.status, "halt");
+	assert.equal(gTariffHalted.haltReason, "topic_factor_cap_exhausted");
+});
+
+test("buildPeerMentionBaseRateIndexed matches buildPeerMentionBaseRate bit-for-bit across PIT edge cases", () => {
+	const baseMs = Date.parse("2026-09-01T12:00:00Z");
+	const history: SettledMentionObservation[] = [
+		{
+			eventTicker: "KXEARNINGSMENTIONA-26SEP01",
+			symbol: "A",
+			normalizedWord: "tariff",
+			callStartMs: baseMs,
+			settledAtMs: baseMs + 2 * 3_600_000,
+			resultYes: true,
+		},
+		{
+			// Early call with very late settlement tests prefixMaxSettled tail scan.
+			eventTicker: "KXEARNINGSMENTIONLATE-26SEP02",
+			symbol: "LATE",
+			normalizedWord: "cloud",
+			callStartMs: baseMs + 86_400_000,
+			settledAtMs: baseMs + 80 * 86_400_000,
+			resultYes: false,
+		},
+		{
+			eventTicker: "KXEARNINGSMENTIONB-26SEP15",
+			symbol: "B",
+			normalizedWord: "tariff",
+			callStartMs: baseMs + 14 * 86_400_000,
+			settledAtMs: baseMs + 14 * 86_400_000 + 3_600_000,
+			resultYes: false,
+		},
+		{
+			eventTicker: "KXEARNINGSMENTIONA-26OCT01",
+			symbol: "A",
+			normalizedWord: "tariff",
+			callStartMs: baseMs + 30 * 86_400_000,
+			settledAtMs: baseMs + 30 * 86_400_000 + 3_600_000,
+			resultYes: true,
+		},
+		{
+			eventTicker: "KXEARNINGSMENTIONC-26OCT20",
+			symbol: "C",
+			normalizedWord: "cloud",
+			callStartMs: baseMs + 49 * 86_400_000,
+			settledAtMs: baseMs + 50 * 86_400_000,
+			resultYes: true,
+		},
+	];
+	// Add 25 more observations so globalCount >= 20 branch is exercised too.
+	for (let i = 0; i < 25; i++) {
+		history.push({
+			eventTicker: `KXEARNINGSMENTIONP${i}-26SEP20`,
+			symbol: `P${i}`,
+			normalizedWord: i % 3 === 0 ? "tariff" : "margin",
+			callStartMs: baseMs + (15 + i) * 86_400_000,
+			settledAtMs: baseMs + (15 + i) * 86_400_000 + 7_200_000,
+			resultYes: i % 2 === 0,
+		});
+	}
+
+	const index = createSettledMentionIndex(history);
+	const probeTimes = [
+		baseMs + 20 * 86_400_000,
+		baseMs + 45 * 86_400_000,
+		baseMs + 95 * 86_400_000,
+	];
+	for (const nowMs of probeTimes) {
+		for (const excl of [
+			"KXEARNINGSMENTIONA-26OCT01",
+			"KXEARNINGSMENTIOND-26NOV01",
+			"KXEARNINGSMENTIONLATE-26SEP02",
+		]) {
+			const expected = buildPeerMentionBaseRate({
+				settledHistory: history,
+				word: "Tariff",
+				companySymbol: "A",
+				excludeEventTicker: excl,
+				nowMs,
+				windowDays: 90,
+			});
+			const actual = buildPeerMentionBaseRateIndexed({
+				index,
+				word: "Tariff",
+				companySymbol: "A",
+				excludeEventTicker: excl,
+				nowMs,
+				windowDays: 90,
+			});
+			assert.deepEqual(actual, expected);
+		}
+	}
+});
+
+test("fitLogitPeerShrinkageOnDev minimizes call-clustered Brier and beats legacy linear-0.25 on extreme words", () => {
+	// Extreme company words where market mid is sharply calibrated (0.08 or 0.92)
+	// while the pooled peer rate sits near 0.50: linear-0.25 drags predictions toward 0.50 and degrades Brier.
+	const devObs: LogitShrinkageCalibrationObservation[] = [];
+	for (let i = 0; i < 40; i++) {
+		const isYes = i % 2 === 0;
+		devObs.push({
+			eventTicker: `EV-${i}`,
+			yesMid: isYes ? 0.92 : 0.08,
+			resultYes: isYes,
+			peerEstimate: {
+				normalizedWord: `word-${i % 5}`,
+				windowDays: 90,
+				peerSampleCount: 25,
+				peerHitCount: 12,
+				shrunkPeerRateYes: 0.48,
+				globalPriorRateYes: 0.48,
+				priorCompanySampleCount: 0,
+				priorCompanyMentioned: null,
+			},
+		});
+	}
+	const fit = fitLogitPeerShrinkageOnDev({ devObservations: devObs });
+	assert.equal(fit.fittedPeerWeight, 0);
+	const row0 = fit.grid.find((r) => r.peerWeight === 0);
+	const row02 = fit.grid.find((r) => r.peerWeight === 0.02);
+	assert.ok(row0 && row02);
+	assert.ok(row0.brierDeltaVsLinear25 < -0.005);
+	assert.ok(row02.brierDeltaVsLinear25 < -0.004);
+});
+
+test("planner longshot gate enforces minNoBidPrice/maxNoBidPrice with ABSENT_IS_OLD and scale=100/1000 parity", () => {
+	const cfgOmitted = baseConfig();
+	const cfgParsedOmitted = parsePassiveNoMentionConfig(cfgOmitted);
+	assert.equal(cfgParsedOmitted.success, true);
+	if (!cfgParsedOmitted.success) return;
+	assert.equal("minNoBidPrice" in cfgParsedOmitted.data, false);
+	assert.equal("maxNoBidPrice" in cfgParsedOmitted.data, false);
+
+	const idsOmitted = deriveEarningsAssignmentIds({
+		definition: PASSIVE_NO_MENTION_DEFINITION as never,
+		config: cfgOmitted,
+		implementationRevision: VALID_SHA,
+	});
+	assert.equal(idsOmitted.parsedConfig.success, true);
+
+	// 1c-10c longshot gated when minNoBidPrice=0.11, and resting order cancelled.
+	const gatedCfg = baseConfig({ minNoBidPrice: 0.11 });
+	const lowInput = baseInput({
+		book: {
+			bestNoBid: 0.08,
+			bestNoAsk: 0.12,
+			bestYesBidSize: 80,
+			bestNoBidSize: 60,
+			visibleNoBidDepthShares: 120,
+		},
+		ownOrders: [
+			{ orderId: "o-low", side: "BUY", limitPrice: 0.08, shares: 500 },
+		],
+	});
+	const gatedOut = planPassiveNoMention(lowInput, gatedCfg);
+	assert.equal(gatedOut.status, "skipped");
+	assert.equal(gatedOut.reason, "no_price_out_of_band");
+	assert.equal(gatedOut.orders.length, 0);
+	assert.equal(gatedOut.cancellations.length, 1);
+
+	// Exact boundary 0.11 is admitted on scale=100 and scale=1000.
+	const boundaryInput = baseInput({
+		peerEstimate: null,
+		book: {
+			bestNoBid: 0.11,
+			bestNoAsk: 0.13,
+			bestYesBidSize: 80,
+			bestNoBidSize: 60,
+			visibleNoBidDepthShares: 120,
+		},
+	});
+	const adm100 = planPassiveNoMention(
+		boundaryInput,
+		baseConfig({ minNoBidPrice: 0.11, tickSize: 0.01 }),
+	);
+	const adm1000 = planPassiveNoMention(
+		boundaryInput,
+		baseConfig({ minNoBidPrice: 0.11, tickSize: 0.001 }),
+	);
+	assert.equal(adm100.status, "ready");
+	assert.equal(adm1000.status, "ready");
+
+	// [0.20, 0.85] band gates high-price 0.88 NO bid too.
+	const highOut = planPassiveNoMention(
+		baseInput({
+			peerEstimate: null,
+			book: {
+				bestNoBid: 0.88,
+				bestNoAsk: 0.92,
+				bestYesBidSize: 80,
+				bestNoBidSize: 60,
+				visibleNoBidDepthShares: 120,
+			},
+		}),
+		baseConfig({ minNoBidPrice: 0.2, maxNoBidPrice: 0.85 }),
+	);
+	assert.equal(highOut.reason, "no_price_out_of_band");
+
+	// Invalid inverted band fails closed.
+	assert.equal(
+		parsePassiveNoMentionConfig(
+			baseConfig({ minNoBidPrice: 0.5, maxNoBidPrice: 0.5 }),
+		).success,
+		false,
+	);
+});
+
+test("simulateMentionPortfolio proves isolated other-cap reduces guard_halted and populates priceBandBreakdown", () => {
+	const callStartMs = Date.parse("2026-10-15T14:00:00Z");
+	const words = [
+		"Dimon",
+		"Jensen",
+		"iPhone",
+		"Cybertruck",
+		"Prime Day",
+		"AWS",
+		"Azure",
+		"YouTube",
+		"Pixel",
+		"Blackstone",
+		"Fidelity",
+		"Starbucks",
+	];
+	const tapes: HistoricalMentionMarketTape[] = words.map((word, idx) => ({
+		ticker: `KXEARNINGSMENTIONC${idx}-26OCT15-W${idx}`,
+		eventTicker: `KXEARNINGSMENTIONC${idx}-26OCT15`,
+		symbol: `C${idx}`,
+		word,
+		normalizedWord: word.toLowerCase(),
+		topicFactor: "other",
+		marketType: "binary",
+		eventTitle: `C${idx} Earnings`,
+		rulesPrimary: `If ${word} is said`,
+		feeType: "quadratic",
+		feeMultiplier: 1,
+		callStartMs: callStartMs + idx * 60_000,
+		edgarReleaseMs: null,
+		settledAtMs: callStartMs + 5 * 86_400_000,
+		clockSource: "conservative_close_bound",
+		resultYes: false,
+		candles: [
+			{
+				endTsMs: callStartMs - 24 * 3_600_000,
+				yesBidClose: idx === 0 ? 0.9 : 0.46,
+				yesAskClose: idx === 0 ? 0.94 : 0.5,
+				tradeClose: idx === 0 ? 0.92 : 0.48,
+				volume: 100,
+			},
+		],
+		trades: [
+			{
+				tradeId: `tr-${idx}`,
+				tsMs: callStartMs - 20 * 3_600_000,
+				yesPrice: idx === 0 ? 0.95 : 0.55,
+				noPrice: idx === 0 ? 0.05 : 0.45,
+				count: 100,
+				takerSide: "yes",
+			},
+		],
+	}));
+	const simCfg = baseConfig({
+		maxBookAgeMs: 6 * 3_600_000,
+		peerWeight: 0.02,
+		minNoBidPrice: 0.11,
+	});
+	const simGuard: EarningsGuardLimits = {
+		...BASE_GUARD,
+		perTopicFactorCapUsd: 200,
+		maxFeedStaleMs: 6 * 3_600_000,
+	};
+	const opts = {
+		fillMode: "strict_trade_through" as const,
+		queueAheadShares: 50,
+		placeLatencyMs: 170,
+		cancelLatencyMs: 40,
+		edgarShieldEnabled: true,
+		peerWindowDays: 90,
+		feeRounding: "centicent" as const,
+		flattenMode: "hold_to_settlement" as const,
+		flattenHoursBeforeCall: 12,
+		implementationRevision: VALID_SHA,
+		assignmentId: "test-portfolio",
+	};
+
+	const isoOutcomes = simulateMentionPortfolio({
+		tapes,
+		settledHistory: [],
+		config: simCfg,
+		guardLimits: simGuard,
+		options: opts,
+		topicCapMode: "isolated_other_by_word",
+	});
+	const legOutcomes = simulateMentionPortfolio({
+		tapes,
+		settledHistory: [],
+		config: simCfg,
+		guardLimits: simGuard,
+		options: opts,
+		topicCapMode: "legacy_shared_other",
+	});
+	const isoStats = summarizeSimulationOutcomes({
+		outcomes: isoOutcomes,
+		guardLimits: simGuard,
+		peerBlendWeight: simCfg.peerWeight,
+	});
+	const legStats = summarizeSimulationOutcomes({
+		outcomes: legOutcomes,
+		guardLimits: simGuard,
+		peerBlendWeight: simCfg.peerWeight,
+	});
+
+	assert.equal(isoStats.guardHaltedMarkets, 0);
+	assert.ok(legStats.guardHaltedMarkets > 0);
+	assert.equal(isoStats.longshotGatedMarkets, 1);
+	const band10 = isoStats.priceBandBreakdown.find((b) => b.band === "1c-10c");
+	assert.ok(band10 && band10.markets === 1 && band10.filledMarkets === 0);
+	assert.ok(isoStats.brierDeltaVsLinear25 !== null);
+});
+
+test("CLI entrypoints are sandbox-bundle safe (no child_process, no imports outside scripts/quant or app/src/features)", () => {
+	const cliFiles = ["backtest-cli.ts", "shadow-recorder-cli.ts"];
+	for (const file of cliFiles) {
+		const src = readFileSync(resolve(HERE, file), "utf8");
+		assert.equal(
+			/from\s+["'](?:node:)?child_process["']/.test(src),
+			false,
+			`${file} must not import child_process`,
+		);
+		assert.equal(
+			/from\s+["']\.\.\/\.\.\/\.\.\/packages\//.test(src),
+			false,
+			`${file} must not import from packages/`,
+		);
+		assert.equal(
+			/execSync|spawnSync|\bspawn\s*\(/.test(src),
+			false,
+			`${file} must not spawn subprocesses`,
+		);
+	}
 });

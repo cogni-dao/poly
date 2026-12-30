@@ -6,7 +6,7 @@
  * Purpose: Pure assignment guard owning capital limits, cross-sector topic-factor caps, drawdown halts, stale-feed halts, and Ramdas et al. (2023) sequential e-process stops.
  * Scope: Component #3 (Assignment Guard) only. Imports zero planner or selector modules (NO_BLEED, ONE_CAP_LAYER). Zero external dependencies.
  * Invariants:
- *   - NO_BLEED — imports only TopicFactor type from calendar.ts.
+ *   - NO_BLEED — imports only TopicFactor type and normalizeMentionWord from calendar.ts.
  *   - ONE_CAP_LAYER — every USD spend/loss cap lives strictly here.
  *   - BOUNDED_E_PROCESS — betting e-values stay strictly non-negative and bounded via clamp on lambda.
  * Side-effects: none.
@@ -14,7 +14,39 @@
  * @internal
  */
 
-import type { TopicFactor } from "./calendar";
+import { normalizeMentionWord, type TopicFactor } from "./calendar";
+
+export type TopicCapMode = "isolated_other_by_word" | "legacy_shared_other";
+
+/**
+ * Resolve the topic-factor exposure cap bucket.
+ * Correlated macro factors stay pooled across words and calls.
+ * Under `isolated_other_by_word` (default), uncategorized `"other"` words
+ * isolate by normalized word (or event/ticker fallback when word is empty)
+ * so unrelated company-specific words do not share a single `$500` cap.
+ */
+export function resolveTopicCapBucket(args: {
+	readonly topicFactor: TopicFactor;
+	readonly word: string;
+	readonly eventTicker?: string;
+	readonly ticker?: string;
+	readonly mode?: TopicCapMode;
+}): string {
+	if (args.mode === "legacy_shared_other") {
+		return args.topicFactor;
+	}
+	if (args.topicFactor !== "other") {
+		return args.topicFactor;
+	}
+	const norm = normalizeMentionWord(args.word);
+	if (norm.length > 0) {
+		return `other:${norm}`;
+	}
+	const fallback = (args.eventTicker ?? args.ticker ?? "unknown")
+		.trim()
+		.toUpperCase();
+	return `other:event:${fallback || "UNKNOWN"}`;
+}
 
 export interface SequentialEProcessConfig {
 	readonly alpha: number;
@@ -132,6 +164,7 @@ export interface SequentialEProcessStatus {
 export interface EarningsGuardState {
 	readonly eventTicker: string;
 	readonly topicFactor: TopicFactor;
+	readonly topicCapBucket?: string;
 	readonly currentWordExposureUsd: number;
 	readonly currentCallExposureUsd: number;
 	readonly currentTopicExposureUsd: number;
@@ -154,6 +187,7 @@ export type EarningsGuardHaltReason =
 export interface EarningsGuardDecision {
 	readonly status: "allow" | "halt";
 	readonly haltReason: EarningsGuardHaltReason;
+	readonly topicCapBucket?: string;
 	readonly effectiveWordCapUsd: number;
 	readonly remainingWordUsd: number;
 	readonly remainingCallUsd: number;
@@ -228,6 +262,9 @@ export function evaluateEarningsAssignmentGuard(
 		: null;
 
 	const zeroBase = {
+		...(state.topicCapBucket !== undefined
+			? { topicCapBucket: state.topicCapBucket }
+			: {}),
 		effectiveWordCapUsd: 0,
 		remainingWordUsd,
 		remainingCallUsd,
@@ -296,6 +333,9 @@ export function evaluateEarningsAssignmentGuard(
 	return {
 		status: "allow",
 		haltReason: "none",
+		...(state.topicCapBucket !== undefined
+			? { topicCapBucket: state.topicCapBucket }
+			: {}),
 		effectiveWordCapUsd,
 		remainingWordUsd,
 		remainingCallUsd,
