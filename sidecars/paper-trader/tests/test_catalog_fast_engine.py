@@ -1122,7 +1122,7 @@ def test_detached_book_seq_skip_invalidation_and_prepare_batch(tmp_path: Path, m
             venue.end_replay_batch()
 
         # Fresh account batches [iid0, iid1] snapshots into a single AccountEngine.run().
-        a1 = venue.account(ACCT1, BAL)
+        a1 = venue.get_or_create(ACCT1, BAL)
         runs_before_a1 = a1._prof_run_calls
         venue.prepare(a1, market)
         assert a1._prof_run_calls == runs_before_a1 + 1
