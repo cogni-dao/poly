@@ -20,7 +20,8 @@
  * @internal
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { ExecdSandboxClient, SandboxRequestError } from "@cogni/sandbox";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import {
@@ -28,11 +29,13 @@ import {
 	MAX_RESEARCH_ARG_CHARS,
 	MAX_RESEARCH_LOG_TAIL_CHARS,
 	MAX_RESEARCH_OUTPUT_BYTES,
+	MAX_RESEARCH_RESULT_GZIP_BYTES,
 	MAX_RESEARCH_RESULT_JSON_BYTES,
 	RESEARCH_LAUNCH_SENTINEL,
 	RESEARCH_LIST_SENTINEL,
 	RESEARCH_NOTE,
 	RESEARCH_OUTPUT_SENTINEL,
+	RESEARCH_RESULT_SENTINEL,
 	RESEARCH_STATUS_SENTINEL,
 	RESEARCH_STOP_SENTINEL,
 	ResearchErrorCodeSchema,
@@ -42,6 +45,7 @@ import {
 	ResearchListFrameSchema,
 	ResearchModeSchema,
 	ResearchOutputChunkFrameSchema,
+	type ResearchResultEncoding,
 	ResearchRunStateSchema,
 	type ResearchStartInput,
 	type ResearchStartResponse,
@@ -63,8 +67,12 @@ const STATUS_TIMEOUT_MS = 15_000;
 const LIST_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
 const CHUNK_TIMEOUT_MS = 10_000;
-const CHUNK_DEADLINE_MS = 30_000;
+const CHUNK_DEADLINE_MS = 25_000;
+const CHUNK_RETRY_RESERVE_MS = 1_500;
+const CHUNK_CONCURRENCY = 4;
+const RESULT_CHUNK_BYTES = 18_000;
 const OUTPUT_CHUNK_BYTES = 15_000;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** Fixed shell template for two-slot launch using serialized alloc.lock + git.lock + git archive. */
 export const RESEARCH_LAUNCH_COMMAND = `set -euo pipefail
@@ -344,29 +352,104 @@ if ! pid_alive "$pid"; then
 fi
 jq -nc --arg runId "$RS_RUN_ID" --argjson pid "$pid" --argjson slot "$chosen_slot" --arg startedAt "$started_at" '{outcome:"started",runId:$runId,pid:$pid,slot:$slot,startedAt:$startedAt}' | sed "s/^/$SENTINEL/"`;
 
-/** Fixed shell template for polling research run status with O_NOFOLLOW + S_ISREG bounded reads. */
+/** Fixed shell template for polling research run status with <=28 KiB ASCII frames and inline/chunked gzip result.json. */
 export const RESEARCH_STATUS_COMMAND = `set -euo pipefail
 SENTINEL="${RESEARCH_STATUS_SENTINEL}"
 python3 -I - "$RS_RUN_ID" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
-import json, os, re, stat, sys
+import base64, gzip, hashlib, json, math, os, re, stat, sys
 from pathlib import Path
+
+SENTINEL_LEN = len("${RESEARCH_STATUS_SENTINEL}")
+FRAME_LIMIT = 28000
+BASE_LIMIT = 27700
+TAIL_JSON_LIMIT = 5000
+ARGS_JSON_LIMIT = 6000
+MAX_RESULT_BYTES = ${MAX_RESEARCH_RESULT_JSON_BYTES}
+MAX_TAIL_RAW_BYTES = ${MAX_RESEARCH_LOG_TAIL_CHARS}
+
+def dumps(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+
+def fit_json_str(value: str, max_json_chars: int, from_tail: bool = False) -> str:
+    if len(dumps(value)) <= max_json_chars:
+        return value
+    lo, hi = 0, len(value)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = value[len(value) - mid:] if from_tail else value[:mid]
+        if len(dumps(cand)) <= max_json_chars:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+def bound_str(val, max_json_chars: int):
+    if not isinstance(val, str) or len(val) == 0:
+        return None
+    return fit_json_str(val, max_json_chars, from_tail=False)
+
+def bound_args(val):
+    if not isinstance(val, list):
+        return []
+    out = []
+    for item in val[:32]:
+        if not isinstance(item, str):
+            continue
+        clipped = fit_json_str(item[:256], 256 * 6, from_tail=False)
+        trial = out + [clipped]
+        if len(dumps(trial)) > ARGS_JSON_LIMIT:
+            break
+        out = trial
+    return out
+
+def project_meta(raw, include_args: bool):
+    if not isinstance(raw, dict):
+        return None
+    proj = {
+        "runId": bound_str(raw.get("runId"), 64),
+        "status": bound_str(raw.get("status"), 32),
+        "phase": bound_str(raw.get("phase"), 128),
+        "mode": bound_str(raw.get("mode"), 32),
+        "scriptPath": bound_str(raw.get("scriptPath"), 320),
+        "scriptSha256": bound_str(raw.get("scriptSha256"), 128),
+        "commitSha": bound_str(raw.get("commitSha"), 80),
+        "label": bound_str(raw.get("label"), 256),
+        "slot": raw.get("slot") if raw.get("slot") in (1, 2) else None,
+        "pid": raw.get("pid") if isinstance(raw.get("pid"), int) and not isinstance(raw.get("pid"), bool) else None,
+        "startedAt": bound_str(raw.get("startedAt"), 64),
+        "updatedAt": bound_str(raw.get("updatedAt"), 64),
+        "finishedAt": bound_str(raw.get("finishedAt"), 64),
+        "durationSeconds": raw.get("durationSeconds") if isinstance(raw.get("durationSeconds"), (int, float)) and not isinstance(raw.get("durationSeconds"), bool) and math.isfinite(raw.get("durationSeconds")) and raw.get("durationSeconds") >= 0 else None,
+        "exitCode": raw.get("exitCode") if isinstance(raw.get("exitCode"), int) and not isinstance(raw.get("exitCode"), bool) else None,
+        "peakRssMb": raw.get("peakRssMb") if isinstance(raw.get("peakRssMb"), (int, float)) and not isinstance(raw.get("peakRssMb"), bool) and math.isfinite(raw.get("peakRssMb")) and raw.get("peakRssMb") >= 0 else None,
+        "resultBytes": raw.get("resultBytes") if isinstance(raw.get("resultBytes"), int) and not isinstance(raw.get("resultBytes"), bool) and raw.get("resultBytes") >= 0 else None,
+        "resultTruncated": raw.get("resultTruncated") if isinstance(raw.get("resultTruncated"), bool) else None,
+        "errorCode": bound_str(raw.get("errorCode"), 64),
+        "message": bound_str(raw.get("message"), 1024),
+    }
+    if include_args:
+        proj["args"] = bound_args(raw.get("args"))
+    return proj
 
 run_id = sys.argv[1]
 if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
-    print(json.dumps({"outcome": "not_found"}))
+    print(dumps({"outcome": "not_found"}))
     sys.exit(0)
 
 run_dir = Path("/workspace/.research/runs") / run_id
 try:
     st_dir = os.lstat(run_dir)
     if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode):
-        print(json.dumps({"outcome": "not_found"}))
+        print(dumps({"outcome": "not_found"}))
         sys.exit(0)
 except OSError:
-    print(json.dumps({"outcome": "not_found"}))
+    print(dumps({"outcome": "not_found"}))
     sys.exit(0)
 
 FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+ALLOWED_CTRL = {chr(9), chr(10), chr(13)}
 
 def stat_reg_size(p: Path) -> int:
     try:
@@ -411,30 +494,23 @@ def read_json(p: Path, max_bytes: int):
         return None
 
 def sanitize_tail(b: bytes) -> str:
-    return "".join(ch for ch in b.decode("utf-8", errors="replace") if ch in "\\t\\n\\r" or 32 <= ord(ch) <= 126)
+    txt = "".join(ch for ch in b.decode("utf-8", errors="replace") if ch in ALLOWED_CTRL or 32 <= ord(ch) <= 126)
+    return fit_json_str(txt, TAIL_JSON_LIMIT, from_tail=True)
 
-status = read_json(run_dir / "status.json", 65536)
-if not isinstance(status, dict):
-    status = None
-summary = read_json(run_dir / "summary.json", 65536)
-if not isinstance(summary, dict):
-    summary = None
-
-res_path = run_dir / "result.json"
-result_bytes = stat_reg_size(res_path)
-result_json = None
-if 0 < result_bytes <= ${MAX_RESEARCH_RESULT_JSON_BYTES}:
-    result_json = read_json(res_path, ${MAX_RESEARCH_RESULT_JSON_BYTES})
+raw_status = read_json(run_dir / "status.json", 65536)
+raw_summary = read_json(run_dir / "summary.json", 65536)
+status = project_meta(raw_status, include_args=False)
+summary = project_meta(raw_summary, include_args=True)
 
 stdout_path = run_dir / "script.stdout.log"
 stderr_path = run_dir / "script.stderr.log"
 runner_path = run_dir / "runner.log"
 stdout_bytes = stat_reg_size(stdout_path)
 stderr_bytes = stat_reg_size(stderr_path)
-stdout_tail = sanitize_tail(read_reg_bytes(stdout_path, 8192, from_tail=True))
-stderr_tail = sanitize_tail(read_reg_bytes(stderr_path, 8192, from_tail=True))
+stdout_tail = sanitize_tail(read_reg_bytes(stdout_path, MAX_TAIL_RAW_BYTES, from_tail=True))
+stderr_tail = sanitize_tail(read_reg_bytes(stderr_path, MAX_TAIL_RAW_BYTES, from_tail=True))
 if not stderr_tail and stat_reg_size(runner_path) > 0:
-    stderr_tail = sanitize_tail(read_reg_bytes(runner_path, 8192, from_tail=True))
+    stderr_tail = sanitize_tail(read_reg_bytes(runner_path, MAX_TAIL_RAW_BYTES, from_tail=True))
 
 pid = None
 if status and isinstance(status.get("pid"), int):
@@ -457,18 +533,162 @@ if isinstance(pid, int) and pid > 1:
     except OSError:
         alive = False
 
-print(json.dumps({
+res_path = run_dir / "result.json"
+result_bytes = 0
+result_encoding = "none"
+result_gzip_b64 = None
+result_gzip_bytes = 0
+result_gzip_sha256 = None
+gz_b64_cand = None
+try:
+    res_fd = os.open(str(res_path), FLAGS)
+except OSError:
+    res_fd = None
+
+if res_fd is not None:
+    try:
+        st_res = os.fstat(res_fd)
+        if stat.S_ISREG(st_res.st_mode):
+            if int(st_res.st_size) > MAX_RESULT_BYTES:
+                result_bytes = int(st_res.st_size)
+                result_encoding = "oversize"
+            else:
+                chunks = []
+                rem = MAX_RESULT_BYTES + 1
+                while rem > 0:
+                    buf = os.read(res_fd, rem)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    rem -= len(buf)
+                raw_res = b"".join(chunks)
+                result_bytes = len(raw_res)
+                if result_bytes > MAX_RESULT_BYTES:
+                    result_encoding = "oversize"
+                elif result_bytes > 0:
+                    gz = gzip.compress(raw_res, compresslevel=6, mtime=0)
+                    result_gzip_bytes = len(gz)
+                    result_gzip_sha256 = hashlib.sha256(gz).hexdigest()
+                    gz_b64_cand = base64.b64encode(gz).decode("ascii")
+                    result_encoding = "chunked_gzip"
+    except OSError:
+        pass
+    finally:
+        os.close(res_fd)
+
+if result_encoding == "none" and result_bytes == 0:
+    meta_bytes = None
+    if status and isinstance(status.get("resultBytes"), int):
+        meta_bytes = status["resultBytes"]
+    elif summary and isinstance(summary.get("resultBytes"), int):
+        meta_bytes = summary["resultBytes"]
+    if isinstance(meta_bytes, int) and meta_bytes >= 0:
+        result_bytes = meta_bytes
+
+frame = {
     "outcome": "found",
     "alive": alive,
     "status": status,
     "summary": summary,
-    "resultJson": result_json,
+    "resultJson": None,
+    "resultEncoding": result_encoding,
+    "resultGzipB64": None,
+    "resultGzipBytes": result_gzip_bytes,
+    "resultGzipSha256": result_gzip_sha256,
     "resultBytes": result_bytes,
     "stdoutBytes": stdout_bytes,
     "stderrBytes": stderr_bytes,
     "stdoutTail": stdout_tail,
     "stderrTail": stderr_tail,
-}))
+}
+
+# Guarantee base frame stays under BASE_LIMIT (leaving room for chunked_gzip metadata <= FRAME_LIMIT).
+def frame_len(obj) -> int:
+    return SENTINEL_LEN + len(dumps(obj))
+
+if frame_len(frame) > BASE_LIMIT:
+    frame["stderrTail"] = ""
+if frame_len(frame) > BASE_LIMIT:
+    frame["stdoutTail"] = ""
+if frame_len(frame) > BASE_LIMIT and isinstance(frame["summary"], dict):
+    frame["summary"]["args"] = []
+if frame_len(frame) > BASE_LIMIT:
+    for meta_key in ("status", "summary"):
+        meta_obj = frame[meta_key]
+        if isinstance(meta_obj, dict) and isinstance(meta_obj.get("message"), str):
+            meta_obj["message"] = fit_json_str(meta_obj["message"], 256, from_tail=False)
+
+if gz_b64_cand is not None:
+    cand = dict(frame)
+    cand["resultEncoding"] = "inline_gzip"
+    cand["resultGzipB64"] = gz_b64_cand
+    if frame_len(cand) <= FRAME_LIMIT:
+        frame = cand
+
+print(dumps(frame))
+PY`;
+
+/** Fixed shell template for bounded base64 chunk reads of deterministically gzipped result.json (O_NOFOLLOW + S_ISREG). */
+export const RESEARCH_RESULT_CHUNK_COMMAND = `set -euo pipefail
+SENTINEL="${RESEARCH_RESULT_SENTINEL}"
+python3 -I - "$RS_RUN_ID" "$RS_OFFSET" "$RS_LENGTH" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
+import base64, gzip, json, os, re, stat, sys
+MAX_RESULT_BYTES = ${MAX_RESEARCH_RESULT_JSON_BYTES}
+def emit(obj):
+    print(json.dumps(obj, separators=(",", ":"), ensure_ascii=True))
+run_id, off_s, len_s = sys.argv[1:4]
+if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
+    emit({"outcome": "error", "message": "invalid_run_id"})
+    sys.exit(0)
+if not re.fullmatch(r"[0-9]+", off_s) or not re.fullmatch(r"[1-9][0-9]*", len_s):
+    emit({"outcome": "error", "message": "invalid_chunk_args"})
+    sys.exit(0)
+offset = int(off_s)
+length = int(len_s)
+if length > 18432:
+    emit({"outcome": "error", "message": "chunk_too_large"})
+    sys.exit(0)
+path = os.path.join("/workspace/.research/runs", run_id, "result.json")
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except FileNotFoundError:
+    emit({"outcome": "not_found"})
+    sys.exit(0)
+except OSError:
+    emit({"outcome": "error", "message": "open_failed"})
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        emit({"outcome": "error", "message": "not_regular_file"})
+        sys.exit(0)
+    if int(st.st_size) > MAX_RESULT_BYTES:
+        emit({"outcome": "error", "message": "result_oversize"})
+        sys.exit(0)
+    chunks = []
+    rem = MAX_RESULT_BYTES + 1
+    while rem > 0:
+        buf = os.read(fd, rem)
+        if not buf:
+            break
+        chunks.append(buf)
+        rem -= len(buf)
+    raw = b"".join(chunks)
+    if len(raw) > MAX_RESULT_BYTES:
+        emit({"outcome": "error", "message": "result_oversize"})
+        sys.exit(0)
+    gz = gzip.compress(raw, compresslevel=6, mtime=0)
+    total = len(gz)
+    if offset > total:
+        emit({"outcome": "error", "message": "offset_past_eof"})
+        sys.exit(0)
+    data = gz[offset:offset + length]
+    emit({"outcome": "ok", "totalBytes": total, "offset": offset, "b64": base64.b64encode(data).decode("ascii")})
+except OSError:
+    emit({"outcome": "error", "message": "read_failed"})
+finally:
+    os.close(fd)
 PY`;
 
 /** Fixed shell template for bounded base64 chunk reads of script.stdout.log (O_NOFOLLOW + S_ISREG). */
@@ -476,36 +696,38 @@ export const RESEARCH_OUTPUT_CHUNK_COMMAND = `set -euo pipefail
 SENTINEL="${RESEARCH_OUTPUT_SENTINEL}"
 python3 -I - "$RS_RUN_ID" "$RS_OFFSET" "$RS_LENGTH" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
 import base64, json, os, re, stat, sys
+def emit(obj):
+    print(json.dumps(obj, separators=(",", ":"), ensure_ascii=True))
 run_id, off_s, len_s = sys.argv[1:4]
 if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", run_id):
-    print(json.dumps({"outcome": "error", "message": "invalid_run_id"}))
+    emit({"outcome": "error", "message": "invalid_run_id"})
     sys.exit(0)
 if not re.fullmatch(r"[0-9]+", off_s) or not re.fullmatch(r"[1-9][0-9]*", len_s):
-    print(json.dumps({"outcome": "error", "message": "invalid_chunk_args"}))
+    emit({"outcome": "error", "message": "invalid_chunk_args"})
     sys.exit(0)
 offset = int(off_s)
 length = int(len_s)
 if length > 15360:
-    print(json.dumps({"outcome": "error", "message": "chunk_too_large"}))
+    emit({"outcome": "error", "message": "chunk_too_large"})
     sys.exit(0)
 path = os.path.join("/workspace/.research/runs", run_id, "script.stdout.log")
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 try:
     fd = os.open(path, flags)
 except FileNotFoundError:
-    print(json.dumps({"outcome": "not_found"}))
+    emit({"outcome": "not_found"})
     sys.exit(0)
 except OSError:
-    print(json.dumps({"outcome": "error", "message": "open_failed"}))
+    emit({"outcome": "error", "message": "open_failed"})
     sys.exit(0)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
-        print(json.dumps({"outcome": "error", "message": "not_regular_file"}))
+        emit({"outcome": "error", "message": "not_regular_file"})
         sys.exit(0)
     total = min(int(st.st_size), ${MAX_RESEARCH_OUTPUT_BYTES})
     if offset > total:
-        print(json.dumps({"outcome": "error", "message": "offset_past_eof"}))
+        emit({"outcome": "error", "message": "offset_past_eof"})
         sys.exit(0)
     os.lseek(fd, offset, os.SEEK_SET)
     chunks = []
@@ -517,53 +739,126 @@ try:
         chunks.append(buf)
         remaining -= len(buf)
     data = b"".join(chunks)
-    print(json.dumps({"outcome": "ok", "totalBytes": total, "offset": offset, "b64": base64.b64encode(data).decode("ascii")}))
+    emit({"outcome": "ok", "totalBytes": total, "offset": offset, "b64": base64.b64encode(data).decode("ascii")})
 except OSError:
-    print(json.dumps({"outcome": "error", "message": "read_failed"}))
+    emit({"outcome": "error", "message": "read_failed"})
 finally:
     os.close(fd)
 PY`;
 
-/** Fixed shell template for bounded newest-first listing of `/workspace/.research/runs`. */
+/** Fixed shell template for bounded newest-first listing of `/workspace/.research/runs` (<=27 KiB ASCII frame). */
 export const RESEARCH_LIST_COMMAND = `set -euo pipefail
-ROOT="/workspace/.research/runs"
 SENTINEL="${RESEARCH_LIST_SENTINEL}"
-if [ ! -d "$ROOT" ]; then
-  jq -nc '{outcome:"ok",runs:[]}' | sed "s/^/$SENTINEL/"
-  exit 0
-fi
-count=0
-runs_json="$(
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    [[ "$name" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || continue
-    d="$ROOT/$name"
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
-    sf="/dev/null"
-    [ -f "$d/status.json" ] && [ ! -L "$d/status.json" ] && jq -e . "$d/status.json" >/dev/null 2>&1 && sf="$d/status.json"
-    jq -nc --arg runId "$name" --slurpfile s "$sf" '
-      (if ($s[0] | type) == "object" then $s[0] else {} end) as $st |
-      {
-        runId: $runId,
-        status: (if ($st.status == "done" or $st.status == "failed" or $st.status == "stopped" or $st.status == "running") then $st.status else "failed" end),
-        phase: ($st.phase // $st.status // "unknown"),
-        mode: (if ($st.mode == "repo_script" or $st.mode == "inline_script") then $st.mode else null end),
-        scriptPath: ($st.scriptPath // null),
-        scriptSha256: ($st.scriptSha256 // null),
-        commitSha: ($st.commitSha // null),
-        label: ($st.label // null),
-        slot: (if ($st.slot == 1 or $st.slot == 2) then $st.slot else null end),
-        startedAt: ($st.startedAt // null),
-        updatedAt: ($st.updatedAt // null),
-        durationSeconds: ($st.durationSeconds // null),
-        exitCode: ($st.exitCode // null),
-        errorCode: ($st.errorCode // null)
-      }'
-    count=$((count + 1))
-    if [ "$count" -ge "$RS_LIMIT" ]; then break; fi
-  done < <(ls -1t "$ROOT" 2>/dev/null || true) | jq -sc 'sort_by(.startedAt // "") | reverse'
-)"
-jq -nc --argjson runs "\${runs_json:-[]}" '{outcome:"ok",runs:$runs}' | sed "s/^/$SENTINEL/"`;
+python3 -I - "$RS_LIMIT" <<'PY' 2>/dev/null | sed "s/^/$SENTINEL/"
+import json, math, os, re, stat, sys
+from pathlib import Path
+
+SENTINEL_LEN = len("${RESEARCH_LIST_SENTINEL}")
+LIST_FRAME_LIMIT = 27000
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+def dumps(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+
+def bound_list_str(val, max_chars: int):
+    if not isinstance(val, str) or not val:
+        return None
+    clipped = val[:max_chars]
+    return clipped if len(dumps(clipped)) <= max_chars * 2 else clipped[: max(1, max_chars // 4)]
+
+def read_status_obj(path: Path):
+    try:
+        fd = os.open(str(path), FLAGS)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        chunks = []
+        rem = 65536
+        while rem > 0:
+            buf = os.read(fd, rem)
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+    finally:
+        os.close(fd)
+
+try:
+    limit = int(sys.argv[1])
+except Exception:
+    limit = 20
+limit = max(1, min(50, limit))
+
+root = Path("/workspace/.research/runs")
+if not root.is_dir():
+    print(dumps({"outcome": "ok", "runs": []}))
+    sys.exit(0)
+
+entries = []
+try:
+    for name in os.listdir(root):
+        if not UUID_RE.fullmatch(name):
+            continue
+        d = root / name
+        try:
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                continue
+            entries.append((st.st_mtime, name, d))
+        except OSError:
+            continue
+except OSError:
+    print(dumps({"outcome": "ok", "runs": []}))
+    sys.exit(0)
+
+entries.sort(key=lambda item: item[0], reverse=True)
+runs = []
+for _mtime, name, d in entries[:limit]:
+    st_obj = read_status_obj(d / "status.json")
+    raw_status = st_obj.get("status")
+    status = raw_status if raw_status in ("done", "failed", "stopped", "running") else "failed"
+    raw_mode = st_obj.get("mode")
+    mode = raw_mode if raw_mode in ("repo_script", "inline_script") else None
+    raw_slot = st_obj.get("slot")
+    slot = raw_slot if raw_slot in (1, 2) else None
+    phase = st_obj.get("phase")
+    if not isinstance(phase, str) or not phase:
+        phase = status
+    runs.append({
+        "runId": name,
+        "status": status,
+        "phase": phase[:128],
+        "mode": mode,
+        "scriptPath": bound_list_str(st_obj.get("scriptPath"), 320),
+        "scriptSha256": bound_list_str(st_obj.get("scriptSha256"), 128),
+        "commitSha": bound_list_str(st_obj.get("commitSha"), 80),
+        "label": bound_list_str(st_obj.get("label"), 256),
+        "slot": slot,
+        "startedAt": bound_list_str(st_obj.get("startedAt"), 64),
+        "updatedAt": bound_list_str(st_obj.get("updatedAt"), 64),
+        "durationSeconds": st_obj.get("durationSeconds") if isinstance(st_obj.get("durationSeconds"), (int, float)) and not isinstance(st_obj.get("durationSeconds"), bool) and math.isfinite(st_obj.get("durationSeconds")) and st_obj.get("durationSeconds") >= 0 else None,
+        "exitCode": st_obj.get("exitCode") if isinstance(st_obj.get("exitCode"), int) and not isinstance(st_obj.get("exitCode"), bool) else None,
+        "errorCode": bound_list_str(st_obj.get("errorCode"), 64),
+    })
+
+# Sort newest-first by startedAt, then trim AFTER sort so sentinel+frame <= 27,000 ASCII chars.
+runs.sort(key=lambda r: r.get("startedAt") or "", reverse=True)
+acc = []
+for item in runs:
+    acc.append(item)
+    if SENTINEL_LEN + len(dumps({"outcome": "ok", "runs": acc})) > LIST_FRAME_LIMIT:
+        acc.pop()
+        continue
+print(dumps({"outcome": "ok", "runs": acc}))
+PY`;
 
 /** Fixed shell template for idempotent stop: writes terminal stopped state BEFORE signaling TERM/KILL. */
 export const RESEARCH_STOP_COMMAND = `set -euo pipefail
@@ -711,39 +1006,370 @@ function asStringArray(val: unknown): string[] {
 	return val.filter((x): x is string => typeof x === "string").slice(0, 32);
 }
 
+class ResultTransferError extends Error {
+	constructor(
+		readonly kind: "data" | "checksum" | "pruned" | "transport",
+		readonly code: string,
+		message: string,
+	) {
+		super(message);
+		this.name = "ResultTransferError";
+	}
+}
+
+interface ChunkTask {
+	readonly index: number;
+	readonly offset: number;
+	readonly length: number;
+}
+
+function planChunks(totalBytes: number, chunkBytes: number): ChunkTask[] {
+	const tasks: ChunkTask[] = [];
+	let offset = 0;
+	let index = 0;
+	while (offset < totalBytes) {
+		const length = Math.min(chunkBytes, totalBytes - offset);
+		tasks.push({ index, offset, length });
+		offset += length;
+		index += 1;
+	}
+	return tasks;
+}
+
+async function runWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	let firstError: unknown = null;
+	let failed = false;
+	const runners = Array.from(
+		{ length: Math.min(Math.max(1, concurrency), items.length) },
+		async () => {
+			while (!failed) {
+				const idx = nextIndex;
+				if (idx >= items.length) return;
+				nextIndex += 1;
+				try {
+					results[idx] = await worker(items[idx] as T);
+				} catch (err) {
+					if (!failed) {
+						failed = true;
+						firstError = err;
+					}
+					return;
+				}
+			}
+		},
+	);
+	await Promise.all(runners);
+	if (failed) throw firstError;
+	return results;
+}
+
+function decodeStrictBase64(b64: string): Buffer | null {
+	if (b64.length % 4 !== 0 || !STRICT_BASE64_RE.test(b64)) return null;
+	return Buffer.from(b64, "base64");
+}
+
+function decodeGzipResultJson(
+	compressed: Buffer,
+	expectedSha256: string | null | undefined,
+): unknown {
+	if (compressed.length > MAX_RESEARCH_RESULT_GZIP_BYTES) {
+		throw new ResultTransferError(
+			"data",
+			"result_oversize",
+			`compressed result.json (${compressed.length} bytes) exceeds ${MAX_RESEARCH_RESULT_GZIP_BYTES}-byte cap`,
+		);
+	}
+	if (expectedSha256) {
+		const actualSha = createHash("sha256").update(compressed).digest("hex");
+		if (actualSha !== expectedSha256) {
+			throw new ResultTransferError(
+				"checksum",
+				"result_checksum_mismatch",
+				"result.json gzip checksum changed during retrieval",
+			);
+		}
+	}
+	let raw: Buffer;
+	try {
+		raw = gunzipSync(compressed, {
+			maxOutputLength: MAX_RESEARCH_RESULT_JSON_BYTES,
+		});
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code === "ERR_BUFFER_TOO_LARGE") {
+			throw new ResultTransferError(
+				"data",
+				"result_oversize",
+				`result.json exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`,
+			);
+		}
+		throw new ResultTransferError(
+			"data",
+			"result_invalid_gzip",
+			"result.json could not be decompressed (invalid gzip stream)",
+		);
+	}
+	let text: string;
+	try {
+		text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+	} catch {
+		throw new ResultTransferError(
+			"data",
+			"result_invalid_utf8",
+			"result.json contains invalid UTF-8 bytes",
+		);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new ResultTransferError(
+			"data",
+			"result_invalid_json",
+			"result.json contains invalid JSON",
+		);
+	}
+	return scrubJsonSecrets(parsed);
+}
+
+async function fetchResultChunkOnce(
+	client: ExecdSandboxClient,
+	runId: string,
+	task: ChunkTask,
+	expectedGzipBytes: number,
+	deadlineMs: number,
+): Promise<Buffer> {
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const remaining = deadlineMs - Date.now();
+		if (remaining <= 0) {
+			throw new ResultTransferError(
+				"transport",
+				"chunk_deadline_exceeded",
+				"timed out retrieving chunked result.json from sandbox; retry GET",
+			);
+		}
+		try {
+			const res = await client.runCommand({
+				command: RESEARCH_RESULT_CHUNK_COMMAND,
+				timeoutMs: Math.min(CHUNK_TIMEOUT_MS, remaining),
+				envs: {
+					RS_RUN_ID: runId,
+					RS_OFFSET: String(task.offset),
+					RS_LENGTH: String(task.length),
+				},
+			});
+			const parsed = ResearchOutputChunkFrameSchema.safeParse(
+				extractSentinelJson(res.output, RESEARCH_RESULT_SENTINEL),
+			);
+			if (!parsed.success) {
+				if (attempt === 0 && Date.now() + CHUNK_RETRY_RESERVE_MS < deadlineMs) {
+					continue;
+				}
+				throw new ResultTransferError(
+					"transport",
+					"chunk_transport_failed",
+					"unreadable result.json chunk frame from sandbox; retry GET",
+				);
+			}
+			if (parsed.data.outcome === "not_found") {
+				throw new ResultTransferError(
+					"pruned",
+					"result_pruned",
+					"research run result was pruned during retrieval",
+				);
+			}
+			if (parsed.data.outcome !== "ok") {
+				if (parsed.data.message === "result_oversize") {
+					throw new ResultTransferError(
+						"data",
+						"result_oversize",
+						`result.json exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`,
+					);
+				}
+				if (parsed.data.message === "offset_past_eof") {
+					throw new ResultTransferError(
+						"checksum",
+						"result_checksum_mismatch",
+						"result.json shrank during chunked retrieval",
+					);
+				}
+				throw new ResultTransferError(
+					"data",
+					"result_invalid_gzip",
+					`result.json unavailable (${parsed.data.message})`,
+				);
+			}
+			if (parsed.data.totalBytes !== expectedGzipBytes) {
+				throw new ResultTransferError(
+					"checksum",
+					"result_checksum_mismatch",
+					"result.json size changed during chunked retrieval",
+				);
+			}
+			if (parsed.data.offset !== task.offset) {
+				throw new ResultTransferError(
+					"checksum",
+					"result_checksum_mismatch",
+					"result.json chunk offset mismatch during retrieval",
+				);
+			}
+			const decoded = decodeStrictBase64(parsed.data.b64);
+			if (!decoded || decoded.length !== task.length) {
+				throw new ResultTransferError(
+					"data",
+					"result_invalid_gzip",
+					"result.json chunk payload failed base64 or length validation",
+				);
+			}
+			return decoded;
+		} catch (err) {
+			if (err instanceof ResultTransferError) throw err;
+			if (attempt === 0 && Date.now() + CHUNK_RETRY_RESERVE_MS < deadlineMs) {
+				continue;
+			}
+			throw new ResultTransferError(
+				"transport",
+				"chunk_transport_failed",
+				"timed out retrieving chunked result.json from sandbox; retry GET",
+			);
+		}
+	}
+	throw new ResultTransferError(
+		"transport",
+		"chunk_transport_failed",
+		"failed retrieving chunked result.json from sandbox; retry GET",
+	);
+}
+
+async function fetchResultGzipChunked(
+	client: ExecdSandboxClient,
+	runId: string,
+	expectedGzipBytes: number,
+	expectedSha256: string | null | undefined,
+	deadlineMs: number,
+): Promise<{ readonly value: unknown; readonly chunkCount: number }> {
+	if (
+		!Number.isInteger(expectedGzipBytes) ||
+		expectedGzipBytes <= 0 ||
+		expectedGzipBytes > MAX_RESEARCH_RESULT_GZIP_BYTES
+	) {
+		throw new ResultTransferError(
+			"data",
+			expectedGzipBytes <= 0 ? "result_invalid_gzip" : "result_oversize",
+			expectedGzipBytes <= 0
+				? `invalid compressed result.json size (${expectedGzipBytes} bytes)`
+				: `compressed result.json (${expectedGzipBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_GZIP_BYTES}-byte cap`,
+		);
+	}
+	if (!expectedSha256) {
+		throw new ResultTransferError(
+			"data",
+			"result_invalid_gzip",
+			"chunked result.json missing required sha256 checksum",
+		);
+	}
+	const tasks = planChunks(expectedGzipBytes, RESULT_CHUNK_BYTES);
+	for (let pass = 0; pass < 2; pass += 1) {
+		try {
+			const parts = await runWithConcurrency(tasks, CHUNK_CONCURRENCY, (task) =>
+				fetchResultChunkOnce(
+					client,
+					runId,
+					task,
+					expectedGzipBytes,
+					deadlineMs,
+				),
+			);
+			const compressed = Buffer.concat(parts, expectedGzipBytes);
+			const value = decodeGzipResultJson(compressed, expectedSha256);
+			return { value, chunkCount: tasks.length };
+		} catch (err) {
+			if (
+				err instanceof ResultTransferError &&
+				err.kind === "checksum" &&
+				pass === 0 &&
+				Date.now() + CHUNK_RETRY_RESERVE_MS < deadlineMs
+			) {
+				continue;
+			}
+			throw err;
+		}
+	}
+	throw new ResultTransferError(
+		"checksum",
+		"result_checksum_mismatch",
+		"result.json changed during chunked retrieval; retry GET",
+	);
+}
+
 async function fetchOutputFull(
 	client: ExecdSandboxClient,
 	runId: string,
 	totalBytes: number,
+	deadlineMs: number,
 ): Promise<string | null> {
 	const targetBytes = Math.min(totalBytes, MAX_RESEARCH_OUTPUT_BYTES);
 	if (targetBytes <= 0) return "";
-	const deadline = Date.now() + CHUNK_DEADLINE_MS;
-	const chunks: Buffer[] = [];
-	let offset = 0;
-	while (offset < targetBytes) {
-		if (Date.now() > deadline) return null;
-		const length = Math.min(OUTPUT_CHUNK_BYTES, targetBytes - offset);
-		const result = await client.runCommand({
-			command: RESEARCH_OUTPUT_CHUNK_COMMAND,
-			timeoutMs: CHUNK_TIMEOUT_MS,
-			envs: {
-				RS_RUN_ID: runId,
-				RS_OFFSET: String(offset),
-				RS_LENGTH: String(length),
-			},
-		});
-		const parsed = ResearchOutputChunkFrameSchema.safeParse(
-			extractSentinelJson(result.output, RESEARCH_OUTPUT_SENTINEL),
-		);
-		if (!parsed.success || parsed.data.outcome !== "ok") return null;
-		const buf = Buffer.from(parsed.data.b64, "base64");
-		if (buf.length === 0) break;
-		chunks.push(buf);
-		offset += buf.length;
-	}
+	const tasks = planChunks(targetBytes, OUTPUT_CHUNK_BYTES);
+	const parts = await runWithConcurrency(
+		tasks,
+		CHUNK_CONCURRENCY,
+		async (task) => {
+			for (let attempt = 0; attempt < 2; attempt += 1) {
+				const remaining = deadlineMs - Date.now();
+				if (remaining <= 0) throw new Error("output_deadline_exceeded");
+				try {
+					const result = await client.runCommand({
+						command: RESEARCH_OUTPUT_CHUNK_COMMAND,
+						timeoutMs: Math.min(CHUNK_TIMEOUT_MS, remaining),
+						envs: {
+							RS_RUN_ID: runId,
+							RS_OFFSET: String(task.offset),
+							RS_LENGTH: String(task.length),
+						},
+					});
+					const parsed = ResearchOutputChunkFrameSchema.safeParse(
+						extractSentinelJson(result.output, RESEARCH_OUTPUT_SENTINEL),
+					);
+					if (
+						!parsed.success ||
+						parsed.data.outcome !== "ok" ||
+						parsed.data.offset !== task.offset
+					) {
+						if (
+							attempt === 0 &&
+							Date.now() + CHUNK_RETRY_RESERVE_MS < deadlineMs
+						) {
+							continue;
+						}
+						throw new Error("output_chunk_failed");
+					}
+					const buf = decodeStrictBase64(parsed.data.b64);
+					if (!buf || buf.length !== task.length) {
+						throw new Error("output_chunk_invalid");
+					}
+					return buf;
+				} catch (err) {
+					if (
+						attempt === 0 &&
+						Date.now() + CHUNK_RETRY_RESERVE_MS < deadlineMs
+					) {
+						continue;
+					}
+					throw err;
+				}
+			}
+			throw new Error("output_chunk_failed");
+		},
+	);
 	return scrubBacktestOutput(
-		Buffer.concat(chunks).toString("utf8"),
+		Buffer.concat(parts, targetBytes).toString("utf8"),
 		MAX_RESEARCH_OUTPUT_BYTES,
 	);
 }
@@ -941,6 +1567,16 @@ export function createSandboxResearchCapability(
 					extractSentinelJson(result.output, RESEARCH_STATUS_SENTINEL),
 				);
 				if (!parsed.success) {
+					logger.warn(
+						{
+							event: EVENT_NAMES.POLY_RESEARCH_FAILED,
+							runId,
+							error_code: "unreadable_status_response",
+							truncated: result.truncated ?? false,
+							outputLen: result.output.length,
+						},
+						EVENT_NAMES.POLY_RESEARCH_FAILED,
+					);
 					return {
 						ok: false,
 						status: 502,
@@ -980,11 +1616,182 @@ export function createSandboxResearchCapability(
 				const parsedMode = ResearchModeSchema.safeParse(
 					rawStatus.mode ?? rawSummary.mode,
 				);
-				const scrubbedResult =
-					parsed.data.resultJson === undefined ||
-					parsed.data.resultJson === null
-						? null
-						: scrubJsonSecrets(parsed.data.resultJson);
+				const chunkDeadlineMs = Date.now() + CHUNK_DEADLINE_MS;
+				const metaResultBytes =
+					asNullableInt(rawStatus.resultBytes) ??
+					asNullableInt(rawSummary.resultBytes) ??
+					0;
+				const effectiveResultBytes =
+					parsed.data.resultBytes > 0
+						? parsed.data.resultBytes
+						: metaResultBytes;
+				const encoding: ResearchResultEncoding =
+					parsed.data.resultEncoding ??
+					(parsed.data.resultJson !== undefined &&
+					parsed.data.resultJson !== null
+						? "inline_json"
+						: "none");
+				const appendMessage = (detail: string) => {
+					message = message ? `${message}; ${detail}` : detail;
+				};
+
+				let scrubbedResult: unknown = null;
+				let resultTruncated = false;
+				let chunkCount = 0;
+
+				if (encoding === "inline_gzip") {
+					const b64 = parsed.data.resultGzipB64;
+					const decoded =
+						typeof b64 === "string" && b64.length > 0
+							? decodeStrictBase64(b64)
+							: null;
+					if (!decoded) {
+						resultTruncated = true;
+						appendMessage(
+							"result.json could not be decoded (invalid inline base64 payload)",
+						);
+						logger.warn(
+							{
+								event: EVENT_NAMES.POLY_RESEARCH_FAILED,
+								runId,
+								error_code: "result_invalid_gzip",
+								resultBytes: effectiveResultBytes,
+							},
+							EVENT_NAMES.POLY_RESEARCH_FAILED,
+						);
+					} else {
+						try {
+							scrubbedResult = decodeGzipResultJson(
+								decoded,
+								parsed.data.resultGzipSha256,
+							);
+						} catch (err) {
+							const xfer =
+								err instanceof ResultTransferError
+									? err
+									: new ResultTransferError(
+											"data",
+											"result_invalid_json",
+											"result.json could not be decoded",
+										);
+							resultTruncated = true;
+							appendMessage(xfer.message);
+							logger.warn(
+								{
+									event: EVENT_NAMES.POLY_RESEARCH_FAILED,
+									runId,
+									error_code: xfer.code,
+									resultBytes: effectiveResultBytes,
+								},
+								EVENT_NAMES.POLY_RESEARCH_FAILED,
+							);
+						}
+					}
+				} else if (encoding === "chunked_gzip") {
+					try {
+						const fetched = await fetchResultGzipChunked(
+							client,
+							runId,
+							parsed.data.resultGzipBytes,
+							parsed.data.resultGzipSha256,
+							chunkDeadlineMs,
+						);
+						scrubbedResult = fetched.value;
+						chunkCount = fetched.chunkCount;
+					} catch (err) {
+						const xfer =
+							err instanceof ResultTransferError
+								? err
+								: new ResultTransferError(
+										"transport",
+										"chunk_transport_failed",
+										"timed out retrieving chunked result.json from sandbox; retry GET",
+									);
+						logger.warn(
+							{
+								event: EVENT_NAMES.POLY_RESEARCH_FAILED,
+								runId,
+								error_code: xfer.code,
+								resultBytes: effectiveResultBytes,
+								resultGzipBytes: parsed.data.resultGzipBytes,
+							},
+							EVENT_NAMES.POLY_RESEARCH_FAILED,
+						);
+						if (xfer.kind === "pruned") {
+							return {
+								ok: false,
+								status: 404,
+								error: xfer.code,
+								message: xfer.message,
+							};
+						}
+						if (xfer.kind === "checksum" || xfer.kind === "transport") {
+							return {
+								ok: false,
+								status: 503,
+								error:
+									xfer.kind === "checksum"
+										? xfer.code
+										: "sandbox_request_failed",
+								message: xfer.message,
+							};
+						}
+						resultTruncated = true;
+						appendMessage(xfer.message);
+					}
+				} else if (encoding === "oversize") {
+					resultTruncated = true;
+					appendMessage(
+						`result.json (${effectiveResultBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`,
+					);
+					logger.warn(
+						{
+							event: EVENT_NAMES.POLY_RESEARCH_FAILED,
+							runId,
+							error_code: "result_oversize",
+							resultBytes: effectiveResultBytes,
+						},
+						EVENT_NAMES.POLY_RESEARCH_FAILED,
+					);
+				} else if (
+					encoding === "inline_json" &&
+					parsed.data.resultJson !== undefined &&
+					parsed.data.resultJson !== null
+				) {
+					scrubbedResult = scrubJsonSecrets(parsed.data.resultJson);
+				} else if (
+					rawStatus.resultTruncated === true ||
+					rawSummary.resultTruncated === true ||
+					(message?.includes("result.json ignored") ?? false)
+				) {
+					resultTruncated = true;
+					if (!(message?.includes("result.json") ?? false)) {
+						appendMessage(
+							effectiveResultBytes > MAX_RESEARCH_RESULT_JSON_BYTES
+								? `result.json (${effectiveResultBytes} bytes) exceeds ${MAX_RESEARCH_RESULT_JSON_BYTES}-byte cap`
+								: "result.json was invalid or exceeded size cap",
+						);
+					}
+				}
+
+				if (
+					effectiveResultBytes > 0 ||
+					resultTruncated ||
+					scrubbedResult !== null
+				) {
+					logger.info(
+						{
+							event: EVENT_NAMES.POLY_RESEARCH_RESULT_READ,
+							runId,
+							resultEncoding: encoding,
+							resultBytes: effectiveResultBytes,
+							resultGzipBytes: parsed.data.resultGzipBytes,
+							chunkCount,
+							resultTruncated,
+						},
+						EVENT_NAMES.POLY_RESEARCH_RESULT_READ,
+					);
+				}
 
 				let outputFull: string | null | undefined;
 				if (opts?.includeOutput) {
@@ -993,6 +1800,7 @@ export function createSandboxResearchCapability(
 							client,
 							runId,
 							parsed.data.stdoutBytes,
+							chunkDeadlineMs,
 						);
 					} catch {
 						outputFull = null;
@@ -1054,6 +1862,8 @@ export function createSandboxResearchCapability(
 						errorCode,
 						message: message ? scrubBacktestOutput(message, 512) : null,
 						resultJson: scrubbedResult,
+						resultBytes: effectiveResultBytes,
+						resultTruncated,
 						stdoutTail: stdoutTail || null,
 						stderrTail: stderrTail || null,
 						...(outputFull !== undefined ? { outputFull } : {}),
