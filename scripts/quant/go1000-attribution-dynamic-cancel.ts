@@ -1108,6 +1108,10 @@ export interface ConditionFillRecon {
 	readonly execRole: ExecRoleBucket;
 	readonly trap13: Trap13Accumulator;
 	readonly byBandTrap13: Record<FinePriceBand, Trap13Accumulator>;
+	readonly byBandHoldPnl: Record<FinePriceBand, number>;
+	readonly byBandSellPnl: Record<FinePriceBand, number>;
+	readonly byBandLiveFdFeeUsd: Record<FinePriceBand, number>;
+	readonly multiTokenCondition: boolean;
 	readonly hasMergeActivity: boolean;
 	readonly hasSplitOrConvActivity: boolean;
 }
@@ -1144,6 +1148,17 @@ export function reconstructGo1000ConditionFills(inp: {
 	const byBandTrap13 = Object.fromEntries(
 		FINE_PRICE_BAND_ORDER.map((b) => [b, emptyTrap13()]),
 	) as Record<FinePriceBand, Trap13Accumulator>;
+	const byBandHoldPnl = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const byBandSellPnl = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const byBandLiveFdFeeUsd = Object.fromEntries(
+		FINE_PRICE_BAND_ORDER.map((b) => [b, 0]),
+	) as Record<FinePriceBand, number>;
+	const posBandByTok = new Map<string, FinePriceBand>();
+	for (const p of inp.positions) posBandByTok.set(p.tokenId, p.priceBand);
 
 	const byToken = new Map<
 		string,
@@ -1210,8 +1225,11 @@ export function reconstructGo1000ConditionFills(inp: {
 				trap13.sellTakerShares += size;
 				bAcc.sellTakerShares += size;
 			}
-			liveFdRepricedFeeUsd +=
+			const feeThis =
 				size * computePolymarketPerShareFee(price, inp.fd, "taker");
+			liveFdRepricedFeeUsd += feeThis;
+			const feeBand = posBandByTok.get(tok) ?? band;
+			byBandLiveFdFeeUsd[feeBand] += feeThis;
 		}
 		fillCount += 1;
 		if (side === "BUY") {
@@ -1255,8 +1273,12 @@ export function reconstructGo1000ConditionFills(inp: {
 				while (rem > 1e-9 && q.length > 0) {
 					const lot = q[0] as { rem: number; price: number };
 					const qty = Math.min(lot.rem, rem);
-					earlySellPnlUsd += qty * (f.price - lot.price);
+					const pnlPiece = qty * (f.price - lot.price);
+					earlySellPnlUsd += pnlPiece;
 					earlySellShares += qty;
+					const sellBand =
+						posBandByTok.get(tok) ?? classifyFinePriceBand(f.price);
+					byBandSellPnl[sellBand] += pnlPiece;
 					lot.rem -= qty;
 					rem -= qty;
 					if (lot.rem <= 1e-9) q.shift();
@@ -1307,9 +1329,13 @@ export function reconstructGo1000ConditionFills(inp: {
 	for (const [tok, q] of residualQueues.entries()) {
 		const pos = posByTok.get(tok);
 		const sp = pos ? pos.settlePrice : 0;
+		const holdBand = pos ? pos.priceBand : null;
 		for (const lot of q) {
+			const pnlPiece = lot.rem * (sp - lot.price);
 			holdShares += lot.rem;
-			holdToSettlePnlUsd += lot.rem * (sp - lot.price);
+			holdToSettlePnlUsd += pnlPiece;
+			const fb = holdBand ?? classifyFinePriceBand(lot.price);
+			byBandHoldPnl[fb] += pnlPiece;
 		}
 	}
 
@@ -1363,6 +1389,10 @@ export function reconstructGo1000ConditionFills(inp: {
 		execRole,
 		trap13,
 		byBandTrap13,
+		byBandHoldPnl,
+		byBandSellPnl,
+		byBandLiveFdFeeUsd,
+		multiTokenCondition: inp.positions.length > 1,
 		hasMergeActivity: inp.mergeSharesActivity > 1e-6,
 		hasSplitOrConvActivity: inp.hasSplitOrConvActivity,
 	};
@@ -1606,8 +1636,10 @@ function summarizeAttributionReport(inp: {
 	let totalRecordedFeeUsd = 0;
 	let unfilledTailNetUsd = 0;
 	let unfilledTailConds = 0;
+	let multiTokenConditions = 0;
 
 	for (const rec of inp.recons.values()) {
+		if (rec.multiTokenCondition) multiTokenConditions += 1;
 		const cm = condMeta.get(rec.conditionId);
 		const absP = Math.abs(rec.positionEconomicPnlUsd);
 		totalAbsPosPnl += absP;
@@ -1647,21 +1679,27 @@ function summarizeAttributionReport(inp: {
 			mergeTrap13(aA.trap13, rec.trap13);
 			const fdA = getAgg(byFeeDate, cm.feeDate);
 			fdA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
+			fdA.holdPnl += rec.holdToSettlePnlUsd;
+			fdA.sellPnl += rec.earlySellPnlUsd;
+			fdA.mergePnl += rec.mergePnlUsd;
 			mergeTrap13(fdA.trap13, rec.trap13);
 			const fpA = getAgg(
 				byFeePosFlag,
 				cm.hasFee ? "positive_recorded_fee" : "zero_recorded_fee",
 			);
 			fpA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
+			fpA.holdPnl += rec.holdToSettlePnlUsd;
+			fpA.sellPnl += rec.earlySellPnlUsd;
+			fpA.mergePnl += rec.mergePnlUsd;
 			mergeTrap13(fpA.trap13, rec.trap13);
 			for (const b of FINE_PRICE_BAND_ORDER) {
-				mergeTrap13(getAgg(byBand, b).trap13, rec.byBandTrap13[b]);
+				const bA = getAgg(byBand, b);
+				mergeTrap13(bA.trap13, rec.byBandTrap13[b]);
+				bA.holdPnl += rec.byBandHoldPnl[b];
+				bA.sellPnl += rec.byBandSellPnl[b];
+				bA.liveFdFeeUsd += rec.byBandLiveFdFeeUsd[b];
 			}
-			const bmA = getAgg(byBand, cm.mainBand);
-			bmA.liveFdFeeUsd += rec.liveFdRepricedFeeUsd;
-			bmA.holdPnl += rec.holdToSettlePnlUsd;
-			bmA.sellPnl += rec.earlySellPnlUsd;
-			bmA.mergePnl += rec.mergePnlUsd;
+			getAgg(byBand, cm.mainBand).mergePnl += rec.mergePnlUsd;
 		}
 		const ex = byExit.get(rec.exitBucket) ?? {
 			nCond: 0,
@@ -1726,6 +1764,7 @@ function summarizeAttributionReport(inp: {
 			trap12Suspected,
 			nPositions: inp.positions.length,
 			nConditions: inp.totalConditions,
+			multiTokenConditions,
 			backfilledConditions: inp.backfilledConditions,
 			unfilledTailConds,
 			unfilledTailNetUsd: r2(unfilledTailNetUsd),
@@ -5351,12 +5390,21 @@ async function runDynamicCancelMode(
 			};
 		});
 
-	const bestArm = [...armStatsList].sort(
+	const bestArmAll = [...armStatsList].sort(
 		(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
 	)[0] as ArmStats;
+	const uncensoredArms = armStatsList.filter(
+		(a) => a.nEvents >= 100 && !a.tailCensored,
+	);
+	const bestArm =
+		(uncensoredArms.length > 0
+			? [...uncensoredArms].sort(
+					(a, b) => (b.tStat ?? -99) - (a.tStat ?? -99),
+				)[0]
+			: bestArmAll) ?? bestArmAll;
 	const bestKey = (keyArms as readonly string[]).includes(bestArm.armId)
 		? bestArm.armId
-		: "A8_spec_combo";
+		: "A14_m1_jump_static";
 	const bestVerdict = (
 		stressOut[bestKey] as {
 			verdict: ReturnType<typeof classifyDynamicCancelVerdict>;
@@ -5417,7 +5465,8 @@ async function runDynamicCancelMode(
 		stress: stressOut,
 		pbo,
 		crashForensics,
-		bestArmByT: bestArm.armId,
+		bestArmByT: bestArmAll.armId,
+		bestUncensoredArmByT: bestArm.armId,
 		verdict: bestVerdict,
 	};
 }

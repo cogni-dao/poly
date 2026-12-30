@@ -301,6 +301,66 @@ describe("go1000-attribution-dynamic-cancel", () => {
 		assert.ok(Math.abs(recon.mergePnlUsd - 6) < 1e-9);
 		assert.ok(Math.abs(recon.holdToSettlePnlUsd - 24) < 1e-9);
 		assert.equal(recon.liveFdRepricedFeeUsd, 0);
+		assert.equal(recon.multiTokenCondition, true);
+		assert.ok(Math.abs(recon.byBandHoldPnl["0.20_0.50"] - 24) < 1e-9);
+		assert.ok(Math.abs(recon.byBandSellPnl["0.20_0.50"] - 6) < 1e-9);
+	});
+
+	it("keeps per-token holdPnl isolated across price bands on two-sided conditions", () => {
+		const pHi = classifyGo1000Position({
+			token_id: "hi",
+			condition_id: "0x2s",
+			status: "CLOSED",
+			avg_price: 0.97,
+			total_size: 2000,
+			current_price: 1,
+			entry_fees_usdc: 0,
+			realized_pnl: 60,
+			title: "BTC hit $100k",
+		});
+		const pLo = classifyGo1000Position({
+			token_id: "lo",
+			condition_id: "0x2s",
+			status: "CLOSED",
+			avg_price: 0.1,
+			total_size: 10000,
+			current_price: 0,
+			entry_fees_usdc: 0,
+			realized_pnl: -1000,
+			title: "BTC hit $100k",
+		});
+		assert.ok(pHi && pLo);
+		const r = reconstructGo1000ConditionFills({
+			conditionId: "0x2s",
+			positions: [pHi, pLo],
+			allTrades: [
+				{
+					transaction_hash: "0xa",
+					condition_id: "0x2s",
+					token_id: "hi",
+					side: "BUY",
+					size: 2000,
+					price: 0.97,
+					timestamp: 10,
+				},
+				{
+					transaction_hash: "0xb",
+					condition_id: "0x2s",
+					token_id: "lo",
+					side: "BUY",
+					size: 10000,
+					price: 0.1,
+					timestamp: 20,
+				},
+			],
+			takerTrades: [],
+			mergeSharesActivity: 0,
+			hasSplitOrConvActivity: false,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.equal(r.multiTokenCondition, true);
+		assert.ok(Math.abs(r.byBandHoldPnl["0.95_0.995"] - 60) < 1e-9);
+		assert.ok(Math.abs(r.byBandHoldPnl["0.05_0.20"] - -1000) < 1e-9);
 	});
 
 	it("enforces strict causality in dynamic Binance cancel-on-move simulator", () => {
