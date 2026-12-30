@@ -672,6 +672,26 @@ export function priceNaiveHvBarrierForOutcome(inp: {
 	);
 }
 
+export function dayFloorMs(ms: number): number {
+	return Math.floor(ms / DAY_MS) * DAY_MS;
+}
+
+export function buildDayFlooredDiurnalProfile(
+	rv: readonly HourlyRealizedVarianceBar[],
+	asOfMs: number,
+): DiurnalVarianceProfile {
+	const profAsOfMs = dayFloorMs(asOfMs);
+	const hi = causalLastIdx(rv, profAsOfMs, (h) => h.hourStartMs + HOUR_MS);
+	const samples: HourlyVarianceSample[] = [];
+	for (let j = Math.max(0, hi - 720); j <= hi; j += 1) {
+		const h = rv[j];
+		if (h && h.hourStartMs >= profAsOfMs - 30 * DAY_MS) {
+			samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
+		}
+	}
+	return buildCausalDiurnalVarianceProfile(samples, profAsOfMs);
+}
+
 export function pricePr1000Barrier(inp: {
 	readonly variant: "pr1000_bgk_vrp_carry" | "pr1000_bgk_rv_mom";
 	readonly barrier: number;
@@ -696,10 +716,15 @@ export function pricePr1000Barrier(inp: {
 		inp.sviIvAnn !== null && Number.isFinite(inp.sviIvAnn) && inp.sviIvAnn > 0
 			? inp.sviIvAnn
 			: null;
+	const dMult =
+		Number.isFinite(inp.diurnalMult) && inp.diurnalMult > 0
+			? inp.diurnalMult
+			: 1;
+	const rvVarDiurnal = rvAnn * rvAnn * dMult;
 	const sigmaEff =
 		iv !== null && wRv < 1
-			? Math.sqrt(wRv * rvAnn * rvAnn + (1 - wRv) * iv * iv)
-			: rvAnn;
+			? Math.sqrt(wRv * rvVarDiurnal + (1 - wRv) * iv * iv)
+			: Math.sqrt(rvVarDiurnal);
 	const res = evaluateCryptoDistributionFairValue(
 		{
 			contractKind: "one_touch_barrier",
@@ -712,7 +737,7 @@ export function pricePr1000Barrier(inp: {
 			sigmaObservedAtMs: inp.spotMs,
 			expiryAtMs: inp.endMs,
 			asOfMs: inp.asOfMs,
-			diurnalVarianceMultiplier: inp.diurnalMult,
+			diurnalVarianceMultiplier: 1,
 			driftAnn: isCarry ? inp.rnCarryAnn : 0.15 * inp.trail7dAnn,
 			monitoringStepYears: ONE_MIN_YEARS,
 			barrierPricingMode: "drifted_sv_t3_bgk",
@@ -1497,7 +1522,7 @@ export function classifyExpandedBarrierVerdict(inp: {
 		ex3Pos: (p.exBest3?.netPnlUsd ?? 0) > 0,
 		ex5Pos: (p.exBest5?.netPnlUsd ?? 0) > 0,
 		halvesPos: p.h1NetPnlUsd > 0 && p.h2NetPnlUsd > 0,
-		tBonfOk: p.tStat !== null && p.tStat >= p.tBonfStudent,
+		tBonfOk: p.passesTBonf,
 		dsrOk: p.dsr !== null && p.dsr >= 0.95,
 		pboOk: inp.pbo.pbo !== null && inp.pbo.pbo < 0.5,
 		size50Ok: inp.size50.netPnlUsd > 0,
@@ -1619,18 +1644,40 @@ const httpStats = { ok: 0, err: 0, retries: 0, notFound: 0 };
 let softDeadlineMs = Date.now() + 780_000;
 const timeLeft = (): number => softDeadlineMs - Date.now();
 
-async function fetchJson<T>(
+export interface HttpRequestOpts {
+	readonly maxRetries?: number;
+	readonly minGapMs?: number;
+	readonly maxConc?: number;
+	readonly timeoutMs?: number;
+	readonly ignoreHttp400?: boolean;
+	readonly fetchImpl?: typeof fetch;
+	readonly sleepFn?: (ms: number) => Promise<void>;
+	readonly nowFn?: () => number;
+	readonly deadlineMs?: number;
+}
+
+export function resetHttpStateForTests(): void {
+	hostState.clear();
+	httpStats.ok = 0;
+	httpStats.err = 0;
+	httpStats.retries = 0;
+	httpStats.notFound = 0;
+}
+
+export function getHttpStatsSnapshot() {
+	return { ...httpStats };
+}
+
+export async function fetchJson<T>(
 	url: string,
 	onErr: () => void,
-	opts: {
-		maxRetries?: number;
-		minGapMs?: number;
-		maxConc?: number;
-		timeoutMs?: number;
-		ignoreHttp400?: boolean;
-	} = {},
+	opts: HttpRequestOpts = {},
 ): Promise<T | null> {
-	if (timeLeft() < 12_000) return null;
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const sleepFn = opts.sleepFn ?? sleep;
+	const nowFn = opts.nowFn ?? Date.now;
+	const deadline = opts.deadlineMs ?? softDeadlineMs;
+	if (deadline - nowFn() < 12_000) return null;
 	const maxRetries = opts.maxRetries ?? 2;
 	const minGapMs = opts.minGapMs ?? 80;
 	const maxConc = opts.maxConc ?? 5;
@@ -1640,16 +1687,17 @@ async function fetchJson<T>(
 		st = { nextMs: 0, inFlight: 0 };
 		hostState.set(host, st);
 	}
-	while (st.inFlight >= maxConc) await sleep(15);
+	while (st.inFlight >= maxConc) await sleepFn(15);
 	st.inFlight += 1;
 	try {
 		for (let att = 0; att <= maxRetries; att += 1) {
-			const now = Date.now();
+			const now = nowFn();
 			const wait = Math.max(0, st.nextMs - now);
 			st.nextMs = Math.max(now, st.nextMs) + minGapMs;
-			if (wait > 0) await sleep(wait);
+			if (wait > 0) await sleepFn(wait);
+			if (deadline - nowFn() < 12_000) return null;
 			try {
-				const res = await fetch(url, {
+				const res = await fetchImpl(url, {
 					headers: { "user-agent": "poly-go1000-barrier-expand/1.0" },
 					signal: AbortSignal.timeout(opts.timeoutMs ?? 18_000),
 				});
@@ -1668,7 +1716,7 @@ async function fetchJson<T>(
 				if (res.status === 451 || res.status === 403) return null;
 				if ((res.status === 429 || res.status >= 500) && att < maxRetries) {
 					httpStats.retries += 1;
-					await sleep(450 * 2 ** att + Math.floor(Math.random() * 150));
+					await sleepFn(450 * 2 ** att + Math.floor(Math.random() * 150));
 					continue;
 				}
 				httpStats.err += 1;
@@ -1677,7 +1725,7 @@ async function fetchJson<T>(
 			} catch {
 				if (att < maxRetries) {
 					httpStats.retries += 1;
-					await sleep(400 * 2 ** att);
+					await sleepFn(400 * 2 ** att);
 					continue;
 				}
 				httpStats.err += 1;
@@ -1801,7 +1849,8 @@ async function discoverFullBarrierCorpus(
 				const p1 = prices[1] ?? 0.5;
 				if (!(p0 >= 0.99 && p1 <= 0.01) && !(p1 >= 0.99 && p0 <= 0.01))
 					continue;
-				const mid = String(m.conditionId ?? m.id ?? "");
+				const mid =
+					typeof m.conditionId === "string" ? m.conditionId.trim() : "";
 				if (!mid || !tokens[0] || seenM.has(mid)) continue;
 				const { cadence, windowStartMs } = parseMarketCadenceAndStartMs(
 					q,
@@ -2398,11 +2447,12 @@ function extractBarrierSviIv(
 }
 
 /** Trap #2 fix: paginate /v2/trades with cursor until asOfMs - 4h or exhausted. */
-async function fetchPaginatedTrades(
+export async function fetchPaginatedTrades(
 	conditionId: string,
 	yesTokenId: string,
 	asOfMs: number,
 	onErr: () => void,
+	opts: HttpRequestOpts & { readonly maxPages?: number } = {},
 ): Promise<{
 	readonly prints: TradePrint[];
 	readonly truncatedBeforeAsOf: boolean;
@@ -2411,9 +2461,10 @@ async function fetchPaginatedTrades(
 	const yesLower = yesTokenId.toLowerCase();
 	const out: TradePrint[] = [];
 	const cutoffMs = asOfMs - 4 * HOUR_MS;
+	const maxPages = opts.maxPages ?? 8;
 	let cursor: string | null = null;
 	let truncated = false;
-	for (let pg = 0; pg < 5; pg += 1) {
+	for (let pg = 0; pg < maxPages; pg += 1) {
 		const qs = new URLSearchParams({
 			condition: conditionId,
 			taker_only: "false",
@@ -2424,8 +2475,16 @@ async function fetchPaginatedTrades(
 			data?: Array<Record<string, unknown>>;
 			pagination?: { next_cursor?: string | null };
 			next_cursor?: string | null;
-		}>(`${DATA_API}/v2/trades?${qs}`, onErr, { minGapMs: 65, maxConc: 6 });
-		const rows = Array.isArray(res?.data) ? res.data : [];
+		}>(`${DATA_API}/v2/trades?${qs}`, onErr, {
+			minGapMs: 65,
+			maxConc: 6,
+			...opts,
+		});
+		if (res === null) {
+			truncated = true;
+			break;
+		}
+		const rows = Array.isArray(res.data) ? res.data : [];
 		let minTs = Number.POSITIVE_INFINITY;
 		for (const r of rows) {
 			const rawTs = Number(r.timestamp);
@@ -2453,10 +2512,10 @@ async function fetchPaginatedTrades(
 			if (ypx !== null && ypx > 0 && ypx < 1)
 				out.push({ tsMs, price: ypx, size: sz });
 		}
-		cursor = res?.pagination?.next_cursor ?? res?.next_cursor ?? null;
+		cursor = res.pagination?.next_cursor ?? res.next_cursor ?? null;
 		if (!cursor || rows.length === 0) break;
 		if (minTs <= cutoffMs) break;
-		if (pg === 4) truncated = true;
+		if (pg === maxPages - 1) truncated = true;
 	}
 	out.sort((a, b) => a.tsMs - b.tsMs);
 	const firstTs = out[0]?.tsMs ?? Number.POSITIVE_INFINITY;
@@ -2743,17 +2802,11 @@ async function runHistoricalExpand(
 		asOfMs: number,
 		rv: readonly HourlyRealizedVarianceBar[],
 	) => {
-		const k = `${sym}:${Math.floor(asOfMs / DAY_MS)}`;
+		const profAsOfMs = dayFloorMs(asOfMs);
+		const k = `${sym}:${profAsOfMs}`;
 		const cached = profCache.get(k);
 		if (cached) return cached;
-		const hi = causalLastIdx(rv, asOfMs, (h) => h.hourStartMs + HOUR_MS);
-		const samples: HourlyVarianceSample[] = [];
-		for (let j = Math.max(0, hi - 720); j <= hi; j += 1) {
-			const h = rv[j];
-			if (h && h.hourStartMs >= asOfMs - 30 * DAY_MS)
-				samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
-		}
-		const p = buildCausalDiurnalVarianceProfile(samples, asOfMs);
+		const p = buildDayFlooredDiurnalProfile(rv, asOfMs);
 		profCache.set(k, p);
 		return p;
 	};
@@ -3006,7 +3059,7 @@ async function runHistoricalExpand(
 		a25.filter((x) => x.split === "HOLDOUT").map((x) => x.eventId),
 	);
 
-	// Deribit PIT SVI snapshots for BTC/ETH keyed by (ccy, hourBucket).
+	// Deribit PIT SVI snapshots for BTC/ETH keyed by exact (ccy, asOfMs) — zero same-hour leak.
 	const snapMap = new Map<
 		string,
 		{ ccy: "BTC" | "ETH"; asOfMs: number; maxEnd: number; dc: number | null }
@@ -3014,7 +3067,7 @@ async function runHistoricalExpand(
 	for (const c of selected) {
 		if (c.m.symbol !== "BTCUSDT" && c.m.symbol !== "ETHUSDT") continue;
 		const ccy: "BTC" | "ETH" = c.m.symbol === "BTCUSDT" ? "BTC" : "ETH";
-		const k = `${ccy}:${Math.floor(c.m.asOfMs / HOUR_MS)}`;
+		const k = `${ccy}:${c.m.asOfMs}`;
 		const p = snapMap.get(k);
 		if (!p)
 			snapMap.set(k, {
@@ -3047,10 +3100,16 @@ async function runHistoricalExpand(
 	// Paginated /v2/trades for all selected markets (tier-0 event coverage first).
 	let truncBeforeAsOf = 0;
 	let coversAsOf = 0;
+	let excludedTruncatedOrUncovered = 0;
 	let midFallbackUsed = 0;
 	const tradeMap = new Map<
 		string,
-		{ prints: TradePrint[]; mid: number | null }
+		{
+			prints: TradePrint[];
+			mid: number | null;
+			truncatedBeforeAsOf: boolean;
+			coversAsOf: boolean;
+		}
 	>();
 	await mapPool(
 		selected,
@@ -3064,8 +3123,9 @@ async function runHistoricalExpand(
 			);
 			if (tr.truncatedBeforeAsOf) truncBeforeAsOf += 1;
 			if (tr.coversAsOf) coversAsOf += 1;
-			let mid = pickCausalMid(tr.prints, c.m.asOfMs);
-			if (mid === null && timeLeft() > 35_000) {
+			const usable = !tr.truncatedBeforeAsOf && tr.coversAsOf;
+			let mid = usable ? pickCausalMid(tr.prints, c.m.asOfMs) : null;
+			if (usable && mid === null && timeLeft() > 35_000) {
 				mid = await fetchMidFallback(
 					c.m.yesTokenId,
 					c.m.asOfMs,
@@ -3073,24 +3133,29 @@ async function runHistoricalExpand(
 				);
 				if (mid !== null) midFallbackUsed += 1;
 			}
-			tradeMap.set(c.m.marketId, { prints: tr.prints, mid });
+			tradeMap.set(c.m.marketId, {
+				prints: tr.prints,
+				mid,
+				truncatedBeforeAsOf: tr.truncatedBeforeAsOf,
+				coversAsOf: tr.coversAsOf,
+			});
 		},
 		20_000,
 	);
 
-	// DEV-only VRP shrinkage ratio (zero VAL/HOLDOUT leakage).
+	// DEV-only VRP shrinkage ratio (zero VAL/HOLDOUT leakage, diurnal-matched basis).
 	const devRatios: number[] = [];
 	const devEvs = new Set<string>();
 	let sviHits = 0;
 	let btcEthWithMid = 0;
 	for (const c of selected) {
 		const tm = tradeMap.get(c.m.marketId);
-		if (!tm || tm.mid === null) continue;
+		if (!tm || tm.truncatedBeforeAsOf || !tm.coversAsOf || tm.mid === null)
+			continue;
 		if (c.m.symbol === "BTCUSDT" || c.m.symbol === "ETHUSDT") {
 			btcEthWithMid += 1;
 			const ccy: "BTC" | "ETH" = c.m.symbol === "BTCUSDT" ? "BTC" : "ETH";
-			const slices =
-				pitSnaps.get(`${ccy}:${Math.floor(c.m.asOfMs / HOUR_MS)}`) ?? [];
+			const slices = pitSnaps.get(`${ccy}:${c.m.asOfMs}`) ?? [];
 			const rawIv = extractBarrierSviIv(
 				slices,
 				c.m.barrier,
@@ -3104,7 +3169,7 @@ async function runHistoricalExpand(
 				if (splitByEv.get(c.m.eventId) === "DEV") {
 					const rvA = Math.sqrt(0.5 * c.rv24 * c.rv24 + 0.5 * c.rv7 * c.rv7);
 					if (rvA > 0) {
-						devRatios.push((rvA * rvA) / (rawIv * rawIv));
+						devRatios.push((rvA * rvA * c.dMult) / (rawIv * rawIv));
 						devEvs.add(c.m.eventId);
 					}
 				}
@@ -3219,7 +3284,12 @@ async function runHistoricalExpand(
 
 	for (const c of selected) {
 		const tm = tradeMap.get(c.m.marketId);
-		if (!tm || tm.mid === null) continue;
+		if (!tm) continue;
+		if (tm.truncatedBeforeAsOf || !tm.coversAsOf) {
+			excludedTruncatedOrUncovered += 1;
+			continue;
+		}
+		if (tm.mid === null) continue;
 		const midYes = tm.mid;
 		const isNo = midYes < 0.5;
 		const midSide = isNo ? 1 - midYes : midYes;
@@ -3245,9 +3315,7 @@ async function runHistoricalExpand(
 				: c.m.symbol === "ETHUSDT"
 					? "ETH"
 					: null;
-		const slices = ccy
-			? (pitSnaps.get(`${ccy}:${Math.floor(c.m.asOfMs / HOUR_MS)}`) ?? [])
-			: [];
+		const slices = ccy ? (pitSnaps.get(`${ccy}:${c.m.asOfMs}`) ?? []) : [];
 		const sviDev = ccy
 			? extractBarrierSviIv(
 					slices,
@@ -3475,7 +3543,11 @@ async function runHistoricalExpand(
 		eventReturnMap(momOos.tr),
 	];
 	const evEnd = new Map<string, number>();
-	for (const tr of [...primaryTr, ...naiveOos.tr, ...momOos.tr])
+	for (const tr of [
+		...Object.values(gridOos).flatMap((g) => g.tr),
+		...naiveOos.tr,
+		...momOos.tr,
+	])
 		evEnd.set(tr.eventId, Math.max(evEnd.get(tr.eventId) ?? 0, tr.eventEndMs));
 	const orderedEvIds = [...evEnd.entries()]
 		.sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
@@ -3558,6 +3630,7 @@ async function runHistoricalExpand(
 			tapesFetched: tradeMap.size,
 			truncBeforeAsOf,
 			coversAsOf,
+			excludedTruncatedOrUncovered,
 			midFallbackUsed,
 			splitEvents: splitCounts,
 			overlapCount,

@@ -5,21 +5,29 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
+import { assignChronologicalEventSplits } from "../../app/src/features/fair-value";
 import {
 	assetAllowed,
+	buildDayFlooredDiurnalProfile,
 	CUMULATIVE_TRIALS,
 	classifyExpandedBarrierVerdict,
 	computeCscvPbo,
 	computeExpandedStats,
 	computeFiveTermMarkout,
 	DEFAULT_NOTIONAL_USD,
+	dayFloorMs,
 	deflatedSharpeRatio,
 	detectCryptoSymbol,
+	fetchJson,
+	fetchPaginatedTrades,
 	floorToTick,
+	getHttpStatsSnapshot,
 	isBarrierTouchedCausal,
 	parseCliArgs,
 	parseExpandedCryptoBarrier,
 	parseMarketCadenceAndStartMs,
+	pricePr1000Barrier,
+	resetHttpStateForTests,
 	resolveTickSize,
 	runFixtureMode,
 	type SimulatedTrade,
@@ -459,5 +467,568 @@ describe("go1000-barrier-corpus-expand", () => {
 		assert.equal(fx.mode, "fixture");
 		const json = serializeBounded(fx);
 		assert.ok(Buffer.byteLength(json, "utf8") < 22_000);
+	});
+
+	it("verifies down-touch, non-touch, future-bar and pre-window exclusion in isBarrierTouchedCausal", () => {
+		const winStart = Date.UTC(2026, 11, 10, 0, 0, 0);
+		const asOfMs = winStart + 12 * HOUR_MS;
+		const bar = (closeMs: number, high: number, low: number) => ({
+			openMs: closeMs - HOUR_MS,
+			open: (high + low) / 2,
+			high,
+			low,
+			close: (high + low) / 2,
+			closeMs,
+		});
+		// Down touch via kline low <= barrier.
+		assert.equal(
+			isBarrierTouchedCausal(
+				90_000,
+				"down",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(asOfMs - HOUR_MS, 96_000, 89_500)],
+				[],
+				[],
+			),
+			true,
+		);
+		// Down touch via spot <= barrier.
+		assert.equal(
+			isBarrierTouchedCausal(
+				90_000,
+				"down",
+				winStart,
+				asOfMs,
+				90_000,
+				[],
+				[],
+				[],
+			),
+			true,
+		);
+		// Non-touch up and down.
+		assert.equal(
+			isBarrierTouchedCausal(
+				100_000,
+				"up",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(asOfMs - HOUR_MS, 99_999, 92_000)],
+				[],
+				[],
+			),
+			false,
+		);
+		assert.equal(
+			isBarrierTouchedCausal(
+				90_000,
+				"down",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(asOfMs - HOUR_MS, 98_000, 90_001)],
+				[],
+				[],
+			),
+			false,
+		);
+		// Future bar crossing barrier (closeMs > asOfMs) must NOT trigger touch.
+		assert.equal(
+			isBarrierTouchedCausal(
+				100_000,
+				"up",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(asOfMs + 1_000, 105_000, 95_000)],
+				[],
+				[],
+			),
+			false,
+		);
+		assert.equal(
+			isBarrierTouchedCausal(
+				90_000,
+				"down",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(asOfMs + 1_000, 95_000, 85_000)],
+				[],
+				[],
+			),
+			false,
+		);
+		// Pre-window bar crossing barrier (closeMs < windowStartMs) must NOT trigger touch.
+		assert.equal(
+			isBarrierTouchedCausal(
+				100_000,
+				"up",
+				winStart,
+				asOfMs,
+				95_000,
+				[bar(winStart - 1_000, 105_000, 95_000)],
+				[],
+				[],
+			),
+			false,
+		);
+	});
+
+	it("keeps DEV/VAL/HOLDOUT and H25 chronological event splits disjoint with overlapCount=0", () => {
+		const base = Date.UTC(2026, 0, 1, 0, 0, 0);
+		const obs = [];
+		for (let ev = 0; ev < 40; ev += 1) {
+			for (let k = 0; k < 2; k += 1) {
+				obs.push({
+					eventId: `ev_${String(ev).padStart(2, "0")}`,
+					marketId: `mkt_${ev}_${k}`,
+					eventEndMs: base + ev * DAY_MS + k * HOUR_MS,
+					modelProb: 0.5,
+					marketProb: 0.5,
+					outcome: (ev % 2) as 0 | 1,
+				});
+			}
+		}
+		const s30 = assignChronologicalEventSplits(obs, {
+			dev: 0.3,
+			val: 0.35,
+			holdout: 0.35,
+		});
+		assert.equal(s30.overlapCount, 0);
+		const byEv = new Map<string, Set<string>>();
+		const endBySplit: Record<string, number[]> = {
+			DEV: [],
+			VAL: [],
+			HOLDOUT: [],
+		};
+		for (const row of s30.assigned) {
+			const set = byEv.get(row.eventId) ?? new Set<string>();
+			set.add(row.split);
+			byEv.set(row.eventId, set);
+			endBySplit[row.split]?.push(row.eventEndMs);
+		}
+		for (const set of byEv.values()) assert.equal(set.size, 1);
+		const maxDev = Math.max(...(endBySplit.DEV ?? [0]));
+		const minVal = Math.min(...(endBySplit.VAL ?? [0]));
+		const maxVal = Math.max(...(endBySplit.VAL ?? [0]));
+		const minHold = Math.min(...(endBySplit.HOLDOUT ?? [0]));
+		assert.ok(maxDev <= minVal);
+		assert.ok(maxVal <= minHold);
+
+		const s25 = assignChronologicalEventSplits(obs, {
+			dev: 0.5,
+			val: 0.25,
+			holdout: 0.25,
+		});
+		assert.equal(s25.overlapCount, 0);
+		const h35Set = new Set(
+			s30.assigned.filter((r) => r.split === "HOLDOUT").map((r) => r.eventId),
+		);
+		const h25Set = new Set(
+			s25.assigned.filter((r) => r.split === "HOLDOUT").map((r) => r.eventId),
+		);
+		assert.ok(h25Set.size > 0);
+		for (const evId of h25Set) assert.ok(h35Set.has(evId));
+	});
+
+	it("enforces fetchJson concurrency, gap, retry caps, no-retry statuses, and deadline abort", async () => {
+		const noSleep = async () => {};
+		const now = 1_000_000;
+		const okDeadline = now + 60_000;
+
+		// 1. maxConc & per-host minGapMs.
+		resetHttpStateForTests();
+		let inFlight = 0;
+		let peak = 0;
+		const sleeps: number[] = [];
+		const mockConc = (async () => {
+			inFlight += 1;
+			if (inFlight > peak) peak = inFlight;
+			await new Promise((r) => setTimeout(r, 15));
+			inFlight -= 1;
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		}) as typeof fetch;
+		const concSleep = async (ms: number) => {
+			sleeps.push(ms);
+			await new Promise((r) => setTimeout(r, 5));
+		};
+		await Promise.all([
+			fetchJson("https://conc.test/1", () => {}, {
+				maxConc: 2,
+				minGapMs: 50,
+				fetchImpl: mockConc,
+				sleepFn: concSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+			}),
+			fetchJson("https://conc.test/2", () => {}, {
+				maxConc: 2,
+				minGapMs: 50,
+				fetchImpl: mockConc,
+				sleepFn: concSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+			}),
+			fetchJson("https://conc.test/3", () => {}, {
+				maxConc: 2,
+				minGapMs: 50,
+				fetchImpl: mockConc,
+				sleepFn: concSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+			}),
+		]);
+		assert.ok(peak <= 2, `peak=${peak}`);
+		assert.ok(sleeps.some((ms) => ms >= 50));
+
+		// 2. Retry cap on 429 and 500 -> exactly 1 + maxRetries calls & onErr invoked.
+		for (const status of [429, 500]) {
+			resetHttpStateForTests();
+			let calls = 0;
+			let errs = 0;
+			const out = await fetchJson(
+				"https://retry.test/x",
+				() => {
+					errs += 1;
+				},
+				{
+					maxRetries: 2,
+					minGapMs: 0,
+					fetchImpl: (async () => {
+						calls += 1;
+						return new Response("err", { status });
+					}) as typeof fetch,
+					sleepFn: noSleep,
+					nowFn: () => now,
+					deadlineMs: okDeadline,
+				},
+			);
+			assert.equal(out, null);
+			assert.equal(calls, 3);
+			assert.equal(errs, 1);
+			assert.equal(getHttpStatsSnapshot().retries, 2);
+		}
+
+		// 3. No-retry on 403, 404, 451 (and 400 when ignoreHttp400=true).
+		for (const [status, ignore400] of [
+			[403, false],
+			[404, false],
+			[451, false],
+			[400, true],
+		] as const) {
+			resetHttpStateForTests();
+			let calls = 0;
+			let errs = 0;
+			const out = await fetchJson(
+				"https://noretry.test/x",
+				() => {
+					errs += 1;
+				},
+				{
+					maxRetries: 3,
+					minGapMs: 0,
+					ignoreHttp400: ignore400,
+					fetchImpl: (async () => {
+						calls += 1;
+						return new Response("stop", { status });
+					}) as typeof fetch,
+					sleepFn: noSleep,
+					nowFn: () => now,
+					deadlineMs: okDeadline,
+				},
+			);
+			assert.equal(out, null);
+			assert.equal(calls, 1);
+			assert.equal(errs, 0);
+			assert.equal(getHttpStatsSnapshot().retries, 0);
+			if (status === 404 || status === 400) {
+				assert.equal(getHttpStatsSnapshot().notFound, 1);
+			}
+		}
+
+		// 4. softDeadlineMs abort -> 0 fetch calls.
+		resetHttpStateForTests();
+		let abortedCalls = 0;
+		const aborted = await fetchJson("https://deadline.test/x", () => {}, {
+			fetchImpl: (async () => {
+				abortedCalls += 1;
+				return new Response("{}", { status: 200 });
+			}) as typeof fetch,
+			sleepFn: noSleep,
+			nowFn: () => now,
+			deadlineMs: now + 5_000,
+		});
+		assert.equal(aborted, null);
+		assert.equal(abortedCalls, 0);
+	});
+
+	it("paginates fetchPaginatedTrades via cursor and marks truncated=true on null/maxPages", async () => {
+		const noSleep = async () => {};
+		const now = 1_000_000;
+		const okDeadline = now + 60_000;
+		const asOfMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+		// 1. Cursor pagination reaches asOfMs - 4h cleanly.
+		resetHttpStateForTests();
+		const urls: string[] = [];
+		const okRes = await fetchPaginatedTrades(
+			"0xcond",
+			"yesTok",
+			asOfMs,
+			() => {},
+			{
+				maxPages: 4,
+				minGapMs: 0,
+				sleepFn: noSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+				fetchImpl: (async (u: string | URL | Request) => {
+					const s = String(u);
+					urls.push(s);
+					if (!s.includes("cursor=")) {
+						return new Response(
+							JSON.stringify({
+								data: [
+									{
+										timestamp: asOfMs - HOUR_MS,
+										price: 0.97,
+										size: 50,
+										token_id: "yesTok",
+									},
+								],
+								pagination: { next_cursor: "c2" },
+							}),
+							{ status: 200 },
+						);
+					}
+					return new Response(
+						JSON.stringify({
+							data: [
+								{
+									timestamp: asOfMs - 5 * HOUR_MS,
+									price: 0.96,
+									size: 60,
+									token_id: "yesTok",
+								},
+							],
+							pagination: { next_cursor: "c3" },
+						}),
+						{ status: 200 },
+					);
+				}) as typeof fetch,
+			},
+		);
+		assert.equal(urls.length, 2);
+		assert.equal(okRes.truncatedBeforeAsOf, false);
+		assert.equal(okRes.coversAsOf, true);
+		assert.equal(okRes.prints.length, 2);
+
+		// 2. HTTP/network failure (res === null) on page 2 sets truncatedBeforeAsOf=true.
+		resetHttpStateForTests();
+		const nullRes = await fetchPaginatedTrades(
+			"0xcond",
+			"yesTok",
+			asOfMs,
+			() => {},
+			{
+				maxPages: 4,
+				maxRetries: 0,
+				minGapMs: 0,
+				sleepFn: noSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+				fetchImpl: (async (u: string | URL | Request) => {
+					if (!String(u).includes("cursor=")) {
+						return new Response(
+							JSON.stringify({
+								data: [
+									{
+										timestamp: asOfMs - HOUR_MS,
+										price: 0.97,
+										size: 50,
+										token_id: "yesTok",
+									},
+								],
+								next_cursor: "c2",
+							}),
+							{ status: 200 },
+						);
+					}
+					return new Response("boom", { status: 500 });
+				}) as typeof fetch,
+			},
+		);
+		assert.equal(nullRes.truncatedBeforeAsOf, true);
+
+		// 3. Exhausting maxPages before reaching asOfMs - 4h sets truncatedBeforeAsOf=true.
+		resetHttpStateForTests();
+		const capRes = await fetchPaginatedTrades(
+			"0xcond",
+			"yesTok",
+			asOfMs,
+			() => {},
+			{
+				maxPages: 2,
+				minGapMs: 0,
+				sleepFn: noSleep,
+				nowFn: () => now,
+				deadlineMs: okDeadline,
+				fetchImpl: (async () =>
+					new Response(
+						JSON.stringify({
+							data: [
+								{
+									timestamp: asOfMs - HOUR_MS,
+									price: 0.97,
+									size: 50,
+									token_id: "yesTok",
+								},
+							],
+							pagination: { next_cursor: "more" },
+						}),
+						{ status: 200 },
+					)) as typeof fetch,
+			},
+		);
+		assert.equal(capRes.truncatedBeforeAsOf, true);
+	});
+
+	it("floors diurnal profile strictly to UTC day start, avoids SVI diurnal double-count, and reuses passesTBonf", () => {
+		const dayStart = Date.UTC(2026, 11, 10, 0, 0, 0);
+		assert.equal(dayFloorMs(dayStart + 23 * HOUR_MS + 59_000), dayStart);
+		const makeRv = (extraAfterMidnight: number) => {
+			const bars = [];
+			for (let h = 48; h >= 1; h -= 1) {
+				const hs = dayStart - h * HOUR_MS;
+				bars.push({
+					hourStartMs: hs,
+					closeMs: hs + HOUR_MS - 1,
+					close: 100_000,
+					rvSumSq: 1e-4,
+					barCount: 12,
+				});
+			}
+			if (extraAfterMidnight > 0) {
+				for (let h = 0; h < extraAfterMidnight; h += 1) {
+					const hs = dayStart + h * HOUR_MS;
+					bars.push({
+						hourStartMs: hs,
+						closeMs: hs + HOUR_MS - 1,
+						close: 100_000,
+						rvSumSq: 100, // huge future spike after midnight!
+						barCount: 12,
+					});
+				}
+			}
+			return bars;
+		};
+		const pClean = buildDayFlooredDiurnalProfile(
+			makeRv(0),
+			dayStart + 18 * HOUR_MS,
+		);
+		const pFuture = buildDayFlooredDiurnalProfile(
+			makeRv(12),
+			dayStart + 18 * HOUR_MS,
+		);
+		assert.deepEqual(pFuture, pClean);
+
+		// When rvAnn == sviIvAnn and diurnalMult == 1, result equals diurnalMult == 1 baseline;
+		// when diurnalMult == 4 and sviIvAnn is fixed at 0.5, SVI leg is NOT multiplied by 4.
+		const endMs = dayStart + 24 * HOUR_MS;
+		const asOfMs = dayStart + 12 * HOUR_MS;
+		const pNoSvi = pricePr1000Barrier({
+			variant: "pr1000_bgk_vrp_carry",
+			barrier: 105_000,
+			touchDir: "up",
+			spot: 100_000,
+			spotMs: asOfMs,
+			rv24: 0.5,
+			rv7: 0.5,
+			endMs,
+			asOfMs,
+			diurnalMult: 4,
+			rnCarryAnn: 0,
+			trail7dAnn: 0,
+			sviIvAnn: null,
+		});
+		const pWithSvi = pricePr1000Barrier({
+			variant: "pr1000_bgk_vrp_carry",
+			barrier: 105_000,
+			touchDir: "up",
+			spot: 100_000,
+			spotMs: asOfMs,
+			rv24: 0.5,
+			rv7: 0.5,
+			endMs,
+			asOfMs,
+			diurnalMult: 4,
+			rnCarryAnn: 0,
+			trail7dAnn: 0,
+			sviIvAnn: 0.5,
+		});
+		assert.ok(pNoSvi !== null && pWithSvi !== null && pWithSvi < pNoSvi);
+
+		// Unrounded passesTBonf === false must reject even if rounded tStat >= tBonfStudent.
+		const base = computeExpandedStats(
+			Array.from({ length: 120 }, (_, i) => ({
+				eventId: `e_${i}`,
+				marketId: `m_${i}`,
+				eventEndMs: dayStart + i * HOUR_MS,
+				symbol: "BTCUSDT",
+				cadence: "daily" as const,
+				barrier: 100_000,
+				touchDir: "up" as const,
+				outcomeSide: "NO" as const,
+				executionMode: "maker_only" as const,
+				signalTsMs: i,
+				fillTsMs: i + 1,
+				midAtDecision: 0.96,
+				fillPrice: 0.95,
+				modelProb: 0.99,
+				settlementOutcome: (i === 60 ? 0 : 1) as 0 | 1,
+				notionalUsd: 100,
+				feePerShare: 0,
+				netPnlUsd: i === 60 ? -100 : (100 / 0.95) * 0.05,
+				hasRealM60: true,
+				markout: computeFiveTermMarkout({
+					side: 1,
+					midAtDecision: 0.96,
+					fillPrice: 0.95,
+					midAt60s: 0.96,
+					settlementOutcome: (i === 60 ? 0 : 1) as 0 | 1,
+					feePerShare: 0,
+				}),
+			})),
+			{ executionMode: "maker_only", nQuoted: 120, trialCount: 55 },
+		);
+		const forcedFail = {
+			...base,
+			tStat: base.tBonfStudent + 0.01,
+			dsr: 0.99,
+			passesTBonf: false,
+		};
+		const pboOk = {
+			pbo: 0.1,
+			nBlocks: 8,
+			nCombos: 70,
+			nStrategies: 5,
+			medianOosLogit: 1,
+		};
+		assert.equal(
+			classifyExpandedBarrierVerdict({
+				primary: forcedFail,
+				size50: forcedFail,
+				tick010: forcedFail,
+				pbo: pboOk,
+				testedScope: "t",
+				notTested: "t",
+				reopenCondition: "t",
+			}).verdict,
+			"BASELINE_REJECTED",
+		);
 	});
 });
