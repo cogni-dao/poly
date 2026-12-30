@@ -44,6 +44,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol
 
 from nautilus_trader.adapters.polymarket.common.symbol import (
@@ -69,11 +70,20 @@ from nautilus_trader.model.enums import (
     OrderSide,
     OrderStatus,
     OrderType,
+    PositionSide,
     RecordFlag,
     TimeInForce,
 )
 from nautilus_trader.model.events import OrderAccepted, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted
-from nautilus_trader.model.identifiers import InstrumentId, PositionId, TradeId, TraderId, Venue, VenueOrderId
+from nautilus_trader.model.identifiers import (
+    ClientOrderId,
+    InstrumentId,
+    PositionId,
+    TradeId,
+    TraderId,
+    Venue,
+    VenueOrderId,
+)
 from nautilus_trader.model.instruments import BinaryOption
 from nautilus_trader.model.objects import AccountBalance, Money, Price
 from nautilus_trader.trading.strategy import Strategy
@@ -87,6 +97,7 @@ ENGINE_NAME = "nautilus_trader"
 
 EVENT_ORDER_FILLED = "adapter.paper_sidecar.order_filled"
 EVENT_POSITION_RECONCILED = "adapter.paper_sidecar.position_reconciled"
+EVENT_POSITIONS_MERGED = "adapter.paper_sidecar.positions_merged"
 EVENT_ACCOUNT_FAULTED = "adapter.paper_sidecar.account_faulted"
 EVENT_FEED_GAP = "adapter.paper_sidecar.feed_gap"
 EVENT_MARKET_UNSUBSCRIBED = "adapter.paper_sidecar.market_unsubscribed"
@@ -445,6 +456,8 @@ class AccountEngine:
         self._reconciled_iids: set[InstrumentId] = set()
         self._reconcile_seq = 0
         self._seq = 0
+        self._merge_seq = 0
+        self._merges: list[dict[str, Any]] = []
         self._track_fill_events = track_fill_events
         self._fill_seq = 0
         self._fill_events: list[dict[str, Any]] = []
@@ -956,6 +969,223 @@ class AccountEngine:
         if not po.is_open and po.closed_ns is None:
             po.closed_ns = time.time_ns()
         return po.status == OrderStatus.CANCELED
+
+    def merge_positions(
+        self,
+        *,
+        market: Market,
+        shares: Optional[float] = None,
+        min_merge_shares: float = 0.01,
+        safety_buffer_shares: float = 0.0,
+        gas_usd: float = 0.0,
+        now_ns: int = 0,
+    ) -> dict[str, Any]:
+        """Atomically burn matched LONG YES + NO shares via synthetic NT events.
+
+        Dispatches `OrderAccepted` + `OrderFilled` (SELL reduce_only at $0.50 per
+        leg, `NO_LIQUIDITY_SIDE`, integer micro-pUSD gas split across both legs)
+        directly through `ExecEngine.process`, bypassing `_by_nt`, `orders`,
+        `_open_orders`, `_fill_events`, and `recorder.fill()` so zero fake SELL
+        rows appear in `/history` or fill cursors.
+        """
+        if self.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+
+        def _valid_num(value: Any) -> bool:
+            return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+        if (
+            not _valid_num(min_merge_shares)
+            or min_merge_shares <= 0
+            or not _valid_num(safety_buffer_shares)
+            or safety_buffer_shares < 0
+            or not _valid_num(gas_usd)
+            or gas_usd < 0
+            or (shares is not None and (not _valid_num(shares) or shares <= 0))
+        ):
+            raise VenueError(422, "invalid_merge_params")
+
+        pos_list_0 = [
+            p for p in self.engine.cache.positions_open(instrument_id=market.iids[0]) if p.side == PositionSide.LONG
+        ]
+        pos_list_1 = [
+            p for p in self.engine.cache.positions_open(instrument_id=market.iids[1]) if p.side == PositionSide.LONG
+        ]
+        if len(pos_list_0) != 1 or len(pos_list_1) != 1:
+            raise VenueError(422, "insufficient_matched_shares", "missing_leg")
+        pos_0, pos_1 = pos_list_0[0], pos_list_1[0]
+
+        res_0 = sum(
+            (
+                Decimal(str(o.leaves_qty.as_double()))
+                for o in self.engine.cache.orders_open(instrument_id=market.iids[0])
+                if o.side == OrderSide.SELL
+            ),
+            Decimal("0"),
+        )
+        res_1 = sum(
+            (
+                Decimal(str(o.leaves_qty.as_double()))
+                for o in self.engine.cache.orders_open(instrument_id=market.iids[1])
+                if o.side == OrderSide.SELL
+            ),
+            Decimal("0"),
+        )
+        avail_0 = max(Decimal("0"), Decimal(str(pos_0.quantity.as_double())) - res_0)
+        avail_1 = max(Decimal("0"), Decimal(str(pos_1.quantity.as_double())) - res_1)
+        matched = min(avail_0, avail_1)
+        cent = Decimal("0.01")
+        max_mergeable = max(Decimal("0"), matched - Decimal(str(safety_buffer_shares))).quantize(
+            cent, rounding=ROUND_FLOOR
+        )
+        min_dec = Decimal(str(min_merge_shares))
+
+        if shares is not None:
+            requested = Decimal(str(shares)).quantize(cent, rounding=ROUND_FLOOR)
+            if requested <= 0 or requested < min_dec:
+                raise VenueError(422, "below_min_merge_shares")
+            if requested > max_mergeable:
+                raise VenueError(422, "insufficient_matched_shares")
+            target_dec = requested
+        else:
+            if max_mergeable < min_dec:
+                raise VenueError(422, "below_min_merge_shares")
+            target_dec = max_mergeable
+
+        target_shares = float(target_dec)
+        target_shares_micro = int((target_dec * Decimal("1000000")).to_integral_value())
+        total_gas_micro = round(gas_usd * 1_000_000)
+        if gas_usd > target_shares or total_gas_micro > target_shares_micro:
+            raise VenueError(422, "merge_gas_exceeds_proceeds")
+
+        inst_0 = self.engine.cache.instrument(market.iids[0])
+        inst_1 = self.engine.cache.instrument(market.iids[1])
+        if inst_0 is None or inst_1 is None:
+            raise VenueError(422, "paper_book_unavailable", "instrument_missing")
+        qty_0 = inst_0.make_qty(target_shares)
+        qty_1 = inst_1.make_qty(target_shares)
+        if (
+            qty_0.as_double() <= 0
+            or not math.isclose(qty_0.as_double(), qty_1.as_double(), rel_tol=0.0, abs_tol=1e-9)
+            or Decimal(str(qty_0.as_double())) > avail_0
+            or Decimal(str(qty_1.as_double())) > avail_1
+            or qty_0 > pos_0.quantity
+            or qty_1 > pos_1.quantity
+        ):
+            raise VenueError(422, "insufficient_matched_shares", "quantized_qty_invalid")
+
+        account = self.engine.portfolio.account(VENUE)
+        if account is None:
+            raise VenueError(503, "paper_account_faulted", "account_missing")
+
+        gas_0_micro = total_gas_micro // 2
+        gas_1_micro = total_gas_micro - gas_0_micro
+        next_seq = self._merge_seq + 1
+        merge_id = f"merge-{self.key}-{self.boot_id}-{next_seq}"
+        ts = int(now_ns) if now_ns > 0 else time.time_ns()
+
+        # Pre-construct and validate BOTH legs before mutating leg 0.
+        legs: list[tuple[Any, Any, OrderAccepted, OrderFilled]] = []
+        for idx, (inst, pos, qty, leg_gas_micro) in enumerate(
+            ((inst_0, pos_0, qty_0, gas_0_micro), (inst_1, pos_1, qty_1, gas_1_micro))
+        ):
+            coid = ClientOrderId(f"PMERGE-{self.key}-{self.boot_id}-{next_seq}-{idx}")
+            void = VenueOrderId(f"VMERGE-{self.key}-{self.boot_id}-{next_seq}-{idx}")
+            tid = TradeId(f"TMERGE-{self.boot_id}-{next_seq}-{idx}"[-36:])
+            order = self.gateway.order_factory.market(
+                instrument_id=inst.id,
+                order_side=OrderSide.SELL,
+                quantity=qty,
+                time_in_force=TimeInForce.IOC,
+                reduce_only=True,
+                tags=["POLY_MERGE"],
+                client_order_id=coid,
+            )
+            accepted = OrderAccepted(
+                trader_id=order.trader_id,
+                strategy_id=order.strategy_id,
+                instrument_id=inst.id,
+                client_order_id=coid,
+                venue_order_id=void,
+                account_id=account.id,
+                event_id=UUID4(),
+                ts_event=ts,
+                ts_init=ts,
+            )
+            fill = OrderFilled(
+                trader_id=order.trader_id,
+                strategy_id=order.strategy_id,
+                instrument_id=inst.id,
+                client_order_id=coid,
+                venue_order_id=void,
+                account_id=account.id,
+                trade_id=tid,
+                position_id=pos.id,
+                order_side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                last_qty=qty,
+                last_px=inst.make_price(0.5),
+                currency=pUSD,
+                commission=Money(leg_gas_micro / 1_000_000.0, pUSD),
+                liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
+                event_id=UUID4(),
+                ts_event=ts,
+                ts_init=ts,
+            )
+            legs.append((order, pos, accepted, fill))
+
+        def commit() -> None:
+            for order, pos, accepted, fill in legs:
+                self.engine.cache.add_order(order, position_id=pos.id)
+                self.engine.cache.add_venue_order_id(order.client_order_id, accepted.venue_order_id)
+                self.engine.kernel.msgbus.send("ExecEngine.process", accepted)
+                self.engine.kernel.msgbus.send("ExecEngine.process", fill)
+
+        self._merge_seq = next_seq
+        self._guard(commit)
+        if self.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+
+        rem_0 = sum(
+            p.quantity.as_double()
+            for p in self.engine.cache.positions_open(instrument_id=market.iids[0])
+            if p.side == PositionSide.LONG
+        )
+        rem_1 = sum(
+            p.quantity.as_double()
+            for p in self.engine.cache.positions_open(instrument_id=market.iids[1])
+            if p.side == PositionSide.LONG
+        )
+        gas_exact = total_gas_micro / 1_000_000.0
+        recycled_usdc = round((target_shares_micro - total_gas_micro) / 1_000_000.0, 6)
+        receipt = {
+            "merge_id": merge_id,
+            "bootId": self.boot_id,
+            "condition_id": market.condition_id,
+            "token_ids": [market.token_ids[0], market.token_ids[1]],
+            "merged_shares": target_shares,
+            "proceeds_usdc": round(target_shares, 6),
+            "gas_usd": gas_exact,
+            "recycled_usdc": recycled_usdc,
+            "remaining_yes_shares": rem_0,
+            "remaining_no_shares": rem_1,
+            "balance": self.balance(),
+        }
+        self._merges.append(receipt)
+        if len(self._merges) > 10_000:
+            del self._merges[:-10_000]
+        log.info(
+            "positions merged",
+            extra={
+                "event": EVENT_POSITIONS_MERGED,
+                "merge_id": merge_id,
+                "condition_id": market.condition_id,
+                "merged_shares": target_shares,
+                "gas_usd": gas_exact,
+                "recycled_usdc": recycled_usdc,
+            },
+        )
+        return receipt
 
     def _on_order_event(self, event: Any) -> None:
         po = self._by_nt.get(event.client_order_id)
