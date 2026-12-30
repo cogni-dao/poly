@@ -124,10 +124,7 @@ export interface MetarDailyLowSplitFacts extends MetarLockSplitFacts {
 	readonly contractKind?: MetarTemperatureMode | undefined;
 }
 
-export interface MetarDailyLowRunFacts extends MetarLockRunFacts {
-	readonly yesBookObservedAtMs?: number | null | undefined;
-	readonly noBookObservedAtMs?: number | null | undefined;
-}
+export type MetarDailyLowRunFacts = MetarLockRunFacts;
 
 /**
  * Lossless split wrapper preserving byte-identical legacy `facts` and
@@ -142,20 +139,7 @@ export function splitMetarDailyLowInput(input: MetarDailyLowInput): {
 		input.contractKind !== undefined
 			? { ...base.facts, contractKind: input.contractKind }
 			: base.facts;
-	const runFacts: MetarDailyLowRunFacts =
-		input.yesBookObservedAtMs !== undefined ||
-		input.noBookObservedAtMs !== undefined
-			? {
-					...base.runFacts,
-					...(input.yesBookObservedAtMs !== undefined
-						? { yesBookObservedAtMs: input.yesBookObservedAtMs }
-						: {}),
-					...(input.noBookObservedAtMs !== undefined
-						? { noBookObservedAtMs: input.noBookObservedAtMs }
-						: {}),
-				}
-			: base.runFacts;
-	return { facts, runFacts };
+	return { facts, runFacts: base.runFacts };
 }
 
 export function joinMetarDailyLowInput(
@@ -166,12 +150,6 @@ export function joinMetarDailyLowInput(
 		...joinMetarLockInput(facts, runFacts),
 		...(facts.contractKind !== undefined
 			? { contractKind: facts.contractKind }
-			: {}),
-		...(runFacts.yesBookObservedAtMs !== undefined
-			? { yesBookObservedAtMs: runFacts.yesBookObservedAtMs }
-			: {}),
-		...(runFacts.noBookObservedAtMs !== undefined
-			? { noBookObservedAtMs: runFacts.noBookObservedAtMs }
 			: {}),
 	};
 }

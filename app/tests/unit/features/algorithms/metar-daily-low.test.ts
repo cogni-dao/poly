@@ -593,7 +593,7 @@ describe("metar-lock post-trough daily_low planner, helpers, and parity", () => 
 		expect(banned.reason).toBe("price_banned_upper_tail");
 	});
 
-	it("matches private plan.ts helper copies (with validBookTopDailyLow tightening bestAsk < 1 vs plan.ts <= 1) and daily-high-guard contract classification", () => {
+	it("matches private plan.ts helper copies (including exact bestAsk < 1 parity with plan.ts) and daily-high-guard contract classification", () => {
 		for (const tenthsC of [-55, -5, 0, 4, 5, 145, 226]) {
 			expect(roundTenthsToWholeDailyLow(tenthsC, "C")).toBe(
 				roundTenthsToWhole(tenthsC, "C"),
