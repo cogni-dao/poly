@@ -255,17 +255,26 @@ class SimpleRateLimiter {
 		if (waitMs > 0) await sleep(waitMs);
 	}
 
+	pauseFor(waitMs: number): void {
+		if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+		this.nextAllowedMs = Math.max(this.nextAllowedMs, Date.now() + waitMs);
+	}
+
 	recordStatus(status: number): void {
 		if (status === 429) {
 			this.consecutiveOk = 0;
-			this.currentIntervalMs = Math.min(120, this.currentIntervalMs + 5);
+			this.currentIntervalMs = Math.min(
+				1_000,
+				Math.round(this.currentIntervalMs * 1.25) + 10,
+			);
 		} else if (status >= 200 && status < 300) {
 			this.consecutiveOk += 1;
 			if (this.consecutiveOk >= 100) {
 				this.consecutiveOk = 0;
+				const step = Math.max(2, Math.round(this.currentIntervalMs * 0.05));
 				this.currentIntervalMs = Math.max(
 					this.floorIntervalMs,
-					this.currentIntervalMs - 2,
+					this.currentIntervalMs - step,
 				);
 			}
 		}
@@ -273,7 +282,8 @@ class SimpleRateLimiter {
 }
 
 export class KalshiReadOnlyClient {
-	private readonly limiter: SimpleRateLimiter;
+	private readonly metaLimiter: SimpleRateLimiter;
+	private readonly tradesLimiter: SimpleRateLimiter;
 	private readonly edgarLimiter = new SimpleRateLimiter(210);
 	private readonly baseUrl: string;
 	private readonly cacheDir: string;
@@ -291,7 +301,13 @@ export class KalshiReadOnlyClient {
 		this.baseUrl = options?.baseUrl ?? DEFAULT_KALSHI_REST_URL;
 		this.cacheDir = options?.cacheDir ?? DEFAULT_EARNINGS_CACHE_DIR;
 		this.disableCache = options?.disableCache ?? false;
-		this.limiter = new SimpleRateLimiter(options?.minIntervalMs ?? 20);
+		// Empirical EU unauth Kalshi limits: /trades allows ~30 req/s; meta/candles bucket throttles above ~3 req/s.
+		this.metaLimiter = new SimpleRateLimiter(
+			this.creds ? (options?.minIntervalMs ?? 15) : 340,
+		);
+		this.tradesLimiter = new SimpleRateLimiter(
+			this.creds ? (options?.minIntervalMs ?? 12) : 35,
+		);
 	}
 
 	async getJson<T>(
@@ -311,10 +327,16 @@ export class KalshiReadOnlyClient {
 			const cached = readJsonCache<T>(cpath, ttlMs);
 			if (cached !== null) return cached;
 		}
+		const bucketLimiter =
+			pathWithQuery.startsWith("/markets/trades") ||
+			pathWithQuery.startsWith("/historical/trades")
+				? this.tradesLimiter
+				: this.metaLimiter;
 		const url = new URL(`${this.baseUrl}${pathWithQuery}`);
 		let backoffMs = 500;
-		for (let attempt = 0; attempt < 8; attempt++) {
-			await this.limiter.acquire();
+		let lastStatus = 0;
+		for (let attempt = 0; attempt < 10; attempt++) {
+			await bucketLimiter.acquire();
 			const headers: Record<string, string> = this.creds
 				? signKalshiGet(this.creds, Date.now().toString(), url.pathname)
 				: { Accept: "application/json" };
@@ -326,12 +348,14 @@ export class KalshiReadOnlyClient {
 					signal: AbortSignal.timeout(20_000),
 				});
 			} catch (err) {
-				if (attempt === 7) throw err;
+				if (attempt === 9) throw err;
+				bucketLimiter.pauseFor(Math.min(30_000, backoffMs));
 				await sleep(Math.min(30_000, backoffMs));
 				backoffMs = Math.min(30_000, backoffMs * 2);
 				continue;
 			}
-			this.limiter.recordStatus(res.status);
+			lastStatus = res.status;
+			bucketLimiter.recordStatus(res.status);
 			if (res.status === 404 && options?.allow404Null) {
 				return null;
 			}
@@ -342,6 +366,7 @@ export class KalshiReadOnlyClient {
 					? Math.min(30_000, Math.max(500, retrySec * 1_000))
 					: Math.min(30_000, backoffMs);
 				backoffMs = Math.min(30_000, backoffMs * 2);
+				bucketLimiter.pauseFor(waitMs);
 				await res.body?.cancel().catch(() => {});
 				await sleep(waitMs);
 				continue;
@@ -356,7 +381,7 @@ export class KalshiReadOnlyClient {
 			}
 			return json;
 		}
-		throw new Error(`kalshi_get_exhausted:${url.pathname}`);
+		throw new Error(`kalshi_get_exhausted:${lastStatus}:${url.pathname}`);
 	}
 
 	async getHistoricalCutoffMs(): Promise<number> {

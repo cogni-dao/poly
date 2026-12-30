@@ -337,7 +337,6 @@ async function main(): Promise<void> {
 	const client = new KalshiReadOnlyClient(creds, {
 		cacheDir,
 		disableCache,
-		minIntervalMs: creds ? 15 : 25,
 	});
 	const nowMs = Date.now();
 	const cutoffMs = await client.getHistoricalCutoffMs();
@@ -363,7 +362,7 @@ async function main(): Promise<void> {
 	);
 
 	// Step 1: Load all settled & finalized markets across both live and historical endpoints.
-	const seriesMarketLists = await mapPool(allSeries, 10, async (s) => {
+	const seriesMarketLists = await mapPool(allSeries, 4, async (s) => {
 		const mkts = await client.listAllSettledMarketsForSeries(s.ticker);
 		return { series: s, markets: mkts };
 	});
@@ -444,38 +443,51 @@ async function main(): Promise<void> {
 				}
 			})();
 
-	// Group markets into 3-day close buckets per event so batch candlesticks stay compact (~13d max span).
+	// Group ALL chosen markets across ALL events into 3-day close_time buckets (50 tickers/call)
+	// so candle fetches stay ~160 requests instead of ~583 per-event calls.
 	const candleBatches: Array<{
-		readonly eventTicker: string;
 		readonly tickers: string[];
 		readonly startSec: number;
 		readonly endSec: number;
 	}> = [];
 	const allChosenByEvent = new Map<string, KalshiMarketRow[]>();
+	const chosenRows: Array<{
+		readonly market: KalshiMarketRow;
+		readonly closeMs: number;
+		readonly isHistorical: boolean;
+	}> = [];
+	const globalByDayBucket = new Map<
+		number,
+		{ tickers: string[]; closeMs: number[] }
+	>();
 	for (const [eventTicker, ev] of eventsMap.entries()) {
 		const chosen = ev.markets.slice(0, maxMarketsPerEvent);
 		allChosenByEvent.set(eventTicker, chosen);
-		const byBucket = new Map<
-			number,
-			{ tickers: string[]; closeMs: number[] }
-		>();
 		for (const m of chosen) {
 			const cm = parseIsoMs(m.close_time) ?? nowMs;
+			chosenRows.push({
+				market: m,
+				closeMs: cm,
+				isHistorical: cm < cutoffMs,
+			});
 			const bucket = Math.floor(cm / (3 * 86_400_000));
-			let grp = byBucket.get(bucket);
+			let grp = globalByDayBucket.get(bucket);
 			if (!grp) {
 				grp = { tickers: [], closeMs: [] };
-				byBucket.set(bucket, grp);
+				globalByDayBucket.set(bucket, grp);
 			}
 			grp.tickers.push(m.ticker);
 			grp.closeMs.push(cm);
 		}
-		for (const grp of byBucket.values()) {
-			const minC = Math.min(...grp.closeMs);
-			const maxC = Math.max(...grp.closeMs);
+	}
+	for (const grp of globalByDayBucket.values()) {
+		for (let i = 0; i < grp.tickers.length; i += 50) {
+			const tkSlice = grp.tickers.slice(i, i + 50);
+			const cmSlice = grp.closeMs.slice(i, i + 50);
+			const minC = Math.min(...cmSlice);
+			const maxC = Math.max(...cmSlice);
 			candleBatches.push({
-				eventTicker,
-				tickers: grp.tickers,
+				tickers: tkSlice,
 				startSec: Math.floor(minC / 1_000) - 10 * 86_400,
 				endSec: Math.floor(maxC / 1_000) + 3_600,
 			});
@@ -483,10 +495,10 @@ async function main(): Promise<void> {
 	}
 
 	console.log(
-		`[backtest-cli] Fetching batch candlesticks (${candleBatches.length} event-batches)...`,
+		`[backtest-cli] Fetching in parallel: EDGAR=${symbols.length} symbols, batchCandles=${candleBatches.length}, trades=${chosenRows.length} mkts...`,
 	);
 	const candlesByTicker = new Map<string, KalshiCandleRow[]>();
-	const candlePromise = mapPool(candleBatches, 6, async (batch) => {
+	const candlePromise = mapPool(candleBatches, 3, async (batch) => {
 		const resMap = await client
 			.getBatchCandlesticks(batch.tickers, batch.startSec, batch.endSec)
 			.catch(() => new Map<string, KalshiCandleRow[]>());
@@ -495,63 +507,15 @@ async function main(): Promise<void> {
 		}
 	});
 
-	await Promise.all([edgarPromise, candlePromise]);
-
-	// Step 3: Build verified call clocks and settled market jobs.
-	const marketJobs: Array<{
-		market: KalshiMarketRow;
-		seriesTicker: string;
-		feeType: string | null;
-		feeMultiplier: number | null;
-		clock: ReturnType<typeof resolveVerifiedCallClock>;
-		isHistorical: boolean;
-	}> = [];
-	const clockCounts: Record<string, number> = {};
-
-	for (const [eventTicker, ev] of eventsMap.entries()) {
-		const sym =
-			eventTicker.replace(/^KXEARNINGSMENTION/, "").split("-")[0] ?? "";
-		const clock = resolveVerifiedCallClock({
-			eventTicker,
-			mode: "historical",
-			markets: ev.markets,
-			nowMs,
-			edgarFilings: edgarBySymbol.get(sym),
-		});
-		clockCounts[clock.clockSource] = (clockCounts[clock.clockSource] ?? 0) + 1;
-		if (clock.callStartMs === null) continue;
-		const chosen = allChosenByEvent.get(eventTicker) ?? [];
-		for (const m of chosen) {
-			const closeMs = parseIsoMs(m.close_time) ?? clock.callStartMs;
-			marketJobs.push({
-				market: m,
-				seriesTicker: ev.seriesTicker,
-				feeType: ev.feeType,
-				feeMultiplier: ev.feeMultiplier,
-				clock,
-				isHistorical: closeMs < cutoffMs,
-			});
-		}
-	}
-
-	console.log(
-		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} marketJobs=${marketJobs.length}. Fetching tick-by-tick trades...`,
-	);
-
-	// Step 4: Fetch tick-by-tick trades (skipping zero-volume markets and distant cutoff fallbacks).
-	let fetchedTradesTotal = 0;
-	let fetchedCandlesTotal = 0;
-	let doneCount = 0;
+	// Run trades fetch in parallel on the separate fast tradesLimiter bucket.
+	const tradesByTicker = new Map<string, HistoricalTradePrint[]>();
+	let tradesDone = 0;
 	let zeroVolumeSkipped = 0;
-
-	const tapes = await mapPool(marketJobs, 10, async (job) => {
-		const { market, clock, feeType, feeMultiplier, isHistorical } = job;
-		const closeMs = parseIsoMs(market.close_time) ?? clock.callStartMs ?? nowMs;
-		const settledMs = parseIsoMs(market.settlement_ts) ?? closeMs + 3_600_000;
+	const tradesPromise = mapPool(chosenRows, 12, async (row) => {
+		const { market, closeMs, isHistorical } = row;
 		const vol = toNum(market.volume_fp);
 		const allowOppositeFallback =
 			Math.abs(closeMs - cutoffMs) < 14 * 86_400_000;
-
 		let rawTrades: Awaited<ReturnType<typeof client.listTradesForMarket>>;
 		if (vol !== null && vol <= 0) {
 			zeroVolumeSkipped += 1;
@@ -566,81 +530,113 @@ async function main(): Promise<void> {
 				)
 				.catch(() => []);
 		}
-		const rawCandles = candlesByTicker.get(market.ticker) ?? [];
-
-		const trades: HistoricalTradePrint[] = [];
-		for (const t of rawTrades) {
-			const tsMs = parseIsoMs(t.created_time);
-			const yesPrice = toNum(t.yes_price_dollars);
-			const noPrice =
-				toNum(t.no_price_dollars) ?? (yesPrice !== null ? 1 - yesPrice : null);
-			const count = toNum(t.count_fp ?? t.count);
-			if (
-				tsMs === null ||
-				yesPrice === null ||
-				noPrice === null ||
-				count === null ||
-				count <= 0
-			) {
-				continue;
+		if (rawTrades.length > 0) {
+			const parsed: HistoricalTradePrint[] = [];
+			for (const t of rawTrades) {
+				const tsMs = parseIsoMs(t.created_time);
+				const yesPrice = toNum(t.yes_price_dollars);
+				const noPrice =
+					toNum(t.no_price_dollars) ??
+					(yesPrice !== null ? 1 - yesPrice : null);
+				const count = toNum(t.count_fp ?? t.count);
+				if (
+					tsMs === null ||
+					yesPrice === null ||
+					noPrice === null ||
+					count === null ||
+					count <= 0
+				) {
+					continue;
+				}
+				const takerSide: "yes" | "no" =
+					t.taker_side?.toLowerCase() === "no" ? "no" : "yes";
+				parsed.push({
+					tradeId: t.trade_id,
+					tsMs,
+					yesPrice,
+					noPrice,
+					count,
+					takerSide,
+				});
 			}
-			const takerSide: "yes" | "no" =
-				t.taker_side?.toLowerCase() === "no" ? "no" : "yes";
-			trades.push({
-				tradeId: t.trade_id,
-				tsMs,
-				yesPrice,
-				noPrice,
-				count,
-				takerSide,
-			});
+			parsed.sort((a, b) => a.tsMs - b.tsMs);
+			if (parsed.length > 0) tradesByTicker.set(market.ticker, parsed);
 		}
-		trades.sort((a, b) => a.tsMs - b.tsMs);
-
-		const candles: HistoricalCandlePoint[] = [];
-		for (const c of rawCandles) {
-			if (!Number.isFinite(c.end_period_ts)) continue;
-			candles.push({
-				endTsMs: c.end_period_ts * 1_000,
-				yesBidClose: parseCandleClose(c.yes_bid),
-				yesAskClose: parseCandleClose(c.yes_ask),
-				tradeClose: parseCandleClose(c.price),
-				volume: toNum(c.volume_fp ?? c.volume) ?? 0,
-			});
-		}
-		candles.sort((a, b) => a.endTsMs - b.endTsMs);
-
-		fetchedTradesTotal += trades.length;
-		fetchedCandlesTotal += candles.length;
-		doneCount += 1;
-		if (doneCount % 1000 === 0 || doneCount === marketJobs.length) {
+		tradesDone += 1;
+		if (tradesDone % 1000 === 0 || tradesDone === chosenRows.length) {
 			console.log(
-				`[backtest-cli] Processed ${doneCount}/${marketJobs.length} markets (trades=${fetchedTradesTotal}, candles=${fetchedCandlesTotal}, zeroVolSkipped=${zeroVolumeSkipped})`,
+				`[backtest-cli] Trades fetched ${tradesDone}/${chosenRows.length} (zeroVolSkipped=${zeroVolumeSkipped})`,
 			);
 		}
-
-		const word = extractWord(market);
-		return {
-			ticker: market.ticker,
-			eventTicker: market.event_ticker,
-			symbol: clock.symbol,
-			word,
-			normalizedWord: normalizeMentionWord(word),
-			topicFactor: classifyTopicFactor(word),
-			marketType: market.market_type ?? null,
-			eventTitle: market.title ?? "",
-			rulesPrimary: market.rules_primary ?? "",
-			feeType,
-			feeMultiplier,
-			callStartMs: clock.callStartMs as number,
-			edgarReleaseMs: clock.edgarReleaseMs,
-			settledAtMs: settledMs,
-			clockSource: clock.clockSource,
-			resultYes: market.result === "yes",
-			trades,
-			candles,
-		} satisfies HistoricalMentionMarketTape;
 	});
+
+	await Promise.all([edgarPromise, candlePromise, tradesPromise]);
+
+	// Step 3: Build verified call clocks and assemble tape objects in memory.
+	const clockCounts: Record<string, number> = {};
+	let fetchedTradesTotal = 0;
+	let fetchedCandlesTotal = 0;
+	const tapes: HistoricalMentionMarketTape[] = [];
+
+	for (const [eventTicker, ev] of eventsMap.entries()) {
+		const sym =
+			eventTicker.replace(/^KXEARNINGSMENTION/, "").split("-")[0] ?? "";
+		const clock = resolveVerifiedCallClock({
+			eventTicker,
+			mode: "historical",
+			markets: ev.markets,
+			nowMs,
+			edgarFilings: edgarBySymbol.get(sym),
+		});
+		clockCounts[clock.clockSource] = (clockCounts[clock.clockSource] ?? 0) + 1;
+		if (clock.callStartMs === null) continue;
+		const chosen = allChosenByEvent.get(eventTicker) ?? [];
+		for (const market of chosen) {
+			const closeMs = parseIsoMs(market.close_time) ?? clock.callStartMs;
+			const settledMs = parseIsoMs(market.settlement_ts) ?? closeMs + 3_600_000;
+			const trades = tradesByTicker.get(market.ticker) ?? [];
+			const rawCandles = candlesByTicker.get(market.ticker) ?? [];
+			const candles: HistoricalCandlePoint[] = [];
+			for (const c of rawCandles) {
+				if (!Number.isFinite(c.end_period_ts)) continue;
+				candles.push({
+					endTsMs: c.end_period_ts * 1_000,
+					yesBidClose: parseCandleClose(c.yes_bid),
+					yesAskClose: parseCandleClose(c.yes_ask),
+					tradeClose: parseCandleClose(c.price),
+					volume: toNum(c.volume_fp ?? c.volume) ?? 0,
+				});
+			}
+			candles.sort((a, b) => a.endTsMs - b.endTsMs);
+			fetchedTradesTotal += trades.length;
+			fetchedCandlesTotal += candles.length;
+
+			const word = extractWord(market);
+			tapes.push({
+				ticker: market.ticker,
+				eventTicker: market.event_ticker,
+				symbol: clock.symbol,
+				word,
+				normalizedWord: normalizeMentionWord(word),
+				topicFactor: classifyTopicFactor(word),
+				marketType: market.market_type ?? null,
+				eventTitle: market.title ?? "",
+				rulesPrimary: market.rules_primary ?? "",
+				feeType: ev.feeType,
+				feeMultiplier: ev.feeMultiplier,
+				callStartMs: clock.callStartMs,
+				edgarReleaseMs: clock.edgarReleaseMs,
+				settledAtMs: settledMs,
+				clockSource: clock.clockSource,
+				resultYes: market.result === "yes",
+				trades,
+				candles,
+			});
+		}
+	}
+	console.log(
+		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} tapes=${tapes.length} trades=${fetchedTradesTotal} candles=${fetchedCandlesTotal} zeroVolSkipped=${zeroVolumeSkipped}`,
+	);
 
 	const settledHistory: SettledMentionObservation[] = tapes.map((t) => ({
 		eventTicker: t.eventTicker,

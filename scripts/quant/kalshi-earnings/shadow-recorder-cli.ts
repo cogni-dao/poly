@@ -211,7 +211,6 @@ async function main(): Promise<void> {
 	const client = new KalshiReadOnlyClient(creds, {
 		cacheDir,
 		disableCache,
-		minIntervalMs: creds ? 15 : 25,
 	});
 
 	const booksLogPath = join(outDir, "l2-snapshots.jsonl");
@@ -242,7 +241,7 @@ async function main(): Promise<void> {
 	let scalarsExcluded = 0;
 	let farFutureExcluded = 0;
 
-	const batchSize = 16;
+	const batchSize = creds ? 16 : 4;
 	for (let i = 0; i < series.length; i += batchSize) {
 		const chunk = series.slice(i, i + batchSize);
 		await Promise.all(
