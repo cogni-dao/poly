@@ -708,6 +708,27 @@ test("trade-through simulator enforces strict fills, EDGAR shield, Kalshi fees, 
 
 	assert.equal(withShield.filledBuyShares, 40);
 	assert.ok(withoutShield.filledBuyShares > withShield.filledBuyShares);
+	const withShieldFast = simulateHistoricalMentionMarket({
+		tape,
+		settledHistory: [],
+		config: simCfg,
+		guardLimits: simGuard,
+		options: {
+			fillMode: "strict_trade_through",
+			queueAheadShares: 50,
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			edgarShieldEnabled: true,
+			peerWindowDays: 90,
+			feeRounding: "centicent",
+			flattenMode: "hold_to_settlement",
+			flattenHoursBeforeCall: 12,
+			implementationRevision: VALID_SHA,
+			assignmentId: "test-sim",
+			fastPlanMode: true,
+		},
+	});
+	assert.deepEqual(withShieldFast, withShield);
 	const stats = summarizeSimulationOutcomes({ outcomes: [withShield] });
 	assert.ok(stats.maxTelescopeErr < 1e-9);
 	assert.equal(computeKalshiTakerFee(100, 0.5, "centicent"), 1.75);

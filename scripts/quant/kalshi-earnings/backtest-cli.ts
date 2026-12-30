@@ -362,160 +362,16 @@ async function main(): Promise<void> {
 		`[backtest-cli] Series=${allSeries.length} quadraticMult1=${feeScheduleAudit.quadraticUnitFee}`,
 	);
 
-	// Step 1: Load all settled & finalized markets across both live and historical endpoints.
-	const seriesMarketLists = await mapPool(allSeries, 4, async (s) => {
-		const mkts = await client.listAllSettledMarketsForSeries(s.ticker);
-		return { series: s, markets: mkts };
-	});
-
-	let rawSettledCount = 0;
-	let scalarExcludedCount = 0;
-	let unresultedExcludedCount = 0;
-	const eventsMap = new Map<
-		string,
-		{
-			seriesTicker: string;
-			feeType: string | null;
-			feeMultiplier: number | null;
-			markets: KalshiMarketRow[];
-		}
-	>();
-
-	for (const { series, markets } of seriesMarketLists) {
-		for (const m of markets) {
-			rawSettledCount += 1;
-			if (!isBinaryMentionMarket(m)) {
-				scalarExcludedCount += 1;
-				continue;
-			}
-			if (m.result !== "yes" && m.result !== "no") {
-				unresultedExcludedCount += 1;
-				continue;
-			}
-			let ev = eventsMap.get(m.event_ticker);
-			if (!ev) {
-				ev = {
-					seriesTicker: series.ticker,
-					feeType: series.fee_type ?? null,
-					feeMultiplier: series.fee_multiplier ?? null,
-					markets: [],
-				};
-				eventsMap.set(m.event_ticker, ev);
-			}
-			ev.markets.push(m);
-		}
-	}
-
-	console.log(
-		`[backtest-cli] Raw settled=${rawSettledCount} scalarExcluded=${scalarExcludedCount} unresultedExcluded=${unresultedExcludedCount} binaryEvents=${eventsMap.size}`,
-	);
-
-	// Step 2: Prepare preliminary market list and run SEC EDGAR + batch candlesticks in parallel.
-	const symbols = [
-		...new Set(
-			[...eventsMap.keys()]
-				.map((ev) => ev.replace(/^KXEARNINGSMENTION/, "").split("-")[0])
-				.filter((s): s is string => Boolean(s)),
-		),
-	];
-
-	const edgarBySymbol = new Map<string, EdgarFilingStamp[]>();
-	const edgarPromise = skipEdgar
-		? Promise.resolve()
-		: (async () => {
-				try {
-					const tickerToCik = await client.loadSecTickerToCikMap();
-					console.log(
-						`[backtest-cli] Fetching SEC EDGAR 8-K/6-K filings for ${symbols.length} symbols...`,
-					);
-					await mapPool(symbols, 4, async (sym) => {
-						const cik = tickerToCik.get(sym);
-						if (!cik) return;
-						const filings = await client.getEdgarEarningsFilings(cik);
-						if (filings.length > 0) edgarBySymbol.set(sym, filings);
-					});
-					console.log(
-						`[backtest-cli] EDGAR filings loaded for ${edgarBySymbol.size}/${symbols.length} symbols`,
-					);
-				} catch (err) {
-					console.warn(
-						`[backtest-cli] EDGAR load warning: ${err instanceof Error ? err.message : "unknown"}`,
-					);
-				}
-			})();
-
-	// Group ALL chosen markets across ALL events into 3-day close_time buckets (50 tickers/call)
-	// so candle fetches stay ~160 requests instead of ~583 per-event calls.
-	const candleBatches: Array<{
-		readonly tickers: string[];
-		readonly startSec: number;
-		readonly endSec: number;
-	}> = [];
-	const allChosenByEvent = new Map<string, KalshiMarketRow[]>();
-	const chosenRows: Array<{
+	// Streaming histTrades worker pool starts fetching /historical/trades as soon as each series returns in Step 1.
+	const tradesByTicker = new Map<string, HistoricalTradePrint[]>();
+	let tradesDone = 0;
+	let totalEnqueuedTrades = 0;
+	let zeroVolumeSkipped = 0;
+	const fetchTradeRow = async (row: {
 		readonly market: KalshiMarketRow;
 		readonly closeMs: number;
 		readonly isHistorical: boolean;
-	}> = [];
-	const globalByDayBucket = new Map<
-		number,
-		{ tickers: string[]; closeMs: number[] }
-	>();
-	for (const [eventTicker, ev] of eventsMap.entries()) {
-		if (!parseMentionEventTicker(eventTicker)) continue;
-		const chosen = ev.markets.slice(0, maxMarketsPerEvent);
-		allChosenByEvent.set(eventTicker, chosen);
-		for (const m of chosen) {
-			const cm = parseIsoMs(m.close_time) ?? nowMs;
-			chosenRows.push({
-				market: m,
-				closeMs: cm,
-				isHistorical: cm < cutoffMs,
-			});
-			const bucket = Math.floor(cm / (3 * 86_400_000));
-			let grp = globalByDayBucket.get(bucket);
-			if (!grp) {
-				grp = { tickers: [], closeMs: [] };
-				globalByDayBucket.set(bucket, grp);
-			}
-			grp.tickers.push(m.ticker);
-			grp.closeMs.push(cm);
-		}
-	}
-	for (const grp of globalByDayBucket.values()) {
-		for (let i = 0; i < grp.tickers.length; i += 50) {
-			const tkSlice = grp.tickers.slice(i, i + 50);
-			const cmSlice = grp.closeMs.slice(i, i + 50);
-			const minC = Math.min(...cmSlice);
-			const maxC = Math.max(...cmSlice);
-			candleBatches.push({
-				tickers: tkSlice,
-				startSec: Math.floor(minC / 1_000) - 10 * 86_400,
-				endSec: Math.floor(maxC / 1_000) + 3_600,
-			});
-		}
-	}
-
-	const histTradeRows = chosenRows.filter((r) => r.isHistorical);
-	const liveTradeRows = chosenRows.filter((r) => !r.isHistorical);
-	console.log(
-		`[backtest-cli] Fetching in parallel: EDGAR=${symbols.length} symbols, batchCandles=${candleBatches.length}, histTrades=${histTradeRows.length}, liveTrades=${liveTradeRows.length}...`,
-	);
-	const candlesByTicker = new Map<string, KalshiCandleRow[]>();
-	const candlePromise = mapPool(candleBatches, 3, async (batch) => {
-		const resMap = await client
-			.getBatchCandlesticks(batch.tickers, batch.startSec, batch.endSec)
-			.catch(() => new Map<string, KalshiCandleRow[]>());
-		for (const [tk, rows] of resMap.entries()) {
-			candlesByTicker.set(tk, rows);
-		}
-	});
-
-	// Separate historical trades (fast bucket) from live trades (meta bucket) so live calls never stall historical workers.
-	const tradesByTicker = new Map<string, HistoricalTradePrint[]>();
-	let tradesDone = 0;
-	let zeroVolumeSkipped = 0;
-	const fetchTradeRow = async (row: (typeof chosenRows)[number]) => {
+	}) => {
 		const { market, closeMs, isHistorical } = row;
 		const vol = toNum(market.volume_fp);
 		const allowOppositeFallback =
@@ -567,15 +423,226 @@ async function main(): Promise<void> {
 			if (parsed.length > 0) tradesByTicker.set(market.ticker, parsed);
 		}
 		tradesDone += 1;
-		if (tradesDone % 1000 === 0 || tradesDone === chosenRows.length) {
+		if (tradesDone % 1000 === 0 || tradesDone === totalEnqueuedTrades) {
 			const elapsedS = Math.round((Date.now() - nowMs) / 1_000);
 			console.log(
-				`[backtest-cli] Trades fetched ${tradesDone}/${chosenRows.length} (zeroVolSkipped=${zeroVolumeSkipped}, elapsedS=${elapsedS}, limiters=${JSON.stringify(client.getLimiterStats())})`,
+				`[backtest-cli] Trades fetched ${tradesDone}/${totalEnqueuedTrades} (zeroVolSkipped=${zeroVolumeSkipped}, elapsedS=${elapsedS}, limiters=${JSON.stringify(client.getLimiterStats())})`,
 			);
 		}
 	};
-	const histTradesPromise = mapPool(histTradeRows, 8, fetchTradeRow);
-	const liveTradesPromise = mapPool(liveTradeRows, 3, fetchTradeRow);
+
+	const histQueue: Array<{
+		readonly market: KalshiMarketRow;
+		readonly closeMs: number;
+		readonly isHistorical: boolean;
+	}> = [];
+	const histWaiters: Array<() => void> = [];
+	let step1Done = false;
+	const wakeHist = () => {
+		while (histWaiters.length > 0) {
+			histWaiters.shift()?.();
+		}
+	};
+	let histCursor = 0;
+	const histWorker = async () => {
+		while (true) {
+			if (histCursor < histQueue.length) {
+				const item = histQueue[histCursor++] as (typeof histQueue)[number];
+				await fetchTradeRow(item);
+			} else if (step1Done) {
+				break;
+			} else {
+				await new Promise<void>((res) => histWaiters.push(res));
+			}
+		}
+	};
+	const histTradesPromise = Promise.all(
+		Array.from({ length: 8 }, () => histWorker()),
+	);
+
+	// Step 1: Load all settled & finalized markets across both live and historical endpoints,
+	// streaming historical trade fetches immediately as each series resolves.
+	let rawSettledCount = 0;
+	let scalarExcludedCount = 0;
+	let unresultedExcludedCount = 0;
+	const eventsMap = new Map<
+		string,
+		{
+			seriesTicker: string;
+			feeType: string | null;
+			feeMultiplier: number | null;
+			markets: KalshiMarketRow[];
+		}
+	>();
+	const chosenRows: Array<{
+		readonly market: KalshiMarketRow;
+		readonly closeMs: number;
+		readonly isHistorical: boolean;
+	}> = [];
+	const liveTradeRows: Array<{
+		readonly market: KalshiMarketRow;
+		readonly closeMs: number;
+		readonly isHistorical: boolean;
+	}> = [];
+
+	await mapPool(allSeries, 4, async (s) => {
+		const mkts = await client.listAllSettledMarketsForSeries(s.ticker);
+		for (const m of mkts) {
+			rawSettledCount += 1;
+			if (!isBinaryMentionMarket(m)) {
+				scalarExcludedCount += 1;
+				continue;
+			}
+			if (m.result !== "yes" && m.result !== "no") {
+				unresultedExcludedCount += 1;
+				continue;
+			}
+			let ev = eventsMap.get(m.event_ticker);
+			if (!ev) {
+				ev = {
+					seriesTicker: s.ticker,
+					feeType: s.fee_type ?? null,
+					feeMultiplier: s.fee_multiplier ?? null,
+					markets: [],
+				};
+				eventsMap.set(m.event_ticker, ev);
+			}
+			ev.markets.push(m);
+			if (
+				parseMentionEventTicker(m.event_ticker) &&
+				ev.markets.length <= maxMarketsPerEvent
+			) {
+				const cm = parseIsoMs(m.close_time) ?? nowMs;
+				const isHistorical = cm < cutoffMs;
+				const row = { market: m, closeMs: cm, isHistorical };
+				chosenRows.push(row);
+				totalEnqueuedTrades += 1;
+				if (isHistorical) {
+					histQueue.push(row);
+					wakeHist();
+				} else {
+					liveTradeRows.push(row);
+				}
+			}
+		}
+	});
+	step1Done = true;
+	wakeHist();
+
+	console.log(
+		`[backtest-cli] Raw settled=${rawSettledCount} scalarExcluded=${scalarExcludedCount} unresultedExcluded=${unresultedExcludedCount} binaryEvents=${eventsMap.size} step1ElapsedS=${Math.round((Date.now() - nowMs) / 1_000)}`,
+	);
+
+	// Step 2: Prepare EDGAR + dynamically packed batch candlesticks (<= 8,800 candles/req, zero HTTP 400s).
+	const symbols = [
+		...new Set(
+			[...eventsMap.keys()]
+				.map((ev) => ev.replace(/^KXEARNINGSMENTION/, "").split("-")[0])
+				.filter((s): s is string => Boolean(s)),
+		),
+	];
+
+	const edgarBySymbol = new Map<string, EdgarFilingStamp[]>();
+	const edgarPromise = skipEdgar
+		? Promise.resolve()
+		: (async () => {
+				try {
+					const tickerToCik = await client.loadSecTickerToCikMap();
+					console.log(
+						`[backtest-cli] Fetching SEC EDGAR 8-K/6-K filings for ${symbols.length} symbols...`,
+					);
+					await mapPool(symbols, 4, async (sym) => {
+						const cik = tickerToCik.get(sym);
+						if (!cik) return;
+						const filings = await client.getEdgarEarningsFilings(cik);
+						if (filings.length > 0) edgarBySymbol.set(sym, filings);
+					});
+					console.log(
+						`[backtest-cli] EDGAR filings loaded for ${edgarBySymbol.size}/${symbols.length} symbols`,
+					);
+				} catch (err) {
+					console.warn(
+						`[backtest-cli] EDGAR load warning: ${err instanceof Error ? err.message : "unknown"}`,
+					);
+				}
+			})();
+
+	const allChosenByEvent = new Map<string, KalshiMarketRow[]>();
+	for (const [eventTicker, ev] of eventsMap.entries()) {
+		if (!parseMentionEventTicker(eventTicker)) continue;
+		allChosenByEvent.set(eventTicker, ev.markets.slice(0, maxMarketsPerEvent));
+	}
+
+	// Sort chosen markets by closeMs and greedily pack so (count * windowHours <= 8,800 <= 10,000 Kalshi cap).
+	const sortedForCandles = [...chosenRows].sort(
+		(a, b) => a.closeMs - b.closeMs,
+	);
+	const candleBatches: Array<{
+		readonly tickers: string[];
+		readonly startSec: number;
+		readonly endSec: number;
+	}> = [];
+	let curTickers: string[] = [];
+	let curFirstMs = 0;
+	let curLastMs = 0;
+	for (const row of sortedForCandles) {
+		if (curTickers.length === 0) {
+			curTickers = [row.market.ticker];
+			curFirstMs = row.closeMs;
+			curLastMs = row.closeMs;
+			continue;
+		}
+		const spanHours =
+			Math.ceil((row.closeMs - curFirstMs) / 3_600_000) + 10 * 24 + 3;
+		const projected = (curTickers.length + 1) * spanHours;
+		if (curTickers.length < 35 && projected <= 8_800) {
+			curTickers.push(row.market.ticker);
+			curLastMs = row.closeMs;
+		} else {
+			candleBatches.push({
+				tickers: curTickers,
+				startSec: Math.floor(curFirstMs / 1_000) - 10 * 86_400,
+				endSec: Math.floor(curLastMs / 1_000) + 3_600,
+			});
+			curTickers = [row.market.ticker];
+			curFirstMs = row.closeMs;
+			curLastMs = row.closeMs;
+		}
+	}
+	if (curTickers.length > 0) {
+		candleBatches.push({
+			tickers: curTickers,
+			startSec: Math.floor(curFirstMs / 1_000) - 10 * 86_400,
+			endSec: Math.floor(curLastMs / 1_000) + 3_600,
+		});
+	}
+
+	console.log(
+		`[backtest-cli] Streaming remaining fetches: EDGAR=${symbols.length} symbols, batchCandles=${candleBatches.length}, histTradesRemaining=${Math.max(0, histQueue.length - histCursor)}/${histQueue.length}, liveTrades=${liveTradeRows.length}...`,
+	);
+	const candlesByTicker = new Map<string, KalshiCandleRow[]>();
+	let candleBatchErrors = 0;
+	const candleBatchErrSamples: string[] = [];
+	const candlePromise = mapPool(candleBatches, 2, async (batch) => {
+		try {
+			const resMap = await client.getBatchCandlesticks(
+				batch.tickers,
+				batch.startSec,
+				batch.endSec,
+			);
+			for (const [tk, rows] of resMap.entries()) {
+				candlesByTicker.set(tk, rows);
+			}
+		} catch (err) {
+			candleBatchErrors += 1;
+			if (candleBatchErrSamples.length < 5) {
+				candleBatchErrSamples.push(
+					err instanceof Error ? err.message : String(err),
+				);
+			}
+		}
+	});
+	const liveTradesPromise = mapPool(liveTradeRows, 2, fetchTradeRow);
 
 	await Promise.all([
 		edgarPromise,
@@ -583,6 +650,11 @@ async function main(): Promise<void> {
 		histTradesPromise,
 		liveTradesPromise,
 	]);
+	if (candleBatchErrors > 0) {
+		console.warn(
+			`[backtest-cli] WARNING candleBatchErrors=${candleBatchErrors}/${candleBatches.length} samples=${JSON.stringify(candleBatchErrSamples)}`,
+		);
+	}
 
 	// Step 3: Build verified call clocks and assemble tape objects in memory.
 	const clockCounts: Record<string, number> = {};
@@ -647,8 +719,13 @@ async function main(): Promise<void> {
 		}
 	}
 	console.log(
-		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} tapes=${tapes.length} trades=${fetchedTradesTotal} candles=${fetchedCandlesTotal} zeroVolSkipped=${zeroVolumeSkipped}`,
+		`[backtest-cli] Clocks=${JSON.stringify(clockCounts)} tapes=${tapes.length} trades=${fetchedTradesTotal} candles=${fetchedCandlesTotal} candleBatches=${candleBatches.length} candleBatchErrors=${candleBatchErrors} zeroVolSkipped=${zeroVolumeSkipped}`,
 	);
+	if (tapes.length >= 1_000 && fetchedCandlesTotal < 100_000) {
+		throw new Error(
+			`candle_fetch_incomplete:candles=${fetchedCandlesTotal}:errors=${candleBatchErrors}`,
+		);
+	}
 
 	const settledHistory: SettledMentionObservation[] = tapes.map((t) => ({
 		eventTicker: t.eventTicker,
@@ -697,6 +774,7 @@ async function main(): Promise<void> {
 		flattenHoursBeforeCall: 12,
 		implementationRevision: gitSha,
 		assignmentId: "spike-5037-v2-backtest",
+		fastPlanMode: true,
 	};
 
 	const devCalCfg = buildBaseConfig({
@@ -986,6 +1064,8 @@ async function main(): Promise<void> {
 		zeroVolumeSkipped,
 		totalTrades: fetchedTradesTotal,
 		totalCandles: fetchedCandlesTotal,
+		candleBatchCount: candleBatches.length,
+		candleBatchErrors,
 		edgarSymbolsMatched: edgarBySymbol.size,
 		cutoffIso: new Date(cutoffMs).toISOString(),
 		clockCounts,

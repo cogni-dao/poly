@@ -37,6 +37,7 @@ import {
 import {
 	PASSIVE_NO_MENTION_DEFINITION,
 	type PassiveNoMentionConfig,
+	planPassiveNoMention,
 } from "./planner";
 
 export interface HistoricalTradePrint {
@@ -91,6 +92,7 @@ export interface SimExecutionOptions {
 	readonly flattenHoursBeforeCall: number;
 	readonly implementationRevision: string;
 	readonly assignmentId: string;
+	readonly fastPlanMode?: boolean;
 }
 
 export interface SimulatedFillRecord {
@@ -400,6 +402,57 @@ interface RestingOrderState {
 	queueAheadShares: number;
 }
 
+function upperBoundCandles(
+	candles: readonly HistoricalCandlePoint[],
+	nowMs: number,
+): number {
+	let lo = 0;
+	let hi = candles.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((candles[mid]?.endTsMs ?? Number.POSITIVE_INFINITY) <= nowMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo - 1;
+}
+
+function upperBoundTrades(
+	trades: readonly HistoricalTradePrint[],
+	nowMs: number,
+): number {
+	let lo = 0;
+	let hi = trades.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((trades[mid]?.tsMs ?? Number.POSITIVE_INFINITY) <= nowMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo - 1;
+}
+
+function lowerBoundTrades(
+	trades: readonly HistoricalTradePrint[],
+	targetMs: number,
+): number {
+	let lo = 0;
+	let hi = trades.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((trades[mid]?.tsMs ?? Number.POSITIVE_INFINITY) < targetMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
 function deriveBookAt(
 	trades: readonly HistoricalTradePrint[],
 	candles: readonly HistoricalCandlePoint[],
@@ -416,21 +469,17 @@ function deriveBookAt(
 } | null {
 	// Prefer latest candlestick quote snapshot if fresh, falling back to recent trade print spread.
 	let latestCandle: HistoricalCandlePoint | null = null;
-	for (let i = candles.length - 1; i >= 0; i--) {
+	for (let i = upperBoundCandles(candles, nowMs); i >= 0; i--) {
 		const c = candles[i];
-		if (!c || c.endTsMs > nowMs) continue;
+		if (!c) continue;
 		if (c.yesBidClose !== null && c.yesAskClose !== null) {
 			latestCandle = c;
 			break;
 		}
 	}
-	let latestTrade: HistoricalTradePrint | null = null;
-	for (let i = trades.length - 1; i >= 0; i--) {
-		const tr = trades[i];
-		if (!tr || tr.tsMs > nowMs) continue;
-		latestTrade = tr;
-		break;
-	}
+	const trIdx = upperBoundTrades(trades, nowMs);
+	const latestTrade: HistoricalTradePrint | null =
+		trIdx >= 0 ? (trades[trIdx] ?? null) : null;
 	const candleFresh =
 		latestCandle !== null &&
 		latestCandle.yesBidClose !== null &&
@@ -530,14 +579,14 @@ function lookupNoMidAt(
 	fallbackMid: number,
 ): number {
 	// First trade at or after targetMs, else latest candle at or before targetMs, else fallback.
-	for (const tr of tape.trades) {
-		if (tr.tsMs >= targetMs) {
-			return tr.noPrice;
-		}
+	const trIdx = lowerBoundTrades(tape.trades, targetMs);
+	const tr = tape.trades[trIdx];
+	if (tr) {
+		return tr.noPrice;
 	}
-	for (let i = tape.candles.length - 1; i >= 0; i--) {
+	for (let i = upperBoundCandles(tape.candles, targetMs); i >= 0; i--) {
 		const c = tape.candles[i];
-		if (c && c.endTsMs <= targetMs) {
+		if (c) {
 			if (c.yesBidClose !== null && c.yesAskClose !== null) {
 				return 1 - (c.yesBidClose + c.yesAskClose) / 2;
 			}
@@ -627,6 +676,9 @@ export function simulateHistoricalMentionMarket(args: {
 					flattenBeforeCallHours: options.flattenHoursBeforeCall,
 				}
 			: { ...config, exitMode: "hold_to_settlement" };
+	const parsedFastConfig = options.fastPlanMode
+		? PASSIVE_NO_MENTION_DEFINITION.parseConfig(effectiveConfig)
+		: null;
 
 	let restingOrders: RestingOrderState[] = [];
 	let orderSeq = 0;
@@ -928,55 +980,67 @@ export function simulateHistoricalMentionMarket(args: {
 			tape.edgarReleaseMs !== null &&
 			nowMs >= tape.edgarReleaseMs;
 
-		const evalOut = evaluateEarningsAlgorithm({
-			definition: PASSIVE_NO_MENTION_DEFINITION,
-			config: effectiveConfig,
-			implementationRevision: options.implementationRevision,
-			assignmentId: options.assignmentId,
-			correlationId: `${tape.ticker}:${nowMs}`,
-			input: {
-				ticker: tape.ticker,
-				eventTicker: tape.eventTicker,
-				symbol: tape.symbol,
-				word: tape.word,
-				callStartMs: tape.callStartMs,
-				guardStatus: guard.status,
-				guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
-				edgarFilingTriggered,
-				heldNoShares,
-				ownOrders: restingOrders
-					.filter((o) => o.cancelAtMs === null)
-					.map((o) => ({
-						orderId: o.orderId,
-						side: o.side,
-						limitPrice: o.limitPrice,
-						shares: o.remainingShares,
-					})),
-				peerEstimate,
-				recentYesTakerShares,
-				recentYesMidJumpCents,
-				nowMs,
-				book: bk
-					? {
-							bestNoBid: bk.bestNoBid,
-							bestNoAsk: bk.bestNoAsk,
-							bestYesBidSize: bk.bestYesBidSize,
-							bestNoBidSize: bk.bestNoBidSize,
-							visibleNoBidDepthShares: bk.visibleNoBidDepthShares,
+		const decisionInput = {
+			ticker: tape.ticker,
+			eventTicker: tape.eventTicker,
+			symbol: tape.symbol,
+			word: tape.word,
+			callStartMs: tape.callStartMs,
+			guardStatus: guard.status,
+			guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
+			edgarFilingTriggered,
+			heldNoShares,
+			ownOrders: restingOrders
+				.filter((o) => o.cancelAtMs === null)
+				.map((o) => ({
+					orderId: o.orderId,
+					side: o.side,
+					limitPrice: o.limitPrice,
+					shares: o.remainingShares,
+				})),
+			peerEstimate,
+			recentYesTakerShares,
+			recentYesMidJumpCents,
+			nowMs,
+			book: bk
+				? {
+						bestNoBid: bk.bestNoBid,
+						bestNoAsk: bk.bestNoAsk,
+						bestYesBidSize: bk.bestYesBidSize,
+						bestNoBidSize: bk.bestNoBidSize,
+						visibleNoBidDepthShares: bk.visibleNoBidDepthShares,
+					}
+				: null,
+			bookObservedAtMs: bk ? bk.observedAtMs : null,
+			shieldObservedAtMs: nowMs,
+		};
+		const decision =
+			parsedFastConfig !== null
+				? parsedFastConfig.success
+					? planPassiveNoMention(decisionInput, parsedFastConfig.data)
+					: {
+							status: "blocked" as const,
+							reason: "invalid_input",
+							orders: [],
+							cancellations: [],
+							diagnostics: {},
 						}
-					: null,
-				bookObservedAtMs: bk ? bk.observedAtMs : null,
-				shieldObservedAtMs: nowMs,
-			},
-		});
+				: evaluateEarningsAlgorithm({
+						definition: PASSIVE_NO_MENTION_DEFINITION,
+						config: effectiveConfig,
+						implementationRevision: options.implementationRevision,
+						assignmentId: options.assignmentId,
+						correlationId: `${tape.ticker}:${nowMs}`,
+						input: decisionInput,
+					}).decision;
 
-		lastDecisionReason = evalOut.decision.reason;
-		if (evalOut.decision.reason === "no_price_out_of_band") {
+		lastDecisionReason = decision.reason;
+		if (decision.reason === "no_price_out_of_band") {
 			hadLongshotGate = true;
 		}
 
 		// Schedule cancels with cancelLatencyMs.
-		for (const cancel of evalOut.decision.cancellations) {
+		for (const cancel of decision.cancellations) {
 			const target = restingOrders.find((o) => o.orderId === cancel.order_id);
 			if (target && target.cancelAtMs === null) {
 				target.cancelAtMs = nowMs + options.cancelLatencyMs;
@@ -989,7 +1053,7 @@ export function simulateHistoricalMentionMarket(args: {
 		}
 
 		// Schedule new passive orders with placeLatencyMs.
-		for (const ord of evalOut.decision.orders) {
+		for (const ord of decision.orders) {
 			orderSeq += 1;
 			ordersPlaced += 1;
 			restingOrders.push({

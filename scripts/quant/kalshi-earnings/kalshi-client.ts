@@ -348,11 +348,11 @@ export class KalshiReadOnlyClient {
 					recoverEveryOk: 25,
 					debounceMs: 2_000,
 				})
-			: new SimpleRateLimiter(340, {
-					maxIntervalMs: 600,
-					stepUpMs: 40,
+			: new SimpleRateLimiter(420, {
+					maxIntervalMs: 550,
+					stepUpMs: 30,
 					stepDownMs: 15,
-					recoverEveryOk: 25,
+					recoverEveryOk: 20,
 					debounceMs: 2_000,
 				});
 		this.histTradesLimiter = this.creds
@@ -363,8 +363,8 @@ export class KalshiReadOnlyClient {
 					recoverEveryOk: 40,
 					debounceMs: 2_000,
 				})
-			: new SimpleRateLimiter(48, {
-					maxIntervalMs: 160,
+			: new SimpleRateLimiter(58, {
+					maxIntervalMs: 140,
 					stepUpMs: 15,
 					stepDownMs: 5,
 					recoverEveryOk: 40,
@@ -443,7 +443,10 @@ export class KalshiReadOnlyClient {
 					? Math.min(30_000, Math.max(500, retrySec * 1_000))
 					: Math.min(30_000, backoffMs);
 				backoffMs = Math.min(30_000, backoffMs * 2);
-				bucketLimiter.pauseFor(waitMs);
+				// Cap global bucket pause so one deep retry never stalls all concurrent workers for 8-30s.
+				const globalPauseCapMs =
+					bucketLimiter === this.histTradesLimiter ? 1_000 : 1_500;
+				bucketLimiter.pauseFor(Math.min(globalPauseCapMs, waitMs));
 				await res.body?.cancel().catch(() => {});
 				await sleep(waitMs);
 				continue;
@@ -608,7 +611,7 @@ export class KalshiReadOnlyClient {
 		endTsSec: number,
 	): Promise<Map<string, KalshiCandleRow[]>> {
 		const out = new Map<string, KalshiCandleRow[]>();
-		const chunkSize = 50;
+		const chunkSize = 35;
 		const sTs = Math.floor(startTsSec);
 		const eTs = Math.floor(endTsSec);
 		for (let i = 0; i < tickers.length; i += chunkSize) {
