@@ -740,3 +740,99 @@ def test_external_signals_kalshi_orderbook_delta_no_lookahead_and_dedupe(tmp_pat
     stream = meta["externalSignals"]["kalshi_orderbook:orderbook_delta"][COND_1]
     assert [e["atMs"] for e in stream] == [BASE_MS + 1_200, BASE_MS + 1_500]
     assert [e["payload"]["micro_price"] for e in stream] == [0.465, 0.472]
+
+
+def test_scheduled_end_date_iso_and_opt_in_binance_klines(tmp_path: Path, monkeypatch) -> None:
+    """story.5074 Slice 4: scheduledEndDateIso preserves Gamma endDate on closed markets,
+    and --refresh-binance-klines stays opt-in, causal (closeMs <= endMs), cached, and fail-soft."""
+    import io
+    import urllib.error
+
+    root = tmp_path / "preview" / "boot-crypto"
+    info = {
+        "market_slug": "bitcoin-above-90000-on-december-30",
+        "event_slug": "bitcoin-above-on-december-30",
+        "question": "Will the price of Bitcoin be above $90,000 on December 30, 2026?",
+        "end_date_iso": "2026-12-30T17:00:00Z",
+        "minimum_order_size": 5,
+        "minimum_tick_size": 0.01,
+        "neg_risk": False,
+        "accepting_orders": True,
+        "tokens": [{"token_id": TOK_1A, "outcome": "Yes"}, {"token_id": TOK_1B, "outcome": "No"}],
+    }
+    _write_binary_option(root, COND_1, TOK_1A, "Yes", [(BASE_MS * NS, "0.01", "0", info)])
+    _write_binary_option(root, COND_1, TOK_1B, "No", [(BASE_MS * NS, "0.01", "0", info)])
+    _write_markers(
+        root,
+        [
+            {"seq": 1, "ts_ns": BASE_MS * NS, "kind": "boot_start", "instrument_id": None, "condition_id": None, "token_id": None, "detail": None},
+            {"seq": 2, "ts_ns": (BASE_MS + 600_000) * NS, "kind": "boot_end", "instrument_id": None, "condition_id": None, "token_id": None, "detail": None},
+            {"seq": 3, "ts_ns": (BASE_MS + 1_000) * NS, "kind": "external_signal", "instrument_id": None, "condition_id": None, "token_id": None, "detail": json.dumps({"v": 1, "provider": "binance_spot", "signal_type": "spot_ticker", "entity_key": "BTCUSDT", "obs_time_ms": BASE_MS + 900, "receipt_time_ms": BASE_MS + 1_000, "dedupe_key": "b1", "payload": {"mid_price": 90_100}})},
+        ],
+    )
+    gamma_cache = tmp_path / "gamma.json"
+    gamma_cache.write_text(
+        json.dumps(
+            {
+                COND_1: {
+                    "conditionId": COND_1,
+                    "slug": "bitcoin-above-90000-on-december-30",
+                    "question": info["question"],
+                    "endDate": "2026-12-30T17:00:00Z",
+                    "closed": True,
+                    "closedTime": "2026-12-30T19:45:00Z",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Without --refresh-binance-klines: zero network calls, no binanceKlines emitted.
+    called_urls: list[str] = []
+
+    def fake_urlopen(req, timeout=15.0):  # noqa: ARG001
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        called_urls.append(url)
+        rows = [
+            [BASE_MS - 600_000, "90000", "90100", "89900", "90050", "1", BASE_MS - 300_001],
+            [BASE_MS - 300_000, "90050", "90200", "90000", "90150", "1", BASE_MS - 1],
+            # Future bar beyond end_ms must be dropped!
+            [BASE_MS + 900_000, "99000", "99500", "98000", "99100", "1", BASE_MS + 1_199_999],
+        ]
+        return io.BytesIO(json.dumps(rows).encode("utf-8"))
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", fake_urlopen)
+    meta_off = meta_mod.extract_meta(str(root), gamma_cache_path=gamma_cache)
+    assert called_urls == []
+    assert "binanceKlines" not in meta_off
+    mkt = meta_off["markets"][0]
+    assert mkt["endDateIso"] == "2026-12-30T19:45:00.000Z"
+    assert mkt["scheduledEndDateIso"] == "2026-12-30T17:00:00.000Z"
+
+    # Opt-in --refresh-binance-klines fetches causal bars and caches them; externalSignals untouched.
+    klines_cache = tmp_path / "klines.json"
+    meta_on = meta_mod.extract_meta(
+        str(root),
+        gamma_cache_path=gamma_cache,
+        binance_klines_cache_path=klines_cache,
+        refresh_binance_klines=True,
+    )
+    assert len(called_urls) >= 1
+    assert "BTCUSDT" in meta_on["binanceKlines"]
+    assert all(r[1] <= BASE_MS + 600_000 for r in meta_on["binanceKlines"]["BTCUSDT"])
+    assert set(meta_on["externalSignals"].keys()) == {"binance_spot:spot_ticker"}
+    assert klines_cache.is_file()
+
+    # Fail-soft on HTTP error: still returns valid metadata without crashing.
+    def fail_urlopen(req, timeout=15.0):  # noqa: ARG001
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(meta_mod.urllib.request, "urlopen", fail_urlopen)
+    meta_fail = meta_mod.extract_meta(
+        str(root),
+        gamma_cache_path=gamma_cache,
+        binance_klines_cache_path=tmp_path / "klines-empty.json",
+        refresh_binance_klines=True,
+    )
+    assert "binanceKlines" not in meta_fail
+    assert meta_fail["markets"][0]["scheduledEndDateIso"] == "2026-12-30T17:00:00.000Z"

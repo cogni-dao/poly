@@ -1242,7 +1242,7 @@ prepare_candidate_isolation() {
   if [ "${#CANDIDATE_DROP_PREFIX[@]}" -gt 0 ]; then
     # Traverse-only ancestors + explicit private modes keep run files, pinned repo, and caches unreadable by candidate UID.
     chmod 0711 "$BACKTEST_ROOT" "${BACKTEST_ROOT}/runs" "$RUN_DIR" "$WORK_DIR" "$CACHE_DIR"
-    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/manifest.json" "$RUN_DIR/status.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" 2>/dev/null || true
+    chmod 0600 "$RUN_DIR/request.json" "$RUN_DIR/manifest.json" "$RUN_DIR/status.json" "$RUN_DIR/stdout.log" "$RUN_DIR/pid" "$PATCH_FILE" "$GAMMA_CACHE" "${CACHE_DIR}/binance-klines-cache.json" 2>/dev/null || true
     chmod 0700 "$REPO_DIR" "$TAPE_CACHE_DIR" "$CAPTURE_CACHE_DIR" "$PARITY_CACHE_DIR" "$VENV_DIR" 2>/dev/null || true
     chmod -R a+rX "$CANDIDATE_REPO" "$NODE_CACHE"
     chown -R "${CANDIDATE_DROP_UID}:${CANDIDATE_DROP_GID}" "$CANDIDATE_OUT"
@@ -1279,6 +1279,15 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   elif [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
     meta_cmd+=(--gamma-cache "$GAMMA_CACHE")
   fi
+  BINANCE_KLINES_CACHE="${CACHE_DIR}/binance-klines-cache.json"
+  if printf '%s;%s' "$CONFIG" "$VERSUS" | grep -qE '(^|[,;])cryptoFairMode=rv_svi_total_var_ensemble([,;]|$)'; then
+    if [ "$SKIP_GAMMA_REFRESH" != "1" ]; then
+      mkdir -p "$CACHE_DIR"
+      meta_cmd+=(--binance-klines-cache "$BINANCE_KLINES_CACHE" --refresh-binance-klines)
+    elif [ -f "$BINANCE_KLINES_CACHE" ] && [ ! -L "$BINANCE_KLINES_CACHE" ]; then
+      meta_cmd+=(--binance-klines-cache "$BINANCE_KLINES_CACHE")
+    fi
+  fi
   if [ -n "$CONDITIONS_FILE" ]; then
     meta_cmd+=(--conditions-file "$CONDITIONS_FILE")
   fi
@@ -1291,6 +1300,9 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
   fi
   if [ -f "$GAMMA_CACHE" ] && [ ! -L "$GAMMA_CACHE" ]; then
     chmod 0600 "$GAMMA_CACHE" 2>/dev/null || true
+  fi
+  if [ -f "$BINANCE_KLINES_CACHE" ] && [ ! -L "$BINANCE_KLINES_CACHE" ]; then
+    chmod 0600 "$BINANCE_KLINES_CACHE" 2>/dev/null || true
   fi
   # Emit loud warning immediately from trusted $CATALOG_META_JSON regardless of downstream replay health.
   if [ -f "$CATALOG_META_JSON" ] && [ ! -L "$CATALOG_META_JSON" ]; then

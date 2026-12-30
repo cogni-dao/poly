@@ -10,15 +10,27 @@ import {
 } from "../../../../scripts/quant/catalog-replay-lib";
 import {
 	AWC_METAR_STREAM_KEY,
+	BINANCE_SPOT_STREAM_KEY,
+	type BinanceKlineTuple,
+	createCryptoFairTimeline,
 	createExternalSignalCursor,
 	createKalshiOrderbookTimeline,
 	createMetarObsTimeline,
 	createMetarWeatherTimeline,
+	DERIBIT_OPTIONS_STREAM_KEY,
 	KALSHI_ORDERBOOK_STREAM_KEY,
 } from "../../../../scripts/quant/external-signals";
 import { resolveRewardsMakerReplayConfig } from "../../../../scripts/quant/replay-config";
+import {
+	BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+	BINANCE_DERIBIT_SOURCE_ID,
+	computeCryptoDigitalProb,
+	interpolateDeribitSurfaceIv,
+	parseCryptoDigitalMarket,
+} from "../../../src/adapters/server/market-data/crypto-digital-market-parser";
 import { parseWeatherMarketSpec } from "../../../src/adapters/server/market-data/metar-weather-parser";
 import { BacktestSummarySchema } from "../../../src/features/backtest/contract";
+import { createCryptoRvSviEnsembleEvaluator } from "../../../src/features/fair-value/crypto-distribution-model";
 
 const COND_ID = `0x${"a".repeat(64)}`;
 const YES_TOK = "1001";
@@ -780,5 +792,284 @@ describe("external-signals raw PIT METAR obs timeline (task.1791071430)", () => 
 			tempC: 11,
 			isSpeci: true,
 		});
+	});
+});
+
+describe("createCryptoFairTimeline (PR #986 Binance spot + Deribit SVI replay parity)", () => {
+	const BASE_MS = Date.parse("2026-12-30T04:00:00Z");
+	const EXPIRY_ISO = "2026-12-31T17:00:00Z";
+	const btcSpec = (() => {
+		const spec = parseCryptoDigitalMarket({
+			conditionId: `0x${"b".repeat(64)}`,
+			marketTitle:
+				"Will the price of Bitcoin be above $90,000 on December 31, 2026?",
+			marketSlug: "bitcoin-above-90000-on-december-31",
+			eventSlug: "bitcoin-above-on-december-31",
+			sportsMarketType: null,
+			endDate: EXPIRY_ISO,
+			outcomes: ["Yes", "No"],
+		});
+		if (!spec) throw new Error("expected parsed BTC spec");
+		return spec;
+	})();
+
+	function makeKlinesTuples(endMs: number, hours: number): BinanceKlineTuple[] {
+		const barMs = 5 * 60_000;
+		const count = hours * 12;
+		const endAligned = Math.floor(endMs / barMs) * barMs;
+		const start = endAligned - count * barMs;
+		const rows: BinanceKlineTuple[] = [];
+		for (let i = 0; i < count; i += 1) {
+			const openMs = start + i * barMs;
+			const closeMs = openMs + barMs - 1;
+			const wave =
+				(i % 2 === 0 ? 1 : -1) * (120 + (i % 7) * 18) +
+				(Math.floor(i / 12) % 24) * 12;
+			rows.push([openMs, closeMs, 90_000 + wave]);
+		}
+		return rows;
+	}
+
+	function makeDeribitStrikes(fwd: number, baseIv: number): unknown[][] {
+		const strikes = [80_000, 84_000, 87_000, 90_000, 93_000, 96_000, 100_000];
+		return strikes.map((strike) => {
+			const cp = strike < fwd ? "P" : "C";
+			const dist = Math.abs(Math.log(strike / fwd));
+			return [strike, cp, (baseIv + dist * 60) / 100, 0.05, 0.06, 0.055, 100];
+		});
+	}
+
+	it("matches evaluateCryptoRvSviEnsemble and bs_iv within 1e-12 with strict causality and honest obsTimeMs", () => {
+		const klines = makeKlinesTuples(BASE_MS, 48);
+		const exp1Ms = Date.parse("2026-12-31T08:00:00Z");
+		const exp2Ms = Date.parse("2027-01-02T08:00:00Z");
+		const strikes1 = makeDeribitStrikes(90_000, 56);
+		const strikes2 = makeDeribitStrikes(90_000, 60);
+		const extSignals = {
+			[BINANCE_SPOT_STREAM_KEY]: {
+				BTCUSDT: [
+					{
+						atMs: BASE_MS + 1_000,
+						obsTimeMs: BASE_MS + 800,
+						payload: {
+							bid_price: 90_490,
+							ask_price: 90_510,
+							bid_qty: 3,
+							ask_qty: 1,
+							mid_price: 90_500,
+						},
+					},
+					{
+						atMs: BASE_MS + 20_000,
+						obsTimeMs: BASE_MS + 25_000, // Future obsTimeMs clamped to atMs.
+						payload: {
+							bid_price: 91_000,
+							ask_price: 91_020,
+							bid_qty: 1,
+							ask_qty: 1,
+							mid_price: 91_010,
+						},
+					},
+				],
+			},
+			[DERIBIT_OPTIONS_STREAM_KEY]: {
+				"BTC:31DEC26": [
+					{
+						atMs: BASE_MS + 500,
+						obsTimeMs: BASE_MS - 1_000_000, // Old instrument creation_timestamp must not falsely expire slice.
+						payload: {
+							currency: "BTC",
+							expiry: "31DEC26",
+							expiry_ms: exp1Ms,
+							underlying_price: 90_000,
+							strikes: strikes1,
+						},
+					},
+				],
+				"BTC:2JAN27": [
+					{
+						atMs: BASE_MS + 600,
+						obsTimeMs: BASE_MS - 1_000_000,
+						payload: {
+							currency: "BTC",
+							expiry: "2JAN27",
+							expiry_ms: exp2Ms,
+							underlying_price: 90_000,
+							strikes: strikes2,
+						},
+					},
+				],
+			},
+		};
+		const timeline = createCryptoFairTimeline(extSignals, {
+			binanceKlines: { BTCUSDT: klines },
+		});
+		expect(timeline.hasEvents).toBe(true);
+		// Before spot arrives: fail closed and peek next event.
+		expect(timeline.at(btcSpec, BASE_MS + 999, "bs_iv")).toBeNull();
+		expect(timeline.nextEventAtMs(btcSpec)).toBe(BASE_MS + 1_000);
+
+		const nowMs = BASE_MS + 2_000;
+		const microSpot = (90_510 * 3 + 90_490 * 1) / 4; // 90,505 Stoikov micro-price.
+
+		const bsSample = timeline.at(btcSpec, nowMs, "bs_iv");
+		expect(bsSample).not.toBeNull();
+		expect(bsSample?.sourceId).toBe(BINANCE_DERIBIT_SOURCE_ID);
+		expect(bsSample?.observedAtMs).toBe(BASE_MS + 800);
+		expect(timeline.peekObservedAtMs(btcSpec)).toBe(BASE_MS + 800);
+		const expectedSigma = interpolateDeribitSurfaceIv(
+			{
+				currency: "BTC",
+				receiptAtMs: BASE_MS + 500,
+				slices: [
+					{
+						expiry: "31DEC26",
+						expiryMs: exp1Ms,
+						forward: 90_000,
+						points: (strikes1 as [number, string, number][]).map((r) => ({
+							strike: r[0],
+							iv: r[2],
+						})),
+					},
+					{
+						expiry: "2JAN27",
+						expiryMs: exp2Ms,
+						forward: 90_000,
+						points: (strikes2 as [number, string, number][]).map((r) => ({
+							strike: r[0],
+							iv: r[2],
+						})),
+					},
+				],
+			},
+			btcSpec.strike,
+			btcSpec.expiryAtMs,
+			nowMs,
+		);
+		if (expectedSigma === null) throw new Error("expected sigma");
+		const expectedBs = computeCryptoDigitalProb({
+			spot: microSpot,
+			strike: btcSpec.strike,
+			sigmaAnn: expectedSigma,
+			tYears: (btcSpec.expiryAtMs - nowMs) / (365 * 86_400_000),
+			direction: btcSpec.direction,
+			inverted: btcSpec.inverted,
+		});
+		if (expectedBs === null) throw new Error("expected bs");
+		expect(Math.abs((bsSample?.pStar ?? 0) - expectedBs)).toBeLessThan(1e-12);
+
+		const ensSample = timeline.at(btcSpec, nowMs, "rv_svi_total_var_ensemble");
+		expect(ensSample).not.toBeNull();
+		expect(ensSample?.sourceId).toBe(BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID);
+		const ev = createCryptoRvSviEnsembleEvaluator();
+		const klineBars = klines.map(([openMs, closeMs, close]) => ({
+			openMs,
+			closeMs,
+			close,
+		}));
+		const sviCache = ev.prepareSurface(
+			[
+				{
+					expiryMs: exp1Ms,
+					forward: 90_000,
+					observedAtMs: BASE_MS + 500,
+					points: (strikes1 as [number, string, number][]).map((r) => ({
+						strike: r[0],
+						iv: r[2],
+					})),
+				},
+				{
+					expiryMs: exp2Ms,
+					forward: 90_000,
+					observedAtMs: BASE_MS + 600,
+					points: (strikes2 as [number, string, number][]).map((r) => ({
+						strike: r[0],
+						iv: r[2],
+					})),
+				},
+			],
+			BASE_MS + 500,
+		);
+		const rvCache = ev.prepareRv(klineBars, nowMs);
+		if (!sviCache || !rvCache) throw new Error("expected caches");
+		const expectedEns = ev.evaluate({
+			strike: btcSpec.strike,
+			direction: btcSpec.direction,
+			inverted: btcSpec.inverted,
+			expiryAtMs: btcSpec.expiryAtMs,
+			spot: microSpot,
+			spotObservedAtMs: BASE_MS + 800,
+			rvCache,
+			rvObservedAtMs: Math.min(
+				klineBars[klineBars.length - 1]?.closeMs ?? 0,
+				nowMs,
+			),
+			sviCache,
+			asOfMs: nowMs,
+			maxSpotAgeMs: 15_000,
+			maxRvAgeMs: 1_800_000,
+			maxSviAgeMs: 180_000,
+		});
+		if (expectedEns === null) throw new Error("expected ensemble");
+		expect(Math.abs((ensSample?.pStar ?? 0) - expectedEns)).toBeLessThan(1e-12);
+
+		// Stale spot (> 15s) fails closed.
+		expect(timeline.at(btcSpec, BASE_MS + 16_000, "bs_iv")).toBeNull();
+		// Future obsTimeMs clamped to atMs (20_000).
+		const clamped = timeline.at(btcSpec, BASE_MS + 20_500, "bs_iv");
+		expect(clamped?.observedAtMs).toBe(BASE_MS + 20_000);
+		// Stale IV (> 180s) fails closed.
+		expect(
+			timeline.at(btcSpec, BASE_MS + 185_000, "rv_svi_total_var_ensemble"),
+		).toBeNull();
+	});
+
+	it("synthesizes causal 5m bars from binance_spot ticks when binanceKlines is absent", () => {
+		const startMs = BASE_MS - 16 * 3_600_000;
+		const spotEvents = [];
+		for (let i = 0; i < 16 * 12 + 2; i += 1) {
+			const t = startMs + i * 5 * 60_000;
+			const px = 90_000 + (i % 2 === 0 ? 150 : -150);
+			spotEvents.push({
+				atMs: t + 500,
+				obsTimeMs: t,
+				payload: { mid_price: px },
+			});
+		}
+		const evalAtMs = startMs + (16 * 12 + 1) * 5 * 60_000 + 1_000;
+		const tl = createCryptoFairTimeline({
+			[BINANCE_SPOT_STREAM_KEY]: { BTCUSDT: spotEvents },
+			[DERIBIT_OPTIONS_STREAM_KEY]: {
+				"BTC:31DEC26": [
+					{
+						atMs: evalAtMs - 1_000,
+						obsTimeMs: evalAtMs - 1_000,
+						payload: {
+							currency: "BTC",
+							expiry: "31DEC26",
+							expiry_ms: Date.parse("2026-12-31T08:00:00Z"),
+							underlying_price: 90_000,
+							strikes: makeDeribitStrikes(90_000, 56),
+						},
+					},
+				],
+				"BTC:2JAN27": [
+					{
+						atMs: evalAtMs - 1_000,
+						obsTimeMs: evalAtMs - 1_000,
+						payload: {
+							currency: "BTC",
+							expiry: "2JAN27",
+							expiry_ms: Date.parse("2027-01-02T08:00:00Z"),
+							underlying_price: 90_000,
+							strikes: makeDeribitStrikes(90_000, 60),
+						},
+					},
+				],
+			},
+		});
+		const sample = tl.at(btcSpec, evalAtMs, "rv_svi_total_var_ensemble");
+		expect(sample).not.toBeNull();
+		expect(sample?.sourceId).toBe(BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID);
 	});
 });

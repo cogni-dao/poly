@@ -16,6 +16,10 @@
  */
 
 import {
+	type CryptoDigitalMarketSpec,
+	parseCryptoDigitalMarket,
+} from "../../app/src/adapters/server/market-data/crypto-digital-market-parser";
+import {
 	classifyMetarTemperatureContract,
 	getVerifiedIcaoUtcOffsetMin,
 	parseWeatherFullMarketSpec,
@@ -91,11 +95,12 @@ import {
 	retireMergedLotsFifo,
 } from "../../app/src/features/trading/merge-lot-reduction";
 import {
+	type BinanceKlineTuple,
+	createCryptoFairTimeline,
 	createKalshiOrderbookTimeline,
 	createMetarObsTimeline,
 	createMetarWeatherTimeline,
 	type ExternalSignalMap,
-	type KalshiExternalFairSample,
 } from "./external-signals";
 import {
 	BOOK_WINDOW_MS,
@@ -109,6 +114,7 @@ import {
 	replayWarnings,
 } from "./planner-replay-lib";
 import type {
+	CryptoFairReplayMode,
 	MetarSelectorReplayConfig,
 	RewardsSelectorReplayConfig,
 } from "./replay-config";
@@ -236,7 +242,10 @@ interface ReplayIntentLike {
 }
 
 function toExternalFairWire(
-	sample: KalshiExternalFairSample | null,
+	sample: Pick<
+		MarketMakerExternalFairFact,
+		"pStar" | "sigmaModel" | "observedAtMs" | "sourceId"
+	> | null,
 ): MarketMakerExternalFairFact | null {
 	if (!sample) return null;
 	// Strictly 4 keys so extra provenance never enters hashed planner facts.
@@ -299,6 +308,7 @@ export interface CatalogReplayMarketMeta {
 	readonly liquidityUsd?: number | null;
 	readonly gameStartTime: string | null;
 	readonly endDateIso: string | null;
+	readonly scheduledEndDateIso?: string | null;
 	readonly tickSize: number;
 	readonly minOrderShares: number;
 	readonly minOrderUsdc: number | null;
@@ -353,6 +363,9 @@ export interface CatalogReplayMeta {
 	readonly eventBytes?: Readonly<Record<string, number>>;
 	readonly gammaRefresh?: CatalogGammaRefreshStats;
 	readonly externalSignals?: ExternalSignalMap;
+	readonly binanceKlines?: Readonly<
+		Record<string, readonly BinanceKlineTuple[]>
+	>;
 	readonly markets: readonly CatalogReplayMarketMeta[];
 }
 
@@ -1004,6 +1017,7 @@ export interface CatalogArmSpec {
 	readonly accountId?: string;
 	readonly rewardsSelector?: RewardsSelectorReplayConfig;
 	readonly metarSelector?: MetarSelectorReplayConfig | null;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
 }
 
 export interface CatalogArmMetarSelectorSummary {
@@ -2118,8 +2132,9 @@ interface ArmState {
 	dailyGrossRewardsByUtcDay: Record<string, number>;
 	scoringMinutes: number;
 	quotedMinutes: number;
-	selectorState: ArmRewardsSelectorState | null;
-	metarSelectorState: ArmMetarSelectorState | null;
+	readonly selectorState: ArmRewardsSelectorState | null;
+	readonly metarSelectorState: ArmMetarSelectorState | null;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
 	metarEnteredMarkets: Set<string>;
 	sellFillsCount: number;
 	sellsRefusedInsufficientInventory: number;
@@ -2777,6 +2792,9 @@ export async function runCatalogReplay(
 			quotedMinutes: 0,
 			selectorState,
 			metarSelectorState,
+			...(a.cryptoFairMode !== undefined
+				? { cryptoFairMode: a.cryptoFairMode }
+				: {}),
 			metarEnteredMarkets: new Set(),
 			sellFillsCount: 0,
 			sellsRefusedInsufficientInventory: 0,
@@ -3555,6 +3573,34 @@ export async function runCatalogReplay(
 	const kalshiTimeline = anyV3Arm
 		? createKalshiOrderbookTimeline(meta.externalSignals)
 		: null;
+	const anyCryptoFairArm =
+		!isRewardsMaker &&
+		!isMetarLock &&
+		arms.some((a) => isV3Arm(a.config) && a.cryptoFairMode !== undefined);
+	const cryptoFairTimeline = anyCryptoFairArm
+		? createCryptoFairTimeline(meta.externalSignals, {
+				...(meta.binanceKlines !== undefined
+					? { binanceKlines: meta.binanceKlines }
+					: {}),
+			})
+		: null;
+	const cryptoSpecsByCond = new Map<string, CryptoDigitalMarketSpec>();
+	if (anyCryptoFairArm && cryptoFairTimeline?.hasEvents) {
+		for (const m of markets) {
+			const spec = parseCryptoDigitalMarket({
+				conditionId: m.conditionId,
+				marketTitle: m.question,
+				eventTitle: null,
+				marketSlug: m.marketSlug,
+				eventSlug: m.eventSlug,
+				// Never pass m.sport (`_infer_sport` sets "bitcoin" from event slug prefix).
+				sportsMarketType: null,
+				endDate: m.scheduledEndDateIso ?? m.endDateIso,
+				outcomes: [m.tokens[0].outcome, m.tokens[1].outcome],
+			});
+			if (spec) cryptoSpecsByCond.set(m.conditionId, spec);
+		}
+	}
 	const metarTimeline = enableRewardsSubstrate
 		? createMetarWeatherTimeline(meta.externalSignals)
 		: null;
@@ -4390,11 +4436,22 @@ export async function runCatalogReplay(
 						minSizeShares: pit.minSizeShares,
 					}
 				: undefined;
-		const externalFair = isV3Arm(mmCfg)
-			? toExternalFairWire(
-					kalshiTimeline ? kalshiTimeline.at(m.conditionId, nowMs) : null,
-				)
-			: null;
+		let externalFair: MarketMakerExternalFairFact | null = null;
+		if (isV3Arm(mmCfg)) {
+			const kalshiSample = kalshiTimeline
+				? kalshiTimeline.at(m.conditionId, nowMs)
+				: null;
+			if (kalshiSample) {
+				externalFair = toExternalFairWire(kalshiSample);
+			} else if (arm.cryptoFairMode !== undefined && cryptoFairTimeline) {
+				const cryptoSpec = cryptoSpecsByCond.get(m.conditionId);
+				if (cryptoSpec) {
+					externalFair = toExternalFairWire(
+						cryptoFairTimeline.at(cryptoSpec, nowMs, arm.cryptoFairMode),
+					);
+				}
+			}
+		}
 		return {
 			mmCfg,
 			tokens,
@@ -5943,6 +6000,21 @@ export async function runCatalogReplay(
 							cap(
 								obsMs + (v3Cfg.maxFeedAgeMs ?? DEFAULT_V3_MAX_FEED_AGE_MS) + 1,
 							);
+						}
+					}
+					if (arm.cryptoFairMode !== undefined && cryptoFairTimeline) {
+						const cryptoSpec = cryptoSpecsByCond.get(m.conditionId);
+						if (cryptoSpec) {
+							cap(cryptoSpec.expiryAtMs);
+							cap(cryptoFairTimeline.nextEventAtMs(cryptoSpec));
+							const obsMs = cryptoFairTimeline.peekObservedAtMs(cryptoSpec);
+							if (obsMs !== null) {
+								cap(
+									obsMs +
+										(v3Cfg.maxFeedAgeMs ?? DEFAULT_V3_MAX_FEED_AGE_MS) +
+										1,
+								);
+							}
 						}
 					}
 				}

@@ -1034,14 +1034,16 @@ export function fitDevScalarWeightBlend<T>(
 	for (const cand of candidates) {
 		if (cand.hasSecondary) {
 			const res = evaluateAtWeight(cand.observation, weightA);
-			if (res) {
+			if (res && Number.isFinite(res.modelProb)) {
 				observations.push(res);
 				continue;
 			}
 		}
 		fallbackObsCount += 1;
 		const fallbackRes = evaluateAtWeight(cand.observation, 1);
-		if (fallbackRes) observations.push(fallbackRes);
+		if (fallbackRes && Number.isFinite(fallbackRes.modelProb)) {
+			observations.push(fallbackRes);
+		}
 	}
 
 	return {

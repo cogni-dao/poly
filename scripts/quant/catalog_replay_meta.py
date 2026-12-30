@@ -64,6 +64,16 @@ _MAX_CONDITIONS_FILE_BYTES = 8 * 1024 * 1024
 _OPT_COLUMNS = ("id", "price_increment", "maker_fee", "outcome", "description", "info", "min_quantity", "ts_init")
 _MARKER_COLUMNS = ("seq", "ts_ns", "kind", "instrument_id", "condition_id", "token_id", "detail")
 
+BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+_CRYPTO_KLINES_SYMBOLS = frozenset({"BTCUSDT", "ETHUSDT"})
+_BINANCE_KLINES_MAX_BYTES = 2 * 1024 * 1024
+_BINANCE_KLINES_LOOKBACK_DAYS = 31
+_BINANCE_KLINES_CACHE_KEEP_DAYS = 45
+_BINANCE_KLINES_MAX_PAGES = 12
+_KLINE_5M_MS = 5 * 60_000
+_KLINE_WINDOW_MS = 1000 * _KLINE_5M_MS
+_DAY_MS = 86_400_000
+
 GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 GAMMA_KEEP = (
     "conditionId",
@@ -671,6 +681,183 @@ def _parse_clob_rewards_daily_rate(raw: Any) -> Optional[float]:
     return total if seen_valid else None
 
 
+def _load_binance_klines_cache(path: Optional[Path]) -> dict[str, list[list[Any]]]:
+    if path is None or not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[list[Any]]] = {}
+    for sym, rows in raw.items():
+        if not isinstance(sym, str) or sym not in _CRYPTO_KLINES_SYMBOLS or not isinstance(rows, list):
+            continue
+        valid: list[list[Any]] = []
+        for item in rows:
+            if not isinstance(item, list) or len(item) != 3:
+                continue
+            open_ms, close_ms, close_val = item[0], item[1], item[2]
+            if (
+                type(open_ms) is int
+                and type(close_ms) is int
+                and isinstance(close_val, (int, float))
+                and not isinstance(close_val, bool)
+                and open_ms >= 0
+                and close_ms > open_ms
+                and math.isfinite(close_val)
+                and close_val > 0
+            ):
+                valid.append([open_ms, close_ms, float(close_val)])
+        if valid:
+            out[sym] = valid
+    return out
+
+
+def _save_binance_klines_cache_atomic(path: Path, data: dict[str, list[list[Any]]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, separators=(",", ":"), sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _fetch_binance_klines_window(
+    symbol: str,
+    start_ms: int,
+    end_ms: int,
+    timeout_s: float,
+) -> list[list[Any]]:
+    qs = urllib.parse.urlencode(
+        {
+            "symbol": symbol,
+            "interval": "5m",
+            "startTime": str(start_ms),
+            "endTime": str(end_ms),
+            "limit": "1000",
+        }
+    )
+    req = urllib.request.Request(
+        f"{BINANCE_KLINES_URL}?{qs}",
+        headers={"Accept": "application/json", "User-Agent": "poly-catalog-meta/1"},
+    )
+    with urllib.request.urlopen(req, timeout=max(0.5, timeout_s)) as resp:
+        raw_bytes = resp.read(_BINANCE_KLINES_MAX_BYTES + 1)
+    if len(raw_bytes) > _BINANCE_KLINES_MAX_BYTES:
+        raise ValueError("binance_klines_response_too_large")
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(parsed, list):
+        raise ValueError("binance_klines_invalid_payload")
+    bars: list[list[Any]] = []
+    for item in parsed:
+        if not isinstance(item, list) or len(item) < 7:
+            continue
+        open_raw = _to_finite_num_strict(item[0])
+        close_px = _to_finite_num_strict(item[4])
+        close_raw = _to_finite_num_strict(item[6])
+        if (
+            open_raw is None
+            or close_px is None
+            or close_raw is None
+            or open_raw < 0
+            or close_px <= 0
+            or close_raw <= open_raw
+            or close_raw > end_ms
+        ):
+            continue
+        bars.append([int(open_raw), int(close_raw), float(close_px)])
+    return bars
+
+
+def _load_or_refresh_binance_klines(
+    symbols: list[str],
+    start_ms: int,
+    end_ms: int,
+    *,
+    cache_path: Optional[Path],
+    refresh: bool,
+    timeout_s: float,
+) -> dict[str, list[list[Any]]]:
+    win_start_ms = max(0, start_ms - _BINANCE_KLINES_LOOKBACK_DAYS * _DAY_MS)
+    cache = _load_binance_klines_cache(cache_path)
+    dirty = False
+    deadline = time.monotonic() + timeout_s
+    out: dict[str, list[list[Any]]] = {}
+    for sym in symbols:
+        existing_rows = cache.get(sym, [])
+        by_close: dict[int, list[Any]] = {int(r[1]): r for r in existing_rows}
+        if refresh:
+            sorted_existing = sorted(by_close.values(), key=lambda r: r[1])
+            covers_start = (
+                bool(sorted_existing) and sorted_existing[0][0] <= win_start_ms + _KLINE_5M_MS
+            )
+            covers_end = (
+                bool(sorted_existing) and sorted_existing[-1][1] >= end_ms - 2 * _KLINE_5M_MS
+            )
+            if not (covers_start and covers_end):
+                fetch_start = (
+                    max(win_start_ms, int(sorted_existing[-1][1]) - 2 * _KLINE_5M_MS)
+                    if covers_start and sorted_existing
+                    else win_start_ms
+                )
+                cur = int(fetch_start)
+                pages = 0
+                while cur < end_ms and pages < _BINANCE_KLINES_MAX_PAGES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        print(
+                            f"[catalog_meta] binance_klines: deadline {timeout_s:.1f}s reached for {sym}",
+                            file=sys.stderr,
+                        )
+                        break
+                    win_end = min(end_ms, cur + _KLINE_WINDOW_MS - 1)
+                    try:
+                        fetched = _fetch_binance_klines_window(
+                            sym,
+                            cur,
+                            win_end,
+                            min(15.0, remaining),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - fail-soft warm-up
+                        print(
+                            f"[catalog_meta] binance_klines: failed for {sym} [{cur},{win_end}]: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
+                        break
+                    for bar in fetched:
+                        if bar[1] <= end_ms:
+                            by_close[int(bar[1])] = bar
+                            dirty = True
+                    cur += _KLINE_WINDOW_MS
+                    pages += 1
+        keep_after = max(0, end_ms - _BINANCE_KLINES_CACHE_KEEP_DAYS * _DAY_MS)
+        kept = sorted(
+            (r for r in by_close.values() if r[1] >= keep_after),
+            key=lambda r: r[1],
+        )
+        if kept:
+            cache[sym] = kept
+        causal = [r for r in kept if win_start_ms <= r[1] <= end_ms]
+        if len(causal) >= 2:
+            out[sym] = causal
+    if dirty and cache_path is not None:
+        try:
+            _save_binance_klines_cache_atomic(cache_path, cache)
+        except OSError as exc:
+            print(f"[catalog_meta] binance_klines: cache write failed: {exc}", file=sys.stderr)
+    return out
+
+
 def extract_meta(
     roots_spec: str,
     gamma_cache_path: Optional[Path] = None,
@@ -679,10 +866,15 @@ def extract_meta(
     *,
     refresh_gamma: bool = False,
     gamma_refresh_timeout_s: float = 60.0,
+    binance_klines_cache_path: Optional[Path] = None,
+    refresh_binance_klines: bool = False,
+    binance_klines_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Extract catalog replay metadata without reading deltas or trades Parquet files."""
     if refresh_gamma and gamma_cache_path is None:
         raise ValueError("--refresh-gamma requires --gamma-cache")
+    if refresh_binance_klines and binance_klines_cache_path is None:
+        raise ValueError("--refresh-binance-klines requires --binance-klines-cache")
     roots = discover_roots(roots_spec, storage_options)
     gamma_raw = _load_gamma_raw(gamma_cache_path, allow_missing=refresh_gamma)
     gamma = _flatten_gamma_raw(gamma_raw)
@@ -988,6 +1180,17 @@ def extract_meta(
                 end_date_ms = parsed
                 break
 
+        scheduled_end_date_ms: Optional[int] = None
+        for raw_end in (
+            (g or {}).get("endDate"),
+            (event or {}).get("endDate"),
+            info.get("end_date_iso"),
+        ):
+            parsed = parse_ms(raw_end)
+            if parsed is not None:
+                scheduled_end_date_ms = parsed
+                break
+
         winner_token_id = _winner_from_gamma(g, token_ids) or _winner_from_info(info, token_ids)
         fee_bps = round(latest["maker_fee"] * 10_000) if latest["maker_fee"] is not None else None
         question_raw = (g or {}).get("question") or info.get("question") or latest.get("description") or earliest.get("description")
@@ -1062,6 +1265,7 @@ def extract_meta(
                 "liquidityUsd": liquidity_usd,
                 "gameStartTime": iso_ms(game_start_ms),
                 "endDateIso": iso_ms(end_date_ms),
+                "scheduledEndDateIso": iso_ms(scheduled_end_date_ms),
                 "tickSize": initial_tick,
                 "minOrderShares": float(min_order_shares),
                 "minOrderUsdc": min_order_usdc,
@@ -1120,6 +1324,30 @@ def extract_meta(
                 ]
             ext_out[stream_key] = entity_map
         out["externalSignals"] = ext_out
+        binance_entities = ext_out.get("binance_spot:spot_ticker") or {}
+        crypto_symbols = sorted(
+            sym.upper() for sym in binance_entities.keys() if isinstance(sym, str) and sym.upper() in _CRYPTO_KLINES_SYMBOLS
+        )
+        if (
+            crypto_symbols
+            and type(start_ms) is int
+            and type(end_ms) is int
+            and end_ms >= start_ms
+            and (
+                refresh_binance_klines
+                or (binance_klines_cache_path is not None and binance_klines_cache_path.is_file())
+            )
+        ):
+            klines_out = _load_or_refresh_binance_klines(
+                crypto_symbols,
+                start_ms,
+                end_ms,
+                cache_path=binance_klines_cache_path,
+                refresh=refresh_binance_klines,
+                timeout_s=binance_klines_timeout_s,
+            )
+            if klines_out:
+                out["binanceKlines"] = klines_out
     return out
 
 
@@ -1139,6 +1367,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=60.0,
         help="Overall wall-clock budget in seconds for --refresh-gamma (default 60.0).",
     )
+    parser.add_argument(
+        "--binance-klines-cache",
+        type=Path,
+        default=None,
+        help="Optional Binance 5m klines cache JSON file for opt-in crypto RV warm-up.",
+    )
+    parser.add_argument(
+        "--refresh-binance-klines",
+        action="store_true",
+        default=False,
+        help="Refresh causal Binance 5m klines into --binance-klines-cache (fail-soft, network opt-in).",
+    )
+    parser.add_argument(
+        "--binance-klines-timeout-s",
+        type=float,
+        default=30.0,
+        help="Overall wall-clock budget in seconds for --refresh-binance-klines (default 30.0).",
+    )
     parser.add_argument("--conditions-file", type=Path, default=None, help="Optional conditionId filter file (JSON v1 or newline text).")
     parser.add_argument("--storage-options", default=None, help="Optional JSON object of fsspec storage options.")
     parser.add_argument("--out", type=Path, default=None, help="Write JSON output to file instead of stdout.")
@@ -1148,6 +1394,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         raise SystemExit("--refresh-gamma requires --gamma-cache")
     if not math.isfinite(args.gamma_refresh_timeout_s) or args.gamma_refresh_timeout_s <= 0:
         raise SystemExit("--gamma-refresh-timeout-s must be a positive finite number")
+    if args.refresh_binance_klines and args.binance_klines_cache is None:
+        raise SystemExit("--refresh-binance-klines requires --binance-klines-cache")
+    if not math.isfinite(args.binance_klines_timeout_s) or args.binance_klines_timeout_s <= 0:
+        raise SystemExit("--binance-klines-timeout-s must be a positive finite number")
 
     conditions_filter: Optional[frozenset[str]] = None
     if args.conditions_file is not None:
@@ -1174,6 +1424,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             conditions_filter=conditions_filter,
             refresh_gamma=args.refresh_gamma,
             gamma_refresh_timeout_s=args.gamma_refresh_timeout_s,
+            binance_klines_cache_path=args.binance_klines_cache,
+            refresh_binance_klines=args.refresh_binance_klines,
+            binance_klines_timeout_s=args.binance_klines_timeout_s,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from None

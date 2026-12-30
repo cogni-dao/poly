@@ -161,6 +161,7 @@ function extractRewardsSelectorOverrides(
 ): {
 	readonly configOverrides: Record<string, number | boolean | string>;
 	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
 } {
 	const configOverrides: Record<string, number | boolean | string> = {};
 	let rawVersion: number | boolean | string | undefined;
@@ -247,6 +248,64 @@ function extractRewardsSelectorOverrides(
 	};
 }
 
+export type CryptoFairReplayMode = "bs_iv" | "rv_svi_total_var_ensemble";
+
+/**
+ * Normalize replay-only `cryptoFairMode` (`"off"`/`"none"` -> `null`,
+ * `"bs_iv"`, or `"rv_svi_total_var_ensemble"`).
+ */
+export function normalizeCryptoFairMode(
+	raw: string,
+): CryptoFairReplayMode | null {
+	if (typeof raw !== "string") {
+		throw new Error("cryptoFairMode must be a string");
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "" || FORBIDDEN_OVERRIDE_SEGMENTS.has(trimmed)) {
+		throw new Error(`cryptoFairMode "${raw}" is forbidden or empty`);
+	}
+	if (trimmed === "off" || trimmed === "none") return null;
+	if (trimmed === "bs_iv" || trimmed === "rv_svi_total_var_ensemble") {
+		return trimmed;
+	}
+	throw new Error(
+		`unknown cryptoFairMode "${raw}" (expected bs_iv, rv_svi_total_var_ensemble, off, or none)`,
+	);
+}
+
+function extractCryptoFairModeOverride(
+	overrides: Record<string, number | boolean | string>,
+): {
+	readonly configOverrides: Record<string, number | boolean | string>;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
+} {
+	if (!Object.hasOwn(overrides, "cryptoFairMode")) {
+		return { configOverrides: overrides };
+	}
+	const configOverrides: Record<string, number | boolean | string> = {};
+	let rawMode: number | boolean | string | undefined;
+	for (const [key, value] of Object.entries(overrides)) {
+		if (key === "cryptoFairMode") {
+			rawMode = value;
+			continue;
+		}
+		configOverrides[key] = value;
+	}
+	if (typeof rawMode !== "string") {
+		throw new Error(
+			`cryptoFairMode must be a string (got ${typeof rawMode}: ${String(rawMode)})`,
+		);
+	}
+	if (rawMode.trim() === "unset") {
+		throw new Error('cannot unset "cryptoFairMode"');
+	}
+	const normalized = normalizeCryptoFairMode(rawMode);
+	return {
+		configOverrides,
+		...(normalized !== null ? { cryptoFairMode: normalized } : {}),
+	};
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -259,6 +318,7 @@ export interface ResolvedReplayConfig {
 	readonly semver?: string;
 	readonly deprecatedAlias?: string;
 	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
 }
 
 /**
@@ -271,8 +331,10 @@ export interface ResolvedReplayConfig {
  */
 export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
-	const { configOverrides, rewardsSelector } =
+	const { configOverrides: afterRewards, rewardsSelector } =
 		extractRewardsSelectorOverrides(rawOverrides);
+	const { configOverrides, cryptoFairMode } =
+		extractCryptoFairModeOverride(afterRewards);
 	const profileMatch = resolvePolyMakerProfile(presetId);
 	const legacyPreset = profileMatch
 		? undefined
@@ -371,6 +433,11 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 			"rewardsSelector requires a rewardsBand profile (e.g. poly-maker-rewards or rewardsBand=default)",
 		);
 	}
+	if (cryptoFairMode !== undefined && parsed.engineVersion !== "v3") {
+		throw new Error(
+			'cryptoFairMode requires an engineVersion="v3" profile (e.g. poly-maker-intelligent)',
+		);
+	}
 	return {
 		config: parsed as MarketMakerConfig,
 		hash: hashCanonical(parsed),
@@ -383,6 +450,7 @@ export function resolveReplayConfig(spec: string): ResolvedReplayConfig {
 				: {}),
 		...(profileMatch?.viaDeprecatedAlias ? { deprecatedAlias: presetId } : {}),
 		...(rewardsSelector ? { rewardsSelector } : {}),
+		...(cryptoFairMode !== undefined ? { cryptoFairMode } : {}),
 	};
 }
 
@@ -391,6 +459,7 @@ export interface ResolvedRewardsMakerReplayConfig {
 	readonly hash: string;
 	readonly overrides: Record<string, number | boolean | string>;
 	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+	readonly cryptoFairMode?: CryptoFairReplayMode;
 }
 
 /** Resolve `"DEFAULT[,k=v...]"` (including replay-only `rewardsSelector*`) for `poly.rewards-maker` hosted catalog replays. */
