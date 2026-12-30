@@ -102,6 +102,15 @@ WEATHER_MAX_PER_EVENT = 3
 WEATHER_MAX_DISCOVERED_ICAOS = 100
 _AWC_HOSTS = ("aviationweather.gov", "www.aviationweather.gov")
 _ICAO_RE = re.compile(r"^[A-Z]{4}$")
+_DAILY_LOW_TEMP_RE = re.compile(
+    r"\b(?:lowest|minimum|min|coldest)\s+(?:daily\s+)?temp(?:erature)?\b"
+    r"|\bdaily\s+(?:low|min(?:imum)?)\s+temp(?:erature)?\b"
+    r"|\blow\s+temp(?:erature)?\b"
+)
+_DAILY_HIGH_TEMP_RE = re.compile(
+    r"\b(?:highest|maximum|max)\s+(?:daily\s+)?temp(?:erature)?\b"
+    r"|\bdaily\s+(?:high|max(?:imum)?)\s+temp(?:erature)?\b"
+)
 
 # Staged conservative caps (12/12) preserve PUT headroom (~248 worst-case files/flush vs
 # 200 baseline at 1.3 s RTT / 8 workers). Raise via env only after a measured preview hour.
@@ -740,6 +749,17 @@ def _extract_event_slug(market: Mapping[str, Any], fallback_event_slug: str = ""
     return slug.strip() if isinstance(slug, str) else ""
 
 
+def _extract_event_title(market: Mapping[str, Any], fallback_event_title: str = "") -> str:
+    if fallback_event_title:
+        return fallback_event_title
+    events = market.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if isinstance(ev, dict) and isinstance(ev.get("title"), str) and ev["title"].strip():
+                return ev["title"].strip()
+    return ""
+
+
 def extract_rewards_meta(market: Mapping[str, Any], event_slug: str = "") -> dict[str, Any]:
     resolved_event = _extract_event_slug(market, event_slug)
     market_slug = market.get("slug") if isinstance(market.get("slug"), str) else None
@@ -922,7 +942,60 @@ def _extract_awc_icao(resolution_source: Any) -> Optional[str]:
     return icao if _ICAO_RE.match(icao) else None
 
 
-def _valid_binary_weather_market(market: Mapping[str, Any], event_slug: str = "") -> Optional[Candidate]:
+def _normalize_contract_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", _normalize_text(raw.strip())).strip()
+
+
+def classify_weather_temperature_contract(
+    *,
+    event_slug: Any = None,
+    event_title: Any = None,
+    market_slug: Any = None,
+    question: Any = None,
+) -> str:
+    """Fail-closed daily-temperature contract classifier matching PR #996
+    (`classifyMetarTemperatureContract` in `metar-weather-parser.ts`).
+    Returns `'daily_high'` only when explicit daily-high wording appears and
+    zero daily-low wording appears across all provided metadata fields."""
+    fields = [
+        _normalize_contract_text(v)
+        for v in (event_slug, event_title, market_slug, question)
+        if isinstance(v, str) and v.strip()
+    ]
+    if not fields:
+        return "unknown"
+    has_low = any(_DAILY_LOW_TEMP_RE.search(f) is not None for f in fields)
+    has_high = any(_DAILY_HIGH_TEMP_RE.search(f) is not None for f in fields)
+    if has_low and has_high:
+        return "unknown"
+    if has_low:
+        return "daily_low"
+    if has_high:
+        return "daily_high"
+    return "unknown"
+
+
+def is_daily_high_weather_contract(
+    *,
+    event_slug: Any = None,
+    event_title: Any = None,
+    market_slug: Any = None,
+    question: Any = None,
+) -> bool:
+    return (
+        classify_weather_temperature_contract(
+            event_slug=event_slug,
+            event_title=event_title,
+            market_slug=market_slug,
+            question=question,
+        )
+        == "daily_high"
+    )
+
+
+def _valid_binary_weather_market(
+    market: Mapping[str, Any], event_slug: str = "", event_title: str = ""
+) -> Optional[Candidate]:
     if (
         market.get("closed") is True
         or market.get("active") is False
@@ -949,9 +1022,17 @@ def _valid_binary_weather_market(market: Mapping[str, Any], event_slug: str = ""
     ):
         return None
     ev_slug = _extract_event_slug(market, event_slug)
+    ev_title = _extract_event_title(market, event_title)
     mkt_slug = market.get("slug") if isinstance(market.get("slug"), str) else ""
     question = market.get("question") if isinstance(market.get("question"), str) else ""
     if is_sports_market(ev_slug, mkt_slug, question, market.get("sportsMarketType")):
+        return None
+    if not is_daily_high_weather_contract(
+        event_slug=ev_slug,
+        event_title=ev_title,
+        market_slug=mkt_slug,
+        question=question,
+    ):
         return None
     mid = _parse_mid(market)
     if mid is None or not (WEATHER_MIN_MID <= mid <= WEATHER_MAX_MID):
@@ -985,14 +1066,20 @@ def _valid_binary_weather_market(market: Mapping[str, Any], event_slug: str = ""
 def weather_candidates_and_stations_from_events(
     weather_events: list[Any],
 ) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
-    """Extract tradable-band AWC weather candidates (`mid in [0.05, 0.97]`, keeping
-    unrewarded markets) AND all active AWC stations regardless of mid."""
+    """Extract tradable-band daily-high AWC weather candidates (`mid in [0.05, 0.97]`,
+    keeping unrewarded markets, failing closed on `daily_low`, contradictory, and
+    ambiguous contracts per PR #996 / bug.5375) AND active AWC stations regardless of
+    mid with two-tier priority (daily-high ICAOs first up to
+    `WEATHER_MAX_DISCOVERED_ICAOS`, non-daily-high active AWC ICAOs filling only
+    unused headroom without overwriting daily-high entries)."""
     candidates: dict[str, Candidate] = {}
-    stations: dict[str, dict[str, Any]] = {}
+    daily_high_stations: dict[str, dict[str, Any]] = {}
+    fallback_stations: dict[str, dict[str, Any]] = {}
     for event in weather_events:
         if not isinstance(event, dict):
             continue
         ev_slug = event.get("slug").strip() if isinstance(event.get("slug"), str) else ""
+        ev_title = event.get("title").strip() if isinstance(event.get("title"), str) else ""
         ev_end_date = event.get("endDate") if isinstance(event.get("endDate"), str) else None
         for market in event.get("markets") or []:
             if not isinstance(market, dict):
@@ -1008,23 +1095,41 @@ def weather_candidates_and_stations_from_events(
             icao = _extract_awc_icao(rs)
             if not icao:
                 continue
+            mkt_ev_slug = _extract_event_slug(market, ev_slug)
+            mkt_ev_title = _extract_event_title(market, ev_title)
+            mkt_slug = market.get("slug") if isinstance(market.get("slug"), str) else ""
+            question = market.get("question") if isinstance(market.get("question"), str) else ""
+            is_daily_high = is_daily_high_weather_contract(
+                event_slug=mkt_ev_slug,
+                event_title=mkt_ev_title,
+                market_slug=mkt_slug,
+                question=question,
+            )
             cid = market.get("conditionId")
-            if isinstance(cid, str) and _CONDITION.match(cid) and icao not in stations:
-                if len(stations) < WEATHER_MAX_DISCOVERED_ICAOS:
-                    stations[icao] = {
+            if isinstance(cid, str) and _CONDITION.match(cid):
+                target = daily_high_stations if is_daily_high else fallback_stations
+                if icao not in target and len(target) < WEATHER_MAX_DISCOVERED_ICAOS:
+                    target[icao] = {
                         "condition_id": cid.lower(),
                         "meta": {
                             "resolution_source": rs,
-                            "event_slug": _extract_event_slug(market, ev_slug) or ev_slug,
+                            "event_slug": mkt_ev_slug or ev_slug,
                             "category": "weather_daily",
                         },
                     }
+            if not is_daily_high:
+                continue
             cand_market = dict(market)
             if not cand_market.get("endDate") and ev_end_date:
                 cand_market["endDate"] = ev_end_date
-            cand = _valid_binary_weather_market(cand_market, ev_slug)
+            cand = _valid_binary_weather_market(cand_market, ev_slug, ev_title)
             if cand is not None:
                 candidates[cand.condition_id] = cand
+    stations: dict[str, dict[str, Any]] = dict(daily_high_stations)
+    for icao, entry in fallback_stations.items():
+        if len(stations) >= WEATHER_MAX_DISCOVERED_ICAOS:
+            break
+        stations.setdefault(icao, entry)
     return list(candidates.values()), stations
 
 
@@ -1569,8 +1674,11 @@ def _slim_weather_events_page(raw: bytes) -> tuple[list[dict[str, Any]], int]:
         ]
         if markets:
             slug = ev.get("slug") if isinstance(ev.get("slug"), str) else ""
+            title = ev.get("title").strip() if isinstance(ev.get("title"), str) else ""
             end_date = ev.get("endDate") if isinstance(ev.get("endDate"), str) else None
             slim_ev: dict[str, Any] = {"slug": slug, "markets": markets}
+            if title:
+                slim_ev["title"] = title
             if end_date is not None:
                 slim_ev["endDate"] = end_date
             slim_events.append(slim_ev)

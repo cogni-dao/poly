@@ -775,6 +775,164 @@ def test_weather_config_rule5_slim_and_choose(tmp_path):
     assert len(rp) == 3  # 2 initial weather holds + 1 promotion to rewards
 
 
+def test_weather_daily_high_contract_gate_and_station_priority():
+    # 1. Fail-closed contract classifier parity with PR #996.
+    assert sl.classify_weather_temperature_contract(event_slug="highest-temperature-in-nyc-on-december-30-2026") == "daily_high"
+    assert sl.classify_weather_temperature_contract(question="Will the maximum daily temp reach 50°F?") == "daily_high"
+    assert sl.classify_weather_temperature_contract(question="Daily high temperature in Miami?") == "daily_high"
+    assert sl.is_daily_high_weather_contract(event_slug="highest-temperature-in-miami-on-december-30-2026") is True
+
+    for low_kwargs in (
+        {"event_slug": "lowest-temperature-in-seoul-on-december-30-2026"},
+        {"question": "Will the minimum temperature in London be 2°C?"},
+        {"market_slug": "coldest-temp-in-tokyo-dec-30"},
+        {"event_title": "Daily low temperature in Paris"},
+        {"question": "Will the low temp be below 40°F?"},
+    ):
+        assert sl.classify_weather_temperature_contract(**low_kwargs) == "daily_low", f"expected daily_low: {low_kwargs}"
+        assert sl.is_daily_high_weather_contract(**low_kwargs) is False
+
+    # Contradictory, ambiguous, and empty/non-string inputs fail closed to "unknown".
+    assert sl.classify_weather_temperature_contract(
+        event_slug="highest-temperature-in-nyc-on-december-30-2026",
+        event_title="Lowest temperature in NYC on December 30?",
+    ) == "unknown"
+    assert sl.is_daily_high_weather_contract(
+        event_slug="highest-temperature-in-nyc-on-december-30-2026",
+        event_title="Lowest temperature in NYC on December 30?",
+    ) is False
+    assert sl.classify_weather_temperature_contract(event_slug="temperature-in-nyc-dec-30") == "unknown"
+    assert sl.classify_weather_temperature_contract(event_slug="", event_title=None, market_slug="  ", question=123) == "unknown"
+
+    # 2. _slim_weather_events_page preserves top-level event.title (contradiction only in title fails closed)
+    #    and returns raw len(body) on an all-daily-low page so pagination never stalls.
+    m_low_rksi = _weather_market(
+        701,
+        event_slug="lowest-temperature-in-seoul-on-december-30-2026",
+        question="Will the lowest temperature in Seoul be -5°C?",
+        clobRewards=[],
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=RKSI&format=raw",
+    )
+    m_high_rksi = _weather_market(
+        702,
+        event_slug="highest-temperature-in-seoul-on-december-30-2026",
+        question="Will the highest temperature in Seoul be 2°C?",
+        clobRewards=[],
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=RKSI&format=raw",
+    )
+    m_low_only = _weather_market(
+        703,
+        event_slug="lowest-temperature-in-sao-paulo-on-december-30-2026",
+        question="Will the lowest temperature in Sao Paulo be 18°C?",
+        clobRewards=[],
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=SBGR&format=raw",
+    )
+    m_contradictory_title = _weather_market(
+        704,
+        event_slug="highest-temperature-in-tokyo-on-december-30-2026",
+        question="Will Tokyo be 10°C on December 30?",
+        clobRewards=[],
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=RJTT&format=raw",
+    )
+    m_ambiguous = _weather_market(
+        705,
+        event_slug="temperature-in-milan-on-december-30-2026",
+        question="Will Milan be 8°C on December 30?",
+        clobRewards=[],
+        resolutionSource="https://aviationweather.gov/api/data/metar?ids=LIMC&format=raw",
+    )
+    raw_page = [
+        {"slug": "lowest-temperature-in-seoul-on-december-30-2026", "title": "Lowest temperature in Seoul", "markets": [m_low_rksi]},
+        {"slug": "lowest-temperature-in-sao-paulo-on-december-30-2026", "title": "Lowest temperature in Sao Paulo", "markets": [m_low_only]},
+        {"slug": "highest-temperature-in-tokyo-on-december-30-2026", "title": "Lowest temperature in Tokyo?", "markets": [m_contradictory_title]},
+        {"slug": "temperature-in-milan-on-december-30-2026", "title": "Temperature in Milan", "markets": [m_ambiguous]},
+        {"slug": "highest-temperature-in-seoul-on-december-30-2026", "title": "Highest temperature in Seoul", "markets": [m_high_rksi]},
+    ]
+    slim, raw_len = sl._slim_weather_events_page(json.dumps(raw_page).encode())
+    assert raw_len == 5
+    slim_tokyo = next(ev for ev in slim if ev["slug"] == "highest-temperature-in-tokyo-on-december-30-2026")
+    assert slim_tokyo["title"] == "Lowest temperature in Tokyo?"
+
+    # All-daily-low page still reports raw_len == len(body) (no pagination stall).
+    low_only_slim, low_only_raw_len = sl._slim_weather_events_page(json.dumps([raw_page[0], raw_page[1]]).encode())
+    assert low_only_raw_len == 2
+    low_only_cands, low_only_stations = sl.weather_candidates_and_stations_from_events(low_only_slim)
+    assert low_only_cands == []
+    assert set(low_only_stations.keys()) == {"RKSI", "SBGR"}
+
+    # 3. Only daily-high enters candidates; daily-high overwrites/wins shared RKSI even when listed after daily-low;
+    #    unused headroom keeps daily-low-only SBGR in stations.
+    cands, stations = sl.weather_candidates_and_stations_from_events(slim)
+    assert [c.condition_id for c in cands] == [m_high_rksi["conditionId"].lower()]
+    assert set(stations.keys()) == {"RKSI", "SBGR", "RJTT", "LIMC"}
+    assert stations["RKSI"]["condition_id"] == m_high_rksi["conditionId"].lower()
+    assert stations["RKSI"]["meta"]["event_slug"] == "highest-temperature-in-seoul-on-december-30-2026"
+    assert stations["SBGR"]["condition_id"] == m_low_only["conditionId"].lower()
+
+    # 4. Saturation: 100 distinct daily-high ICAOs leave zero headroom for a daily-low-only ICAO listed first.
+    sat_icaos = [f"A{chr(65 + (i // 26) % 26)}{chr(65 + i % 26)}Z" for i in range(sl.WEATHER_MAX_DISCOVERED_ICAOS)]
+    assert len(set(sat_icaos)) == sl.WEATHER_MAX_DISCOVERED_ICAOS
+    assert "ZZZZ" not in sat_icaos
+    sat_events: list[dict[str, Any]] = [
+        {
+            "slug": "lowest-temperature-in-overflow-on-december-30-2026",
+            "title": "Lowest temperature in Overflow",
+            "markets": [
+                _weather_market(
+                    900,
+                    event_slug="lowest-temperature-in-overflow-on-december-30-2026",
+                    question="Will the lowest temperature be 0°C?",
+                    clobRewards=[],
+                    resolutionSource="https://aviationweather.gov/api/data/metar?ids=ZZZZ&format=raw",
+                )
+            ],
+        }
+    ]
+    for i, code in enumerate(sat_icaos):
+        ev_slug = f"highest-temperature-in-city-{i}-on-december-30-2026"
+        sat_events.append(
+            {
+                "slug": ev_slug,
+                "title": f"Highest temperature in city {i}",
+                "markets": [
+                    _weather_market(
+                        1000 + i,
+                        event_slug=ev_slug,
+                        question=f"Will the highest temperature in city {i} be 10°C?",
+                        clobRewards=[],
+                        resolutionSource=f"https://aviationweather.gov/api/data/metar?ids={code}&format=raw",
+                    )
+                ],
+            }
+        )
+    sat_cands, sat_stations = sl.weather_candidates_and_stations_from_events(sat_events)
+    assert len(sat_cands) == sl.WEATHER_MAX_DISCOVERED_ICAOS
+    assert len(sat_stations) == sl.WEATHER_MAX_DISCOVERED_ICAOS
+    assert "ZZZZ" not in sat_stations
+    assert set(sat_stations.keys()) == set(sat_icaos)
+
+    # 5. Direct _valid_binary_weather_market rejects non-daily-high (including raw market events[0].title contradiction),
+    #    while rewards_candidates_from_payload remains unchanged and still admits rewarded daily-low markets.
+    assert sl._valid_binary_weather_market(m_low_rksi, m_low_rksi["events"][0]["slug"]) is None
+    assert sl._valid_binary_weather_market(m_ambiguous, m_ambiguous["events"][0]["slug"]) is None
+    raw_contradictory = dict(
+        m_contradictory_title,
+        events=[{"slug": m_contradictory_title["events"][0]["slug"], "title": "Lowest temperature in Tokyo?"}],
+    )
+    assert sl._valid_binary_weather_market(raw_contradictory) is None
+    rewarded_low = _weather_market(
+        706,
+        event_slug="lowest-temperature-in-miami-on-december-30-2026",
+        question="Will the lowest temperature in Miami be 60°F?",
+        clobRewards=[{"rewardsDailyRate": 20.0}],
+    )
+    rewards_cands = sl.rewards_candidates_from_payload(
+        [{"slug": rewarded_low["events"][0]["slug"], "markets": [rewarded_low]}],
+        [],
+    )
+    assert [c.condition_id for c in rewards_cands] == [rewarded_low["conditionId"].lower()]
+
+
 def _crypto_market(
     idx: int,
     *,
