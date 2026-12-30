@@ -55,6 +55,7 @@ def _run_deterministic_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roo
     monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
     monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
     monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
+    monkeypatch.setenv("PAPER_RECORD_SLATE", "true")
     monkeypatch.setenv("PAPER_RECORD_URI", f"file://{tmp_path / 'should-not-record'}")
 
     async def forbid_clob(*_a: Any, **_kw: Any) -> Any:

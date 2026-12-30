@@ -90,7 +90,7 @@ _BODY_TEMP_GROUP_RE = re.compile(r"(?:^|\s)(M?\d{2})/(?:M?\d{2}|//)(?=\s|$)")
 
 
 def external_signals_enabled(environ: Mapping[str, str]) -> bool:
-    """Enabled by default when preview slate & recorder are active;
+    """Enabled by default when the slate & recorder are active;
     `PAPER_RECORD_EXTERNAL_SIGNALS=0|false|no|off` disables."""
     raw = (environ.get("PAPER_RECORD_EXTERNAL_SIGNALS") or "").strip().lower()
     return raw not in _DISABLED_VALUES

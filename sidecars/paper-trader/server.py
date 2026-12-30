@@ -786,9 +786,7 @@ def create_app(
         if not is_catalog:
             await the_recorder.start()
             venue.start()
-            slate_cfg, slate_reason = slate_mod.config_from_environ(
-                os.environ, env=os.environ.get("DEPLOY_ENVIRONMENT", "unknown")
-            )
+            slate_cfg, slate_reason = slate_mod.config_from_environ(os.environ)
             if slate_cfg is not None and the_recorder.enabled:
                 the_slate = slate_mod.Slate(venue, slate_cfg, fetch=slate_fetch)
                 venue.slate = the_slate
@@ -829,10 +827,12 @@ def create_app(
                         feed=the_feed,
                     )
                     the_ext_signals.start()
-            elif slate_cfg is not None or slate_reason == "slate_off":
-                log.info(
+            else:
+                disabled_reason = slate_reason or "recorder_off"
+                log_fn = log.warning if disabled_reason.endswith("_invalid") else log.info
+                log_fn(
                     "market slate disabled",
-                    extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": slate_reason or "recorder_off"},
+                    extra={"event": slate_mod.EVENT_SLATE_DISABLED, "reason": disabled_reason},
                 )
         app.state.venue = venue
         app.state.external_signals = the_ext_signals

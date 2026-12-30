@@ -96,21 +96,30 @@ def test_choose_ranks_by_volume_caps_and_never_evicts_a_held_market():
 # ── env gating ──────────────────────────────────────────────────────────────
 
 
-def test_slate_is_on_in_preview_without_any_setting_and_off_elsewhere():
+def test_slate_is_gated_by_capability_config_not_deploy_environment():
     assert sl.DEFAULT_MAX_MARKETS == 60
-    cfg, reason = sl.config_from_environ({}, env="preview")
-    assert cfg is not None and cfg.max_markets == 60 and reason == ""
-    assert sl.config_from_environ({}, env="candidate-a") == (None, "slate_not_preview:candidate-a")
-    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "on"}, env="production")[0] is None
-    assert sl.config_from_environ({}, env="unknown")[0] is None  # a local run is off unless it says preview
-    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "off"}, env="preview") == (None, "slate_off")
-    cfg, _ = sl.config_from_environ({"PAPER_RECORD_SLATE_MAX": "37"}, env="preview")
+    assert sl.config_from_environ({}) == (None, "slate_disabled")
+    assert sl.config_from_environ({"DEPLOY_ENVIRONMENT": "preview"}) == (None, "slate_disabled")
+    for truthy in ("1", "true", "TRUE", " yes ", "on"):
+        cfg, reason = sl.config_from_environ({"PAPER_RECORD_SLATE": truthy, "DEPLOY_ENVIRONMENT": "candidate-a"})
+        assert cfg is not None and cfg.max_markets == 60 and reason == ""
+    for falsy in ("0", "false", "no", "off", " OFF "):
+        assert sl.config_from_environ({"PAPER_RECORD_SLATE": falsy}) == (None, "slate_off")
+    for invalid in ("preview", "maybe", "2"):
+        assert sl.config_from_environ({"PAPER_RECORD_SLATE": invalid}) == (None, "slate_flag_invalid")
+    cfg, _ = sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_SLATE_MAX": "37"})
     assert cfg is not None and cfg.max_markets == 37
-    assert sl.config_from_environ({"PAPER_RECORD_SLATE_MAX": "x"}, env="preview")[0] is None
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_SLATE_MAX": "x"})[0] is None
+    for bad_refresh in ("x", "0", "-5", "nan", "inf"):
+        assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_SLATE_REFRESH_SECONDS": bad_refresh}) == (
+            None,
+            "slate_refresh_invalid",
+        )
 
 
 def test_slate_needs_the_recorder(tmp_path, monkeypatch):
-    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
+    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "candidate-a")
+    monkeypatch.setenv("PAPER_RECORD_SLATE", "true")
     recorder = rec.Recorder.disabled("no_tape_settings")
     feed = TapeFeed()
     app = server.create_app(feed=feed, market_source=lambda c, d: None, recorder=recorder)
@@ -123,6 +132,38 @@ def test_slate_needs_the_recorder(tmp_path, monkeypatch):
     catalog = here.parents[3] / ".cogni" / "secrets-catalog.yaml" if len(here.parents) > 3 else None
     if catalog is not None and catalog.is_file():
         assert "PAPER_RECORD_SLATE" not in catalog.read_text()
+
+
+def test_slate_starts_on_candidate_a_when_capability_configured_and_logs_disabled_when_unset(
+    tmp_path, monkeypatch, caplog
+):
+    async def empty_fetch(_now: float):
+        return [], {"pages": 0, "errors": 0, "bytes": 0}
+
+    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "candidate-a")
+    monkeypatch.setenv("PAPER_RECORD_SLATE", "true")
+    monkeypatch.setenv("PAPER_RECORD_EXTERNAL_SIGNALS", "off")
+    recorder = make_recorder(tmp_path)
+    feed = TapeFeed()
+    app = server.create_app(feed=feed, market_source=lambda c, d: None, recorder=recorder, slate_fetch=empty_fetch)
+    with TestClient(app) as client:
+        assert app.state.venue.slate is not None
+        assert "slate" in client.get("/recorder-v1").json()
+
+    monkeypatch.setenv("DEPLOY_ENVIRONMENT", "preview")
+    monkeypatch.delenv("PAPER_RECORD_SLATE", raising=False)
+    recorder2 = make_recorder(tmp_path / "unset")
+    feed2 = TapeFeed()
+    app2 = server.create_app(feed=feed2, market_source=lambda c, d: None, recorder=recorder2, slate_fetch=empty_fetch)
+    with caplog.at_level(logging.INFO, logger="poly-paper-sidecar"):
+        with TestClient(app2) as client2:
+            assert app2.state.venue.slate is None
+            assert "slate" not in client2.get("/recorder-v1").json()
+    disabled = [
+        r for r in caplog.records
+        if getattr(r, "event", "") == sl.EVENT_SLATE_DISABLED and getattr(r, "reason", "") == "slate_disabled"
+    ]
+    assert len(disabled) == 1
 
 
 # ── the slate on a real venue ───────────────────────────────────────────────
@@ -454,17 +495,17 @@ def _weather_market(idx: int, *, event_slug: str = "highest-temperature-in-miami
 
 
 def test_rewards_config_from_environ():
-    cfg, reason = sl.config_from_environ({}, env="preview")
+    cfg, reason = sl.config_from_environ({"PAPER_RECORD_SLATE": "true"})
     assert cfg is not None and cfg.rewards_max_markets == 30 and reason == ""
-    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "0"}, env="preview")
+    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_REWARDS_SLATE_MAX": "0"})
     assert cfg_zero is not None and cfg_zero.rewards_max_markets == 0
-    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "45"}, env="preview")
+    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_REWARDS_SLATE_MAX": "45"})
     assert cfg_custom is not None and cfg_custom.rewards_max_markets == 45
-    assert sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "-1"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_REWARDS_SLATE_MAX": "-1"}) == (
         None,
         "rewards_slate_max_invalid",
     )
-    assert sl.config_from_environ({"PAPER_RECORD_REWARDS_SLATE_MAX": "bad"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_REWARDS_SLATE_MAX": "bad"}) == (
         None,
         "rewards_slate_max_invalid",
     )
@@ -673,17 +714,17 @@ def test_rewards_params_fetcher_uses_repeated_condition_ids_and_skips_failed_chu
 
 
 def test_weather_config_rule5_slim_and_choose(tmp_path):
-    cfg, reason = sl.config_from_environ({}, env="preview")
+    cfg, reason = sl.config_from_environ({"PAPER_RECORD_SLATE": "true"})
     assert cfg is not None and cfg.weather_max_markets == 30 and reason == ""
-    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "0"}, env="preview")
+    cfg_zero, _ = sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_WEATHER_SLATE_MAX": "0"})
     assert cfg_zero is not None and cfg_zero.weather_max_markets == 0
-    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "45"}, env="preview")
+    cfg_custom, _ = sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_WEATHER_SLATE_MAX": "45"})
     assert cfg_custom is not None and cfg_custom.weather_max_markets == 45
-    assert sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "-1"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_WEATHER_SLATE_MAX": "-1"}) == (
         None,
         "weather_slate_max_invalid",
     )
-    assert sl.config_from_environ({"PAPER_RECORD_WEATHER_SLATE_MAX": "bad"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_WEATHER_SLATE_MAX": "bad"}) == (
         None,
         "weather_slate_max_invalid",
     )
@@ -858,19 +899,19 @@ def _nr_market(idx: int, ev_slug: str, *, best_bid: float = 0.40, best_ask: floa
 
 
 def test_crypto_and_negrisk_config_filters_and_orphan_prevention():
-    cfg, reason = sl.config_from_environ({}, env="preview")
+    cfg, reason = sl.config_from_environ({"PAPER_RECORD_SLATE": "true"})
     assert cfg is not None and reason == ""
     assert cfg.crypto_max_markets == 12 and cfg.negrisk_max_markets == 12
     assert cfg.cgroup_backoff_ratio == 0.72
     cfg_zero, _ = sl.config_from_environ(
-        {"PAPER_RECORD_CRYPTO_SLATE_MAX": "0", "PAPER_RECORD_NEGRISK_SLATE_MAX": "0"}, env="preview"
+        {"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_CRYPTO_SLATE_MAX": "0", "PAPER_RECORD_NEGRISK_SLATE_MAX": "0"}
     )
     assert cfg_zero is not None and cfg_zero.crypto_max_markets == 0 and cfg_zero.negrisk_max_markets == 0
-    assert sl.config_from_environ({"PAPER_RECORD_CRYPTO_SLATE_MAX": "-1"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_CRYPTO_SLATE_MAX": "-1"}) == (
         None,
         "crypto_slate_max_invalid",
     )
-    assert sl.config_from_environ({"PAPER_RECORD_NEGRISK_SLATE_MAX": "bad"}, env="preview") == (
+    assert sl.config_from_environ({"PAPER_RECORD_SLATE": "true", "PAPER_RECORD_NEGRISK_SLATE_MAX": "bad"}) == (
         None,
         "negrisk_slate_max_invalid",
     )

@@ -5,7 +5,7 @@
 Record-only market slate (task.1791071223, slice G3, hub `hosted-market-tape`).
 
 Production's maker trades live sports markets whose game started in the last
-4 h (96.5% of its fills). Its assignment list cannot be read from preview, so
+4 h (96.5% of its fills). Its assignment list is not read by this sidecar, so
 the slate uses that timing rule instead: every Gamma sports market of type
 moneyline, totals or spreads, from 15 min before `gameStartTime` until the CLOB
 reports it closed. The slate subscribes the shared stream to those tokens FOR
@@ -324,17 +324,27 @@ class SlateConfig:
     cgroup_backoff_ratio: float = SLATE_CGROUP_BACKOFF_RATIO
 
 
-def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Optional[SlateConfig], str]:
+_SLATE_ENABLED_VALUES = frozenset({"1", "true", "yes", "on"})
+_SLATE_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def config_from_environ(environ: Mapping[str, str]) -> tuple[Optional[SlateConfig], str]:
     """`(config, "")` when the slate is on, else `(None, reason)`.
 
-    On whenever `DEPLOY_ENVIRONMENT` is `preview` (the caller also needs the
-    recorder on). `PAPER_RECORD_SLATE=off` is an undeclared local kill switch;
-    `PAPER_RECORD_{REWARDS,WEATHER,CRYPTO,NEGRISK}_SLATE_MAX` (`0` disables)
-    are also undeclared; no deploy setting is needed or declared."""
-    if env != "preview":
-        return None, f"slate_not_preview:{env}"
-    if (environ.get("PAPER_RECORD_SLATE") or "").strip().lower() in ("off", "0", "false", "no"):
+    Controlled solely by explicit capability config `PAPER_RECORD_SLATE`
+    (environment-agnostic). Unset or empty disables (`slate_disabled`),
+    `0|false|no|off` disables (`slate_off`), `1|true|yes|on` enables (the caller
+    also needs the recorder on), and any other value fails closed
+    (`slate_flag_invalid`). `PAPER_RECORD_SLATE_MAX`,
+    `PAPER_RECORD_{REWARDS,WEATHER,CRYPTO,NEGRISK}_SLATE_MAX` (`0` disables), and
+    `PAPER_RECORD_SLATE_REFRESH_SECONDS` tune pools and cadence."""
+    raw_flag = (environ.get("PAPER_RECORD_SLATE") or "").strip().lower()
+    if raw_flag == "":
+        return None, "slate_disabled"
+    if raw_flag in _SLATE_DISABLED_VALUES:
         return None, "slate_off"
+    if raw_flag not in _SLATE_ENABLED_VALUES:
+        return None, "slate_flag_invalid"
     try:
         cap = int((environ.get("PAPER_RECORD_SLATE_MAX") or "").strip() or DEFAULT_MAX_MARKETS)
     except ValueError:
@@ -370,7 +380,13 @@ def config_from_environ(environ: Mapping[str, str], *, env: str) -> tuple[Option
         return None, "negrisk_slate_max_invalid"
     if negrisk_cap < 0:
         return None, "negrisk_slate_max_invalid"
-    refresh = float((environ.get("PAPER_RECORD_SLATE_REFRESH_SECONDS") or "60").strip() or 60)
+    try:
+        refresh_raw = (environ.get("PAPER_RECORD_SLATE_REFRESH_SECONDS") or "").strip()
+        refresh = float(refresh_raw) if refresh_raw != "" else 60.0
+    except ValueError:
+        return None, "slate_refresh_invalid"
+    if not math.isfinite(refresh) or refresh <= 0:
+        return None, "slate_refresh_invalid"
     base = (environ.get("POLYMARKET_GAMMA_URL") or "https://gamma-api.polymarket.com").strip().rstrip("/")
     return (
         SlateConfig(
