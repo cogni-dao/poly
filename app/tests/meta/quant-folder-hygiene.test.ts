@@ -17,9 +17,13 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const REPO_ROOT = path.resolve(process.cwd(), "..");
+const REPO_ROOT = path.resolve(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"../../..",
+);
 const QUANT_DIR = path.join(REPO_ROOT, "scripts/quant");
 const QUANT_LIB_DIR = path.join(QUANT_DIR, "lib");
 const MARKET_DATA_DIR = path.join(
@@ -92,7 +96,7 @@ const ALLOWED_TOP_LEVEL_FILES = new Set([
 const ALLOWED_SUBDIRS = new Set(["lib"]);
 
 const FORBIDDEN_LIB_NAME_RE =
-	/^(?:analyze-|backtest-|shadow-|go1000-|rn1-|wallet-archaeology-|regime-classifier-audit|weather-metar-r2-audit)|audit/i;
+	/^(?:analyze[_-]|backtest[_-]|shadow[_-]|go1000[_-]|rn1[_-]|wallet-archaeology[_-]|spike[_-]|probe[_-]|regime-classifier-audit|weather-metar-r2-audit)|audit/i;
 
 const ORPHAN_GRANDFATHER: Readonly<
 	Record<string, { readonly item: string; readonly deadlineIso: string }>
@@ -147,6 +151,10 @@ describe("scripts/quant/ folder hygiene", () => {
 				violations.push(`${name}: nested directory disallowed in lib/`);
 				continue;
 			}
+			if (!name.endsWith(".ts")) {
+				violations.push(`${name}: only .ts modules are allowed in lib/`);
+				continue;
+			}
 			if (FORBIDDEN_LIB_NAME_RE.test(name)) {
 				violations.push(`${name}: matches forbidden one-off probe naming`);
 			}
@@ -155,26 +163,57 @@ describe("scripts/quant/ folder hygiene", () => {
 			if (loc > 1200) {
 				violations.push(`${name}: ${loc} LOC exceeds 1,200 LOC ceiling`);
 			}
-			if (
-				/from\s+["']@\//.test(content) ||
-				/require\(\s*["']@\//.test(content)
-			) {
-				violations.push(
-					`${name}: @/ alias forbidden (use relative ./ imports)`,
-				);
+			const importSpecRe =
+				/(?:(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+			for (const match of content.matchAll(importSpecRe)) {
+				const spec = match[1] ?? "";
+				if (spec.startsWith("@/")) {
+					violations.push(
+						`${name}: @/ alias forbidden (${spec}; use relative ./ imports)`,
+					);
+				} else if (spec.startsWith("../")) {
+					violations.push(
+						`${name}: parent-dir escape forbidden (${spec}; keep lib/ self-contained)`,
+					);
+				}
 			}
 		}
 		expect(violations).toEqual([]);
 	});
 });
 
+function stripComments(source: string): string {
+	return source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+}
+
+function escapeRe(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractModuleSpecifiers(source: string): string[] {
+	const cleaned = stripComments(source);
+	const specs: string[] = [];
+	const re =
+		/(?:(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+	for (const match of cleaned.matchAll(re)) {
+		const spec = match[1];
+		if (spec) specs.push(spec);
+	}
+	return specs;
+}
+
 describe("app/src/adapters/server/market-data/ WIRE_OR_DELETE", () => {
 	it("requires >= 1 non-test importer in app/src/ (or unexpired grandfather TTL)", () => {
-		const allSrcFiles = collectFilesRecursive(APP_SRC_DIR).filter((f) =>
-			/\.(?:ts|tsx|mjs|js)$/.test(f),
+		const allSrcFiles = collectFilesRecursive(APP_SRC_DIR).filter(
+			(f) =>
+				/\.(?:ts|tsx|mjs|js)$/.test(f) &&
+				!/\.(?:test|spec)\.(?:ts|tsx|mjs|js)$/.test(f),
 		);
-		const contentsByFile = new Map(
-			allSrcFiles.map((f) => [f, readFileSync(f, "utf8")]),
+		const specifiersByFile = new Map(
+			allSrcFiles.map((f) => [
+				f,
+				extractModuleSpecifiers(readFileSync(f, "utf8")),
+			]),
 		);
 		const modules = readdirSync(MARKET_DATA_DIR).filter(
 			(name) => name.endsWith(".ts") && !name.endsWith(".test.ts"),
@@ -186,10 +225,13 @@ describe("app/src/adapters/server/market-data/ WIRE_OR_DELETE", () => {
 		for (const mod of modules) {
 			const stem = mod.replace(/\.ts$/, "");
 			const selfPath = path.join(MARKET_DATA_DIR, mod);
+			const targetRe = new RegExp(
+				`/${escapeRe(stem)}(?:\\.(?:ts|tsx|js|mjs))?$`,
+			);
 			const importers = allSrcFiles.filter((f) => {
 				if (f === selfPath) return false;
-				const text = contentsByFile.get(f) ?? "";
-				return text.includes(stem);
+				const specs = specifiersByFile.get(f) ?? [];
+				return specs.some((spec) => targetRe.test(spec));
 			});
 			if (importers.length === 0) {
 				const gf = ORPHAN_GRANDFATHER[mod];

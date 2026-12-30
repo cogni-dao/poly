@@ -208,7 +208,8 @@ export function normPdf(x: number): number {
 
 /** Inverse standard normal CDF (Acklam rational approximation, |err| < 1.15e-9). */
 export function normInv(p: number): number {
-	if (!Number.isFinite(p) || p <= 0) return Number.NEGATIVE_INFINITY;
+	if (Number.isNaN(p)) return Number.NaN;
+	if (p <= 0) return Number.NEGATIVE_INFINITY;
 	if (p >= 1) return Number.POSITIVE_INFINITY;
 	const a = [
 		-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2,
@@ -330,12 +331,19 @@ export function studentTBonfThreshold(
 	trialCount: number,
 	zFloor = 2,
 ): number {
+	if (
+		!Number.isFinite(df) ||
+		!Number.isFinite(trialCount) ||
+		!Number.isFinite(zFloor)
+	) {
+		return Number.NaN;
+	}
 	const v = Math.max(1, Math.floor(df));
 	const target = 1 - 0.05 / Math.max(1, Math.floor(trialCount));
 	let lo = 0;
 	let hi = 20;
-	while (studentTCdf(hi, v) < target && hi < 500) hi *= 2;
-	for (let i = 0; i < 64; i += 1) {
+	while (studentTCdf(hi, v) < target && hi < 1e6) hi *= 2;
+	for (let i = 0; i < 80; i += 1) {
 		const mid = 0.5 * (lo + hi);
 		if (studentTCdf(mid, v) < target) lo = mid;
 		else hi = mid;
@@ -353,22 +361,37 @@ export function bonferroniTThreshold(
 	return Math.max(2, normInv(1 - alpha));
 }
 
-/** Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio on event returns. */
+/**
+ * Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio on event returns.
+ * Uses the single-vector null-variance proxy `V[{SR}] = 1 / n` for `sr0`
+ * and population `sdPop` for standardized skewness/kurtosis moments.
+ */
 export function deflatedSharpeRatio(
 	returns: readonly number[],
 	trials: number,
 ): DeflatedSharpeResult {
 	const n = returns.length;
-	if (n < 5) return { dsr: null, sr: null, sr0: null, skew: null, kurt: null };
+	if (n < 5 || !Number.isFinite(trials) || !returns.every(Number.isFinite)) {
+		return { dsr: null, sr: null, sr0: null, skew: null, kurt: null };
+	}
 	const m = mean(returns);
 	const sd = stddev(returns);
-	if (!Number.isFinite(sd) || sd <= 1e-12) {
+	if (!Number.isFinite(sd)) {
+		return { dsr: null, sr: null, sr0: null, skew: null, kurt: null };
+	}
+	if (sd <= 1e-12) {
 		return { dsr: m > 0 ? 1 : 0, sr: null, sr0: null, skew: 0, kurt: 3 };
 	}
+	let sumSq = 0;
+	for (const x of returns) {
+		const d = x - m;
+		sumSq += d * d;
+	}
+	const sdPop = Math.sqrt(sumSq / n);
 	let s3 = 0;
 	let s4 = 0;
 	for (const x of returns) {
-		const z = (x - m) / sd;
+		const z = (x - m) / sdPop;
 		s3 += z * z * z;
 		s4 += z * z * z * z;
 	}
@@ -396,7 +419,8 @@ export function deflatedSharpeRatio(
 
 /**
  * Bailey et al. (2014) CSCV Probability of Backtest Overfitting over S
- * chronological event blocks (default S=8 -> C(8,4)=70 balanced splits).
+ * chronological event blocks (default S=8 -> C(8,4)=70 balanced splits, capped at S<=16).
+ * Follows the `P(lambda <= 0)` tie convention (identical strategies yield `pbo: 1`).
  */
 export function computeCscvPbo(
 	eventReturnsByStrat: readonly (readonly number[])[],
@@ -404,8 +428,20 @@ export function computeCscvPbo(
 ): PboResult {
 	const k = eventReturnsByStrat.length;
 	const nEv = eventReturnsByStrat[0]?.length ?? 0;
-	const s = nBlocks % 2 === 0 && nBlocks >= 4 ? nBlocks : 8;
-	if (k < 2 || nEv < s) {
+	const s =
+		Number.isInteger(nBlocks) &&
+		nBlocks % 2 === 0 &&
+		nBlocks >= 4 &&
+		nBlocks <= 16
+			? nBlocks
+			: 8;
+	const validMatrix =
+		k >= 2 &&
+		nEv >= s &&
+		eventReturnsByStrat.every(
+			(row) => row.length === nEv && row.every(Number.isFinite),
+		);
+	if (!validMatrix) {
 		return {
 			pbo: null,
 			nBlocks: s,

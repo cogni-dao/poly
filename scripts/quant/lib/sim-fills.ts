@@ -79,6 +79,8 @@ export interface TakerDiagnosticOpts {
 	readonly latencyMs?: number;
 	readonly maxWindowMs?: number;
 	readonly notionalUsd?: number;
+	/** Drop post-latency fills whose net EV drops below zero (default `true`, modeling break-even marketable limit/IOC). */
+	readonly enforceBreakEvenLimit?: boolean;
 }
 
 export interface CounterpartyEcology {
@@ -101,7 +103,12 @@ export function hasCompleteCounterpartyEcology(
 	);
 }
 
-/** Find first print representing market mid ~60s after fill (allows up to +300s fallback). */
+/**
+ * Find market mid ~60s after fill.
+ * Precondition: `prints` is sorted ascending by `tsMs`.
+ * Returns the last print in `(fillTsMs, fillTsMs + 60_000]`, else the first
+ * print in `(fillTsMs + 60_000, fillTsMs + 300_000]`, else `fallback`.
+ */
 export function findMidAt60s(
 	prints: readonly TradePrint[],
 	fillTsMs: number,
@@ -138,6 +145,17 @@ export function simulatePassiveMakerFill(
 	const minFillShares = opts.minFillShares ?? 0;
 	const minDistinctPrints = opts.minDistinctPrints ?? 1;
 	const notionalUsd = opts.notionalUsd ?? 100;
+	if (
+		!Number.isFinite(midAtDecision) ||
+		!Number.isFinite(modelProb) ||
+		!Number.isFinite(opts.makerOffset) ||
+		!Number.isFinite(opts.minEdge) ||
+		!Number.isFinite(notionalUsd) ||
+		opts.makerOffset < 0 ||
+		notionalUsd <= 0
+	) {
+		return { quoted: false, fill: null };
+	}
 	const tick = resolveTickSize(
 		midAtDecision,
 		m.tickSize,
@@ -147,7 +165,12 @@ export function simulatePassiveMakerFill(
 		maxPrice,
 		floorToTick(midAtDecision - opts.makerOffset, tick),
 	);
-	if (pLimit < minPrice || pLimit >= midAtDecision || pLimit > maxPrice) {
+	if (
+		!Number.isFinite(pLimit) ||
+		pLimit < minPrice ||
+		pLimit >= midAtDecision ||
+		pLimit > maxPrice
+	) {
 		return { quoted: false, fill: null };
 	}
 	if (modelProb - pLimit < opts.minEdge) {
@@ -155,16 +178,19 @@ export function simulatePassiveMakerFill(
 	}
 	const minFillTs = m.asOfMs + latencyMs;
 	let cumShares = 0;
-	let hitPrints = 0;
+	const seenPrints = new Set<string>();
 	let fillPrint: TradePrint | null = null;
 	for (const p of prints) {
 		if (p.tsMs < minFillTs) continue;
 		if (p.tsMs > m.endMs) break;
+		if (!Number.isFinite(p.price) || !Number.isFinite(p.size) || p.size <= 0) {
+			continue;
+		}
 		const hit = strictThrough ? p.price < pLimit : p.price <= pLimit;
 		if (!hit) continue;
 		cumShares += p.size;
-		hitPrints += 1;
-		if (cumShares >= minFillShares && hitPrints >= minDistinctPrints) {
+		seenPrints.add(`${p.tsMs}|${p.price}|${p.size}`);
+		if (cumShares >= minFillShares && seenPrints.size >= minDistinctPrints) {
 			fillPrint = p;
 			break;
 		}
@@ -173,7 +199,7 @@ export function simulatePassiveMakerFill(
 	const { midAt60s, hasRealM60 } = findMidAt60s(
 		prints,
 		fillPrint.tsMs,
-		midAtDecision,
+		fillPrint.price,
 	);
 	const markout = computeFiveTermMarkout({
 		side: 1,
@@ -205,7 +231,12 @@ export function simulatePassiveMakerFill(
 	};
 }
 
-/** Diagnostic taker BUY fill simulator paying exact live `fd` fees. */
+/**
+ * Diagnostic taker BUY fill simulator paying exact live `fd` fees.
+ * By default (`enforceBreakEvenLimit = true`), models a break-even marketable
+ * limit/IOC order that skips post-latency fills whose net EV drops below zero.
+ * Set `enforceBreakEvenLimit: false` to model an unconditional market taker.
+ */
 export function simulateTakerDiagnostic(
 	m: SimMarketSpec,
 	midAtDecision: number,
@@ -219,6 +250,18 @@ export function simulateTakerDiagnostic(
 	const latencyMs = opts.latencyMs ?? 60_000;
 	const maxWindowMs = opts.maxWindowMs ?? 30 * 60_000;
 	const notionalUsd = opts.notionalUsd ?? 100;
+	const enforceBreakEvenLimit = opts.enforceBreakEvenLimit ?? true;
+	if (
+		!Number.isFinite(midAtDecision) ||
+		!Number.isFinite(modelProb) ||
+		!Number.isFinite(opts.halfSpread) ||
+		!Number.isFinite(opts.minNetEdge) ||
+		!Number.isFinite(notionalUsd) ||
+		opts.halfSpread < 0 ||
+		notionalUsd <= 0
+	) {
+		return { quoted: false, fill: null };
+	}
 	const estAsk = Math.min(0.999, midAtDecision + opts.halfSpread);
 	if (estAsk < minPrice || estAsk > maxPrice) {
 		return { quoted: false, fill: null };
@@ -229,14 +272,24 @@ export function simulateTakerDiagnostic(
 	}
 	const minTs = m.asOfMs + latencyMs;
 	const maxTs = Math.min(m.endMs, minTs + maxWindowMs);
-	const exec = prints.find((p) => p.tsMs >= minTs && p.tsMs <= maxTs) ?? null;
+	const exec =
+		prints.find(
+			(p) =>
+				p.tsMs >= minTs &&
+				p.tsMs <= maxTs &&
+				Number.isFinite(p.price) &&
+				Number.isFinite(p.size) &&
+				p.size > 0,
+		) ?? null;
 	if (!exec) return { quoted: true, fill: null };
 	const pFill = Math.min(0.999, exec.price + opts.halfSpread);
 	if (pFill < minPrice || pFill > maxPrice) {
 		return { quoted: true, fill: null };
 	}
 	const fee = computeTakerFeePerShare(pFill, m.fd);
-	if (modelProb - pFill - fee < 0) return { quoted: true, fill: null };
+	if (enforceBreakEvenLimit && modelProb - pFill - fee < 0) {
+		return { quoted: true, fill: null };
+	}
 	const { midAt60s, hasRealM60 } = findMidAt60s(prints, exec.tsMs, exec.price);
 	const markout = computeFiveTermMarkout({
 		side: 1,

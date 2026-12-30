@@ -282,7 +282,7 @@ export function computeTakerFee(
 	}
 	if (price <= 0 || price >= 1 || shares <= 0) return 0;
 	const exp = fd.e ?? 1;
-	if (!Number.isFinite(exp)) return 0;
+	if (!Number.isFinite(exp) || exp < 0) return 0;
 	const raw = shares * fd.r * (price * (1 - price)) ** exp;
 	return Math.round(raw * 100_000) / 100_000;
 }
@@ -301,10 +301,11 @@ export function tickSizeForPrice(price: number): number {
 
 export function floorToTick(price: number, tickSize: number): number {
 	if (!Number.isFinite(price) || !Number.isFinite(tickSize) || tickSize <= 0) {
-		return 0.01;
+		return Number.NaN;
 	}
+	const clamped = Math.max(0, price);
 	return (
-		Math.round(Math.floor((price + 1e-12) / tickSize) * tickSize * 1e4) / 1e4
+		Math.round(Math.floor((clamped + 1e-12) / tickSize) * tickSize * 1e4) / 1e4
 	);
 }
 
@@ -333,6 +334,7 @@ export function dedupeTradePages(
 			const baseKey = [
 				row.condition_id ?? "",
 				row.token_id ?? "",
+				row.outcome_index ?? "",
 				row.transaction_hash ?? "",
 				row.timestamp,
 				row.side,
@@ -784,6 +786,7 @@ export async function fetchPaginatedMarketTradesV2(
 	const maxPages = Math.max(1, opts?.maxPages ?? 20);
 	const cacheDir = opts?.cacheDir ?? DEFAULT_CACHE_ROOT;
 	const pages: MarketTradeV2[][] = [];
+	const seenCursors = new Set<string>();
 	let cursor: string | null = null;
 	let truncated = false;
 	for (let p = 0; p < maxPages; p += 1) {
@@ -811,6 +814,11 @@ export async function fetchPaginatedMarketTradesV2(
 				cursor = null;
 				break;
 			}
+			if (seenCursors.has(nextCursor)) {
+				truncated = true;
+				break;
+			}
+			seenCursors.add(nextCursor);
 			cursor = nextCursor;
 			if (p === maxPages - 1) truncated = true;
 		} catch (err) {
@@ -925,7 +933,7 @@ export async function getBinanceSpotAndVol7d(
 export function parseStrikeFromQuestion(q: string): number | null {
 	const m =
 		q.match(/\$([\d,]+(?:\.\d+)?)\s*(k|K)?/) ??
-		q.match(/above\s+([\d,]+(?:\.\d+)?)/i);
+		q.match(/above\s+([\d,]+(?:\.\d+)?)\s*(k|K)?/i);
 	if (!m?.[1]) return null;
 	let k = Number(m[1].replace(/,/g, ""));
 	if (m[2]) k *= 1000;

@@ -94,6 +94,9 @@ describe("scripts/quant/lib/stats", () => {
 			bonferroniTThreshold(20, 1),
 		);
 		expect(studentTBonfThreshold(500, 1)).toBeGreaterThanOrEqual(2);
+		expect(normInv(Number.NaN)).toBeNaN();
+		expect(studentTBonfThreshold(1, 200)).toBeGreaterThan(1200);
+		expect(studentTBonfThreshold(Number.NaN, 10)).toBeNaN();
 	});
 
 	it("computes DSR, CSCV PBO, calibration metrics, and event-clustered stats", () => {
@@ -104,12 +107,29 @@ describe("scripts/quant/lib/stats", () => {
 		expect(dsrRes.dsr).not.toBeNull();
 		expect(dsrRes.dsr ?? 0).toBeGreaterThan(0.5);
 		expect(deflatedSharpeRatio([0.1, 0.2], 5).dsr).toBeNull();
+		expect(deflatedSharpeRatio([0.1, Number.NaN, 0.2, 0.3, 0.4], 10)).toEqual({
+			dsr: null,
+			sr: null,
+			sr0: null,
+			skew: null,
+			kurt: null,
+		});
+		expect(
+			deflatedSharpeRatio([0.1, 0.2, 0.15, 0.05, 0.3], Number.NaN),
+		).toEqual({
+			dsr: null,
+			sr: null,
+			sr0: null,
+			skew: null,
+			kurt: null,
+		});
 
 		const stratA = Array.from({ length: 16 }, () => 0.1);
 		const stratB = Array.from({ length: 16 }, () => -0.1);
 		const pbo = computeCscvPbo([stratA, stratB], 8);
 		expect(pbo.nCombos).toBe(70);
 		expect(pbo.pbo).toBe(0);
+		expect(computeCscvPbo([stratA, stratB.slice(0, 4)], 8).pbo).toBeNull();
 
 		expect(brierScore([0.8, 0.2], [1, 0])).toBeCloseTo(0.04, 12);
 		expect(logLoss([0.5], [1])).toBeCloseTo(Math.LN2, 10);
@@ -135,6 +155,8 @@ describe("scripts/quant/lib/polymarket-data", () => {
 		expect(tickSizeForPrice(0.96)).toBe(0.001);
 		expect(tickSizeForPrice(0.5)).toBe(0.01);
 		expect(floorToTick(0.9589, 0.001)).toBe(0.958);
+		expect(floorToTick(Number.NaN, 0.001)).toBeNaN();
+		expect(floorToTick(-0.05, 0.01)).toBe(0);
 		expect(resolveTickSize(0.96, 0.01, "market")).toBe(0.01);
 		expect(resolveTickSize(0.96, 0.01, "fine_001")).toBe(0.001);
 		expect(resolveTickSize(0.96, 0.001, "coarse_010")).toBe(0.01);
@@ -249,6 +271,69 @@ describe("scripts/quant/lib/sim-fills", () => {
 		expect(hasCompleteCounterpartyEcology({ whoIsOnOtherSide: "x" })).toBe(
 			false,
 		);
+
+		// NaN / negative guards, zero-size ignore, duplicate print dedupe, fallback consistency
+		expect(
+			simulatePassiveMakerFill(market, 0.96, Number.NaN, 1, prints, {
+				makerOffset: 0.005,
+				minEdge: 0.01,
+			}),
+		).toEqual({ quoted: false, fill: null });
+		expect(
+			simulatePassiveMakerFill(
+				market,
+				0.96,
+				0.98,
+				1,
+				[{ tsMs: 120_000, price: 0.95, size: 0 }],
+				{
+					makerOffset: 0.005,
+					minEdge: 0.01,
+					minFillShares: 0,
+				},
+			).fill,
+		).toBeNull();
+		const dupPrint = { tsMs: 120_000, price: 0.95, size: 10 };
+		expect(
+			simulatePassiveMakerFill(market, 0.96, 0.98, 1, [dupPrint, dupPrint], {
+				makerOffset: 0.005,
+				minEdge: 0.01,
+				minDistinctPrints: 2,
+			}).fill,
+		).toBeNull();
+		const noM60 = simulatePassiveMakerFill(
+			market,
+			0.96,
+			0.98,
+			1,
+			[{ tsMs: 120_000, price: 0.91, size: 50 }],
+			{ makerOffset: 0.005, minEdge: 0.01 },
+		);
+		expect(noM60.fill?.hasRealM60).toBe(false);
+		expect(noM60.fill?.markout.m60).toBeCloseTo(0.91 - 0.955, 10);
+
+		expect(
+			simulateTakerDiagnostic(market, 0.96, 0.985, 1, prints, {
+				halfSpread: -0.01,
+				minNetEdge: 0.005,
+			}),
+		).toEqual({ quoted: false, fill: null });
+		const adverseTakerPrints = [{ tsMs: 120_000, price: 0.985, size: 100 }];
+		expect(
+			simulateTakerDiagnostic(market, 0.96, 0.985, 1, adverseTakerPrints, {
+				halfSpread: 0.005,
+				minNetEdge: 0.005,
+				latencyMs: 60_000,
+			}).fill,
+		).toBeNull();
+		expect(
+			simulateTakerDiagnostic(market, 0.96, 0.985, 1, adverseTakerPrints, {
+				halfSpread: 0.005,
+				minNetEdge: 0.005,
+				latencyMs: 60_000,
+				enforceBreakEvenLimit: false,
+			}).fill,
+		).not.toBeNull();
 	});
 
 	it("bundles an inline probe importing ./lib/index under sandbox_bundle_research.mjs", () => {
