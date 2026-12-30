@@ -53,6 +53,7 @@ export const EVENT_NAMES = {
 	AGENT_ME_COMPLETE: "agent.me.complete",
 	MCP_REQUEST: "mcp.request",
 	MCP_TOOL_CALL: "mcp.tool_call",
+	KNOWLEDGE_SEARCH: "knowledge.search",
 	// Admin AI access (story.0090): one terminal event per permission operation, and the admin session's audit.
 	ADMIN_ACTION: "admin.action",
 	// An admin check that denied a session (user id and via; no credential).
