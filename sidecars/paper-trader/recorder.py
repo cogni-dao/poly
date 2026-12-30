@@ -50,6 +50,7 @@ import gc
 import json
 import logging
 import math
+import re
 import resource
 import sys
 import threading
@@ -69,8 +70,26 @@ EVENT_RECORDER_FLUSHED = "adapter.paper_sidecar.recorder_flushed"
 EVENT_RECORDER_FLUSH_FAILED = "adapter.paper_sidecar.recorder_flush_failed"
 EVENT_RECORDER_OVERFLOW = "adapter.paper_sidecar.recorder_overflow"
 EVENT_RECORDER_CAP_REACHED = "adapter.paper_sidecar.recorder_cap_reached"
+EVENT_RECORDER_HARD_CAP_REACHED = "adapter.paper_sidecar.recorder_hard_cap_reached"
+EVENT_RECORDER_USAGE_HYDRATED = "adapter.paper_sidecar.recorder_usage_hydrated"
+EVENT_RECORDER_USAGE_TRUNCATED = "adapter.paper_sidecar.recorder_usage_truncated"
+EVENT_RECORDER_USAGE_FAILED = "adapter.paper_sidecar.recorder_usage_failed"
+EVENT_RECORDER_DAY_ROLLOVER = "adapter.paper_sidecar.recorder_day_rollover"
 EVENT_RECORDER_HOOK_FAILED = "adapter.paper_sidecar.recorder_hook_failed"
 EVENT_RECORDER_INIT_FAILED = "adapter.paper_sidecar.recorder_init_failed"
+
+DEFAULT_DAILY_CAP_BYTES = 2_000_000_000
+DAILY_CAP_BYTES_BOUNDS = (100_000_000, 50_000_000_000)
+DAILY_HARD_CAP_BYTES_BOUNDS = (100_000_000, 62_500_000_000)
+DAILY_USAGE_WRITE_SECONDS = 300.0
+DAILY_USAGE_WRITE_BYTES = 50_000_000
+DAILY_USAGE_REFRESH_SECONDS = 600.0
+DAILY_USAGE_MAX_KEYS = 2_000
+DAILY_USAGE_MAX_OBJECT_BYTES = 4_096
+DAILY_USAGE_TIMEOUT_SECONDS = 10.0
+_DAILY_USAGE_DIR = "_daily_usage"
+_DAILY_USAGE_MAX_PENDING_DAYS = 7
+_RECORD_ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
 
 # Measured on the real NFL tape: about 200 bytes an event in memory.
 BYTES_DATA_EVENT = 200
@@ -245,7 +264,14 @@ class RecorderConfig:
     flush_events: int = 120_000
     max_events: int = 320_000
     max_bytes: int = 64_000_000  # max_events x BYTES_DATA_EVENT: aligned with event cap
-    daily_cap_bytes: int = 2_000_000_000
+    daily_cap_bytes: int = DEFAULT_DAILY_CAP_BYTES
+    daily_hard_cap_bytes: Optional[int] = None
+    daily_usage_write_seconds: float = DAILY_USAGE_WRITE_SECONDS
+    daily_usage_write_bytes: int = DAILY_USAGE_WRITE_BYTES
+    daily_usage_refresh_seconds: float = DAILY_USAGE_REFRESH_SECONDS
+    daily_usage_max_keys: int = DAILY_USAGE_MAX_KEYS
+    daily_usage_max_object_bytes: int = DAILY_USAGE_MAX_OBJECT_BYTES
+    daily_usage_timeout_seconds: float = DAILY_USAGE_TIMEOUT_SECONDS
     hold_seconds: float = 6 * 3600.0
     close_poll_seconds: float = 300.0
     maintain_seconds: float = 30.0
@@ -278,16 +304,28 @@ class RecorderConfig:
     flush_rss_ratio: float = 0.75
     flush_rss_cooldown_seconds: float = 30.0
 
-    def protocol_and_root(self) -> tuple[str, str]:
-        """fsspec protocol and the `<env>/<bootId>` root in that filesystem."""
+    def __post_init__(self) -> None:
+        if self.daily_hard_cap_bytes is None:
+            self.daily_hard_cap_bytes = max(self.daily_cap_bytes, (self.daily_cap_bytes * 5) // 4)
+        elif self.daily_hard_cap_bytes < self.daily_cap_bytes:
+            raise ValueError(
+                f"daily_hard_cap_bytes={self.daily_hard_cap_bytes} must be >= daily_cap_bytes={self.daily_cap_bytes}"
+            )
+
+    def protocol_and_env_root(self) -> tuple[str, str]:
+        """fsspec protocol and the `<env>` prefix root in that filesystem."""
         scheme, _, rest = self.uri.partition("://")
         if not rest:
             raise ValueError("record_uri_invalid")
         base = rest.rstrip("/")
-        tail = f"{self.env}/{self.boot_id}"
         if scheme == "file":
-            return "file", f"/{base.lstrip('/')}/{tail}"
-        return scheme, f"{base}/{tail}"
+            return "file", f"/{base.lstrip('/')}/{self.env}"
+        return scheme, f"{base}/{self.env}"
+
+    def protocol_and_root(self) -> tuple[str, str]:
+        """fsspec protocol and the `<env>/<bootId>` root in that filesystem."""
+        scheme, env_root = self.protocol_and_env_root()
+        return scheme, f"{env_root}/{self.boot_id}"
 
 
 UPLOAD_CONCURRENCY_BOUNDS = (1, 16)
@@ -316,8 +354,25 @@ def _parse_env_int(environ: Mapping[str, str], name: str, *, default: int, lo: i
     return value
 
 
+def _parse_record_env(environ: Mapping[str, str], *, default: str) -> str:
+    """Validate optional `PAPER_RECORD_ENV` prefix override (`ABSENT_IS_OLD`)."""
+    raw_val = environ.get("PAPER_RECORD_ENV")
+    if raw_val is None:
+        return default
+    if not isinstance(raw_val, str):
+        raise ValueError("PAPER_RECORD_ENV must be a valid prefix segment")
+    raw = raw_val.strip()
+    if not raw:
+        return default
+    if ".." in raw or not _RECORD_ENV_RE.fullmatch(raw):
+        raise ValueError(
+            "PAPER_RECORD_ENV must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'"
+        )
+    return raw
+
+
 def _tuning_from_environ(environ: Mapping[str, str]) -> dict[str, int]:
-    """Bounded Slice 1B tuning overrides from env, enforcing 768 MiB coupling guards."""
+    """Bounded Slice 1B/1C tuning overrides from env, enforcing 768 MiB and cap coupling guards."""
     upload_concurrency = _parse_env_int(
         environ, "PAPER_RECORD_UPLOAD_CONCURRENCY", default=12, lo=UPLOAD_CONCURRENCY_BOUNDS[0], hi=UPLOAD_CONCURRENCY_BOUNDS[1]
     )
@@ -340,11 +395,29 @@ def _tuning_from_environ(environ: Mapping[str, str]) -> dict[str, int]:
         lo=MIN_HOT_FLUSH_EVENTS_BOUNDS[0],
         hi=MIN_HOT_FLUSH_EVENTS_BOUNDS[1],
     )
+    daily_cap_bytes = _parse_env_int(
+        environ,
+        "PAPER_RECORD_DAILY_CAP_BYTES",
+        default=DEFAULT_DAILY_CAP_BYTES,
+        lo=DAILY_CAP_BYTES_BOUNDS[0],
+        hi=DAILY_CAP_BYTES_BOUNDS[1],
+    )
+    daily_hard_cap_bytes = _parse_env_int(
+        environ,
+        "PAPER_RECORD_DAILY_HARD_CAP_BYTES",
+        default=(daily_cap_bytes * 5) // 4,
+        lo=DAILY_HARD_CAP_BYTES_BOUNDS[0],
+        hi=DAILY_HARD_CAP_BYTES_BOUNDS[1],
+    )
     if flush_events >= max_events:
         raise ValueError(f"PAPER_RECORD_FLUSH_EVENTS={flush_events} must be < PAPER_RECORD_MAX_EVENTS={max_events}")
     if max_events * BYTES_DATA_EVENT > max_bytes:
         raise ValueError(
             f"PAPER_RECORD_MAX_EVENTS={max_events} * {BYTES_DATA_EVENT} exceeds PAPER_RECORD_MAX_BYTES={max_bytes}"
+        )
+    if daily_hard_cap_bytes < daily_cap_bytes:
+        raise ValueError(
+            f"PAPER_RECORD_DAILY_HARD_CAP_BYTES={daily_hard_cap_bytes} must be >= PAPER_RECORD_DAILY_CAP_BYTES={daily_cap_bytes}"
         )
     return {
         "upload_concurrency": upload_concurrency,
@@ -353,6 +426,8 @@ def _tuning_from_environ(environ: Mapping[str, str]) -> dict[str, int]:
         "max_events": max_events,
         "max_bytes": max_bytes,
         "min_hot_flush_events": min_hot_flush_events,
+        "daily_cap_bytes": daily_cap_bytes,
+        "daily_hard_cap_bytes": daily_hard_cap_bytes,
     }
 
 
@@ -364,7 +439,8 @@ def config_from_environ(
     all four `POLY_TAPE_S3_*` settings must be present."""
     uri = (environ.get("PAPER_RECORD_URI") or "").strip()
     if uri:
-        return RecorderConfig(uri=uri, env=env, boot_id=boot_id, **_tuning_from_environ(environ)), ""
+        record_env = _parse_record_env(environ, default=env)
+        return RecorderConfig(uri=uri, env=record_env, boot_id=boot_id, **_tuning_from_environ(environ)), ""
     keys = (
         "POLY_TAPE_S3_ENDPOINT",
         "POLY_TAPE_S3_BUCKET",
@@ -376,9 +452,10 @@ def config_from_environ(
         return None, "no_tape_settings"
     if len(present) != len(keys):
         return None, "incomplete_tape_settings:" + ",".join(k for k in keys if k not in present)
+    record_env = _parse_record_env(environ, default=env)
     config = RecorderConfig(
         uri=f"s3://{environ['POLY_TAPE_S3_BUCKET'].strip()}",
-        env=env,
+        env=record_env,
         boot_id=boot_id,
         storage_options={
             "key": environ["POLY_TAPE_S3_WRITE_KEY_ID"].strip(),
@@ -588,6 +665,7 @@ class _Hold:
     instruments_recorded: bool = False
     resumed: bool = False  # held again while the feed kept delivering: needs a snapshot
     hold_seconds: Optional[float] = None
+    token_ids: tuple[str, ...] = ()
 
 
 ClosedProbe = Callable[[str], Awaitable[bool]]
@@ -641,8 +719,13 @@ class Recorder:
         self._held_iids: set[Any] = set()
         self._last_ends: dict[str, int] = {}
         self._day = ""
+        self._day_num = -1
         self._bytes_today = 0
+        self._bytes_today_prior_boots = 0
+        self._usage_truncated = False
         self._cap_logged_day = ""
+        self._hard_cap_logged_day = ""
+        self._hard_cap_paused = False
         self._upload_failures = 0
         self._prepare_failures = 0
         self._dropped_rows: dict[str, int] = {TABLE_MARKERS: 0, TABLE_COMMANDS: 0, TABLE_FILLS: 0}
@@ -657,6 +740,14 @@ class Recorder:
         self._last_carried_events = 0
         self._last_flush = self._wall()
         self._last_full_flush = self._last_flush
+        self._usage_last_write_wall = self._last_flush
+        self._usage_last_written_bytes = 0
+        self._usage_last_written_day = ""
+        self._usage_last_refresh_wall = self._last_flush
+        self._usage_rollover_refresh_pending = False
+        self._pending_usage_writes: dict[str, tuple[int, float]] = {}
+        self._usage_lock: Optional[asyncio.Lock] = None
+        self._usage_task: Optional[asyncio.Task[Any]] = None
         self._wake_reason: Optional[str] = None
         self._wake: Optional[asyncio.Event] = None
         self._lock: Optional[asyncio.Lock] = None
@@ -673,9 +764,11 @@ class Recorder:
         self._last_rss_wake = 0.0
         self._account_held: Callable[[str], bool] = lambda _cid: False
         self._maker_rebate_enabled: Optional[bool] = None
+        self._feed: Optional[Any] = None
         self._schemas: dict[str, Any] = {}
         self._catalog: Any = None
         self._fs: Any = None
+        self._env_root = ""
         self._root = ""
         self._local = False
         if config is not None:
@@ -727,6 +820,7 @@ class Recorder:
         from nautilus_trader.persistence.catalog import ParquetDataCatalog
 
         protocol, root = config.protocol_and_root()
+        _, env_root = config.protocol_and_env_root()
         self._catalog = ParquetDataCatalog(
             root,
             fs_protocol=protocol,
@@ -734,6 +828,7 @@ class Recorder:
             max_rows_per_group=5_000,
         )
         self._fs = self._catalog.fs
+        self._env_root = env_root.rstrip("/")
         self._root = self._catalog.path
         self._local = protocol == "file"
         self._schemas = _schemas()
@@ -747,6 +842,7 @@ class Recorder:
         on_release: Callable[[str, str], None],
         account_held: Optional[Callable[[str], bool]] = None,
         maker_rebate_enabled: Optional[bool] = None,
+        feed: Optional[Any] = None,
     ) -> None:
         """The venue hands over the feed clock (so replay and live share one
         time base), the callback that frees a released market and the test
@@ -756,6 +852,12 @@ class Recorder:
         if account_held is not None:
             self._account_held = account_held
         self._maker_rebate_enabled = maker_rebate_enabled
+        if feed is not None:
+            self._feed = feed
+        else:
+            owner = getattr(clock, "__self__", None)
+            if owner is not None and callable(getattr(owner, "book", None)) and callable(getattr(owner, "now_ns", None)):
+                self._feed = owner
 
     # ── hooks: raw feed events (loop thread, append only) ───────────────────
 
@@ -766,6 +868,12 @@ class Recorder:
     @_safe()
     def deltas(self, deltas: Any) -> None:
         if not self.accepts(deltas.instrument_id):
+            return
+        self._roll_day()
+        if self._hard_cap_paused:
+            return
+        if self.config is not None and self._effective_bytes_today() >= self._hard_cap_bytes():
+            self._check_caps()
             return
         items = deltas.deltas
         if not items:
@@ -781,8 +889,15 @@ class Recorder:
 
     @_safe()
     def trade(self, tick: Any) -> None:
-        if self.accepts(tick.instrument_id):
-            self._add_data("trades", [tick], BYTES_DATA_EVENT, tick.ts_init, tick.instrument_id)
+        if not self.accepts(tick.instrument_id):
+            return
+        self._roll_day()
+        if self._hard_cap_paused:
+            return
+        if self.config is not None and self._effective_bytes_today() >= self._hard_cap_bytes():
+            self._check_caps()
+            return
+        self._add_data("trades", [tick], BYTES_DATA_EVENT, tick.ts_init, tick.instrument_id)
 
     @_safe()
     def instrument(self, instrument: Any) -> None:
@@ -924,7 +1039,14 @@ class Recorder:
         if self._cap_reached():
             return False
         now = self._wall()
-        hold = _Hold(cid, tuple(market.iids), now, now, hold_seconds=_valid_hold_seconds(hold_seconds))
+        hold = _Hold(
+            cid,
+            tuple(market.iids),
+            now,
+            now,
+            hold_seconds=_valid_hold_seconds(hold_seconds),
+            token_ids=tuple(str(t) for t in getattr(market, "token_ids", ())),
+        )
         self._holds[cid] = hold
         self._held_iids.update(market.iids)
         if feed_live:
@@ -953,6 +1075,8 @@ class Recorder:
     def record_instruments(self, market: Any, feed: Any) -> None:
         """First touch: the instruments (tick size, fee schedule) as they
         stand now. Later updates arrive through `instrument()`."""
+        if feed is not None:
+            self._feed = feed
         hold = self._holds.get(market.condition_id)
         if hold is None:
             return
@@ -991,6 +1115,7 @@ class Recorder:
         cfg = self.config
         if cfg is None:
             return
+        rolled = self._roll_day()
         overdue: list[tuple[float, str, _Hold]] = []
         for cid, hold in list(self._holds.items()):
             now = self._wall()
@@ -999,20 +1124,24 @@ class Recorder:
                 self.release(cid, "hold_expired")
             elif self._closed_probe is not None and now - hold.last_poll >= cfg.close_poll_seconds:
                 overdue.append((hold.last_poll, cid, hold))
-        if self._closed_probe is None or not overdue:
-            return
-        overdue.sort(key=lambda item: (item[0], item[1]))
-        for _, cid, hold in overdue[:16]:
-            if self._holds.get(cid) is not hold:
-                continue
-            hold.last_poll = self._wall()
-            try:
-                closed = await self._closed_probe(cid)
-            except Exception:  # noqa: BLE001 - a failed poll retries in 5 min
-                log.debug("recorder close poll failed", exc_info=True)
-                continue
-            if closed:
-                self.release(cid, "market_closed")
+        if self._closed_probe is not None and overdue:
+            overdue.sort(key=lambda item: (item[0], item[1]))
+            for _, cid, hold in overdue[:16]:
+                if self._holds.get(cid) is not hold:
+                    continue
+                hold.last_poll = self._wall()
+                try:
+                    closed = await self._closed_probe(cid)
+                except Exception:  # noqa: BLE001 - a failed poll retries in 5 min
+                    log.debug("recorder close poll failed", exc_info=True)
+                    continue
+                if closed:
+                    self.release(cid, "market_closed")
+        if self._executor is not None and not self._stopped:
+            await self._sync_usage_if_due(
+                force_refresh=rolled,
+                source="rollover" if rolled else "periodic",
+            )
 
     # ── buffer ──────────────────────────────────────────────────────────────
 
@@ -1165,7 +1294,7 @@ class Recorder:
                 dropped_events=events,
                 dropped_bytes=nbytes,
                 instruments=instruments,
-                tokens=sorted({i.rsplit("-", 1)[-1].split(".")[0] for i in instruments}),
+                tokens=sorted({_token_id_from_iid(i) for i in instruments}),
                 from_ns=first,
                 to_ns=last,
                 **extra,
@@ -1326,16 +1455,25 @@ class Recorder:
                 "recorder start failed, recorder off",
                 extra={"event": EVENT_RECORDER_INIT_FAILED, "error": f"{type(exc).__name__}: {exc}"[:300]},
             )
+            return
+        if self._day:
+            await self._hydrate_usage(self._day, source="start")
 
     def _start_tasks(self) -> None:
         loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
+        self._usage_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, self.config.upload_concurrency if self.config else 1), thread_name_prefix="recorder-io"
         )
         self._last_flush = self._wall()
         self._last_full_flush = self._last_flush
+        self._day = ""
+        self._day_num = -1
+        self._roll_day()
+        self._usage_last_write_wall = self._last_flush
+        self._usage_last_refresh_wall = self._last_flush
         self._wake_reason = None
         boot_detail: dict[str, Any] = {"root": self._root}
         if self._maker_rebate_enabled is not None:
@@ -1354,14 +1492,20 @@ class Recorder:
         if not self.enabled or self._stopped:
             return
         self._stopped = True
-        for task in self._tasks:
+        to_cancel: list[asyncio.Task[Any]] = list(self._tasks)
+        if self._usage_task is not None and not self._usage_task.done():
+            to_cancel.append(self._usage_task)
+        for task in to_cancel:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
         self._tasks = []
+        self._usage_task = None
         self.marker("boot_end")
         if self._lock is not None:
             await self.flush(kind="shutdown")
         if self._executor is not None:
+            await self._flush_usage_ledgers(force_current=True)
             self._executor.shutdown(wait=False)
 
     async def _flush_loop(self) -> None:
@@ -1483,6 +1627,7 @@ class Recorder:
         if kind not in ("hot", "full", "rss", "shutdown"):
             raise ValueError(f"invalid flush kind: {kind!r}")
         async with self._lock:
+            self._roll_day()
             t0 = time.monotonic()
             effective_kind, carried_events = self._seal_open(kind)
             flushed_events = 0
@@ -1587,36 +1732,565 @@ class Recorder:
                     flush_kind=effective_kind,
                     carried_events=carried_events,
                 )
+        if not self._stopped and self._executor is not None and (
+            self._pending_usage_writes or self._usage_write_due() or self._usage_refresh_due()
+        ):
+            await self._sync_usage_if_due(
+                source="rollover" if self._usage_rollover_refresh_pending else "flush",
+            )
 
     def _drain_uploaded(self) -> int:
         with self._uploaded_lock:
             n, self._uploaded = self._uploaded, 0
         return n
 
-    def _roll_day(self) -> None:
-        day = time.strftime("%Y-%m-%d", time.gmtime(self._wall()))
-        if day != self._day:
-            self._day = day
-            self._bytes_today = 0
-
-    def _cap_reached(self) -> bool:
+    def _hard_cap_bytes(self) -> int:
         cfg = self.config
         if cfg is None:
+            return 0
+        if cfg.daily_hard_cap_bytes is not None:
+            return int(cfg.daily_hard_cap_bytes)
+        return int(cfg.daily_cap_bytes)
+
+    def _effective_bytes_today(self) -> int:
+        return self._bytes_today + self._bytes_today_prior_boots
+
+    def _usage_dir(self) -> str:
+        return f"{self._env_root}/{_DAILY_USAGE_DIR}"
+
+    def _usage_path(self, day: str) -> str:
+        cfg = self.config
+        assert cfg is not None
+        return f"{self._env_root}/{_DAILY_USAGE_DIR}/{day}-{cfg.boot_id}.json"
+
+    def _queue_pending_usage_write(self, day: str, nbytes: int, updated_at: float) -> None:
+        if not day or nbytes <= 0:
+            return
+        prev = self._pending_usage_writes.get(day)
+        if prev is None or nbytes >= prev[0]:
+            self._pending_usage_writes[day] = (int(nbytes), float(updated_at))
+        if len(self._pending_usage_writes) > _DAILY_USAGE_MAX_PENDING_DAYS:
+            for old_day in sorted(self._pending_usage_writes)[:-_DAILY_USAGE_MAX_PENDING_DAYS]:
+                self._pending_usage_writes.pop(old_day, None)
+
+    def _write_usage_file_sync(self, day: str, nbytes: int, updated_at: float) -> None:
+        cfg = self.config
+        if cfg is None or self._fs is None or not self._env_root:
+            return
+        payload = json.dumps(
+            {
+                "v": 1,
+                "day": day,
+                "boot_id": cfg.boot_id,
+                "bytes": int(nbytes),
+                "updated_at": float(updated_at),
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        fs = self._fs
+        target = self._usage_path(day)
+        if self._local:
+            fs.mkdirs(self._usage_dir(), exist_ok=True)
+            tmp_dir = f"{self._root}/_tmp"
+            fs.mkdirs(tmp_dir, exist_ok=True)
+            tmp = f"{tmp_dir}/usage-{uuid.uuid4().hex}.tmp"
+            with fs.open(tmp, "wb") as f:
+                f.write(payload)
+            fs.mv(tmp, target)
+        else:
+            with fs.open(target, "wb") as f:
+                f.write(payload)
+
+    def _scan_usage_sync(self, day: str) -> tuple[int, int, bool]:
+        """Worker-thread-only paginated read of sibling `<env>/_daily_usage/<day>-*.json`."""
+        cfg = self.config
+        if cfg is None or self._fs is None or not self._env_root:
+            return 0, 0, False
+        fs = self._fs
+        max_keys = max(1, int(cfg.daily_usage_max_keys))
+        max_obj_bytes = max(1, int(cfg.daily_usage_max_object_bytes))
+        usage_dir = self._usage_dir()
+        own_suffix = f"/{day}-{cfg.boot_id}.json"
+        entries: list[tuple[str, Optional[int]]] = []
+        truncated = False
+
+        if self._local:
+            if not fs.exists(usage_dir):
+                return 0, 0, False
+            matches = sorted(fs.glob(f"{usage_dir}/{day}-*.json"))
+            if len(matches) > max_keys:
+                truncated = True
+                matches = matches[:max_keys]
+            entries = [(p, None) for p in matches]
+        elif callable(getattr(fs, "call_s3", None)):
+            bucket, sep, env_prefix = self._env_root.partition("/")
+            key_prefix = f"{env_prefix}/{_DAILY_USAGE_DIR}/{day}-" if sep else f"{_DAILY_USAGE_DIR}/{day}-"
+            max_pages = max(1, (max_keys + 999) // 1000)
+            pages = 0
+            token: Optional[str] = None
+            while True:
+                remaining = max_keys - len(entries)
+                req: dict[str, Any] = {
+                    "Bucket": bucket,
+                    "Prefix": key_prefix,
+                    "MaxKeys": min(1000, max(1, remaining)),
+                }
+                if token is not None:
+                    req["ContinuationToken"] = token
+                resp = fs.call_s3("list_objects_v2", **req)
+                pages += 1
+                overflowed = False
+                for obj in resp.get("Contents") or ():
+                    key = str(obj.get("Key") or "")
+                    if not key.endswith(".json"):
+                        continue
+                    if len(entries) >= max_keys:
+                        overflowed = True
+                        break
+                    size_val = obj.get("Size")
+                    hinted = int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) else None
+                    entries.append((f"{bucket}/{key}", hinted))
+                is_trunc = bool(resp.get("IsTruncated")) or overflowed
+                if not is_trunc:
+                    truncated = False
+                    break
+                next_token = resp.get("NextContinuationToken")
+                if pages >= max_pages or len(entries) >= max_keys or not next_token:
+                    truncated = True
+                    break
+                token = str(next_token)
+        elif callable(getattr(fs, "glob", None)):
+            matches = sorted(fs.glob(f"{usage_dir}/{day}-*.json"))
+            if len(matches) > max_keys:
+                truncated = True
+                matches = matches[:max_keys]
+            entries = [(p, None) for p in matches]
+        else:
+            return 0, 0, False
+
+        by_boot: dict[str, int] = {}
+        for path, hinted_size in entries:
+            if path.endswith(own_suffix):
+                continue
+            if hinted_size is not None and hinted_size > max_obj_bytes:
+                log.warning(
+                    "recorder daily usage ledger skipped: object too large",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "parse",
+                        "reason": "object_too_large",
+                        "day": day,
+                        "path": path,
+                        "size": hinted_size,
+                    },
+                )
+                continue
+            try:
+                with fs.open(path, "rb") as f:
+                    raw = f.read(max_obj_bytes + 1)
+                if len(raw) > max_obj_bytes:
+                    log.warning(
+                        "recorder daily usage ledger skipped: object too large",
+                        extra={
+                            "event": EVENT_RECORDER_USAGE_FAILED,
+                            "op": "parse",
+                            "reason": "object_too_large",
+                            "day": day,
+                            "path": path,
+                        },
+                    )
+                    continue
+                obj = json.loads(raw.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - corrupt/unreadable sibling never blocks boot
+                log.warning(
+                    "recorder daily usage ledger skipped: unreadable object",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "parse",
+                        "reason": "read_or_json_error",
+                        "day": day,
+                        "path": path,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+                continue
+            if not isinstance(obj, dict):
+                log.warning(
+                    "recorder daily usage ledger skipped: invalid schema",
+                    extra={"event": EVENT_RECORDER_USAGE_FAILED, "op": "parse", "reason": "not_object", "day": day, "path": path},
+                )
+                continue
+            boot_val = obj.get("boot_id")
+            bytes_val = obj.get("bytes")
+            if (
+                type(obj.get("v")) is not int
+                or obj["v"] != 1
+                or obj.get("day") != day
+                or not isinstance(boot_val, str)
+                or not boot_val.strip()
+                or type(bytes_val) is not int
+                or bytes_val < 0
+            ):
+                log.warning(
+                    "recorder daily usage ledger skipped: invalid schema",
+                    extra={"event": EVENT_RECORDER_USAGE_FAILED, "op": "parse", "reason": "invalid_schema", "day": day, "path": path},
+                )
+                continue
+            if boot_val == cfg.boot_id:
+                continue
+            prev = by_boot.get(boot_val, 0)
+            if bytes_val > prev:
+                by_boot[boot_val] = bytes_val
+        return sum(by_boot.values()), len(by_boot), truncated
+
+    def _get_usage_lock(self) -> asyncio.Lock:
+        if self._usage_lock is None:
+            self._usage_lock = asyncio.Lock()
+        return self._usage_lock
+
+    def _usage_write_due(self) -> bool:
+        cfg = self.config
+        if cfg is None or not self._day or self._bytes_today <= 0:
             return False
+        dirty = self._day != self._usage_last_written_day or self._bytes_today != self._usage_last_written_bytes
+        if not dirty:
+            return False
+        now = self._wall()
+        if now < self._usage_last_write_wall:
+            self._usage_last_write_wall = now
+        elapsed = now - self._usage_last_write_wall
+        delta = self._bytes_today - self._usage_last_written_bytes if self._day == self._usage_last_written_day else self._bytes_today
+        return elapsed >= cfg.daily_usage_write_seconds or delta >= cfg.daily_usage_write_bytes
+
+    def _usage_refresh_due(self) -> bool:
+        cfg = self.config
+        if cfg is None or not self._day:
+            return False
+        if self._usage_rollover_refresh_pending:
+            return True
+        now = self._wall()
+        if now < self._usage_last_refresh_wall:
+            self._usage_last_refresh_wall = now
+        return now - self._usage_last_refresh_wall >= cfg.daily_usage_refresh_seconds
+
+    def _schedule_usage_sync(self, *, source: str) -> None:
+        if self._stopped or self._executor is None:
+            return
+        if self._usage_task is not None and not self._usage_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            try:
+                await self._sync_usage_if_due(force_refresh=(source == "rollover"), source=source)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "recorder daily usage sync failed",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "sync",
+                        "source": source,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+            finally:
+                self._usage_task = None
+
+        self._usage_task = loop.create_task(_runner(), name="recorder-usage-sync")
+
+    async def _hydrate_usage(self, day: str, *, source: str) -> None:
+        cfg = self.config
+        if not self.enabled or cfg is None or self._executor is None or not day:
+            return
+        loop = asyncio.get_running_loop()
+        async with self._get_usage_lock():
+            try:
+                prior_bytes, prior_files, truncated = await asyncio.wait_for(
+                    loop.run_in_executor(self._executor, self._scan_usage_sync, day),
+                    timeout=cfg.daily_usage_timeout_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail open on unreadable/timeout listing
+                log.warning(
+                    "recorder daily usage hydration failed, continuing",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "scan",
+                        "day": day,
+                        "env": cfg.env,
+                        "source": source,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+                return
+            if day != self._day:
+                return
+            self._bytes_today_prior_boots = prior_bytes
+            self._usage_truncated = truncated
+            self._usage_last_refresh_wall = self._wall()
+            self._usage_rollover_refresh_pending = False
+            if truncated:
+                log.error(
+                    "recorder daily usage listing truncated, failing safe to soft cap",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_TRUNCATED,
+                        "day": day,
+                        "env": cfg.env,
+                        "source": source,
+                        "keys_limit": cfg.daily_usage_max_keys,
+                        "prior_boot_files": prior_files,
+                        "bytes_today_prior_boots": prior_bytes,
+                    },
+                )
+            log.info(
+                "recorder daily usage hydrated",
+                extra={
+                    "event": EVENT_RECORDER_USAGE_HYDRATED,
+                    "day": day,
+                    "env": cfg.env,
+                    "source": source,
+                    "prior_boot_files": prior_files,
+                    "bytes_today_prior_boots": prior_bytes,
+                    "bytes_today_boot": self._bytes_today,
+                    "bytes_today": self._effective_bytes_today(),
+                    "daily_cap_bytes": cfg.daily_cap_bytes,
+                    "daily_hard_cap_bytes": self._hard_cap_bytes(),
+                    "truncated": truncated,
+                },
+            )
+            self._check_caps()
+
+    async def _flush_usage_ledgers(self, *, force_current: bool = False) -> None:
+        cfg = self.config
+        if cfg is None or self._executor is None:
+            return
+        loop = asyncio.get_running_loop()
+        async with self._get_usage_lock():
+            for p_day, (p_bytes, p_wall) in list(self._pending_usage_writes.items()):
+                try:
+                    await asyncio.wait_for(
+                        loop.run_in_executor(self._executor, self._write_usage_file_sync, p_day, p_bytes, p_wall),
+                        timeout=cfg.daily_usage_timeout_seconds,
+                    )
+                except Exception as exc:  # noqa: BLE001 - retry next sync
+                    log.warning(
+                        "recorder daily usage ledger write failed",
+                        extra={
+                            "event": EVENT_RECORDER_USAGE_FAILED,
+                            "op": "write",
+                            "day": p_day,
+                            "env": cfg.env,
+                            "error": f"{type(exc).__name__}: {exc}"[:200],
+                        },
+                    )
+                    continue
+                cur = self._pending_usage_writes.get(p_day)
+                if cur is not None and cur[0] <= p_bytes:
+                    self._pending_usage_writes.pop(p_day, None)
+
+            day = self._day
+            boot_bytes = self._bytes_today
+            now = self._wall()
+            dirty = bool(
+                day
+                and boot_bytes > 0
+                and (day != self._usage_last_written_day or boot_bytes != self._usage_last_written_bytes)
+            )
+            if not dirty:
+                return
+            if not force_current:
+                if now < self._usage_last_write_wall:
+                    self._usage_last_write_wall = now
+                elapsed = now - self._usage_last_write_wall
+                delta = (
+                    boot_bytes - self._usage_last_written_bytes
+                    if day == self._usage_last_written_day
+                    else boot_bytes
+                )
+                if elapsed < cfg.daily_usage_write_seconds and delta < cfg.daily_usage_write_bytes:
+                    return
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(self._executor, self._write_usage_file_sync, day, boot_bytes, now),
+                    timeout=cfg.daily_usage_timeout_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001 - retry next sync
+                log.warning(
+                    "recorder daily usage ledger write failed",
+                    extra={
+                        "event": EVENT_RECORDER_USAGE_FAILED,
+                        "op": "write",
+                        "day": day,
+                        "env": cfg.env,
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                    },
+                )
+                return
+            self._usage_last_write_wall = now
+            self._usage_last_written_day = day
+            self._usage_last_written_bytes = boot_bytes
+
+    async def _sync_usage_if_due(
+        self, *, force_write: bool = False, force_refresh: bool = False, source: str = "periodic"
+    ) -> None:
+        await self._flush_usage_ledgers(force_current=force_write)
+        if (force_refresh or self._usage_refresh_due()) and self._day:
+            eff_source = "rollover" if self._usage_rollover_refresh_pending else source
+            await self._hydrate_usage(self._day, source=eff_source)
+
+    def _resume_from_hard_cap(self) -> int:
+        """Emit `gap(record_resumed)`, `CLEAR` + snapshot deltas, and `raw_book`
+        directly after UTC rollover zeroes `_bytes_today` and clears `_hard_cap_paused`."""
+        feed = self._feed
+        ts = feed.now_ns() if (feed is not None and callable(getattr(feed, "now_ns", None))) else self._clock()
+        reseeded = 0
+        for cid, hold in list(self._holds.items()):
+            for idx, iid in enumerate(hold.iids):
+                tok = hold.token_ids[idx] if idx < len(hold.token_ids) else _token_id_from_iid(iid)
+                self.marker(
+                    "gap",
+                    iid=iid,
+                    token_id=tok,
+                    condition_id=cid,
+                    ts_ns=ts,
+                    cause="record_resumed",
+                    reason="daily_hard_cap_rollover",
+                )
+                if feed is None:
+                    continue
+                book = feed.book(iid)
+                if book is None:
+                    continue
+                snap = book.to_deltas_c(ts, ts)
+                items = getattr(snap, "deltas", None)
+                if items:
+                    items_list = list(items)
+                    self._add_data(
+                        "deltas",
+                        items_list,
+                        len(items_list) * BYTES_DATA_EVENT,
+                        items_list[-1].ts_init,
+                        snap.instrument_id,
+                        first_ts=items_list[0].ts_init,
+                    )
+                epoch = feed.epoch(iid) if callable(getattr(feed, "epoch", None)) else None
+                self.marker("raw_book", iid=iid, token_id=tok, condition_id=cid, epoch=epoch, ts_ns=ts)
+                reseeded += 1
+        return reseeded
+
+    def _roll_day(self) -> bool:
+        now = self._wall()
+        day_num = int(now // 86400)
+        if self._day and day_num == self._day_num:
+            return False
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if not self._day:
+            self._day = day
+            self._day_num = day_num
+            return False
+        if day == self._day:
+            self._day_num = day_num
+            return False
+        prev_day = self._day
+        prev_boot_bytes = self._bytes_today
+        prev_effective = self._effective_bytes_today()
+        was_hard_capped = self._hard_cap_paused
+        if prev_boot_bytes > 0 and (
+            prev_day != self._usage_last_written_day or prev_boot_bytes != self._usage_last_written_bytes
+        ):
+            self._queue_pending_usage_write(prev_day, prev_boot_bytes, now)
+        self._day = day
+        self._day_num = day_num
+        self._bytes_today = 0
+        self._bytes_today_prior_boots = 0
+        self._usage_truncated = False
+        self._hard_cap_paused = False
+        self._usage_last_write_wall = now
+        self._usage_last_written_bytes = 0
+        self._usage_last_written_day = ""
+        self._usage_last_refresh_wall = 0.0
+        self._usage_rollover_refresh_pending = True
+        reseeded_tokens = self._resume_from_hard_cap() if was_hard_capped else 0
+        log.info(
+            "recorder UTC day rolled over",
+            extra={
+                "event": EVENT_RECORDER_DAY_ROLLOVER,
+                "prev_day": prev_day,
+                "day": day,
+                "env": self.config.env if self.config is not None else "",
+                "prev_bytes_today_boot": prev_boot_bytes,
+                "prev_bytes_today": prev_effective,
+                "resumed_from_hard_cap": was_hard_capped,
+                "reseeded_tokens": reseeded_tokens,
+            },
+        )
+        self._schedule_usage_sync(source="rollover")
+        return True
+
+    def _check_caps(self) -> tuple[bool, bool]:
+        cfg = self.config
+        if cfg is None:
+            return False, False
         self._roll_day()
-        if self._bytes_today < cfg.daily_cap_bytes:
-            return False
-        if self._cap_logged_day != self._day:
+        effective = self._effective_bytes_today()
+        hard_cap = self._hard_cap_bytes()
+        soft = self._usage_truncated or effective >= cfg.daily_cap_bytes
+        hard = effective >= hard_cap
+        if soft and self._cap_logged_day != self._day:
             self._cap_logged_day = self._day
             log.error(
                 "recorder daily byte cap reached, no new market added",
                 extra={
                     "event": EVENT_RECORDER_CAP_REACHED,
-                    "bytes_today": self._bytes_today,
+                    "day": self._day,
+                    "env": cfg.env,
+                    "bytes_today_boot": self._bytes_today,
+                    "bytes_today_prior_boots": self._bytes_today_prior_boots,
+                    "bytes_today": effective,
                     "cap_bytes": cfg.daily_cap_bytes,
+                    "daily_cap_bytes": cfg.daily_cap_bytes,
+                    "daily_hard_cap_bytes": hard_cap,
+                    "usage_truncated": self._usage_truncated,
                 },
             )
-        return True
+        if hard and not self._hard_cap_paused:
+            self._hard_cap_paused = True
+            if self._hard_cap_logged_day != self._day:
+                self._hard_cap_logged_day = self._day
+                log.error(
+                    "recorder daily hard byte cap reached, pausing market data until UTC midnight",
+                    extra={
+                        "event": EVENT_RECORDER_HARD_CAP_REACHED,
+                        "day": self._day,
+                        "env": cfg.env,
+                        "bytes_today_boot": self._bytes_today,
+                        "bytes_today_prior_boots": self._bytes_today_prior_boots,
+                        "bytes_today": effective,
+                        "daily_cap_bytes": cfg.daily_cap_bytes,
+                        "daily_hard_cap_bytes": hard_cap,
+                        "held_markets": len(self._holds),
+                        "held_tokens": len(self._held_iids),
+                    },
+                )
+                self.marker(
+                    "gap",
+                    cause="recorder_daily_hard_cap",
+                    day=self._day,
+                    bytes_today=effective,
+                    bytes_today_boot=self._bytes_today,
+                    bytes_today_prior_boots=self._bytes_today_prior_boots,
+                    daily_hard_cap_bytes=hard_cap,
+                )
+        return soft, hard
+
+    def _cap_reached(self) -> bool:
+        soft, _ = self._check_caps()
+        return soft
 
     def _record_flush(
         self,
@@ -1641,16 +2315,22 @@ class Recorder:
         self._last_flush_duration_ms = flush_duration_ms
         self._last_flush_kind = flush_kind
         self._last_carried_events = carried_events
-        self._cap_reached()
+        self._check_caps()
         log.info("recorder flushed", extra={"event": EVENT_RECORDER_FLUSHED, **self._fields(age)})
 
     def _fields(self, flush_age_s: float) -> dict[str, Any]:
+        cfg = self.config
         return {
             "events": self._last_events,
             "bytes": self._last_bytes,
             "flush_age_s": round(flush_age_s, 1),
             "buffer_depth": self._buffer_events,
-            "bytes_today": self._bytes_today,
+            "bytes_today_boot": self._bytes_today,
+            "bytes_today_prior_boots": self._bytes_today_prior_boots,
+            "bytes_today": self._effective_bytes_today(),
+            "daily_cap_bytes": cfg.daily_cap_bytes if cfg is not None else 0,
+            "daily_hard_cap_bytes": self._hard_cap_bytes(),
+            "hard_cap_reached": self._hard_cap_paused,
             "upload_failures": self._upload_failures,
             "files_uploaded": self._last_files_uploaded,
             "flush_duration_ms": self._last_flush_duration_ms,
@@ -1665,8 +2345,11 @@ class Recorder:
         if not self.enabled:
             return {"enabled": False, "reason": self.reason}
         self._roll_day()
+        cfg = self.config
+        effective = self._effective_bytes_today()
         return {
             "enabled": True,
+            "env": cfg.env if cfg is not None else "",
             "root": self._root,
             **self._fields(self._wall() - self._last_flush),
             "buffer_bytes": self._buffer_bytes,
@@ -1678,7 +2361,8 @@ class Recorder:
             "total_bytes": self._total_bytes,
             "seq": self._seq,
             "hook_errors": self._hook_errors,
-            "cap_reached": self._bytes_today >= (self.config.daily_cap_bytes if self.config else 0),
+            "usage_truncated": self._usage_truncated,
+            "cap_reached": self._usage_truncated or (cfg is not None and effective >= cfg.daily_cap_bytes),
         }
 
     # ── prepare (loop thread) and upload (worker thread) ────────────────────
@@ -1944,6 +2628,10 @@ class Recorder:
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
+
+
+def _token_id_from_iid(iid: Any) -> str:
+    return str(iid).rsplit("-", 1)[-1].split(".")[0]
 
 
 def _object_precision(obj: Any) -> Optional[tuple[int, int]]:
