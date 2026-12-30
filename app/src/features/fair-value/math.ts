@@ -35,6 +35,7 @@ export type SviDigitalResult =
 			readonly ok: true;
 			readonly prob: number;
 			readonly totalVariance: number;
+			readonly slopeWp: number;
 			readonly durrlemanG: number;
 			readonly wingMomentSlope: number;
 	  }
@@ -189,7 +190,7 @@ export function studentT3Cdf(z: number): number {
 	return 0.5 + (1 / Math.PI) * (z / (1 + z * z) + Math.atan(z));
 }
 
-/** Zero-drift digital probability P(S_T > K) or P(S_T < K). */
+/** Digital probability P(S_T > K) or P(S_T < K) with optional annualized drift `driftAnn`. */
 export function digitalAboveProb(
 	spot: number,
 	strike: number,
@@ -197,16 +198,32 @@ export function digitalAboveProb(
 	tYears: number,
 	direction: "above" | "below",
 	useT3 = false,
+	driftAnn = 0,
 ): number {
-	if (spot <= 0 || strike <= 0 || sigmaAnn <= 0 || tYears <= 0) return 0.5;
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(strike) ||
+		!Number.isFinite(sigmaAnn) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(driftAnn) ||
+		spot <= 0 ||
+		strike <= 0 ||
+		sigmaAnn <= 0 ||
+		tYears <= 0
+	) {
+		return 0.5;
+	}
 	const vt = sigmaAnn * Math.sqrt(tYears);
-	const d2 =
-		(Math.log(spot / strike) - 0.5 * sigmaAnn * sigmaAnn * tYears) / vt;
+	const driftTerm =
+		driftAnn === 0
+			? -0.5 * sigmaAnn * sigmaAnn * tYears
+			: (driftAnn - 0.5 * sigmaAnn * sigmaAnn) * tYears;
+	const d2 = (Math.log(spot / strike) + driftTerm) / vt;
 	const pAbove = clampProb(useT3 ? studentT3Cdf(d2) : normCdf(d2));
 	return direction === "above" ? pAbove : 1 - pAbove;
 }
 
-/** Zero-drift digital bucket probability P(lowStrike <= S_T <= highStrike). */
+/** Digital bucket probability P(lowStrike <= S_T <= highStrike) with optional annualized drift `driftAnn`. */
 export function digitalBucketProb(
 	spot: number,
 	lowStrike: number,
@@ -214,8 +231,15 @@ export function digitalBucketProb(
 	sigmaAnn: number,
 	tYears: number,
 	useT3 = false,
+	driftAnn = 0,
 ): number {
 	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(lowStrike) ||
+		!Number.isFinite(highStrike) ||
+		!Number.isFinite(sigmaAnn) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(driftAnn) ||
 		spot <= 0 ||
 		lowStrike <= 0 ||
 		highStrike <= lowStrike ||
@@ -231,6 +255,7 @@ export function digitalBucketProb(
 		tYears,
 		"above",
 		useT3,
+		driftAnn,
 	);
 	const pAboveHigh = digitalAboveProb(
 		spot,
@@ -239,8 +264,98 @@ export function digitalBucketProb(
 		tYears,
 		"above",
 		useT3,
+		driftAnn,
 	);
 	return clampProb(pAboveLow - pAboveHigh);
+}
+
+/**
+ * Compute clamped annualized log-carry `ln(futurePrice / spot) / tYears`.
+ * Returns `null` when any input is non-finite or non-positive.
+ */
+export function computeAnnualizedForwardCarry(
+	spot: number,
+	futurePrice: number,
+	tYears: number,
+	maxAbsCarry = 2.0,
+): number | null {
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(futurePrice) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(maxAbsCarry) ||
+		spot <= 0 ||
+		futurePrice <= 0 ||
+		tYears <= 0 ||
+		maxAbsCarry <= 0
+	) {
+		return null;
+	}
+	const carry = Math.log(futurePrice / spot) / tYears;
+	if (!Number.isFinite(carry)) return null;
+	return Math.max(-maxAbsCarry, Math.min(maxAbsCarry, carry));
+}
+
+/**
+ * Anchor a forward price `F(T) = spot * exp(clamp(carryRateAnn * tYears, ±maxLogShift))`.
+ * Returns `null` when inputs are invalid (`spot <= 0`, `tYears < 0`, `maxLogShift <= 0`).
+ */
+export function computeCarryAnchoredForward(
+	spot: number,
+	carryRateAnn: number,
+	tYears: number,
+	maxLogShift = 0.25,
+): number | null {
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(carryRateAnn) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(maxLogShift) ||
+		spot <= 0 ||
+		tYears < 0 ||
+		maxLogShift <= 0
+	) {
+		return null;
+	}
+	const shift = Math.max(
+		-maxLogShift,
+		Math.min(maxLogShift, carryRateAnn * tYears),
+	);
+	const fwd = spot * Math.exp(shift);
+	return Number.isFinite(fwd) && fwd > 0 ? fwd : null;
+}
+
+/**
+ * Apply the weighted Breeden-Litzenberger digital skew correction
+ * `-skewWeight * phi(d2) * (dw/dk) / (2 * sqrt(w))` to a base digital probability.
+ */
+export function applyBreedenLitzenbergerSkewAdjustment(
+	baseProb: number,
+	logMoneyness: number,
+	totalVariance: number,
+	varianceSlopeWp: number,
+	direction: "above" | "below",
+	skewWeight: number,
+): number {
+	if (
+		!Number.isFinite(baseProb) ||
+		!Number.isFinite(logMoneyness) ||
+		!Number.isFinite(totalVariance) ||
+		!Number.isFinite(varianceSlopeWp) ||
+		!Number.isFinite(skewWeight) ||
+		skewWeight <= 0 ||
+		totalVariance <= 0
+	) {
+		return clampProb(baseProb);
+	}
+	const sqW = Math.sqrt(totalVariance);
+	const d2 = -logMoneyness / sqW - 0.5 * sqW;
+	const deltaAbove =
+		(-skewWeight * (normPdf(d2) * varianceSlopeWp)) / (2 * sqW);
+	if (!Number.isFinite(deltaAbove)) return clampProb(baseProb);
+	return clampProb(
+		baseProb + (direction === "above" ? deltaAbove : -deltaAbove),
+	);
 }
 
 /** Zero-drift Brownian reflection one-touch probability. */
@@ -675,6 +790,7 @@ export function sviBreedenLitzenbergerAboveProb(
 		ok: true,
 		prob: clampProb(pAbove),
 		totalVariance: w,
+		slopeWp: wp,
 		durrlemanG: gCenter,
 		wingMomentSlope,
 	};
@@ -781,6 +897,7 @@ export function sviInterpolatedBreedenLitzenbergerAboveProb(
 		ok: true,
 		prob: clampProb(pAbove),
 		totalVariance: wCenter,
+		slopeWp: wpCenter,
 		durrlemanG: gCenter,
 		wingMomentSlope: (1 - alpha) * lowerWing + alpha * upperWing,
 	};
