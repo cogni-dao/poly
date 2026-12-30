@@ -39,4 +39,10 @@ export {
 	renderAlgorithmMarketTraceSvg,
 } from "./market-trace-svg";
 export * from "./market-trace-types";
+export {
+	DEFAULT_METAR_LOCK_CONFIG,
+	METAR_LOCK_CONTROL,
+	metarLockDefinition,
+	metarLockPlugin,
+} from "./metar-lock";
 export * from "./registry";

@@ -26,6 +26,7 @@ export const ALGORITHM_FAMILY_IDS = [
 	"market-maker",
 	"late-settle",
 	"rewards-maker",
+	"metar-lock",
 ] as const;
 
 export type AlgorithmFamilyId = (typeof ALGORITHM_FAMILY_IDS)[number];
@@ -37,6 +38,8 @@ export const POLY_ALGORITHM_IDS = [
 	"poly.market-maker.two-sided",
 	// Independent (target-free) Liquidity Rewards MM-A family, task.1791071339.
 	"poly.rewards-maker",
+	// Independent (target-free) METAR post-observation lock family, story.5073.
+	"poly.metar-lock",
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];
