@@ -1001,4 +1001,123 @@ describe("createMetarWeatherUniverseSource /events/keyset pagination (story.5073
 		]);
 		expect(read.items.map((i) => i.spreadCents)).toEqual([5.1, 0.4, 4]);
 	});
+
+	it("supports contractKind daily_low and all while keeping default ABSENT_IS_OLD strictly daily_high (story.5076)", async () => {
+		const resUrl = `https://aviationweather.gov/api/data/metar?ids=LIMC&format=raw&date=${RESOLUTION_DATE}`;
+		const pages = [
+			{
+				events: [
+					makeMetarEvent({
+						id: "301",
+						slug: "highest-temperature-in-milan-on-december-30-2026",
+						conditionId: "0xhigh-milan",
+						icao: "LIMC",
+						bracketLabel: "6°C",
+					}),
+					{
+						id: "302",
+						slug: "lowest-temperature-in-milan-on-december-30-2026",
+						title: "Lowest temperature in Milan on December 30?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xlow-milan",
+								slug: "lowest-temperature-in-milan-on-december-30-2026-1c",
+								question:
+									"Will the lowest temperature in Milan be 1°C on December 30?",
+								groupItemTitle: "1°C",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["low-y", "low-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+								bestBid: 0.5,
+								bestAsk: 0.54,
+							},
+						],
+					},
+					{
+						id: "303",
+						slug: "lowest-temperature-in-milan-contradictory",
+						title: "Highest temperature in Milan?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xcontra",
+								question: "Will the lowest temperature in Milan be 2°C?",
+								groupItemTitle: "2°C",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["c-y", "c-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+								bestBid: 0.5,
+								bestAsk: 0.54,
+							},
+						],
+					},
+					{
+						id: "304",
+						slug: "temperature-in-milan-ambiguous",
+						title: "Temperature in Milan?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xambig",
+								question: "Will Milan be 2°C?",
+								groupItemTitle: "2°C",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["a-y", "a-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+								bestBid: 0.5,
+								bestAsk: 0.54,
+							},
+						],
+					},
+				],
+				nextCursor: null,
+			},
+		];
+		const fetchOnce = async () => keysetResponse(pages[0]?.events ?? [], null);
+
+		const defaultRes = await createMetarWeatherUniverseSource({
+			gammaBaseUrl: "https://gamma.test",
+			now: () => NOW_MS,
+			fetchFn: fetchOnce,
+		}).read();
+		expect(defaultRes.items.map((i) => i.conditionId)).toEqual([
+			"0xhigh-milan",
+		]);
+		expect(defaultRes.items[0]?.contractKind).toBe("daily_high");
+
+		const lowRes = await createMetarWeatherUniverseSource({
+			gammaBaseUrl: "https://gamma.test",
+			contractKind: "daily_low",
+			now: () => NOW_MS,
+			fetchFn: fetchOnce,
+		}).read();
+		expect(lowRes.items.map((i) => i.conditionId)).toEqual(["0xlow-milan"]);
+		expect(lowRes.items[0]).toMatchObject({
+			contractKind: "daily_low",
+			stationIcao: "LIMC",
+			stationUtcOffsetMin: 60,
+			marketSlug: "lowest-temperature-in-milan-on-december-30-2026-1c",
+		});
+
+		const allRes = await createMetarWeatherUniverseSource({
+			gammaBaseUrl: "https://gamma.test",
+			contractKind: "all",
+			now: () => NOW_MS,
+			fetchFn: fetchOnce,
+		}).read();
+		expect(allRes.items.map((i) => [i.conditionId, i.contractKind])).toEqual([
+			["0xhigh-milan", "daily_high"],
+			["0xlow-milan", "daily_low"],
+		]);
+	});
 });

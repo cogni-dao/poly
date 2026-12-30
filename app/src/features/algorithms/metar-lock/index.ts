@@ -13,7 +13,10 @@
 
 export { METAR_LOCK_CONTROL } from "./control";
 export {
+	type MetarLockAnyConfig,
 	MetarLockConfigSchema,
+	type MetarLockDailyHighConfig,
+	MetarLockDailyHighConfigSchema,
 	MetarLockInputSchema,
 	metarLockDefinition,
 	metarLockPlugin,

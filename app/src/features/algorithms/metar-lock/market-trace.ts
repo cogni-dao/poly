@@ -33,7 +33,12 @@ import type {
 	AlgorithmTraceReasonClass,
 } from "../market-trace-types";
 import { METAR_LOCK_CODE_VERSION, type MetarLockConfig } from "./planner/plan";
-import { METAR_LOCK_REASON_CLASSES } from "./reason-classes";
+import type { MetarDailyLowConfig } from "./post-trough";
+import { METAR_LOCK_ALL_REASON_CLASSES } from "./reason-classes";
+
+type TraceMetarLockConfig =
+	| (MetarLockConfig & { readonly temperatureMode?: "daily_high" | undefined })
+	| MetarDailyLowConfig;
 
 function round4(value: number): number {
 	return Math.round(value * 10_000) / 10_000;
@@ -50,9 +55,9 @@ function compareStrings(a: string, b: string): number {
 
 function classifyReason(reason: string | null): AlgorithmTraceReasonClass {
 	if (!reason) return "unclassified";
-	if (Object.hasOwn(METAR_LOCK_REASON_CLASSES, reason)) {
-		return METAR_LOCK_REASON_CLASSES[
-			reason as keyof typeof METAR_LOCK_REASON_CLASSES
+	if (Object.hasOwn(METAR_LOCK_ALL_REASON_CLASSES, reason)) {
+		return METAR_LOCK_ALL_REASON_CLASSES[
+			reason as keyof typeof METAR_LOCK_ALL_REASON_CLASSES
 		];
 	}
 	return "unclassified";
@@ -95,8 +100,8 @@ function sortFills(fills: readonly AlgorithmTraceFill[]): AlgorithmTraceFill[] {
 
 function unwrapMetarLockConfig(
 	effectiveConfig: Record<string, unknown> | null,
-	parseConfig: (raw: unknown) => MetarLockConfig | null,
-): MetarLockConfig | null {
+	parseConfig: (raw: unknown) => TraceMetarLockConfig | null,
+): TraceMetarLockConfig | null {
 	if (!effectiveConfig) return null;
 	const direct = parseConfig(effectiveConfig);
 	if (direct !== null) return direct;
@@ -109,7 +114,7 @@ function unwrapMetarLockConfig(
 
 export function projectMetarLockTrace(
 	input: AlgorithmMarketTraceInput,
-	parseConfig: (raw: unknown) => MetarLockConfig | null,
+	parseConfig: (raw: unknown) => TraceMetarLockConfig | null,
 ): AlgorithmMarketTrace {
 	const [tokenA, tokenB] = input.tokenIds;
 	const [outcomeA, outcomeB] = input.outcomes;

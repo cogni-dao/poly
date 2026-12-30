@@ -849,6 +849,44 @@ export function parseWeatherFullMarketSpec(args: {
 }
 
 /**
+ * Parses a Polymarket daily-low METAR weather market for isolated `daily_low`
+ * post-trough selection and replay (`story.5076`, `bug.5373`). Fails closed on
+ * daily-high, contradictory, or ambiguous contracts.
+ */
+export function parseWeatherDailyLowMarketSpec(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
+	readonly eventTitle?: string | null | undefined;
+	readonly marketSlug?: string | null | undefined;
+}): WeatherFullMarketSpec | null {
+	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
+	if (!dayWindow) return null;
+	if (
+		classifyMetarTemperatureContract({
+			eventSlug: args.eventSlug,
+			eventTitle: args.eventTitle,
+			marketSlug: args.marketSlug,
+			question: args.question,
+		}) !== "daily_low"
+	) {
+		return null;
+	}
+
+	const title = args.groupItemTitle?.trim();
+	const bracket =
+		(title ? parseWeatherBracketBounds(title) : null) ??
+		(args.question ? parseWeatherBracketBounds(args.question) : null);
+	if (!bracket) return null;
+
+	return {
+		...dayWindow,
+		...bracket,
+	};
+}
+
+/**
  * Extracts METAR temperature in integer tenths of °C (RMK `T`-group > body temp
  * > numeric `obs.temp`) without dropping `SPECI` records.
  */

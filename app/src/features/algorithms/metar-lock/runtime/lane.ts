@@ -52,6 +52,7 @@ export interface MetarLockSlotCandidate {
 	readonly question: string;
 	readonly resolutionSource: string;
 	readonly pendingReview: boolean | null;
+	readonly contractKind?: "daily_high" | "daily_low" | undefined;
 }
 
 export interface MetarLockCandidatesSnapshot {

@@ -46,6 +46,7 @@ import {
 	MARKET_MAKER_REWARDS_PLANNER_DIGEST,
 } from "../../app/src/features/algorithms/market-maker/runtime/planner-digest";
 import { METAR_LOCK_PLANNER_DIGEST } from "../../app/src/features/algorithms/metar-lock/runtime/planner-digest";
+import { METAR_LOCK_POST_TROUGH_PLANNER_DIGEST } from "../../app/src/features/algorithms/metar-lock/runtime/post-trough-digest";
 import { resolveRewardsRankerVersion } from "../../app/src/features/algorithms/selectors";
 import {
 	armHasRewardsBand,
@@ -77,6 +78,8 @@ import {
 	normalizeAndResolveMetarSelectorVersion,
 	normalizeAndResolveRewardsSelectorVersion,
 	normalizeCryptoFairMode,
+	parseConfigSpec,
+	resolveMetarDailyLowReplayConfig,
 	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
@@ -854,12 +857,15 @@ async function main(): Promise<void> {
 	const seenDeprecationAliases = new Set<string>();
 	const arms = specs.map((spec) => {
 		if (isMetarLock) {
-			const resolved = resolveMetarLockReplayConfig(
-				spec,
+			const { presetId } = parseConfigSpec(spec);
+			const selectorOpts =
 				cliMetarSelectorDefault !== undefined
 					? { defaultMetarSelector: cliMetarSelectorDefault }
-					: undefined,
-			);
+					: undefined;
+			const resolved =
+				presetId === "DAILY_LOW"
+					? resolveMetarDailyLowReplayConfig(spec, selectorOpts)
+					: resolveMetarLockReplayConfig(spec, selectorOpts);
 			return {
 				spec,
 				...resolved,
@@ -926,10 +932,27 @@ async function main(): Promise<void> {
 		!isMetarLock &&
 		arms.length > 0 &&
 		arms.every((a) => armHasRewardsBand(a.config));
+	const anyDailyLowMetar =
+		isMetarLock &&
+		arms.some(
+			(a) =>
+				(a.config as { temperatureMode?: unknown }).temperatureMode ===
+				"daily_low",
+		);
+	const allDailyLowMetar =
+		isMetarLock &&
+		arms.length > 0 &&
+		arms.every(
+			(a) =>
+				(a.config as { temperatureMode?: unknown }).temperatureMode ===
+				"daily_low",
+		);
 	const activePlannerDigest = isRewardsMaker
 		? null
 		: isMetarLock
-			? METAR_LOCK_PLANNER_DIGEST
+			? allDailyLowMetar
+				? METAR_LOCK_POST_TROUGH_PLANNER_DIGEST
+				: METAR_LOCK_PLANNER_DIGEST
 			: anyRewardsBand
 				? MARKET_MAKER_REWARDS_PLANNER_DIGEST
 				: MARKET_MAKER_PLANNER_DIGEST;
@@ -1412,6 +1435,14 @@ async function main(): Promise<void> {
 		for (const w of report.warnings) console.log(`WARNING: ${w}`);
 		if (isRewardsMaker) {
 			console.log(`algorithm: ${args.algorithmId} (planner digest n/a)`);
+		} else if (isMetarLock && anyDailyLowMetar && !allDailyLowMetar) {
+			console.log(
+				`planner digest (mixed-arm metar-lock sweep; daily_low arms use ${METAR_LOCK_POST_TROUGH_PLANNER_DIGEST}; daily_high arms use ${METAR_LOCK_PLANNER_DIGEST})`,
+			);
+		} else if (isMetarLock && allDailyLowMetar) {
+			console.log(
+				`planner digest (committed constant, metar-lock daily_low) ${METAR_LOCK_POST_TROUGH_PLANNER_DIGEST}`,
+			);
 		} else if (isMetarLock) {
 			console.log(
 				`planner digest (committed constant, metar-lock) ${METAR_LOCK_PLANNER_DIGEST}`,

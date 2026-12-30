@@ -127,18 +127,30 @@ export function createMetarWeatherScannerService(args: {
 			if (!resolved) {
 				return { ok: false, reason: "unknown_selector_version" };
 			}
-			if (resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION) {
-				return { ok: false, reason: "selector_mode_mismatch" };
-			}
+			const targetContractKind =
+				resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+					? "daily_low"
+					: "daily_high";
 			const universe = await readCachedUniverse();
 			const byId = new Map(
 				universe.items.map((item) => [item.conditionId, item]),
 			);
+			const filteredItems = universe.items.filter(
+				(item) =>
+					item.contractKind === undefined ||
+					item.contractKind === targetContractKind,
+			);
 			const ranked = rankMetarWeatherAtVersion(resolved, {
-				markets: universe.items.map((item) => ({
+				markets: filteredItems.map((item) => ({
 					conditionId: item.conditionId,
 					eventId: item.eventId,
 					eventSlug: item.eventSlug,
+					...(item.eventTitle !== undefined
+						? { eventTitle: item.eventTitle }
+						: {}),
+					...(item.marketSlug !== undefined
+						? { marketSlug: item.marketSlug }
+						: {}),
 					question: item.question,
 					stationIcao: item.stationIcao,
 					bracketLabel: item.bracketLabel,
@@ -197,7 +209,7 @@ export function createMetarWeatherScannerService(args: {
 
 export function getMetarWeatherScannerService(): MetarWeatherScannerService {
 	const source = processSingleton(POLY_METAR_WEATHER_UNIVERSE_SOURCE_KEY, () =>
-		createMetarWeatherUniverseSource(),
+		createMetarWeatherUniverseSource({ contractKind: "all" }),
 	);
 	return processSingleton(POLY_METAR_WEATHER_SCANNER_SERVICE_KEY, () =>
 		createMetarWeatherScannerService({ source }),

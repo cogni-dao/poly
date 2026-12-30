@@ -451,8 +451,9 @@ export type MetarLockExecutionMode = z.infer<
 	typeof MetarLockExecutionModeSchema
 >;
 
-export const MetarLockPlannerConfigSchema = z
+export const MetarLockDailyHighConfigSchema = z
 	.object({
+		temperatureMode: z.literal("daily_high").optional(),
 		executionMode: MetarLockExecutionModeSchema,
 		enableEliminatedNo: z.boolean(),
 		enablePostPeakAboveNo: z.boolean(),
@@ -483,6 +484,50 @@ export const MetarLockPlannerConfigSchema = z
 			});
 		}
 	});
+export type MetarLockDailyHighConfig = z.infer<
+	typeof MetarLockDailyHighConfigSchema
+>;
+
+export const MetarLockDailyLowConfigSchema = z
+	.object({
+		temperatureMode: z.literal("daily_low"),
+		executionMode: z.literal("maker_only"),
+		enableLowEliminatedNo: z.boolean(),
+		enableLowPostTroughBelowNo: z.boolean(),
+		enableLowPostTroughWinnerYes: z.boolean(),
+		postTroughMinLocalHour: z.number().finite().min(0).max(23),
+		postTroughMinHoursSinceLow: z.number().finite().min(0).max(12),
+		postTroughMinRiseC: z.number().finite().positive(),
+		postTroughMinRiseF: z.number().finite().positive(),
+		postTroughBelowMargin: z.number().int().min(1),
+		minEntryPrice: z.number().finite().min(0.5).max(0.95),
+		maxEntryPrice: z
+			.number()
+			.finite()
+			.gt(0.5)
+			.lt(METAR_LOCK_HARD_UPPER_TAIL_BAN_PRICE),
+		maxLockAgeSec: z.number().finite().positive(),
+		maxQuoteHoldSec: z.number().finite().positive(),
+		sizeShares: z.number().finite().positive(),
+	})
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.minEntryPrice >= cfg.maxEntryPrice) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxEntryPrice"],
+				message: "maxEntryPrice must be strictly greater than minEntryPrice",
+			});
+		}
+	});
+export type MetarLockDailyLowConfig = z.infer<
+	typeof MetarLockDailyLowConfigSchema
+>;
+
+export const MetarLockPlannerConfigSchema = z.union([
+	MetarLockDailyHighConfigSchema,
+	MetarLockDailyLowConfigSchema,
+]);
 export type MetarLockPlannerConfig = z.infer<
 	typeof MetarLockPlannerConfigSchema
 >;

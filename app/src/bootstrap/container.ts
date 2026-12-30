@@ -4035,37 +4035,56 @@ function createContainer(): Container {
 							);
 						if (!parsedPolicy.success) return undefined;
 						const policy = parsedPolicy.data;
-						if (
-							policy.market.kind === "metar_weather_ranked_universe" &&
-							!selectorsModule.resolveMetarWeatherRankerVersion(
-								policy.market.version,
-							)
-						) {
-							return undefined;
-						}
-						if (
-							policy.market.kind === "metar_weather_ranked_universe" &&
-							policy.market.version ===
-								selectorsModule.METAR_WEATHER_RANKER_DAILY_LOW_VERSION
-						) {
-							log.warn(
-								{
-									event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
-									billing_account_id: control.billingAccountId,
-									environment: deployEnvironment,
-									revision: control.revision,
-									selector_version: policy.market.version,
-									phase: "selector_mode_mismatch",
-								},
-								"metar-lock daily_high lane refused metar-weather-ranker/daily-low policy before daily_low runtime wiring",
-							);
-							return undefined;
+						const isDailyLow = policy.config.temperatureMode === "daily_low";
+						if (policy.market.kind === "metar_weather_ranked_universe") {
+							const resolvedSelector =
+								selectorsModule.resolveMetarWeatherRankerVersion(
+									policy.market.version,
+								);
+							if (!resolvedSelector) {
+								return undefined;
+							}
+							const selectorIsDailyLow =
+								resolvedSelector.id ===
+								selectorsModule.METAR_WEATHER_RANKER_DAILY_LOW_VERSION;
+							if (isDailyLow !== selectorIsDailyLow) {
+								log.warn(
+									{
+										event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+										billing_account_id: control.billingAccountId,
+										environment: deployEnvironment,
+										revision: control.revision,
+										selector_version: resolvedSelector.id,
+										temperature_mode: isDailyLow ? "daily_low" : "daily_high",
+										phase: "selector_mode_mismatch",
+									},
+									"metar-lock lane refused mismatched temperatureMode and selector version",
+								);
+								return undefined;
+							}
 						}
 						const { billingAccountId } = control;
 						const laneVenue = await executionVenueResolver(
 							billingAccountId,
 						).catch(() => null);
 						if (!current() || !laneVenue) return undefined;
+						if (
+							isDailyLow &&
+							(deployEnvironment === "production" || laneVenue !== "paper")
+						) {
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+									billing_account_id: billingAccountId,
+									environment: deployEnvironment,
+									lane_venue: laneVenue,
+									revision: control.revision,
+									phase: "daily_low_refused",
+								},
+								"metar-lock daily_low refused outside non-production paper venue",
+							);
+							return undefined;
+						}
 						const isDiagnosticCross =
 							policy.config.executionMode === "diagnostic_cross";
 						if (
@@ -4173,7 +4192,11 @@ function createContainer(): Container {
 							onSlate: helpers.reportSlate,
 							getCandidates: async ({ version, held, liveSlots, limit }) => {
 								const out = await scanner.getCandidates({
-									version,
+									version:
+										version ??
+										(isDailyLow
+											? selectorsModule.METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+											: undefined),
 									held,
 									liveSlots,
 									limit,
@@ -4212,6 +4235,9 @@ function createContainer(): Container {
 										question: c.item.question,
 										resolutionSource: c.item.resolutionSource,
 										pendingReview: c.item.pendingReview,
+										...(c.item.contractKind !== undefined
+											? { contractKind: c.item.contractKind }
+											: {}),
 									})),
 								};
 							},
@@ -4233,6 +4259,9 @@ function createContainer(): Container {
 									pendingReview: candidate.pendingReview,
 									initialTickSize: candidate.tickSize,
 									initialMinOrderShares: candidate.minOrderShares,
+									...(candidate.contractKind !== undefined
+										? { contractKind: candidate.contractKind }
+										: {}),
 								});
 								const cancelOrders = executor.cancelOrdersWithOutcome;
 								const readTrades = executor.getOrderFillsFromTrades;
@@ -4250,6 +4279,9 @@ function createContainer(): Container {
 									ledger: orderLedger,
 									decisionWriter,
 									allowDiagnosticCross,
+									plannerDigest: isDailyLow
+										? metarRuntimeModule.METAR_LOCK_POST_TROUGH_PLANNER_DIGEST
+										: metarRuntimeModule.METAR_LOCK_PLANNER_DIGEST,
 									venue: {
 										placeOrder: (intent, dispatchFence) => {
 											if (

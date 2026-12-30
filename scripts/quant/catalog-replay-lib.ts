@@ -22,6 +22,7 @@ import {
 import {
 	classifyMetarTemperatureContract,
 	getVerifiedIcaoUtcOffsetMin,
+	parseWeatherDailyLowMarketSpec,
 	parseWeatherFullMarketSpec,
 	parseWeatherLocalDayWindow,
 	parseWeatherMarketSpec,
@@ -58,6 +59,10 @@ import {
 	type MetarLockOpenOrder,
 	planMetarLockOrders,
 } from "../../app/src/features/algorithms/metar-lock/planner/plan";
+import {
+	type MetarDailyLowConfig,
+	planMetarDailyLowOrders,
+} from "../../app/src/features/algorithms/metar-lock/post-trough";
 import type {
 	RewardsMakerConfig,
 	RewardsMakerOpenOrder,
@@ -65,6 +70,7 @@ import type {
 import { planRewardsMakerWithFeatures } from "../../app/src/features/algorithms/rewards-maker/regime-gate";
 import {
 	classifyMarket,
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 	type MetarWeatherHeldMarket,
 	type MetarWeatherRankerVersion,
 	type MetarWeatherVersionedCandidateInput,
@@ -190,9 +196,24 @@ export function createCatalogStreamingFeatureTracker(
 	};
 }
 
+/** True when a resolved config selects isolated `daily_low` post-trough METAR lock mode. */
+export function isMetarDailyLowConfig(
+	config: unknown,
+): config is MetarDailyLowConfig {
+	return (
+		typeof config === "object" &&
+		config !== null &&
+		(config as { temperatureMode?: unknown }).temperatureMode === "daily_low"
+	);
+}
+
 /** True when a resolved config opts into converged `market-maker` `rewardsBand`. */
 export function armHasRewardsBand(
-	config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig,
+	config:
+		| MarketMakerConfig
+		| RewardsMakerConfig
+		| MetarLockConfig
+		| MetarDailyLowConfig,
 ): boolean {
 	return (
 		typeof config === "object" &&
@@ -1033,7 +1054,11 @@ export type CatalogAlgorithmId =
 
 export interface CatalogArmSpec {
 	readonly spec: string;
-	readonly config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig;
+	readonly config:
+		| MarketMakerConfig
+		| RewardsMakerConfig
+		| MetarLockConfig
+		| MetarDailyLowConfig;
 	readonly hash: string;
 	readonly overrides?: Readonly<Record<string, unknown>>;
 	readonly accountId?: string;
@@ -2197,7 +2222,11 @@ interface ArmState {
 	readonly accountId: string;
 	readonly spec: string;
 	readonly hash: string;
-	readonly config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig;
+	readonly config:
+		| MarketMakerConfig
+		| RewardsMakerConfig
+		| MetarLockConfig
+		| MetarDailyLowConfig;
 	hasInteracted: boolean;
 	faulted: boolean;
 	gapUnknown: boolean;
@@ -2849,6 +2878,23 @@ export async function runCatalogReplay(
 			if (!resolved) {
 				throw new Error(
 					`unknown metar-weather-ranker selector version "${a.metarSelector.versionId}"`,
+				);
+			}
+			const isDailyLowArm = isMetarDailyLowConfig(a.config);
+			if (
+				isDailyLowArm &&
+				resolved.id !== METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+			) {
+				throw new Error(
+					`daily_low arm "${a.spec}" requires metarSelector="${METAR_WEATHER_RANKER_DAILY_LOW_VERSION}" (got "${resolved.id}")`,
+				);
+			}
+			if (
+				!isDailyLowArm &&
+				resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+			) {
+				throw new Error(
+					`daily_high arm "${a.spec}" cannot use metarSelector="${METAR_WEATHER_RANKER_DAILY_LOW_VERSION}"`,
 				);
 			}
 			metarSelectorState = {
@@ -3785,10 +3831,19 @@ export async function runCatalogReplay(
 		string,
 		WeatherFullMarketSpec | null
 	>();
+	const metarDailyLowSpecByCond = new Map<
+		string,
+		WeatherFullMarketSpec | null
+	>();
 	const metarNonDailyHighReasonByCond = new Map<
 		string,
 		| "non_daily_high_weather_market:daily_low"
 		| "non_daily_high_weather_market:ambiguous"
+	>();
+	const metarNonDailyLowReasonByCond = new Map<
+		string,
+		| "non_daily_low_weather_market:daily_high"
+		| "non_daily_low_weather_market:ambiguous"
 	>();
 	const metarTokensByCond = new Map<
 		string,
@@ -3809,25 +3864,45 @@ export async function runCatalogReplay(
 				marketSlug: m.marketSlug,
 			});
 			metarWeatherSpecByCond.set(m.conditionId, fullSpec);
-			if (
-				fullSpec === null &&
-				parseWeatherLocalDayWindow(m.resolutionSource) !== null
-			) {
+			const fullLowSpec = parseWeatherDailyLowMarketSpec({
+				resolutionSource: m.resolutionSource,
+				groupItemTitle: m.groupItemTitle,
+				question: m.question,
+				eventSlug: m.eventSlug,
+				marketSlug: m.marketSlug,
+			});
+			metarDailyLowSpecByCond.set(m.conditionId, fullLowSpec);
+			if (parseWeatherLocalDayWindow(m.resolutionSource) !== null) {
 				const kind = classifyMetarTemperatureContract({
 					eventSlug: m.eventSlug,
 					marketSlug: m.marketSlug,
 					question: m.question,
 				});
-				if (kind === "daily_low") {
-					metarNonDailyHighReasonByCond.set(
-						m.conditionId,
-						"non_daily_high_weather_market:daily_low",
-					);
-				} else if (kind === "unknown") {
-					metarNonDailyHighReasonByCond.set(
-						m.conditionId,
-						"non_daily_high_weather_market:ambiguous",
-					);
+				if (fullSpec === null) {
+					if (kind === "daily_low") {
+						metarNonDailyHighReasonByCond.set(
+							m.conditionId,
+							"non_daily_high_weather_market:daily_low",
+						);
+					} else if (kind === "unknown") {
+						metarNonDailyHighReasonByCond.set(
+							m.conditionId,
+							"non_daily_high_weather_market:ambiguous",
+						);
+					}
+				}
+				if (fullLowSpec === null) {
+					if (kind === "daily_high") {
+						metarNonDailyLowReasonByCond.set(
+							m.conditionId,
+							"non_daily_low_weather_market:daily_high",
+						);
+					} else if (kind === "unknown") {
+						metarNonDailyLowReasonByCond.set(
+							m.conditionId,
+							"non_daily_low_weather_market:ambiguous",
+						);
+					}
 				}
 			}
 			const t0Label = (m.tokens[0].tapeOutcome ?? m.tokens[0].outcome)
@@ -3886,8 +3961,11 @@ export async function runCatalogReplay(
 		if (!st) return;
 		const candidates: MetarWeatherVersionedCandidateInput[] = [];
 		const held: MetarWeatherHeldMarket[] = [];
+		const isArmDailyLow = isMetarDailyLowConfig(arm.config);
 		for (const m of markets) {
-			const spec = metarWeatherSpecByCond.get(m.conditionId);
+			const spec = isArmDailyLow
+				? metarDailyLowSpecByCond.get(m.conditionId)
+				: metarWeatherSpecByCond.get(m.conditionId);
 			const tokPair = metarTokensByCond.get(m.conditionId);
 			if (!spec || !tokPair) continue;
 			const eventSlug =
@@ -5058,13 +5136,19 @@ export async function runCatalogReplay(
 				(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
 				(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
 			const heldOrOpen = holdsInventory || mktOpen.length > 0;
-			const spec = metarWeatherSpecByCond.get(m.conditionId) ?? null;
+			const isArmDailyLow = isMetarDailyLowConfig(arm.config);
+			const spec =
+				(isArmDailyLow
+					? metarDailyLowSpecByCond.get(m.conditionId)
+					: metarWeatherSpecByCond.get(m.conditionId)) ?? null;
 			const tokPair = metarTokensByCond.get(m.conditionId) ?? null;
 			fairA = null;
 			gameKey = "metar-lock";
 			if (!spec || !tokPair) {
 				const skipReason =
-					metarNonDailyHighReasonByCond.get(m.conditionId) ??
+					(isArmDailyLow
+						? metarNonDailyLowReasonByCond.get(m.conditionId)
+						: metarNonDailyHighReasonByCond.get(m.conditionId)) ??
 					"non_metar_weather_market";
 				arm.refusedByReason[skipReason] =
 					(arm.refusedByReason[skipReason] ?? 0) + 1;
@@ -5079,10 +5163,12 @@ export async function runCatalogReplay(
 				planCancels = [];
 				planIntents = [];
 			} else {
-				const stationUtcOffsetMin = getVerifiedIcaoUtcOffsetMin(
-					spec.icao,
-					nowMs,
-				);
+				const stationUtcOffsetMin = isArmDailyLow
+					? getVerifiedIcaoUtcOffsetMin(
+							spec.icao,
+							spec.dayEndUtcMs - 12 * 3_600_000,
+						)
+					: getVerifiedIcaoUtcOffsetMin(spec.icao, nowMs);
 				if (stationUtcOffsetMin === null) {
 					arm.refusedByReason.unverified_icao_offset =
 						(arm.refusedByReason.unverified_icao_offset ?? 0) + 1;
@@ -5090,9 +5176,23 @@ export async function runCatalogReplay(
 					planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
 					planIntents = [];
 				} else {
-					const metarSnap = (
-						metarObsTimeline as NonNullable<typeof metarObsTimeline>
-					).snapshotAt(spec.icao, spec.dayStartUtcMs, spec.dayEndUtcMs, nowMs);
+					const metarObsTl = metarObsTimeline as NonNullable<
+						typeof metarObsTimeline
+					>;
+					const metarSnap = isArmDailyLow
+						? metarObsTl.snapshotAt(
+								spec.icao,
+								spec.dayStartUtcMs,
+								spec.dayEndUtcMs,
+								nowMs,
+								{ temperatureMode: "daily_low" },
+							)
+						: metarObsTl.snapshotAt(
+								spec.icao,
+								spec.dayStartUtcMs,
+								spec.dayEndUtcMs,
+								nowMs,
+							);
 					const classifyMetarBookSnapshot = (
 						b: CatalogBookSnapshot | undefined,
 					): {
@@ -5165,40 +5265,45 @@ export async function runCatalogReplay(
 						shares: o.shares,
 						placedAtMs: o.placedAtMs,
 					}));
-					const cfg = arm.config as MetarLockConfig;
-					const mlPlan = planMetarLockOrders({
-						input: {
-							conditionId: m.conditionId,
-							eventId: eventSlug,
-							eventSlug,
-							bracketLabel: spec.bracketLabel,
-							unit: spec.unit,
-							bracketMinInclusive: spec.bracketMinInclusive,
-							bracketMaxInclusive: spec.bracketMaxInclusive,
-							yesTokenId: tokPair.yesTokenId,
-							noTokenId: tokPair.noTokenId,
-							tickSize,
-							minOrderShares: m.minOrderShares,
-							acceptingOrders: flags.acceptingOrders,
-							pendingReview: null,
-							dayEndUtcMs: spec.dayEndUtcMs,
-							stationIcao: spec.icao,
-							stationUtcOffsetMin,
-							alreadyEntered:
-								holdsInventory || arm.metarEnteredMarkets.has(m.conditionId),
-							metarObs: metarSnap.metarObs,
-							nowMs,
-							bookObservedAtMs:
-								yesBook !== null || noBook !== null ? nowMs : null,
-							yesBookObservedAtMs: yesBook !== null ? nowMs : null,
-							noBookObservedAtMs: noBook !== null ? nowMs : null,
-							metarReceiptAtMs: metarSnap.metarReceiptAtMs,
-							yesBook,
-							noBook,
-							openOrders,
-						},
-						config: cfg,
-					});
+					const baseMetarInput = {
+						conditionId: m.conditionId,
+						eventId: eventSlug,
+						eventSlug,
+						bracketLabel: spec.bracketLabel,
+						unit: spec.unit,
+						bracketMinInclusive: spec.bracketMinInclusive,
+						bracketMaxInclusive: spec.bracketMaxInclusive,
+						yesTokenId: tokPair.yesTokenId,
+						noTokenId: tokPair.noTokenId,
+						tickSize,
+						minOrderShares: m.minOrderShares,
+						acceptingOrders: flags.acceptingOrders,
+						pendingReview: null,
+						dayEndUtcMs: spec.dayEndUtcMs,
+						stationIcao: spec.icao,
+						stationUtcOffsetMin,
+						alreadyEntered:
+							holdsInventory || arm.metarEnteredMarkets.has(m.conditionId),
+						metarObs: metarSnap.metarObs,
+						nowMs,
+						bookObservedAtMs:
+							yesBook !== null || noBook !== null ? nowMs : null,
+						yesBookObservedAtMs: yesBook !== null ? nowMs : null,
+						noBookObservedAtMs: noBook !== null ? nowMs : null,
+						metarReceiptAtMs: metarSnap.metarReceiptAtMs,
+						yesBook,
+						noBook,
+						openOrders,
+					};
+					const mlPlan = isArmDailyLow
+						? planMetarDailyLowOrders({
+								input: { ...baseMetarInput, contractKind: "daily_low" },
+								config: arm.config as MetarDailyLowConfig,
+							})
+						: planMetarLockOrders({
+								input: baseMetarInput,
+								config: arm.config as MetarLockConfig,
+							});
 					const detail =
 						typeof mlPlan.diagnostics.detail === "string"
 							? mlPlan.diagnostics.detail
@@ -5242,7 +5347,10 @@ export async function runCatalogReplay(
 					planCancels = mlPlan.cancellations.map((c) => ({
 						orderId: c.orderId,
 					}));
-					if (cfg.executionMode === "diagnostic_cross") {
+					if (
+						!isArmDailyLow &&
+						(arm.config as MetarLockConfig).executionMode === "diagnostic_cross"
+					) {
 						planIntents = [];
 						planTakes = mlPlan.orders.map((o) => ({
 							tokenId: o.tokenId,
