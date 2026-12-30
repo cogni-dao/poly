@@ -3032,4 +3032,350 @@ describe("poly.account.algorithm-net-pnl.v1 over the order ledger", () => {
 			}
 		});
 	});
+
+	describe('multi-family portfolio mode algorithm_id="all" (task.1791071429)', () => {
+		const REWARDS = "poly.rewards-maker";
+
+		it("aggregates disjoint & shared markets across live families, excludes paper rows, isolates per-family net_short, and avoids Seq Scan", async () => {
+			const seed = getSeedDb();
+			const ownerId = randomUUID();
+			const accountId = randomUUID();
+			const targetId = randomUUID();
+			const localTag = randomUUID().replaceAll("-", "").slice(0, 10);
+			const condDisjointM = `0x${localTag}1`.padEnd(66, "0");
+			const condDisjointR = `0x${localTag}2`.padEnd(66, "0");
+			const condShared = `0x${localTag}3`.padEnd(66, "0");
+			const tok = (idx: number, side: 1 | 2) =>
+				`9${idx}${side}${localTag.replace(/\D/g, "2")}`;
+			const mkFill = (args: {
+				id: string;
+				cond: string;
+				token: string;
+				algorithmId: string;
+				mode: "live" | "paper";
+				side: "BUY" | "SELL";
+				price: string;
+				shares: string;
+				fees?: string | null;
+			}) => ({
+				billingAccountId: accountId,
+				createdByUserId: ownerId,
+				targetId,
+				fillId: `pf-${localTag}-${args.id}`,
+				marketId: `prediction-market:polymarket:${args.cond}`,
+				observedAt: new Date(NOW - 2 * DAY),
+				clientOrderId: `pf-cid-${localTag}-${args.id}`,
+				orderId: `pf-oid-${localTag}-${args.id}`,
+				status: "filled" as const,
+				mode: args.mode,
+				algorithmId: args.algorithmId,
+				algorithmVersionId: hash(),
+				configHash: hash(),
+				inputSnapshotId: hash(),
+				assignmentId: `pf-assign-${localTag}-${args.algorithmId}`,
+				correlationId: `pf-corr-${localTag}-${args.id}`,
+				price: args.price,
+				shares: args.shares,
+				feesUsdc: args.fees ?? "0",
+				attributes: {
+					condition_id: args.cond,
+					token_id: args.token,
+					side: args.side,
+					post_only: "true",
+				},
+			});
+
+			try {
+				await seed.insert(users).values({
+					id: ownerId,
+					name: `pf-owner-${ownerId}`,
+					walletAddress: hex40().toLowerCase(),
+				});
+				await seed.insert(billingAccounts).values({
+					id: accountId,
+					ownerUserId: ownerId,
+					balanceCredits: 0n,
+				});
+				await seed.insert(polyMarketOutcomes).values([
+					{
+						conditionId: condDisjointM,
+						tokenId: tok(1, 1),
+						outcome: "winner",
+						payout: "1",
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: condDisjointM,
+						tokenId: tok(1, 2),
+						outcome: "loser",
+						payout: "0",
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: condDisjointR,
+						tokenId: tok(2, 1),
+						outcome: "loser",
+						payout: "0",
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: condDisjointR,
+						tokenId: tok(2, 2),
+						outcome: "winner",
+						payout: "1",
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: condShared,
+						tokenId: tok(3, 1),
+						outcome: "winner",
+						payout: "1",
+						resolvedAt: new Date(NOW - DAY),
+					},
+					{
+						conditionId: condShared,
+						tokenId: tok(3, 2),
+						outcome: "loser",
+						payout: "0",
+						resolvedAt: new Date(NOW - DAY),
+					},
+				]);
+				await seed.insert(polyCopyTradeFills).values([
+					// MAKER disjoint: BUY 10 @ 0.40 on winner -> net +6.00
+					mkFill({
+						id: "m1",
+						cond: condDisjointM,
+						token: tok(1, 1),
+						algorithmId: MAKER,
+						mode: "live",
+						side: "BUY",
+						price: "0.40",
+						shares: "10",
+					}),
+					// REWARDS disjoint: BUY 10 @ 0.70 on loser -> net -7.00
+					mkFill({
+						id: "r1",
+						cond: condDisjointR,
+						token: tok(2, 1),
+						algorithmId: REWARDS,
+						mode: "live",
+						side: "BUY",
+						price: "0.70",
+						shares: "10",
+					}),
+					// SHARED market: MAKER BUY 10 @ 0.50 -> +5.00, REWARDS BUY 10 @ 0.60 -> +4.00
+					mkFill({
+						id: "ms",
+						cond: condShared,
+						token: tok(3, 1),
+						algorithmId: MAKER,
+						mode: "live",
+						side: "BUY",
+						price: "0.50",
+						shares: "10",
+					}),
+					mkFill({
+						id: "rs",
+						cond: condShared,
+						token: tok(3, 1),
+						algorithmId: REWARDS,
+						mode: "live",
+						side: "BUY",
+						price: "0.60",
+						shares: "10",
+					}),
+					// Paper row on same account: must be excluded when mode='live'
+					mkFill({
+						id: "mp",
+						cond: condDisjointM,
+						token: tok(1, 2),
+						algorithmId: MAKER,
+						mode: "paper",
+						side: "BUY",
+						price: "0.20",
+						shares: "50",
+					}),
+				]);
+
+				const live = await read(ownerId, {
+					billing_account_id: accountId,
+					algorithm_id: "all",
+					mode: "live",
+					window_start: WINDOW_START,
+					window_end: WINDOW_END,
+				});
+				expect(live.status).toBe("ok");
+				if (live.status !== "ok") throw new Error("expected ok live");
+				expect(live.data.modes).toEqual(["live"]);
+				expect(live.data.lineage).toBeUndefined();
+				expect(live.data.activity).toBeUndefined();
+				// 3 unique conditions across both families; shared market counts once.
+				expect(live.data.settled.markets).toBe(3);
+				expect(live.data.settled.fills).toBe(4);
+				// +6.00 - 7.00 + 5.00 + 4.00 = +8.00
+				expect(live.data.settled.net_pnl_usdc).toBe(8);
+				expect(live.data.by_family).toHaveLength(2);
+				expect(live.data.by_family?.[0]).toMatchObject({
+					algorithm_id: MAKER,
+					markets: 2,
+					fills: 2,
+					net_pnl_usdc: 11,
+				});
+				expect(live.data.by_family?.[1]).toMatchObject({
+					algorithm_id: REWARDS,
+					markets: 2,
+					fills: 2,
+					net_pnl_usdc: -3,
+				});
+
+				// Per-family net_short isolation: REWARDS sells 12 shares while MAKER holds 10 long.
+				await seed.insert(polyCopyTradeFills).values(
+					mkFill({
+						id: "rs-short",
+						cond: condShared,
+						token: tok(3, 1),
+						algorithmId: REWARDS,
+						mode: "live",
+						side: "SELL",
+						price: "0.50",
+						shares: "12",
+					}),
+				);
+				const shortCheck = await read(ownerId, {
+					billing_account_id: accountId,
+					algorithm_id: "all",
+					mode: "live",
+					window_start: WINDOW_START,
+					window_end: WINDOW_END,
+				});
+				expect(shortCheck.status).toBe("ok");
+				if (shortCheck.status !== "ok") throw new Error("expected ok short");
+				expect(shortCheck.data.settled.net_short_tokens).toBe(1);
+				expect(shortCheck.data.settled.net_pnl_usdc).toBeNull();
+				expect(shortCheck.data.by_family?.[0]?.net_pnl_usdc).toBe(11);
+				expect(shortCheck.data.by_family?.[1]?.net_short_tokens).toBe(1);
+				expect(shortCheck.data.by_family?.[1]?.net_pnl_usdc).toBeNull();
+
+				// Seed 200 historical rows for this account and ANALYZE so PG15 picks
+				// `poly_copy_trade_fills_pnl_completeness_idx` over a 1-row unseen-UUID index.
+				await seed.execute(sql`
+					INSERT INTO poly_copy_trade_fills (
+						billing_account_id, created_by_user_id, target_id, fill_id, market_id,
+						observed_at, client_order_id, order_id, status, mode, algorithm_id,
+						algorithm_version_id, config_hash, input_snapshot_id, assignment_id,
+						correlation_id, price, shares, fees_usdc, attributes
+					)
+					SELECT
+						${accountId}::uuid, ${ownerId}, ${targetId}::uuid,
+						'pf-hist-' || ${localTag} || '-' || n,
+						'prediction-market:polymarket:' || '0x' || ${localTag} || lpad(n::text, 54, '0'),
+						${new Date(NOW - 45 * DAY).toISOString()}::timestamptz,
+						'pf-hist-cid-' || ${localTag} || '-' || n,
+						'pf-hist-oid-' || ${localTag} || '-' || n,
+						'filled', 'live', ${MAKER},
+						${hash()}, ${hash()}, ${hash()}, ${`pf-hist-assign-${localTag}`},
+						'pf-hist-corr-' || ${localTag} || '-' || n,
+						0.50, 1, 0,
+						jsonb_build_object(
+							'condition_id', '0x' || ${localTag} || lpad(n::text, 54, '0'),
+							'token_id', '8' || n::text,
+							'side', 'BUY',
+							'post_only', 'true'
+						)
+					FROM generate_series(1, 200) n
+				`);
+				await getAppDb().execute(sql`ANALYZE poly_copy_trade_fills`);
+				await getAppDb().execute(sql`ANALYZE poly_market_outcomes`);
+
+				const compiled = new PgDialect().sqlToQuery(
+					algorithmNetPnlSelect({
+						accountId,
+						algorithmId: "all",
+						mode: "live",
+						windowStart: WINDOW_START,
+						windowEnd: WINDOW_END,
+						lookbackStart: new Date(
+							Date.parse(WINDOW_START) - 30 * DAY,
+						).toISOString(),
+					}),
+				);
+				const planRows = await getAppDb().$client.begin(async (tx) => {
+					await tx`SELECT set_config('app.current_user_id', ${ownerId}, true)`;
+					await tx`SET LOCAL enable_seqscan = off`;
+					await tx`SET LOCAL statement_timeout = 5000`;
+					return tx.unsafe(
+						`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${compiled.sql}`,
+						compiled.params as never[],
+					);
+				});
+				const doc = (
+					planRows[0] as unknown as {
+						"QUERY PLAN": Array<{
+							Plan: {
+								"Node Type": string;
+								"Relation Name"?: string;
+								"Index Name"?: string;
+								"Index Cond"?: string;
+								Plans?: unknown[];
+							};
+							"Execution Time": number;
+						}>;
+					}
+				)["QUERY PLAN"][0];
+				const walk = (n: {
+					"Node Type": string;
+					"Relation Name"?: string;
+					"Index Name"?: string;
+					"Index Cond"?: string;
+					Plans?: unknown[];
+				}): Array<{
+					"Node Type": string;
+					"Relation Name"?: string;
+					"Index Name"?: string;
+					"Index Cond"?: string;
+				}> => [
+					n,
+					...(n.Plans ?? []).flatMap((child) => walk(child as typeof n)),
+				];
+				const nodes = walk(doc.Plan);
+				console.info(
+					JSON.stringify({
+						probe: "portfolio_all_plan",
+						executionMs: doc["Execution Time"],
+						indexes: [
+							...new Set(nodes.map((n) => n["Index Name"]).filter(Boolean)),
+						],
+					}),
+				);
+				const seq = nodes.filter(
+					(n) =>
+						n["Node Type"] === "Seq Scan" &&
+						(n["Relation Name"] === "poly_copy_trade_fills" ||
+							n["Relation Name"] === "poly_market_outcomes"),
+				);
+				expect(seq).toHaveLength(0);
+				expect(nodes.map((n) => n["Index Name"]).filter(Boolean)).toContain(
+					"poly_copy_trade_fills_pnl_completeness_idx",
+				);
+				expect(doc["Execution Time"]).toBeLessThan(2_500);
+			} finally {
+				await seed
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, accountId));
+				await seed
+					.delete(polyMarketOutcomes)
+					.where(
+						inArray(polyMarketOutcomes.conditionId, [
+							condDisjointM,
+							condDisjointR,
+							condShared,
+						]),
+					);
+				await seed
+					.delete(billingAccounts)
+					.where(eq(billingAccounts.id, accountId));
+				await seed.delete(users).where(eq(users.id, ownerId));
+			}
+		});
+	});
 });

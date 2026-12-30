@@ -38,9 +38,11 @@ import {
 } from "@cogni/poly-db-schema/copy-trade";
 import {
 	POLY_ALGORITHM_NET_PNL_LOOKBACK_DAYS,
+	POLY_ALL_ALGORITHMS_ID,
 	type PolyAccountAlgorithmNetPnlQuery,
 	type PolyAccountAlgorithmNetPnlResponse,
 	type PolyAlgorithmNetPnlCondition,
+	type PolyAlgorithmNetPnlFamilyBreakdown,
 } from "@cogni/poly-node-contracts";
 import { type SQL, sql } from "drizzle-orm";
 
@@ -104,6 +106,28 @@ export type RawAlgorithmNetPnlRow = {
 	conditions_with_fills?: RawConditionWithFills[] | string | null;
 	/** `per_condition` only: one object per no-fill condition whose outcome settled in the window. */
 	conditions_no_fill?: RawConditionNoFill[] | string | null;
+	/** `algorithm_id = "all"` only: one object per algorithm family present in `tok`, sorted ascending. */
+	by_family?: RawFamilyBreakdown[] | string | null;
+};
+
+/** Postgres jsonb for one algorithm family grouped from `tok`. */
+export type RawFamilyBreakdown = {
+	algorithm_id: string;
+	markets: number | string;
+	fills: number | string;
+	buy_cost: number | string;
+	sell_proceeds: number | string;
+	settlement: number | string;
+	fees: number | string;
+	maker_fills: number | string;
+	recorded_fee_fills: number | string;
+	unknown_fee_fills: number | string;
+	fill_size_unknown: number | string;
+	net_short_tokens: number | string;
+	outcome_conflicts: number | string;
+	lookback_truncated: number | string;
+	open_markets: number | string;
+	open_cost: number | string;
 };
 
 /** Postgres jsonb for one condition grouped from `tok`; numerics arrive as JSON numbers. */
@@ -186,21 +210,53 @@ export function algorithmNetPnlSelect(args: {
 	lastMarkets?: number | undefined;
 }): SQL {
 	const f = polyCopyTradeFills;
-	const pc = Boolean(args.perCondition && args.mode);
+	const isAll = args.algorithmId === POLY_ALL_ALGORITHMS_ID;
+	const includeModeLineage = Boolean(args.mode && !isAll);
+	const pc = Boolean(args.perCondition && args.mode && !isAll);
 	const start = sql`${args.windowStart}::timestamptz`;
 	const end = sql`${args.windowEnd}::timestamptz`;
 	const lookback = sql`${args.lookbackStart}::timestamptz`;
 	// last_markets: the `settled` CTE ranks the terminal conditions of the window by resolved_at
 	// desc, then condition id, and keeps N BEFORE its correlated conflict / truncated subqueries
 	// run; `cand` and `coverage` stay whole-window. Absent, `settled` reads `cond` as before.
+	// When `algorithmId === "all"`, legacy rows with `algorithm_id IS NULL` are excluded and
+	// `legs`/`cond`/`settled`/`tok` key per family so one family's missing token or pre-lookback
+	// fill never masks or poisons another family. Single-family SQL stays byte-for-byte unchanged.
+	const withHeader = isAll
+		? sql`WITH RECURSIVE acct_algos(algorithm_id) AS (
+			(
+				SELECT f0.algorithm_id
+				FROM ${f} f0
+				WHERE f0.billing_account_id = ${args.accountId}
+					AND f0.algorithm_id IS NOT NULL
+					AND (f0.shares > 0 OR f0.status IN ('filled', 'partial'))
+				ORDER BY f0.algorithm_id ASC
+				LIMIT 1
+			)
+			UNION ALL
+			SELECT (
+				SELECT f1.algorithm_id
+				FROM ${f} f1
+				WHERE f1.billing_account_id = ${args.accountId}
+					AND f1.algorithm_id > aa.algorithm_id
+					AND (f1.shares > 0 OR f1.status IN ('filled', 'partial'))
+				ORDER BY f1.algorithm_id ASC
+				LIMIT 1
+			)
+			FROM acct_algos aa
+			WHERE aa.algorithm_id IS NOT NULL
+		),
+		f AS (`
+		: sql`WITH f AS (`;
 	return sql`
-		WITH f AS (
+		${withHeader}
 			SELECT
+				${isAll ? sql`${f.algorithmId} AS algorithm_id,` : sql``}
 				lower(COALESCE(NULLIF(${f.attributes}->>'condition_id', ''),
 					regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
 				NULLIF(${f.attributes}->>'token_id', '') AS token_id,
 				${f.attributes}->>'side' AS side,
-                ${args.mode ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.attributes}->>'entry_config_hash' AS entry_config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
+                ${includeModeLineage ? sql`${f.assignmentId} AS assignment_id, ${f.algorithmVersionId} AS algorithm_version_id, ${f.configHash} AS config_hash, ${f.attributes}->>'entry_config_hash' AS entry_config_hash, ${f.updatedAt} AS updated_at, ${f.orderId} AS order_id,` : sql``}
                 ${pc ? sql`${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug,` : sql``}
 				-- Live maker provenance comes either from placement-time post_only = true
 				-- OR verified CLOB trade receipts (venue_fill_role = 'maker' under
@@ -237,7 +293,7 @@ export function algorithmNetPnlSelect(args: {
 				${f.mode} AS mode
 			FROM ${f}
 			WHERE ${f.billingAccountId} = ${args.accountId}
-				AND ${f.algorithmId} = ${args.algorithmId}
+				${isAll ? sql`AND ${f.algorithmId} IS NOT NULL` : sql`AND ${f.algorithmId} = ${args.algorithmId}`}
 				${args.mode ? sql`AND ${f.mode} = ${args.mode}` : sql``}
 				AND ${f.observedAt} >= ${lookback}
 				AND ${f.observedAt} < ${end}
@@ -251,6 +307,7 @@ export function algorithmNetPnlSelect(args: {
 		),
 		legs AS (
 			SELECT
+				${isAll ? sql`algorithm_id,` : sql``}
 				condition_id,
 				token_id,
 				count(*) FILTER (WHERE is_fill) AS fills,
@@ -268,7 +325,7 @@ export function algorithmNetPnlSelect(args: {
 					AND COALESCE(fees_usdc, 0) <= 0) AS unknown_fee_fills,
 				count(*) FILTER (WHERE NOT is_fill) AS fill_size_unknown
 			FROM fv
-			GROUP BY condition_id, token_id
+			GROUP BY ${isAll ? sql`algorithm_id, ` : sql``}condition_id, token_id
 		),
 		oc AS (
 			SELECT l.*, o.outcome,
@@ -285,16 +342,17 @@ export function algorithmNetPnlSelect(args: {
 		),
 		cond AS (
 			SELECT
+				${isAll ? sql`algorithm_id,` : sql``}
 				condition_id,
 				COALESCE(bool_and(outcome IN ('winner', 'loser') AND resolved_at IS NOT NULL)
 					FILTER (WHERE token_id IS NOT NULL), false) AS terminal,
 				max(resolved_at) AS resolved_at
 				${pc ? sql`, bool_and(token_id IS NULL) AS no_token` : sql``}
 			FROM oc
-			GROUP BY condition_id
+			GROUP BY ${isAll ? sql`algorithm_id, ` : sql``}condition_id
 		),
 		cand AS MATERIALIZED (
-			SELECT
+			SELECT ${isAll ? sql`DISTINCT ` : sql``}
 				lower(condition_id) AS condition_id,
 				md5(lower(condition_id)) AS condition_digest
 			FROM poly_market_outcomes
@@ -304,7 +362,7 @@ export function algorithmNetPnlSelect(args: {
 				AND resolved_at < ${end}
 		),
 		settled AS (
-			SELECT c.condition_id${args.lastMarkets ? sql`, c.resolved_at` : sql``},
+			SELECT ${isAll ? sql`c.algorithm_id, ` : sql``}c.condition_id${args.lastMarkets ? sql`, c.resolved_at` : sql``},
 				(SELECT
 					count(DISTINCT w.token_id) FILTER (WHERE w.outcome = 'winner' AND w.payout IS NULL) > 1
 					OR count(*) FILTER (WHERE w.outcome = 'winner') = 0
@@ -314,7 +372,7 @@ export function algorithmNetPnlSelect(args: {
 				WHERE lower(w.condition_id) = c.condition_id) AS conflict,
 				EXISTS (SELECT 1 FROM ${f} old
 					WHERE old.billing_account_id = ${args.accountId}
-						AND old.algorithm_id = ${args.algorithmId}
+						AND old.algorithm_id = ${isAll ? sql`c.algorithm_id` : sql`${args.algorithmId}`}
 						${args.mode ? sql`AND old.mode = ${args.mode}` : sql``}
 						AND old.pnl_condition_digest = md5(c.condition_id)
 						AND lower(COALESCE(NULLIF(old.attributes->>'condition_id', ''),
@@ -335,9 +393,17 @@ export function algorithmNetPnlSelect(args: {
 		coverage AS (
 			SELECT NOT EXISTS (
 				SELECT 1 FROM cand
-				WHERE EXISTS (SELECT 1 FROM ${f} old
+				${
+					isAll
+						? sql`CROSS JOIN acct_algos aa
+				WHERE aa.algorithm_id IS NOT NULL
+					AND EXISTS (SELECT 1 FROM ${f} old
+						WHERE old.billing_account_id = ${args.accountId}
+							AND old.algorithm_id = aa.algorithm_id`
+						: sql`WHERE EXISTS (SELECT 1 FROM ${f} old
 					WHERE old.billing_account_id = ${args.accountId}
-						AND old.algorithm_id = ${args.algorithmId}
+						AND old.algorithm_id = ${args.algorithmId}`
+				}
 						${args.mode ? sql`AND old.mode = ${args.mode}` : sql``}
 						AND old.pnl_condition_digest = cand.condition_digest
 						AND lower(COALESCE(NULLIF(old.attributes->>'condition_id', ''),
@@ -347,7 +413,7 @@ export function algorithmNetPnlSelect(args: {
 			) AND NOT EXISTS (
 				SELECT 1 FROM ${f} unbackfilled
 				WHERE unbackfilled.billing_account_id = ${args.accountId}
-					AND unbackfilled.algorithm_id = ${args.algorithmId}
+					${isAll ? sql`AND unbackfilled.algorithm_id IS NOT NULL` : sql`AND unbackfilled.algorithm_id = ${args.algorithmId}`}
 					${args.mode ? sql`AND unbackfilled.mode = ${args.mode}` : sql``}
 					AND unbackfilled.pnl_condition_digest IS NULL
 					AND (unbackfilled.shares > 0 OR unbackfilled.status IN ('filled', 'partial'))
@@ -356,15 +422,16 @@ export function algorithmNetPnlSelect(args: {
 		tok AS (
 			SELECT oc.*, s.condition_id IS NOT NULL AS is_settled,
 				NOT COALESCE(c.terminal, false) AS is_open
-				${pc ? sql`, COALESCE(s.conflict, false) AS conflict, COALESCE(s.truncated, false) AS truncated, c.resolved_at AS cond_resolved_at, c.no_token AS no_token` : sql``}
+				${isAll || pc ? sql`, COALESCE(s.conflict, false) AS conflict, COALESCE(s.truncated, false) AS truncated` : sql``}
+				${pc ? sql`, c.resolved_at AS cond_resolved_at, c.no_token AS no_token` : sql``}
 			FROM oc
-			JOIN cond c USING (condition_id)
-			LEFT JOIN settled s USING (condition_id)
+			JOIN cond c USING (${isAll ? sql`algorithm_id, ` : sql``}condition_id)
+			LEFT JOIN settled s USING (${isAll ? sql`algorithm_id, ` : sql``}condition_id)
 		),
 		orders AS (
             SELECT ${f.attributes}->>'post_only' AS post_only
                 ${
-									args.mode
+									includeModeLineage
 										? sql`, ${f.orderId} AS order_id, ${f.shares} AS shares, ${f.status} AS status, ${f.updatedAt} AS updated_at, ${f.createdAt} AS created_at,
                 lower(COALESCE(NULLIF(${f.attributes}->>'condition_id', ''),
                     regexp_replace(${f.marketId}, '^prediction-market:polymarket:', ''))) AS condition_id,
@@ -377,13 +444,39 @@ export function algorithmNetPnlSelect(args: {
                 ${pc ? sql`, ${f.marketId} AS market_id, ${f.attributes}->>'event_slug' AS event_slug` : sql``}
             FROM ${f}
             WHERE ${f.billingAccountId} = ${args.accountId}
-                AND ${f.algorithmId} = ${args.algorithmId}
+                ${isAll ? sql`AND ${f.algorithmId} IS NOT NULL` : sql`AND ${f.algorithmId} = ${args.algorithmId}`}
                 ${args.mode ? sql`AND ${f.mode} = ${args.mode}` : sql``}
                 AND ${f.observedAt} >= ${start} AND ${f.observedAt} < ${end}
                 AND ${f.orderId} IS NOT NULL
         )
         ${
-					args.mode
+					isAll
+						? sql`,
+		per_family AS (
+			SELECT
+				algorithm_id,
+				count(DISTINCT condition_id) FILTER (WHERE is_settled) AS markets,
+				COALESCE(sum(fills) FILTER (WHERE is_settled), 0) AS fills,
+				COALESCE(sum(buy_cost) FILTER (WHERE is_settled), 0)::text AS buy_cost,
+				COALESCE(sum(sell_proceeds) FILTER (WHERE is_settled), 0)::text AS sell_proceeds,
+				COALESCE(sum((buy_shares - sell_shares) * payout) FILTER (WHERE is_settled AND token_id IS NOT NULL), 0)::text AS settlement,
+				COALESCE(sum(fees) FILTER (WHERE is_settled), 0)::text AS fees,
+				COALESCE(sum(maker_fills) FILTER (WHERE is_settled), 0) AS maker_fills,
+				COALESCE(sum(recorded_fee_fills) FILTER (WHERE is_settled), 0) AS recorded_fee_fills,
+				COALESCE(sum(unknown_fee_fills) FILTER (WHERE is_settled), 0) AS unknown_fee_fills,
+				COALESCE(sum(fill_size_unknown) FILTER (WHERE is_settled), 0) AS fill_size_unknown,
+				count(*) FILTER (WHERE is_settled AND buy_shares - sell_shares < 0) AS net_short_tokens,
+				count(DISTINCT condition_id) FILTER (WHERE is_settled AND conflict) AS outcome_conflicts,
+				count(DISTINCT condition_id) FILTER (WHERE is_settled AND truncated) AS lookback_truncated,
+				count(DISTINCT condition_id) FILTER (WHERE is_open) AS open_markets,
+				COALESCE(sum(buy_cost) FILTER (WHERE is_open), 0)::text AS open_cost
+			FROM tok
+			GROUP BY algorithm_id
+		)`
+						: sql``
+				}
+        ${
+					includeModeLineage
 						? sql`,
         lineage_rows AS (
             SELECT assignment_id, algorithm_version_id, config_hash, entry_config_hash, 'f' AS src FROM f
@@ -482,7 +575,7 @@ export function algorithmNetPnlSelect(args: {
 				}
         SELECT
             ${
-							args.mode
+							includeModeLineage
 								? sql`(SELECT complete FROM lineage) AS lineage_complete,
             (SELECT assignments FROM lineage) AS lineage_assignments,
             (SELECT version FROM lineage) AS lineage_version,
@@ -511,12 +604,34 @@ export function algorithmNetPnlSelect(args: {
 								: sql``
 						}
             ${
-							args.mode
+							includeModeLineage
 								? sql`count(*) FILTER (WHERE is_open AND token_id IS NOT NULL AND buy_shares - sell_shares > 0) AS open_positions,
             COALESCE(bool_and(token_id IS NOT NULL AND fill_size_unknown = 0 AND buy_shares >= sell_shares) FILTER (WHERE is_open), true) AS open_positions_complete,
             COALESCE(bool_and(fill_size_unknown = 0) FILTER (WHERE is_open), true) AS open_cost_complete,`
 								: sql``
 						}
+			${
+				isAll
+					? sql`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+					'algorithm_id', pf.algorithm_id,
+					'markets', pf.markets,
+					'fills', pf.fills,
+					'buy_cost', pf.buy_cost,
+					'sell_proceeds', pf.sell_proceeds,
+					'settlement', pf.settlement,
+					'fees', pf.fees,
+					'maker_fills', pf.maker_fills,
+					'recorded_fee_fills', pf.recorded_fee_fills,
+					'unknown_fee_fills', pf.unknown_fee_fills,
+					'fill_size_unknown', pf.fill_size_unknown,
+					'net_short_tokens', pf.net_short_tokens,
+					'outcome_conflicts', pf.outcome_conflicts,
+					'lookback_truncated', pf.lookback_truncated,
+					'open_markets', pf.open_markets,
+					'open_cost', pf.open_cost
+				) ORDER BY pf.algorithm_id ASC), '[]'::jsonb) FROM per_family pf) AS by_family,`
+					: sql``
+			}
 			${
 				pc
 					? sql`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -544,10 +659,10 @@ export function algorithmNetPnlSelect(args: {
 			now() AS read_at,
 			(SELECT max(outcome_updated_at) FROM oc) AS outcomes_as_of,
 			(SELECT array_agg(DISTINCT mode ORDER BY mode) FROM f) AS modes,
-			(SELECT count(*) FROM settled) AS settled_markets,
+			(SELECT ${isAll ? sql`count(DISTINCT condition_id)` : sql`count(*)`} FROM settled) AS settled_markets,
 			${args.lastMarkets ? sql`(SELECT min(resolved_at) FROM settled) AS oldest_resolved_at,` : sql``}
-			(SELECT count(*) FROM settled WHERE conflict) AS outcome_conflicts,
-			(SELECT count(*) FROM settled WHERE truncated) AS lookback_truncated,
+			(SELECT ${isAll ? sql`count(DISTINCT condition_id)` : sql`count(*)`} FROM settled WHERE conflict) AS outcome_conflicts,
+			(SELECT ${isAll ? sql`count(DISTINCT condition_id)` : sql`count(*)`} FROM settled WHERE truncated) AS lookback_truncated,
 			(SELECT complete FROM coverage) AS lookback_complete,
 			COALESCE(sum(fills) FILTER (WHERE is_settled), 0) AS settled_fills,
 			COALESCE(sum(buy_cost) FILTER (WHERE is_settled), 0)::text AS buy_cost,
@@ -736,6 +851,67 @@ export function composeConditionRows(
 	return [...withFills, ...noFill];
 }
 
+/**
+ * Pure: shape per-family rows for `algorithm_id === "all"`, sorted ascending by
+ * `algorithm_id`. Each family's `net_pnl_usdc` is null if global `lookback_complete`
+ * or single-mode fails, the family has 0 settled markets, or any unknown/conflict/
+ * truncation count for that family is above 0.
+ */
+export function composeFamilyBreakdown(
+	row: RawAlgorithmNetPnlRow,
+): PolyAlgorithmNetPnlFamilyBreakdown[] {
+	const globalOk = (row.modes ?? []).length <= 1 && row.lookback_complete;
+	return jsonList(row.by_family)
+		.map((fam): PolyAlgorithmNetPnlFamilyBreakdown => {
+			const markets = int(fam.markets);
+			const buyCost = num(fam.buy_cost);
+			const sellProceeds = num(fam.sell_proceeds);
+			const settlement = num(fam.settlement);
+			const fees = num(fam.fees);
+			const unknownFee = int(fam.unknown_fee_fills);
+			const sizeUnknown = int(fam.fill_size_unknown);
+			const netShort = int(fam.net_short_tokens);
+			const conflicts = int(fam.outcome_conflicts);
+			const truncated = int(fam.lookback_truncated);
+			const known =
+				globalOk &&
+				markets > 0 &&
+				unknownFee === 0 &&
+				sizeUnknown === 0 &&
+				netShort === 0 &&
+				conflicts === 0 &&
+				truncated === 0;
+			return {
+				algorithm_id: fam.algorithm_id,
+				markets,
+				fills: int(fam.fills),
+				buy_cost_usdc: usd(buyCost),
+				sell_proceeds_usdc: usd(sellProceeds),
+				settlement_usdc: usd(settlement),
+				fees_usdc: usd(fees),
+				net_pnl_usdc: known
+					? netOf({ settlement, sellProceeds, buyCost, fees })
+					: null,
+				maker_fills: int(fam.maker_fills),
+				recorded_fee_fills: int(fam.recorded_fee_fills),
+				unknown_fee_fills: unknownFee,
+				fill_size_unknown: sizeUnknown,
+				net_short_tokens: netShort,
+				outcome_conflicts: conflicts,
+				lookback_truncated: truncated,
+				open_markets: int(fam.open_markets),
+				open_cost_usdc: usd(num(fam.open_cost)),
+			};
+		})
+		.sort((a, b) =>
+			a.algorithm_id < b.algorithm_id
+				? -1
+				: a.algorithm_id > b.algorithm_id
+					? 1
+					: 0,
+		);
+}
+
 /** Pure: reshape the aggregate row into the contract response. */
 export function composeAlgorithmNetPnl(args: {
 	accountId: string;
@@ -746,6 +922,8 @@ export function composeAlgorithmNetPnl(args: {
 	decisions?: ReadonlyMap<string, ConditionDecisions> | undefined;
 }): PolyAccountAlgorithmNetPnlResponse {
 	const { row } = args;
+	const isAll = args.query.algorithm_id === POLY_ALL_ALGORITHMS_ID;
+	const includeModeLineage = Boolean(args.query.mode && !isAll);
 	const markets = int(row.settled_markets);
 	const buyCost = num(row.buy_cost);
 	const sellProceeds = num(row.sell_proceeds);
@@ -779,7 +957,7 @@ export function composeAlgorithmNetPnl(args: {
 		read_at: isoOf(row.read_at),
 		outcomes_as_of: row.outcomes_as_of ? isoOf(row.outcomes_as_of) : null,
 		modes: row.modes ?? [],
-		...(args.query.mode
+		...(includeModeLineage
 			? {
 					lineage: {
 						complete: row.lineage_complete === true,
@@ -857,6 +1035,7 @@ export function composeAlgorithmNetPnl(args: {
 		...(args.decisions
 			? { conditions: composeConditionRows(row, args.decisions) }
 			: {}),
+		...(isAll ? { by_family: composeFamilyBreakdown(row) } : {}),
 	};
 }
 
@@ -982,7 +1161,11 @@ export async function getAlgorithmNetPnlForAccount(
 		),
 	);
 	if (!row) throw new Error("algorithm_net_pnl_no_aggregate_row");
-	if (query.per_condition !== "true" || !query.mode)
+	if (
+		query.per_condition !== "true" ||
+		!query.mode ||
+		query.algorithm_id === POLY_ALL_ALGORITHMS_ID
+	)
 		return composeAlgorithmNetPnl({ accountId, query, lookbackStart, row });
 	const decisions = await readConditionDecisions(tx, {
 		accountId,

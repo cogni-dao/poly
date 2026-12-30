@@ -34,6 +34,8 @@ export function algorithmNetPnlExtra(context: {
 	if (context.status !== "ok" || !data) return {};
 	return {
 		algorithmId: data.algorithm_id,
+		...(data.mode ? { mode: data.mode } : {}),
+		...(data.by_family ? { familyCount: data.by_family.length } : {}),
 		settledMarkets: data.settled.markets,
 		settledFills: data.settled.fills,
 		unknownFeeFills: data.settled.unknown_fee_fills,

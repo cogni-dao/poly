@@ -51,6 +51,7 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 	const keyOf = (input: {
 		billing_account_id: string;
 		algorithm_id: string;
+		mode?: "live" | "paper" | undefined;
 		window_start: string;
 		window_end: string;
 		last_markets?: number | undefined;
@@ -58,6 +59,7 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 		JSON.stringify([
 			input.billing_account_id,
 			input.algorithm_id,
+			input.mode ?? null,
 			new Date(input.window_start).toISOString(),
 			new Date(input.window_end).toISOString(),
 			input.last_markets ?? null,
@@ -79,6 +81,7 @@ export function createNodeAiAlgorithmNetPnlReader(deps: {
 			rawInput: {
 				billing_account_id: request.billingAccountId,
 				algorithm_id: request.algorithmId,
+				...(request.mode !== undefined ? { mode: request.mode } : {}),
 				window_start: request.windowStart,
 				window_end: request.windowEnd,
 				...(request.lastMarkets !== undefined

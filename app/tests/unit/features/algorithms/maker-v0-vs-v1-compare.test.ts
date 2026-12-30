@@ -3,11 +3,14 @@
 
 import { KnowledgeEntryIdSchema } from "@cogni/knowledge-store";
 import { describe, expect, it } from "vitest";
+import { AlgorithmNetPnlParamsSchema } from "@/bootstrap/capabilities/algorithm-net-pnl-calculator";
 import {
 	buildGoalDaoProfitUpdateEntry,
 	buildMakerNetPnlKpiPayload,
+	buildPortfolioNetPnlKpiPayload,
 	mergeGoalKpiBindings,
 	resolveNetPnlMetricId,
+	resolvePortfolioNetPnlMetricId,
 } from "@/features/algorithms/market-maker/kpi-binding";
 import {
 	compareMarketMakerVersions,
@@ -723,6 +726,67 @@ describe("CLI wire parsers and KPI binding builder", () => {
 		expect("useWhen" in updateEntry).toBe(false);
 		expect("tags" in updateEntry).toBe(false);
 		expect(updateEntry.kpiBindings).toEqual([payload.kpiBinding]);
+	});
+
+	it("builds additive portfolio-net-pnl-7d KPI payload without disturbing maker-net-pnl-7d", () => {
+		const slugRe = /^[a-z0-9]+(-[a-z0-9]+){0,3}$/;
+		const prodId = resolvePortfolioNetPnlMetricId(
+			"2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+		);
+		const candId = resolvePortfolioNetPnlMetricId(
+			"cbc751e0-e86f-48bb-9655-891e2be67ba5",
+		);
+		expect(prodId).toBe("portfolio-net-pnl-7d");
+		expect(candId).toBe("portfolio-pnl-cbc751e0");
+		expect(KnowledgeEntryIdSchema.safeParse(prodId).success).toBe(true);
+		expect(KnowledgeEntryIdSchema.safeParse(candId).success).toBe(true);
+		expect(slugRe.test(prodId)).toBe(true);
+		expect(slugRe.test(candId)).toBe(true);
+
+		const portfolioPayload = buildPortfolioNetPnlKpiPayload(
+			"2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+		);
+		expect(portfolioPayload.metricSpec.calculatorId).toBe(
+			"poly.algorithm-net-pnl@1",
+		);
+		expect(
+			AlgorithmNetPnlParamsSchema.safeParse(portfolioPayload.metricSpec.params)
+				.success,
+		).toBe(true);
+		expect(portfolioPayload.metricSpec.params).toEqual({
+			algorithm_id: "all",
+			billing_account_id: "2aa53f4c-65bd-40af-8b53-b41722e39d4f",
+			mode: "live",
+			days: 7,
+			output: "net_pnl",
+		});
+		expect(
+			portfolioPayload.metricSpec.brief.summary.split(/\s+/).length,
+		).toBeLessThanOrEqual(25);
+		expect(
+			portfolioPayload.metricSpec.brief.justification.split(/\s+/).length,
+		).toBeLessThanOrEqual(25);
+
+		const merged = mergeGoalKpiBindings(
+			[
+				{
+					metricId: "poly-rewards-usdc-7d",
+					comparator: "gte",
+					target: { value: 10, unit: "usdc" },
+				},
+				{
+					metricId: "maker-net-pnl-7d",
+					comparator: "gte",
+					target: { value: 0, unit: "usdc" },
+				},
+			],
+			portfolioPayload.kpiBinding,
+		);
+		expect(merged.map((b) => b.metricId)).toEqual([
+			"poly-rewards-usdc-7d",
+			"maker-net-pnl-7d",
+			"portfolio-net-pnl-7d",
+		]);
 	});
 
 	it("enforces v0 digest/baseline presence, unmatured tail partialness, markout sample floor, and P3 improvement over v0", () => {
