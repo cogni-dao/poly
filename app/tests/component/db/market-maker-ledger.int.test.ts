@@ -1493,13 +1493,16 @@ describe("bug.5377 — exposure window partial index (0145) and InitPlan", () =>
 			}
 			await prepareHydrationIndexes(client, folder);
 		} finally {
-			for (const statement of statements) {
-				if (statement.trim()) await client.unsafe(statement);
+			try {
+				for (const statement of statements) {
+					if (statement.trim()) await client.unsafe(statement);
+				}
+				await prepareHydrationIndexes(client, folder);
+				await client`RESET lock_timeout`;
+				await client`RESET statement_timeout`;
+			} finally {
+				client.release();
 			}
-			await prepareHydrationIndexes(client, folder);
-			await client`RESET lock_timeout`;
-			await client`RESET statement_timeout`;
-			client.release();
 		}
 	}, 60_000);
 
@@ -1786,19 +1789,24 @@ describe("bug.5377 — exposure window partial index (0145) and InitPlan", () =>
 				since,
 				night_since: nightSince,
 			});
+			const isNonExplain = (s: { query: string }) =>
+				!s.query.trimStart().toUpperCase().startsWith("EXPLAIN");
 			const mainFalse = captured.find(
 				(s) =>
+					isNonExplain(s) &&
 					s.query.includes("poly_copy_trade_fills") &&
 					s.query.toLowerCase().includes("group by"),
 			);
 			const sellLotStmt = captured.find(
 				(s) =>
+					isNonExplain(s) &&
 					s.query.includes("poly_copy_trade_fills") &&
 					!s.query.toLowerCase().includes("group by") &&
 					!s.query.includes("= 'live'"),
 			);
 			const mergeLotStmt = captured.find(
 				(s) =>
+					isNonExplain(s) &&
 					s.query.includes("poly_copy_trade_fills") &&
 					!s.query.toLowerCase().includes("group by") &&
 					s.query.includes("= 'live'"),
@@ -1827,6 +1835,7 @@ describe("bug.5377 — exposure window partial index (0145) and InitPlan", () =>
 			});
 			const mainTrue = captured.find(
 				(s) =>
+					isNonExplain(s) &&
 					s.query.includes("poly_copy_trade_fills") &&
 					s.query.toLowerCase().includes("group by"),
 			);
@@ -1840,16 +1849,23 @@ describe("bug.5377 — exposure window partial index (0145) and InitPlan", () =>
 				"algorithmExposureWindowsQuery(true)",
 			);
 		} finally {
-			await sqlClient.end({ timeout: 5 });
-			await h.db
-				.delete(polyMergeJobs)
-				.where(eq(polyMergeJobs.billingAccountId, h.account));
-			await h.db
-				.delete(polyCopyTradeFills)
-				.where(eq(polyCopyTradeFills.billingAccountId, h.account));
-			await h.db
-				.delete(polyCopyTradeFills)
-				.where(eq(polyCopyTradeFills.billingAccountId, bgAccount));
+			try {
+				await h.db
+					.delete(polyMergeJobs)
+					.where(eq(polyMergeJobs.billingAccountId, h.account));
+				await h.db
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, h.account));
+				await h.db
+					.delete(polyCopyTradeFills)
+					.where(eq(polyCopyTradeFills.billingAccountId, bgAccount));
+				// Reset pg_statistic on the owner connection so later shared-DB tests don't plan against deleted bulk rows.
+				const ownerDb = getAppDb();
+				await ownerDb.execute(sql`ANALYZE poly_copy_trade_fills`);
+				await ownerDb.execute(sql`ANALYZE poly_merge_jobs`);
+			} finally {
+				await sqlClient.end({ timeout: 5 });
+			}
 		}
 	}, 60_000);
 
@@ -1989,7 +2005,9 @@ describe("bug.5377 — exposure window partial index (0145) and InitPlan", () =>
 			["601", 8],
 		]);
 		expect(
-			win.own_gross_total?.map((r) => [r.token_id, r.executed_shares]).sort(),
+			win.own_gross_total
+				?.map((r) => [r.token_id, r.executed_shares])
+				.sort(([a], [b]) => String(a).localeCompare(String(b))),
 		).toEqual([
 			["501", 10],
 			["502", 10],
