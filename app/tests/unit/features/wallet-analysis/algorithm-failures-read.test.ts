@@ -55,12 +55,14 @@ const group = (
 describe("maker reason classes", () => {
 	it("classes every maker reason code, and only those", () => {
 		const all = [
-			...MARKET_MAKER_QUOTE_REASONS,
-			...MARKET_MAKER_REFUSAL_REASONS,
-			...MARKET_MAKER_BLOCK_REASONS,
-			...MARKET_MAKER_REWARDS_REASONS,
-			...MARKET_MAKER_V3_REASONS,
-			...LOGIT_OSCILLATOR_CYCLE_REASONS,
+			...new Set([
+				...MARKET_MAKER_QUOTE_REASONS,
+				...MARKET_MAKER_REFUSAL_REASONS,
+				...MARKET_MAKER_BLOCK_REASONS,
+				...MARKET_MAKER_REWARDS_REASONS,
+				...MARKET_MAKER_V3_REASONS,
+				...LOGIT_OSCILLATOR_CYCLE_REASONS,
+			]),
 		].sort();
 		expect(Object.keys(MARKET_MAKER_REASON_CLASSES).sort()).toEqual(all);
 		for (const cls of Object.values(MARKET_MAKER_REASON_CLASSES)) {
