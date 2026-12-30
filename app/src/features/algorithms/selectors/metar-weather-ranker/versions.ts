@@ -17,9 +17,15 @@
 
 import {
 	filterDailyHighMetarCandidates,
+	type MetarWeatherVersionedExclusionCounts,
 	type MetarWeatherVersionedRankRequest,
 	type MetarWeatherVersionedRankResult,
 } from "./daily-high-guard";
+import {
+	filterDailyLowMetarCandidates,
+	METAR_WEATHER_RANKER_DAILY_LOW_CONFIG,
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+} from "./daily-low-guard";
 import {
 	METAR_WEATHER_RANKER_CONFIG,
 	METAR_WEATHER_RANKER_VERSION,
@@ -31,6 +37,8 @@ export const METAR_WEATHER_RANKER_VERSIONS: Readonly<
 	Record<string, MetarWeatherRankerConfig>
 > = Object.freeze({
 	[METAR_WEATHER_RANKER_VERSION]: METAR_WEATHER_RANKER_CONFIG,
+	[METAR_WEATHER_RANKER_DAILY_LOW_VERSION]:
+		METAR_WEATHER_RANKER_DAILY_LOW_CONFIG,
 });
 
 export const METAR_WEATHER_RANKER_ABSENT_VERSION = METAR_WEATHER_RANKER_VERSION;
@@ -38,6 +46,17 @@ export const METAR_WEATHER_RANKER_ABSENT_VERSION = METAR_WEATHER_RANKER_VERSION;
 export interface MetarWeatherRankerVersion {
 	readonly id: string;
 	readonly config: MetarWeatherRankerConfig;
+}
+
+export type MetarWeatherDailyLowVersionedExclusionCounts = Readonly<
+	MetarWeatherVersionedExclusionCounts & {
+		readonly non_daily_low_market?: number | undefined;
+	}
+>;
+
+export interface MetarWeatherDailyLowVersionedRankResult
+	extends Omit<MetarWeatherVersionedRankResult, "excludedByReason"> {
+	readonly excludedByReason: MetarWeatherDailyLowVersionedExclusionCounts;
 }
 
 /** Resolve a version string using `Object.hasOwn` so prototype keys fail closed as `null`. */
@@ -50,11 +69,28 @@ export function resolveMetarWeatherRankerVersion(
 	return config ? { id, config } : null;
 }
 
-/** Rank one complete daily-high weather universe snapshot at a resolved version. */
+/** Rank one complete daily-high or isolated daily-low weather universe snapshot at a resolved version. */
 export function rankMetarWeatherAtVersion(
 	version: MetarWeatherRankerVersion,
 	request: MetarWeatherVersionedRankRequest,
-): MetarWeatherVersionedRankResult {
+): MetarWeatherDailyLowVersionedRankResult {
+	if (version.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION) {
+		const { surviving, nonDailyLowExcluded } =
+			filterDailyLowMetarCandidates(request);
+		const base = rankMetarWeatherMarkets(
+			{ ...request, markets: surviving },
+			version.config,
+		);
+		return {
+			...base,
+			version: version.id,
+			excludedByReason: {
+				...base.excludedByReason,
+				non_daily_high_market: 0,
+				non_daily_low_market: nonDailyLowExcluded,
+			},
+		};
+	}
 	const { surviving, nonDailyHighExcluded } =
 		filterDailyHighMetarCandidates(request);
 	const base = rankMetarWeatherMarkets(

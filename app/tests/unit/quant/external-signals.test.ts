@@ -1044,6 +1044,91 @@ describe("external-signals raw PIT METAR obs timeline (task.1791071430)", () => 
 			isSpeci: true,
 		});
 	});
+
+	it("dedupes duplicate routine obsAtMs conservatively by mode and preserves both peak and trough when >96 obs", () => {
+		const dupObs = Date.parse("2026-12-26T12:51:00Z");
+		const dupTl = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: {
+				KLGA: [
+					{
+						atMs: dupObs + 10_000,
+						obsTimeMs: dupObs,
+						payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: 2.0 },
+					},
+					{
+						atMs: dupObs + 20_000,
+						obsTimeMs: dupObs,
+						payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: 4.5 },
+					},
+				],
+			},
+		});
+		const highDefault = dupTl.snapshotAt("KLGA", dayStart, dayEnd, dayEnd);
+		expect(highDefault.metarObs).toEqual([
+			{ obsAtMs: dupObs, tempC: 2, isSpeci: false },
+		]);
+		const lowTl = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: {
+				KLGA: [
+					{
+						atMs: dupObs + 10_000,
+						obsTimeMs: dupObs,
+						payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: 2.0 },
+					},
+					{
+						atMs: dupObs + 20_000,
+						obsTimeMs: dupObs,
+						payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: 4.5 },
+					},
+				],
+			},
+		});
+		const lowSnap = lowTl.snapshotAt("KLGA", dayStart, dayEnd, dayEnd, {
+			temperatureMode: "daily_low",
+		});
+		expect(lowSnap.metarObs).toEqual([
+			{ obsAtMs: dupObs, tempC: 4.5, isSpeci: false },
+		]);
+
+		const events = [];
+		for (let i = 0; i < 110; i += 1) {
+			const t = dayStart + i * 60_000;
+			const temp =
+				i === 8 ? 22 : i === 9 ? 21 : i === 18 ? -4 : i === 19 ? -3 : 10;
+			events.push({
+				atMs: t + 1_000,
+				obsTimeMs: t,
+				payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: temp },
+			});
+		}
+		const boundTl = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: { KLGA: events },
+		});
+		const snap = boundTl.snapshotAt("KLGA", dayStart, dayEnd, dayEnd, {
+			temperatureMode: "daily_low",
+		});
+		expect(snap.metarObs).toHaveLength(96);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === dayStart + 8 * 60_000 && o.tempC === 22,
+			),
+		).toBe(true);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === dayStart + 9 * 60_000 && o.tempC === 21,
+			),
+		).toBe(true);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === dayStart + 18 * 60_000 && o.tempC === -4,
+			),
+		).toBe(true);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === dayStart + 19 * 60_000 && o.tempC === -3,
+			),
+		).toBe(true);
+	});
 });
 
 describe("createCryptoFairTimeline (PR #986 Binance spot + Deribit SVI replay parity)", () => {

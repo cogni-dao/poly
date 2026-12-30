@@ -30,6 +30,7 @@ export {
 	type MetarLockSlotHandle,
 	startMetarLockLane,
 } from "./lane";
+export { METAR_LOCK_POST_TROUGH_PLANNER_DIGEST } from "./post-trough-digest";
 export {
 	createMetarLockRuntime,
 	METAR_LOCK_PLANNER_DIGEST,

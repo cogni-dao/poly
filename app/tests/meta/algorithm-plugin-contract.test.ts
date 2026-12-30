@@ -828,6 +828,32 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 					file,
 				).toEqual([]);
 			}
+			if (family === "metar-lock") {
+				const postTroughFile = path.join(familyDir, "post-trough.ts");
+				expect(existsSync(postTroughFile), postTroughFile).toBe(true);
+				expect(
+					findPureModuleViolations(
+						postTroughFile,
+						readFileSync(postTroughFile, "utf8"),
+						{ relativeOnly: true },
+					),
+					postTroughFile,
+				).toEqual([]);
+				const postTroughSchemaFile = path.join(
+					familyDir,
+					"post-trough-schema.ts",
+				);
+				expect(existsSync(postTroughSchemaFile), postTroughSchemaFile).toBe(
+					true,
+				);
+				expect(
+					findPureModuleViolations(
+						postTroughSchemaFile,
+						readFileSync(postTroughSchemaFile, "utf8"),
+					),
+					postTroughSchemaFile,
+				).toEqual([]);
+			}
 		}
 	});
 
@@ -915,6 +941,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"planTwoSidedQuotes",
 			"planRewardsMakerQuotes",
 			"planMetarLockOrders",
+			"planMetarDailyLowOrders",
 		];
 		const checkRoots = [
 			...ALGORITHM_FAMILY_IDS.map((f) =>
@@ -1088,6 +1115,26 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 						),
 					pattern: /^sha256:[a-f0-9]{64}$/,
 				},
+				{
+					exportName: "METAR_LOCK_POST_TROUGH_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"metar-lock/runtime/post-trough-digest.ts",
+					),
+					compute: () =>
+						computeSha256ContentDigest(
+							readFlatDirBuffers([
+								path.join(ALGORITHMS_DIR, "metar-lock/post-trough.ts"),
+								path.join(ALGORITHMS_DIR, "metar-lock/planner"),
+								path.join(SELECTORS_DIR, "metar-weather-ranker/rules"),
+								path.join(
+									SELECTORS_DIR,
+									"metar-weather-ranker/daily-low-guard.ts",
+								),
+							]),
+						),
+					pattern: /^sha256:[a-f0-9]{64}$/,
+				},
 			],
 		};
 
@@ -1160,6 +1207,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			...ALGORITHM_FAMILY_IDS.flatMap((family) =>
 				walkTsFiles(path.join(ALGORITHMS_DIR, family, "planner")),
 			),
+			path.join(ALGORITHMS_DIR, "metar-lock/post-trough.ts"),
 			...walkTsFiles(SELECTORS_DIR),
 		];
 		for (const file of zeroAllowlistFiles) {
