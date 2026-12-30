@@ -14,8 +14,10 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	aggregateKlinesToHourlyRv,
+	BROADIE_GLASSERMAN_KOU_BETA,
 	blendLogOddsProbs,
 	blendTotalVariance,
+	broadieGlassermanKouBarrierDistance,
 	buildCausalDiurnalVarianceProfile,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
@@ -39,8 +41,10 @@ import {
 	normCdf,
 	normInv,
 	normPdf,
+	oneTouchDriftedGbmProb,
 	oneTouchGbmProb,
 	oneTouchReflectionProb,
+	oneTouchStudentT3ScaleMixtureProb,
 	poissonPmfTable,
 	sigmoid,
 	skellamOutcomeProbs,
@@ -455,6 +459,172 @@ describe("Closed-form probability, NaN hygiene, SVI BL, Shin devig, and Skellam 
 		expect(blendTotalVariance(0.04, 0.09, 1.1)).toBeNull();
 		expect(blendTotalVariance(Number.NaN, 0.09, 0.5)).toBeNull();
 	});
+
+	it("computes BGK distance, overflow-free drifted GBM, and unit-variance Student-t3 scale-mixture barrier probabilities", () => {
+		// BGK barrier distance: NaN propagation, zero-step identity, strictly increases with step.
+		expect(BROADIE_GLASSERMAN_KOU_BETA).toBeCloseTo(0.5825972, 6);
+		expect(
+			Number.isNaN(
+				broadieGlassermanKouBarrierDistance(Number.NaN, 110, 0.6, 1e-4),
+			),
+		).toBe(true);
+		expect(broadieGlassermanKouBarrierDistance(100, 110, 0.6, 0)).toBeCloseTo(
+			Math.log(1.1),
+			12,
+		);
+		const step1m = 1 / (365 * 1440);
+		const step5m = 5 / (365 * 1440);
+		expect(
+			broadieGlassermanKouBarrierDistance(100, 110, 0.6, step5m),
+		).toBeGreaterThan(
+			broadieGlassermanKouBarrierDistance(100, 110, 0.6, step1m),
+		);
+		expect(
+			broadieGlassermanKouBarrierDistance(100, 110, 0.6, step1m),
+		).toBeGreaterThan(broadieGlassermanKouBarrierDistance(100, 110, 0.6, 0));
+
+		// Drifted GBM matches oneTouchGbmProb to 12dp at drift=0, step=0.
+		for (const dir of ["up", "down"] as const) {
+			const barrier = dir === "up" ? 112 : 88;
+			expect(
+				oneTouchDriftedGbmProb(100, barrier, 0.7, 7 / 365, dir, 0, 0),
+			).toBeCloseTo(oneTouchGbmProb(100, barrier, 0.7, 7 / 365, dir), 12);
+		}
+		// NaN propagation.
+		expect(
+			Number.isNaN(
+				oneTouchDriftedGbmProb(100, 110, 0.6, 0.02, "up", Number.NaN, 0),
+			),
+		).toBe(true);
+		expect(
+			Number.isNaN(
+				oneTouchStudentT3ScaleMixtureProb(
+					100,
+					110,
+					0.6,
+					0.02,
+					"up",
+					0,
+					Number.NaN,
+				),
+			),
+		).toBe(true);
+
+		// Positive drift raises UP touch prob and lowers DOWN touch prob.
+		expect(
+			oneTouchDriftedGbmProb(100, 110, 0.6, 0.05, "up", 0.5, 0),
+		).toBeGreaterThan(oneTouchDriftedGbmProb(100, 110, 0.6, 0.05, "up", 0, 0));
+		expect(
+			oneTouchDriftedGbmProb(100, 90, 0.6, 0.05, "down", 0.5, 0),
+		).toBeLessThan(oneTouchDriftedGbmProb(100, 90, 0.6, 0.05, "down", 0, 0));
+
+		// BGK monitoring step strictly reduces touch probability.
+		expect(
+			oneTouchDriftedGbmProb(100, 102, 0.8, 1 / 365, "up", 0, step5m),
+		).toBeLessThan(
+			oneTouchDriftedGbmProb(100, 102, 0.8, 1 / 365, "up", 0, step1m),
+		);
+		expect(
+			oneTouchDriftedGbmProb(100, 102, 0.8, 1 / 365, "up", 0, step1m),
+		).toBeLessThan(oneTouchDriftedGbmProb(100, 102, 0.8, 1 / 365, "up", 0, 0));
+
+		// Doob martingale upper bound P_up(drift=0) <= S/B at extreme vol.
+		const doobUp = oneTouchDriftedGbmProb(100, 150, 5.0, 2.0, "up", 0, 0);
+		expect(doobUp).toBeLessThanOrEqual(100 / 150 + 1e-12);
+		const doobSvT3 = oneTouchStudentT3ScaleMixtureProb(
+			100,
+			150,
+			5.0,
+			2.0,
+			"up",
+			0,
+			0,
+		);
+		expect(doobSvT3).toBeLessThanOrEqual(100 / 150 + 1e-12);
+
+		// Extreme drift & distance stay strictly finite in [0, 1] (zero exp overflow).
+		const extremeHigh = oneTouchDriftedGbmProb(
+			100,
+			500,
+			0.4,
+			0.5,
+			"up",
+			15.0,
+			0,
+		);
+		const extremeLow = oneTouchDriftedGbmProb(
+			100,
+			500,
+			0.2,
+			0.01,
+			"up",
+			-10.0,
+			step5m,
+		);
+		expect(Number.isFinite(extremeHigh)).toBe(true);
+		expect(extremeHigh).toBeGreaterThanOrEqual(0);
+		expect(extremeHigh).toBeLessThanOrEqual(1);
+		expect(Number.isFinite(extremeLow)).toBe(true);
+		expect(extremeLow).toBeGreaterThanOrEqual(0);
+		expect(extremeLow).toBeLessThanOrEqual(1);
+
+		// Maxwell-Boltzmann quadrature reproduces unit-variance Student-t3 CDF across [-4, 4].
+		const mbN = 32;
+		const mbUMax = 6.5;
+		const mbNorm = Math.sqrt(2 / Math.PI);
+		const nodes: Array<{ u: number; w: number }> = [];
+		let wSum = 0;
+		for (let i = 0; i < mbN; i += 1) {
+			const t = (i + 0.5) / mbN;
+			const u = mbUMax * t * t;
+			const w =
+				(mbNorm * u * u * Math.exp(-0.5 * u * u) * 2 * mbUMax * t) / mbN;
+			nodes.push({ u, w });
+			wSum += w;
+		}
+		for (const z of [-4, -2.5, -1, 0, 1, 2.5, 4]) {
+			const approx = nodes.reduce(
+				(acc, nd) => acc + (nd.w / wSum) * normCdf(z * nd.u),
+				0,
+			);
+			expect(Math.abs(approx - studentT3Cdf(z))).toBeLessThan(1e-3);
+		}
+
+		// Scale-mixture Student-t3 stays strictly below naive reflection upper bound at high vol.
+		const naiveRefl = oneTouchReflectionProb(100, 120, 2.0, 0.5, true);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 120, 2.0, 0.5, "up", 0, 0),
+		).toBeLessThan(naiveRefl);
+
+		// Monotonicity in spot, barrier, sigma, T, drift, and step.
+		const baseP = oneTouchStudentT3ScaleMixtureProb(
+			100,
+			110,
+			0.6,
+			0.02,
+			"up",
+			0,
+			step1m,
+		);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(102, 110, 0.6, 0.02, "up", 0, step1m),
+		).toBeGreaterThan(baseP);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 112, 0.6, 0.02, "up", 0, step1m),
+		).toBeLessThan(baseP);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 110, 0.75, 0.02, "up", 0, step1m),
+		).toBeGreaterThan(baseP);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 110, 0.6, 0.04, "up", 0, step1m),
+		).toBeGreaterThan(baseP);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 110, 0.6, 0.02, "up", 0.5, step1m),
+		).toBeGreaterThan(baseP);
+		expect(
+			oneTouchStudentT3ScaleMixtureProb(100, 110, 0.6, 0.02, "up", 0, step5m),
+		).toBeLessThan(baseP);
+	});
 });
 
 describe("Priority 1 domain models", () => {
@@ -693,6 +863,145 @@ describe("Priority 1 domain models", () => {
 				},
 			}),
 		).toMatchObject({ ok: false, reason: "future_observation_leak" });
+
+		// Drifted SV-t3 BGK barrier mode on RV, single SVI, and bracketing SVI paths.
+		const step1m = 1 / (365 * 1440);
+		const rvDrifted = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "one_touch_barrier",
+			touchDir: "up",
+			barrier: 105_000,
+			driftAnn: 0.1,
+			monitoringStepYears: step1m,
+			barrierPricingMode: "drifted_sv_t3_bgk",
+		});
+		expect(rvDrifted.ok).toBe(true);
+		if (rvDrifted.ok) {
+			expect(rvDrifted.regime).toBe("gbm_sv_t3_bgk_blend");
+			expect(rvDrifted.diagnostics.driftAnn).toBe(0.1);
+			expect(rvDrifted.diagnostics.monitoringStepYears).toBe(step1m);
+		}
+		const realisticSvi = {
+			a: 0.002,
+			b: 0.04,
+			rho: -0.35,
+			m: 0.0,
+			sigma: 0.1,
+			forward: 95_000,
+			tYears: 7 / 365,
+			observedAtMs: AS_OF_MS - 1_000,
+		};
+		const sviNaiveNearUp = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "one_touch_barrier",
+			touchDir: "up",
+			barrier: 98_000,
+			sviSlice: realisticSvi,
+		});
+		const sviDriftedNearUp = evaluateCryptoDistributionFairValue({
+			...base,
+			contractKind: "one_touch_barrier",
+			touchDir: "up",
+			barrier: 98_000,
+			driftAnn: 0,
+			monitoringStepYears: step1m,
+			barrierPricingMode: "drifted_sv_t3_bgk",
+			sviSlice: realisticSvi,
+		});
+		expect(sviNaiveNearUp.ok && sviDriftedNearUp.ok).toBe(true);
+		if (sviNaiveNearUp.ok && sviDriftedNearUp.ok) {
+			expect(sviDriftedNearUp.regime).toBe("svi_barrier_drifted_sv_t3_bgk");
+			expect(sviDriftedNearUp.diagnostics.naiveReflectionProb).toBeCloseTo(
+				sviNaiveNearUp.pStar,
+				5,
+			);
+			expect(sviDriftedNearUp.pStar).toBeLessThan(sviNaiveNearUp.pStar);
+			expect(sviDriftedNearUp.pStar).toBeLessThan(
+				oneTouchReflectionProb(
+					base.spot,
+					98_000,
+					sviDriftedNearUp.diagnostics.sigmaIv as number,
+					7 / 365,
+					false,
+				),
+			);
+		}
+		const bSviDrifted = evaluateCryptoDistributionFairValue(
+			{
+				...base,
+				contractKind: "one_touch_barrier",
+				touchDir: "down",
+				barrier: 85_000,
+				driftAnn: 0,
+				monitoringStepYears: step1m,
+				barrierPricingMode: "drifted_sv_t3_bgk",
+				sviBracketingSlices: bracketSlices,
+			},
+			{
+				...cryptoDistributionFairValueModel.defaultParams,
+				barrierVolScale: 0.85,
+			},
+		);
+		expect(bSviDrifted.ok).toBe(true);
+		if (bSviDrifted.ok) {
+			expect(bSviDrifted.regime).toBe("svi_interp_barrier_drifted_sv_t3_bgk");
+			expect(bSviDrifted.diagnostics.barrierVolScale).toBe(0.85);
+			expect(bSviDrifted.pStar).toBeLessThan(
+				oneTouchReflectionProb(
+					base.spot,
+					85_000,
+					bSviDrifted.diagnostics.sigmaIv as number,
+					7 / 365,
+					false,
+				),
+			);
+		}
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "one_touch_barrier",
+				touchDir: "up",
+				barrier: 105_000,
+				driftAnn: Number.NaN,
+				barrierPricingMode: "drifted_sv_t3_bgk",
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "invalid_drift",
+		});
+		expect(
+			evaluateCryptoDistributionFairValue({
+				...base,
+				contractKind: "one_touch_barrier",
+				touchDir: "up",
+				barrier: 105_000,
+				monitoringStepYears: -1e-4,
+				barrierPricingMode: "drifted_sv_t3_bgk",
+			}),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_state",
+			detail: "invalid_monitoring_step",
+		});
+		expect(
+			evaluateCryptoDistributionFairValue(
+				{
+					...base,
+					contractKind: "one_touch_barrier",
+					touchDir: "up",
+					barrier: 105_000,
+					barrierPricingMode: "drifted_sv_t3_bgk",
+				},
+				{
+					...cryptoDistributionFairValueModel.defaultParams,
+					barrierVolScale: 0,
+				},
+			),
+		).toMatchObject({
+			ok: false,
+			reason: "invalid_params",
+		});
 	});
 
 	it("handles weather F half-up rounding, negative C, glitch confirmation, dedup, and stale post-peak forecast decay", () => {

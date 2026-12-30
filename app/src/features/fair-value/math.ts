@@ -297,6 +297,205 @@ export function oneTouchGbmProb(
 	);
 }
 
+/** Broadie-Glasserman-Kou (1997) discrete-monitoring continuity constant `-zeta(1/2)/sqrt(2*pi)`. */
+export const BROADIE_GLASSERMAN_KOU_BETA = 0.5825972;
+
+const MAXWELL_BOLTZMANN_QUAD_N = 32;
+const MAXWELL_BOLTZMANN_U_MAX = 6.5;
+
+const MAXWELL_BOLTZMANN_NODES: ReadonlyArray<{
+	readonly u: number;
+	readonly weight: number;
+}> = (() => {
+	const raw: Array<{ u: number; w: number }> = [];
+	let wSum = 0;
+	const normConst = Math.sqrt(2 / Math.PI);
+	for (let i = 0; i < MAXWELL_BOLTZMANN_QUAD_N; i += 1) {
+		const t = (i + 0.5) / MAXWELL_BOLTZMANN_QUAD_N;
+		const u = MAXWELL_BOLTZMANN_U_MAX * t * t;
+		const duDt = 2 * MAXWELL_BOLTZMANN_U_MAX * t;
+		const pdf = normConst * u * u * Math.exp(-0.5 * u * u);
+		const w = (pdf * duDt) / MAXWELL_BOLTZMANN_QUAD_N;
+		raw.push({ u, w });
+		wSum += w;
+	}
+	return Object.freeze(
+		raw.map((entry) =>
+			Object.freeze({
+				u: entry.u,
+				weight: wSum > 0 ? entry.w / wSum : 1 / MAXWELL_BOLTZMANN_QUAD_N,
+			}),
+		),
+	);
+})();
+
+/**
+ * Broadie-Glasserman-Kou (1997) discrete-monitoring barrier log-distance shift:
+ * `|ln(barrier/spot)| + beta * sigmaAnn * sqrt(monitoringStepYears)`.
+ */
+export function broadieGlassermanKouBarrierDistance(
+	spot: number,
+	barrier: number,
+	sigmaAnn: number,
+	monitoringStepYears: number,
+): number {
+	if (
+		Number.isNaN(spot) ||
+		Number.isNaN(barrier) ||
+		Number.isNaN(sigmaAnn) ||
+		Number.isNaN(monitoringStepYears)
+	) {
+		return Number.NaN;
+	}
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(barrier) ||
+		!Number.isFinite(sigmaAnn) ||
+		!Number.isFinite(monitoringStepYears) ||
+		spot <= 0 ||
+		barrier <= 0 ||
+		sigmaAnn <= 0 ||
+		monitoringStepYears < 0
+	) {
+		return 0;
+	}
+	return (
+		Math.abs(Math.log(barrier / spot)) +
+		BROADIE_GLASSERMAN_KOU_BETA * sigmaAnn * Math.sqrt(monitoringStepYears)
+	);
+}
+
+/**
+ * Overflow-free drifted GBM one-touch probability with optional BGK discrete
+ * monitoring shift (`monitoringStepYears >= 0`). Uses the exact identity
+ * `scale - 0.5 * z2^2 === -0.5 * z1^2` with Mill's ratio expansion when `z2 < -8`.
+ */
+export function oneTouchDriftedGbmProb(
+	spot: number,
+	barrier: number,
+	sigmaAnn: number,
+	tYears: number,
+	touchDir: "up" | "down",
+	driftAnn = 0,
+	monitoringStepYears = 0,
+): number {
+	if (
+		Number.isNaN(spot) ||
+		Number.isNaN(barrier) ||
+		Number.isNaN(sigmaAnn) ||
+		Number.isNaN(tYears) ||
+		Number.isNaN(driftAnn) ||
+		Number.isNaN(monitoringStepYears)
+	) {
+		return Number.NaN;
+	}
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(barrier) ||
+		!Number.isFinite(sigmaAnn) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(driftAnn) ||
+		!Number.isFinite(monitoringStepYears) ||
+		spot <= 0 ||
+		barrier <= 0 ||
+		sigmaAnn <= 0 ||
+		tYears <= 0 ||
+		monitoringStepYears < 0
+	) {
+		return 0;
+	}
+	if (touchDir === "up" && spot >= barrier) return 1;
+	if (touchDir === "down" && spot <= barrier) return 1;
+
+	const d = broadieGlassermanKouBarrierDistance(
+		spot,
+		barrier,
+		sigmaAnn,
+		monitoringStepYears,
+	);
+	const vt = sigmaAnn * Math.sqrt(tYears);
+	if (!Number.isFinite(vt) || vt <= 0) return 0;
+
+	const m = driftAnn - 0.5 * sigmaAnn * sigmaAnn;
+	const mDir = touchDir === "up" ? m : -m;
+	const z1 = (-d + mDir * tYears) / vt;
+	const z2 = (-d - mDir * tYears) / vt;
+	const scale = (2 * mDir * d) / (sigmaAnn * sigmaAnn);
+
+	let term2: number;
+	if (z2 < -8) {
+		const invZ2 = 1 / z2;
+		const invZ2Sq = invZ2 * invZ2;
+		term2 =
+			(normPdf(z1) / Math.abs(z2)) * (1 - invZ2Sq + 3 * invZ2Sq * invZ2Sq);
+	} else {
+		term2 = scale > 700 ? 1 : Math.exp(scale) * normCdf(z2);
+	}
+	return clampProb(normCdf(z1) + term2);
+}
+
+/**
+ * Normal-inverse-chi2 scale-mixture one-touch probability with exact unit-variance
+ * Student-t3 return marginals (`U = sqrt(chi2_3)`, `sigmaCond = sigmaAnn / U`),
+ * preserving continuous GBM path physics, drift, BGK monitoring shift, UP/DOWN
+ * asymmetry, and Doob's martingale upper bound `P_up(drift=0) <= spot / barrier`.
+ */
+export function oneTouchStudentT3ScaleMixtureProb(
+	spot: number,
+	barrier: number,
+	sigmaAnn: number,
+	tYears: number,
+	touchDir: "up" | "down",
+	driftAnn = 0,
+	monitoringStepYears = 0,
+): number {
+	if (
+		Number.isNaN(spot) ||
+		Number.isNaN(barrier) ||
+		Number.isNaN(sigmaAnn) ||
+		Number.isNaN(tYears) ||
+		Number.isNaN(driftAnn) ||
+		Number.isNaN(monitoringStepYears)
+	) {
+		return Number.NaN;
+	}
+	if (
+		!Number.isFinite(spot) ||
+		!Number.isFinite(barrier) ||
+		!Number.isFinite(sigmaAnn) ||
+		!Number.isFinite(tYears) ||
+		!Number.isFinite(driftAnn) ||
+		!Number.isFinite(monitoringStepYears) ||
+		spot <= 0 ||
+		barrier <= 0 ||
+		sigmaAnn <= 0 ||
+		tYears <= 0 ||
+		monitoringStepYears < 0
+	) {
+		return 0;
+	}
+	if (touchDir === "up" && spot >= barrier) return 1;
+	if (touchDir === "down" && spot <= barrier) return 1;
+
+	let sum = 0;
+	for (const node of MAXWELL_BOLTZMANN_NODES) {
+		const sigmaCond = sigmaAnn / node.u;
+		if (!Number.isFinite(sigmaCond) || sigmaCond <= 0) continue;
+		sum +=
+			node.weight *
+			oneTouchDriftedGbmProb(
+				spot,
+				barrier,
+				sigmaCond,
+				tYears,
+				touchDir,
+				driftAnn,
+				monitoringStepYears,
+			);
+	}
+	return clampProb(sum);
+}
+
 /** Global minimum total variance at the raw SVI vertex. */
 export function sviVertexMinVariance(params: SviSliceParams): number {
 	const disc = 1 - params.rho * params.rho;

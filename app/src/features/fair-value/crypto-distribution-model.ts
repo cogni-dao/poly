@@ -39,8 +39,10 @@ import {
 	fitRawSviSlice,
 	type HourlyRealizedVarianceBar,
 	type HourlyVarianceSample,
+	oneTouchDriftedGbmProb,
 	oneTouchGbmProb,
 	oneTouchReflectionProb,
+	oneTouchStudentT3ScaleMixtureProb,
 	type SviFitPoint,
 	type SviSliceParams,
 	sviBreedenLitzenbergerAboveProb,
@@ -108,6 +110,9 @@ export interface CryptoDistributionState {
 	readonly expiryAtMs: number;
 	readonly asOfMs: number;
 	readonly diurnalVarianceMultiplier?: number;
+	readonly driftAnn?: number | null;
+	readonly monitoringStepYears?: number | null;
+	readonly barrierPricingMode?: "reflection" | "drifted_sv_t3_bgk";
 	readonly sviSlice?: CryptoSviSliceInput | null;
 	readonly sviBracketingSlices?: CryptoSviBracketingSlicesInput | null;
 }
@@ -122,6 +127,8 @@ export interface CryptoDistributionParams {
 	readonly minDurrlemanG: number;
 	/** Maximum allowed ratio between `sviSlice.tYears` and `rawTYears` (>= 1). */
 	readonly maxSviTimeRatio: number;
+	/** Optional multiplicative variance-risk-premium / vol scaling factor for one-touch barriers (> 0). */
+	readonly barrierVolScale?: number;
 }
 
 export const DEFAULT_CRYPTO_DISTRIBUTION_PARAMS: CryptoDistributionParams =
@@ -155,7 +162,9 @@ function areParamsValid(params: CryptoDistributionParams): boolean {
 		Number.isFinite(params.minDurrlemanG) &&
 		params.minDurrlemanG >= 0 &&
 		Number.isFinite(params.maxSviTimeRatio) &&
-		params.maxSviTimeRatio >= 1
+		params.maxSviTimeRatio >= 1 &&
+		(params.barrierVolScale === undefined ||
+			(Number.isFinite(params.barrierVolScale) && params.barrierVolScale > 0))
 	);
 }
 
@@ -328,13 +337,69 @@ function evaluateSviPath(
 		return fail("arbitrage_surface_violation", bl.detail, state.asOfMs);
 	}
 	const pTouchSide = touchDir === "up" ? bl.prob : 1 - bl.prob;
-	const pStar = clampProb(2 * pTouchSide);
+	const naiveReflectionProb = clampProb(2 * pTouchSide);
+	if (state.barrierPricingMode === "drifted_sv_t3_bgk") {
+		const driftAnn = state.driftAnn ?? 0;
+		const monitoringStepYears = state.monitoringStepYears ?? 0;
+		const volScale = params.barrierVolScale ?? 1;
+		const sigmaIv = Math.sqrt(bl.totalVariance / rawTYears);
+		const sigmaAdj = sigmaIv * volScale;
+		const pGbm = oneTouchDriftedGbmProb(
+			state.spot,
+			barrier,
+			sigmaAdj,
+			rawTYears,
+			touchDir,
+			driftAnn,
+			monitoringStepYears,
+		);
+		const pSvT3 = oneTouchStudentT3ScaleMixtureProb(
+			state.spot,
+			barrier,
+			sigmaAdj,
+			rawTYears,
+			touchDir,
+			driftAnn,
+			monitoringStepYears,
+		);
+		const pStar = clampProb(
+			(1 - params.blendWeightT3) * pGbm + params.blendWeightT3 * pSvT3,
+		);
+		return buildFairValueEstimate({
+			modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+			modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+			vertical: "crypto",
+			pStar,
+			uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+			sigmaLogit: Math.sqrt(bl.totalVariance) * volScale,
+			observedAtMs: Math.min(state.spotObservedAtMs, svi.observedAtMs),
+			asOfMs: state.asOfMs,
+			sourceId: "fair_value:crypto_svi_barrier_drifted_t3_bgk",
+			regime: "svi_barrier_drifted_sv_t3_bgk",
+			diagnostics: {
+				contractKind: state.contractKind,
+				logMoneyness: Number(k.toFixed(6)),
+				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
+				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
+				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				sigmaIv: Number(sigmaIv.toFixed(6)),
+				barrierVolScale: volScale,
+				driftAnn,
+				monitoringStepYears,
+				naiveReflectionProb: Number(naiveReflectionProb.toFixed(6)),
+				...baseProvenance,
+			},
+		});
+	}
 	return buildFairValueEstimate({
 		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
 		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
 		vertical: "crypto",
-		pStar,
-		uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+		pStar: naiveReflectionProb,
+		uncertaintyProb: Math.max(
+			0.005,
+			0.5 * Math.abs(naiveReflectionProb - bsReference),
+		),
 		sigmaLogit: Math.sqrt(bl.totalVariance),
 		observedAtMs: Math.min(state.spotObservedAtMs, svi.observedAtMs),
 		asOfMs: state.asOfMs,
@@ -535,13 +600,69 @@ function evaluateBracketingSviPath(
 		return fail("arbitrage_surface_violation", bl.detail, state.asOfMs);
 	}
 	const pTouchSide = touchDir === "up" ? bl.prob : 1 - bl.prob;
-	const pStar = clampProb(2 * pTouchSide);
+	const naiveReflectionProb = clampProb(2 * pTouchSide);
+	if (state.barrierPricingMode === "drifted_sv_t3_bgk") {
+		const driftAnn = state.driftAnn ?? 0;
+		const monitoringStepYears = state.monitoringStepYears ?? 0;
+		const volScale = params.barrierVolScale ?? 1;
+		const sigmaIv = Math.sqrt(bl.totalVariance / rawTYears);
+		const sigmaAdj = sigmaIv * volScale;
+		const pGbm = oneTouchDriftedGbmProb(
+			state.spot,
+			barrier,
+			sigmaAdj,
+			rawTYears,
+			touchDir,
+			driftAnn,
+			monitoringStepYears,
+		);
+		const pSvT3 = oneTouchStudentT3ScaleMixtureProb(
+			state.spot,
+			barrier,
+			sigmaAdj,
+			rawTYears,
+			touchDir,
+			driftAnn,
+			monitoringStepYears,
+		);
+		const pStar = clampProb(
+			(1 - params.blendWeightT3) * pGbm + params.blendWeightT3 * pSvT3,
+		);
+		return buildFairValueEstimate({
+			modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+			modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+			vertical: "crypto",
+			pStar,
+			uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+			sigmaLogit: Math.sqrt(bl.totalVariance) * volScale,
+			observedAtMs: obsAtMs,
+			asOfMs: state.asOfMs,
+			sourceId: "fair_value:crypto_svi_interp_barrier_drifted_t3_bgk",
+			regime: "svi_interp_barrier_drifted_sv_t3_bgk",
+			diagnostics: {
+				contractKind: state.contractKind,
+				logMoneyness: Number(k.toFixed(6)),
+				durrlemanG: Number(bl.durrlemanG.toFixed(6)),
+				wingMomentSlope: Number(bl.wingMomentSlope.toFixed(6)),
+				totalVariance: Number(bl.totalVariance.toFixed(6)),
+				sigmaIv: Number(sigmaIv.toFixed(6)),
+				barrierVolScale: volScale,
+				driftAnn,
+				monitoringStepYears,
+				naiveReflectionProb: Number(naiveReflectionProb.toFixed(6)),
+				...baseProvenance,
+			},
+		});
+	}
 	return buildFairValueEstimate({
 		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
 		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
 		vertical: "crypto",
-		pStar,
-		uncertaintyProb: Math.max(0.005, 0.5 * Math.abs(pStar - bsReference)),
+		pStar: naiveReflectionProb,
+		uncertaintyProb: Math.max(
+			0.005,
+			0.5 * Math.abs(naiveReflectionProb - bsReference),
+		),
 		sigmaLogit: Math.sqrt(bl.totalVariance),
 		observedAtMs: obsAtMs,
 		asOfMs: state.asOfMs,
@@ -585,6 +706,21 @@ export function evaluateCryptoDistributionFairValue(
 	const diurnalMult = state.diurnalVarianceMultiplier ?? 1;
 	if (!Number.isFinite(diurnalMult) || diurnalMult <= 0) {
 		return fail("invalid_state", "invalid_diurnal_multiplier", state.asOfMs);
+	}
+	if (
+		state.driftAnn !== undefined &&
+		state.driftAnn !== null &&
+		!Number.isFinite(state.driftAnn)
+	) {
+		return fail("invalid_state", "invalid_drift", state.asOfMs);
+	}
+	if (
+		state.monitoringStepYears !== undefined &&
+		state.monitoringStepYears !== null &&
+		(!Number.isFinite(state.monitoringStepYears) ||
+			state.monitoringStepYears < 0)
+	) {
+		return fail("invalid_state", "invalid_monitoring_step", state.asOfMs);
 	}
 
 	const spotCheck = validateCausalTimestamp(
@@ -818,29 +954,97 @@ export function evaluateCryptoDistributionFairValue(
 	} else {
 		const barrier = state.barrier as number;
 		const touchDir = state.touchDir as "up" | "down";
-		const pGbm = oneTouchGbmProb(
-			state.spot,
-			barrier,
-			sigmaEff,
-			tEffYears,
-			touchDir,
-		);
-		const pReflT3 = oneTouchReflectionProb(
-			state.spot,
-			barrier,
-			sigmaEff,
-			tEffYears,
-			true,
-		);
-		bsPoint =
-			(1 - params.blendWeightT3) * pGbm + params.blendWeightT3 * pReflT3;
-		uncertaintyProb = envelopeHalfSpread([
-			oneTouchGbmProb(state.spot, barrier, sShort, tEffYears, touchDir),
-			oneTouchGbmProb(state.spot, barrier, sLong, tEffYears, touchDir),
-			oneTouchReflectionProb(state.spot, barrier, sShort, tEffYears, true),
-			oneTouchReflectionProb(state.spot, barrier, sLong, tEffYears, true),
-		]);
-		regime = "gbm_reflection_t3_blend";
+		if (state.barrierPricingMode === "drifted_sv_t3_bgk") {
+			const driftAnn = state.driftAnn ?? 0;
+			const monitoringStepYears = state.monitoringStepYears ?? 0;
+			const volScale = params.barrierVolScale ?? 1;
+			const sShortAdj = sShort * volScale;
+			const sLongAdj = sLong * volScale;
+			const sigmaEffAdj = sigmaEff * volScale;
+			const pGbm = oneTouchDriftedGbmProb(
+				state.spot,
+				barrier,
+				sigmaEffAdj,
+				tEffYears,
+				touchDir,
+				driftAnn,
+				monitoringStepYears,
+			);
+			const pSvT3 = oneTouchStudentT3ScaleMixtureProb(
+				state.spot,
+				barrier,
+				sigmaEffAdj,
+				tEffYears,
+				touchDir,
+				driftAnn,
+				monitoringStepYears,
+			);
+			bsPoint =
+				(1 - params.blendWeightT3) * pGbm + params.blendWeightT3 * pSvT3;
+			uncertaintyProb = envelopeHalfSpread([
+				oneTouchDriftedGbmProb(
+					state.spot,
+					barrier,
+					sShortAdj,
+					tEffYears,
+					touchDir,
+					driftAnn,
+					monitoringStepYears,
+				),
+				oneTouchDriftedGbmProb(
+					state.spot,
+					barrier,
+					sLongAdj,
+					tEffYears,
+					touchDir,
+					driftAnn,
+					monitoringStepYears,
+				),
+				oneTouchStudentT3ScaleMixtureProb(
+					state.spot,
+					barrier,
+					sShortAdj,
+					tEffYears,
+					touchDir,
+					driftAnn,
+					monitoringStepYears,
+				),
+				oneTouchStudentT3ScaleMixtureProb(
+					state.spot,
+					barrier,
+					sLongAdj,
+					tEffYears,
+					touchDir,
+					driftAnn,
+					monitoringStepYears,
+				),
+			]);
+			regime = "gbm_sv_t3_bgk_blend";
+		} else {
+			const pGbm = oneTouchGbmProb(
+				state.spot,
+				barrier,
+				sigmaEff,
+				tEffYears,
+				touchDir,
+			);
+			const pReflT3 = oneTouchReflectionProb(
+				state.spot,
+				barrier,
+				sigmaEff,
+				tEffYears,
+				true,
+			);
+			bsPoint =
+				(1 - params.blendWeightT3) * pGbm + params.blendWeightT3 * pReflT3;
+			uncertaintyProb = envelopeHalfSpread([
+				oneTouchGbmProb(state.spot, barrier, sShort, tEffYears, touchDir),
+				oneTouchGbmProb(state.spot, barrier, sLong, tEffYears, touchDir),
+				oneTouchReflectionProb(state.spot, barrier, sShort, tEffYears, true),
+				oneTouchReflectionProb(state.spot, barrier, sLong, tEffYears, true),
+			]);
+			regime = "gbm_reflection_t3_blend";
+		}
 	}
 
 	if (
@@ -853,13 +1057,17 @@ export function evaluateCryptoDistributionFairValue(
 		return evaluateSviPath(state, params, rawTYears, diurnalMult, bsPoint);
 	}
 
+	const isDriftedBarrier =
+		state.contractKind === "one_touch_barrier" &&
+		state.barrierPricingMode === "drifted_sv_t3_bgk";
+	const volScaleOut = isDriftedBarrier ? (params.barrierVolScale ?? 1) : 1;
 	return buildFairValueEstimate({
 		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
 		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
 		vertical: "crypto",
 		pStar: bsPoint,
 		uncertaintyProb,
-		sigmaLogit: sigmaEff * Math.sqrt(tEffYears),
+		sigmaLogit: sigmaEff * volScaleOut * Math.sqrt(tEffYears),
 		observedAtMs: Math.min(state.spotObservedAtMs, state.sigmaObservedAtMs),
 		asOfMs: state.asOfMs,
 		sourceId: "fair_value:crypto_distribution",
@@ -871,6 +1079,13 @@ export function evaluateCryptoDistributionFairValue(
 			tEffYears: Number(tEffYears.toFixed(6)),
 			diurnalVarianceMultiplier: diurnalMult,
 			blendWeightT3: params.blendWeightT3,
+			...(isDriftedBarrier
+				? {
+						driftAnn: state.driftAnn ?? 0,
+						monitoringStepYears: state.monitoringStepYears ?? 0,
+						barrierVolScale: volScaleOut,
+					}
+				: {}),
 			issuedAtMs: state.asOfMs,
 			spotObservedAtMs: state.spotObservedAtMs,
 			sigmaObservedAtMs: state.sigmaObservedAtMs,
