@@ -534,7 +534,7 @@ class TestSandboxTapeSync(unittest.TestCase):
             "POLY_TAPE_S3_READ_SECRET": "s",
         }
         with tempfile.TemporaryDirectory() as tmp:
-            for bad in (0, -1, 17, True, False):
+            for bad in (0, -1, 65, True, False):
                 with self.assertRaises(sync.TapeSyncError) as v_err:
                     sync.validate_max_workers(bad)  # type: ignore[arg-type]
                 self.assertEqual(v_err.exception.code, "invalid_request")
@@ -577,7 +577,7 @@ class TestSandboxTapeSync(unittest.TestCase):
             }
             sync.make_s3_client(cfg)
             default_cfg = dict(captured["config"])  # type: ignore[arg-type]
-            sync.make_s3_client(cfg, max_workers=16)
+            sync.make_s3_client(cfg, max_workers=64)
             max_cfg = dict(captured["config"])  # type: ignore[arg-type]
         finally:
             for k, v in orig.items():
@@ -588,8 +588,8 @@ class TestSandboxTapeSync(unittest.TestCase):
 
         self.assertEqual(captured["service"], "s3")
         self.assertEqual(default_cfg["retries"], {"max_attempts": 2, "mode": "standard"})
-        self.assertEqual(default_cfg["max_pool_connections"], max(16, sync.DEFAULT_MAX_WORKERS + 4))
-        self.assertEqual(max_cfg["max_pool_connections"], 20)
+        self.assertEqual(default_cfg["max_pool_connections"], max(32, sync.DEFAULT_MAX_WORKERS + 8))
+        self.assertEqual(max_cfg["max_pool_connections"], 72)
 
     def test_protected_root_survives_lru_and_emergency_eviction(self) -> None:
         now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
@@ -638,6 +638,161 @@ class TestSandboxTapeSync(unittest.TestCase):
                 with self.assertRaises(sync.TapeSyncError) as err:
                     sync.normalize_protected_root(bad, out_dir)
                 self.assertEqual(err.exception.code, "invalid_request")
+
+    def test_download_object_uses_get_object_stream_closes_body_and_retries_truncation(self) -> None:
+        class FakeBody:
+            def __init__(self, chunks: list[bytes], raise_exc: Exception | None = None) -> None:
+                self._chunks = chunks
+                self._raise_exc = raise_exc
+                self.closed = False
+
+            def iter_chunks(self, chunk_size: int = 65536):
+                for ch in self._chunks:
+                    yield ch
+                if self._raise_exc is not None:
+                    raise self._raise_exc
+
+            def close(self) -> None:
+                self.closed = True
+
+        bodies: list[FakeBody] = []
+
+        class GetObjectClient:
+            def __init__(self) -> None:
+                self.get_calls = 0
+                self.download_calls = 0
+
+            def get_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
+                self.get_calls += 1
+                if self.get_calls == 1:
+                    body = FakeBody([b"ab"])  # truncated: expected 5 bytes
+                elif self.get_calls == 2:
+                    body = FakeBody([b"abc"], raise_exc=ConnectionResetError("reset"))
+                else:
+                    body = FakeBody([b"abc", b"de"])
+                bodies.append(body)
+                return {"Body": body}
+
+            def download_file(self, *_args, **_kwargs) -> None:
+                self.download_calls += 1
+                raise AssertionError("download_file should not be called when get_object exists")
+
+        client = GetObjectClient()
+        sleeps: list[float] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / ".a.parquet.part"
+            sync.download_object_with_retry(
+                client,
+                "tape-bucket",
+                "preview/b1/data/a.parquet",
+                tmp_path,
+                expected_size=5,
+                max_attempts=4,
+                base_delay_s=0.1,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda: 0.0,
+            )
+            self.assertEqual(client.get_calls, 3)
+            self.assertEqual(client.download_calls, 0)
+            self.assertTrue(all(b.closed for b in bodies))
+            self.assertEqual(tmp_path.read_bytes(), b"abcde")
+            self.assertEqual(len(sleeps), 2)
+
+            # Truncation exhausting max_attempts deletes .part and raises OSError.
+            always_short = FakeBody([b"x"])
+
+            class ShortClient:
+                def get_object(self, **_kwargs) -> dict:
+                    return {"Body": always_short}
+
+            fail_path = Path(tmp) / ".b.parquet.part"
+            with self.assertRaises(OSError):
+                sync.download_object_with_retry(
+                    ShortClient(),
+                    "tape-bucket",
+                    "k",
+                    fail_path,
+                    expected_size=10,
+                    max_attempts=2,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(fail_path.exists())
+            self.assertTrue(always_short.closed)
+
+    def test_list_env_objects_fans_out_common_prefixes_and_falls_back_flat(self) -> None:
+        barrier = threading.Barrier(2, timeout=5.0)
+        lock = threading.Lock()
+        calls: list[dict] = []
+
+        class DelimitedClient:
+            def list_objects_v2(self, **kwargs):
+                with lock:
+                    calls.append(kwargs)
+                if kwargs.get("Delimiter") == "/":
+                    return {
+                        "CommonPrefixes": [{"Prefix": "preview/b2/"}, {"Prefix": "preview/b1/"}],
+                        "IsTruncated": False,
+                    }
+                prefix = kwargs["Prefix"]
+                # Deadlocks if per-boot listings do not run concurrently.
+                barrier.wait()
+                return {
+                    "Contents": [
+                        {
+                            "Key": f"{prefix}data/a.parquet",
+                            "Size": 10,
+                            "LastModified": "2026-12-23T01:00:00Z",
+                        }
+                    ],
+                    "IsTruncated": False,
+                }
+
+        objs = sync.list_env_objects(DelimitedClient(), "tape-bucket", "preview/", max_workers=4)
+        self.assertEqual(
+            [o["Key"] for o in objs],
+            ["preview/b1/data/a.parquet", "preview/b2/data/a.parquet"],
+        )
+        self.assertEqual(len(calls), 3)
+
+        flat_client = FakeS3Client(
+            [
+                {
+                    "Contents": [
+                        {
+                            "Key": "preview/flat/data/x.parquet",
+                            "Size": 7,
+                            "LastModified": "2026-12-23T01:00:00Z",
+                        }
+                    ],
+                    "IsTruncated": False,
+                }
+            ]
+        )
+        flat_objs = sync.list_env_objects(flat_client, "tape-bucket", "preview/", max_workers=4)
+        self.assertEqual([o["Key"] for o in flat_objs], ["preview/flat/data/x.parquet"])
+        self.assertEqual(len(flat_client.calls), 1)
+        self.assertEqual(flat_client.calls[0].get("Delimiter"), "/")
+
+    def test_cli_max_workers_accepts_valid_and_rejects_out_of_range(self) -> None:
+        env = {
+            "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+            "POLY_TAPE_S3_BUCKET": "tape-bucket",
+            "POLY_TAPE_S3_READ_KEY_ID": "key",
+            "POLY_TAPE_S3_READ_SECRET": "secret",
+        }
+        client = FakeS3Client([{"Contents": [], "IsTruncated": False}])
+        rc_ok = sync.run_cli(
+            ["list", "--env-prefix", "preview/", "--since-hours", "0", "--max-workers", "32"],
+            env=env,
+            client_factory=lambda _cfg: client,
+        )
+        self.assertEqual(rc_ok, 0)
+        rc_bad = sync.run_cli(
+            ["list", "--env-prefix", "preview/", "--since-hours", "0", "--max-workers", "65"],
+            env=env,
+            client_factory=lambda _cfg: client,
+        )
+        self.assertEqual(rc_bad, 1)
 
 
 if __name__ == "__main__":

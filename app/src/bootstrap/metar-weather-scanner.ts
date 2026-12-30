@@ -45,6 +45,9 @@ export interface MetarWeatherScannerSnapshot {
 	readonly scanComplete: boolean;
 	readonly candidates: readonly MetarWeatherRankedCandidate[];
 	readonly readAtMs: number;
+	readonly warnings: readonly string[];
+	readonly pagesFetched?: number | undefined;
+	readonly eventsScanned?: number | undefined;
 }
 
 export interface MetarWeatherScannerService {
@@ -70,11 +73,17 @@ export function createMetarWeatherScannerService(args: {
 		readonly items: readonly MetarWeatherUniverseItem[];
 		readonly scanComplete: boolean;
 		readonly readAtMs: number;
+		readonly warnings: readonly string[];
+		readonly pagesFetched?: number | undefined;
+		readonly eventsScanned?: number | undefined;
 	} | null = null;
 	let inFlight: Promise<{
 		readonly items: readonly MetarWeatherUniverseItem[];
 		readonly scanComplete: boolean;
 		readonly readAtMs: number;
+		readonly warnings: readonly string[];
+		readonly pagesFetched?: number | undefined;
+		readonly eventsScanned?: number | undefined;
 	}> | null = null;
 
 	const readCachedUniverse = async () => {
@@ -90,6 +99,13 @@ export function createMetarWeatherScannerService(args: {
 					items: res.items,
 					scanComplete: res.scanComplete,
 					readAtMs: res.readAtMs,
+					warnings: res.warnings,
+					...(res.pagesFetched !== undefined
+						? { pagesFetched: res.pagesFetched }
+						: {}),
+					...(res.eventsScanned !== undefined
+						? { eventsScanned: res.eventsScanned }
+						: {}),
 				};
 				if (res.items.length > 0 || cached === null) {
 					cached = next;
@@ -161,6 +177,13 @@ export function createMetarWeatherScannerService(args: {
 					scanComplete: ranked.scanComplete,
 					candidates,
 					readAtMs: universe.readAtMs,
+					warnings: universe.warnings,
+					...(universe.pagesFetched !== undefined
+						? { pagesFetched: universe.pagesFetched }
+						: {}),
+					...(universe.eventsScanned !== undefined
+						? { eventsScanned: universe.eventsScanned }
+						: {}),
 				},
 			};
 		},
