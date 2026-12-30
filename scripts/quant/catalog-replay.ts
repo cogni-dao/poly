@@ -74,6 +74,7 @@ import { mean, pairedDifference, pairingLine } from "./planner-replay-lib";
 import {
 	normalizeAndResolveMetarSelectorVersion,
 	normalizeAndResolveRewardsSelectorVersion,
+	normalizeCryptoFairMode,
 	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
@@ -110,6 +111,7 @@ interface Args {
 	simMergeGasUsd: number;
 	rewardsSelector: string | null;
 	metarSelector: string | null;
+	cryptoFairMode: string | null;
 }
 
 const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
@@ -208,6 +210,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		simMergeGasUsd: 0,
 		rewardsSelector: null,
 		metarSelector: null,
+		cryptoFairMode: null,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -253,6 +256,7 @@ export function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--sim-merge-gas-usd") a.simMergeGasUsd = Number(v());
 		else if (k === "--rewards-selector") a.rewardsSelector = v();
 		else if (k === "--metar-selector") a.metarSelector = v();
+		else if (k === "--crypto-fair-mode") a.cryptoFairMode = v();
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
@@ -799,6 +803,15 @@ async function main(): Promise<void> {
 	if (!isMetarLock && args.metarSelector !== null) {
 		throw new Error("--metar-selector requires --algorithm-id poly.metar-lock");
 	}
+	if ((isRewardsMaker || isMetarLock) && args.cryptoFairMode !== null) {
+		throw new Error(
+			"--crypto-fair-mode requires --algorithm-id poly.market-maker.two-sided",
+		);
+	}
+	const cliCryptoFairMode =
+		args.cryptoFairMode !== null
+			? normalizeCryptoFairMode(args.cryptoFairMode)
+			: null;
 	const cliMetarSelectorDefault =
 		isMetarLock && args.metarSelector !== null
 			? (() => {
@@ -866,10 +879,21 @@ async function main(): Promise<void> {
 				`arm "${spec}" requires rewardsBand when using --rewards-selector`,
 			);
 		}
+		const cryptoFairMode =
+			resolved.cryptoFairMode ?? cliCryptoFairMode ?? undefined;
+		if (
+			cryptoFairMode !== undefined &&
+			(resolved.config as { engineVersion?: unknown }).engineVersion !== "v3"
+		) {
+			throw new Error(
+				`arm "${spec}" requires engineVersion="v3" when using --crypto-fair-mode`,
+			);
+		}
 		return {
 			spec,
 			...resolved,
 			...(rewardsSelector ? { rewardsSelector } : {}),
+			...(cryptoFairMode !== undefined ? { cryptoFairMode } : {}),
 		};
 	});
 	const anyRewardsBand =

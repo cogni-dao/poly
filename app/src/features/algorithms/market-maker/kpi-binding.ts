@@ -127,7 +127,7 @@ export function buildPortfolioNetPnlKpiPayload(billingAccountId: string): {
 			title: isProdFlagship
 				? "Portfolio live 7d net P&L"
 				: `Portfolio live 7d net P&L (${billingAccountId.slice(0, 8)})`,
-			content: `Numerator: settlement + sell proceeds minus buy cost and fees (\`usdc\`) summed across all non-null \`algorithm_id\` live ledger rows on billing account \`${billingAccountId}\` via \`poly.algorithm-net-pnl@1\` (\`algorithm_id="all"\`, \`mode="live"\`, [portfolio-net-pnl-design](https://poly.cognidao.org/knowledge/portfolio-net-pnl-design)). Denominator: none; unit \`usdc\`. Window: half-open \`[T - 7d, T)\` keyed by \`resolved_at\`. Exclusions: paper rows, legacy rows with \`algorithm_id IS NULL\`, unrealized open marks, Liquidity Rewards (\`poly-rewards-usdc-7d\`), and \`MAKER_REBATE\` (\`bug.5232\`). Source: \`poly_copy_trade_fills\` and \`poly_market_outcomes\`.`,
+			content: `Numerator: settlement + sell proceeds minus buy cost and fees (\`usdc\`) summed across all non-null \`algorithm_id\` live ledger rows on billing account \`${billingAccountId}\` via \`poly.algorithm-net-pnl@1\` (\`algorithm_id="all"\`, \`mode="live"\`, [independent-paper-pnl-design](https://poly.cognidao.org/knowledge/independent-paper-pnl-design)). Denominator: none; unit \`usdc\`. Window: half-open \`[T - 7d, T)\` keyed by \`resolved_at\`. Exclusions: paper rows, legacy rows with \`algorithm_id IS NULL\`, unrealized open marks, Liquidity Rewards (\`poly-rewards-usdc-7d\`), and \`MAKER_REBATE\` (\`bug.5232\`). Source: \`poly_copy_trade_fills\` and \`poly_market_outcomes\`.`,
 			useWhen:
 				"Checking goal-dao-profit 7-day realized live net P&L across all algorithm families alongside maker-net-pnl-7d.",
 			entryType: "metric",

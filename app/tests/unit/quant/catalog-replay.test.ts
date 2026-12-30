@@ -51,6 +51,9 @@ import {
 } from "../../../../scripts/quant/catalog-replay-lib";
 import {
 	AWC_METAR_STREAM_KEY,
+	BINANCE_SPOT_STREAM_KEY,
+	type BinanceKlineTuple,
+	DERIBIT_OPTIONS_STREAM_KEY,
 	KALSHI_ORDERBOOK_STREAM_KEY,
 } from "../../../../scripts/quant/external-signals";
 import {
@@ -10146,5 +10149,300 @@ describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434
 		expect(adv.next_boot_start_ns_str).toBe("1766286400000000789");
 		const prof = await client.replayProfile?.();
 		expect(prof).toEqual({ query_s: 0.1 });
+	});
+
+	it("wires opt-in cryptoFairMode (bs_iv & rv_svi_total_var_ensemble) with ABSENT_IS_OLD control and scheduledEndDateIso", async () => {
+		const cliParsed = parseArgs([
+			"--roots",
+			"/tmp/r",
+			"--config",
+			"poly-maker-intelligent",
+			"--crypto-fair-mode",
+			"rv_svi_total_var_ensemble",
+		]);
+		expect(cliParsed.cryptoFairMode).toBe("rv_svi_total_var_ensemble");
+
+		const startMs = Date.parse("2026-12-30T04:00:00Z");
+		const endMs = startMs + 5_000;
+		const scheduledExpiryIso = "2026-12-31T17:00:00Z";
+		const laggedClosedIso = "2026-12-31T20:15:00Z";
+		const barMs = 5 * 60_000;
+		const klineCount = 48 * 12;
+		const klineStart = Math.floor(startMs / barMs) * barMs - klineCount * barMs;
+		const btcKlines: BinanceKlineTuple[] = Array.from(
+			{ length: klineCount },
+			(_, i) => {
+				const openMs = klineStart + i * barMs;
+				const close = 90_000 + (i % 2 === 0 ? 180 : -180);
+				return [openMs, openMs + barMs - 1, close] as const;
+			},
+		);
+		const makeStrikes = (baseIv: number) =>
+			[80_000, 84_000, 87_000, 90_000, 93_000, 96_000, 100_000].map(
+				(strike) => [
+					strike,
+					strike < 90_000 ? "P" : "C",
+					(baseIv + Math.abs(Math.log(strike / 90_000)) * 60) / 100,
+					0.05,
+					0.06,
+					0.055,
+					100,
+				],
+			);
+
+		const btcMeta: CatalogReplayMeta = {
+			startMs,
+			endMs,
+			externalSignals: {
+				[BINANCE_SPOT_STREAM_KEY]: {
+					BTCUSDT: [
+						{
+							atMs: startMs,
+							obsTimeMs: startMs,
+							payload: {
+								bid_price: 89_995,
+								ask_price: 90_005,
+								bid_qty: 1,
+								ask_qty: 1,
+								mid_price: 90_000,
+							},
+						},
+					],
+				},
+				[DERIBIT_OPTIONS_STREAM_KEY]: {
+					"BTC:31DEC26": [
+						{
+							atMs: startMs,
+							obsTimeMs: startMs,
+							payload: {
+								currency: "BTC",
+								expiry: "31DEC26",
+								expiry_ms: Date.parse("2026-12-31T08:00:00Z"),
+								underlying_price: 90_000,
+								strikes: makeStrikes(56),
+							},
+						},
+					],
+					"BTC:2JAN27": [
+						{
+							atMs: startMs,
+							obsTimeMs: startMs,
+							payload: {
+								currency: "BTC",
+								expiry: "2JAN27",
+								expiry_ms: Date.parse("2027-01-02T08:00:00Z"),
+								underlying_price: 90_000,
+								strikes: makeStrikes(60),
+							},
+						},
+					],
+				},
+			},
+			binanceKlines: { BTCUSDT: btcKlines },
+			markets: [
+				{
+					conditionId: COND,
+					eventSlug: "bitcoin-above-on-december-31",
+					marketSlug: "bitcoin-above-90000-on-december-31",
+					question:
+						"Will the price of Bitcoin be above $90,000 on December 31, 2026?",
+					sport: "bitcoin", // Mirrors _infer_sport() pitfall — must NOT block crypto parsing.
+					marketType: "moneyline",
+					gameStartTime: null,
+					endDateIso: laggedClosedIso,
+					scheduledEndDateIso: scheduledExpiryIso,
+					tickSize: 0.01,
+					minOrderShares: 5,
+					minOrderUsdc: 1,
+					winnerTokenId: null,
+					tokens: [
+						{ tokenId: TOK_A, outcome: "Yes" },
+						{ tokenId: TOK_B, outcome: "No" },
+					],
+					feeRateBps: 0,
+					negRisk: false,
+					acceptingOrders: true,
+				},
+			],
+		};
+
+		const ctrl = resolveReplayConfig(
+			"poly-maker-intelligent,entryPhase=always_open_until_expiry,maxFeedAgeMs=5000",
+		);
+		const bsArm = resolveReplayConfig(
+			"poly-maker-intelligent,entryPhase=always_open_until_expiry,maxFeedAgeMs=5000,cryptoFairMode=bs_iv",
+		);
+		const ensArm = resolveReplayConfig(
+			"poly-maker-intelligent,entryPhase=always_open_until_expiry,maxFeedAgeMs=5000,cryptoFairMode=rv_svi_total_var_ensemble",
+		);
+		expect(bsArm.hash).toBe(ctrl.hash);
+		expect(ensArm.hash).toBe(ctrl.hash);
+
+		let curMs = startMs;
+		let seq = 0;
+		const placedByArm = new Map<string, number>();
+		const fillsByArm = new Map<string, CatalogBatchCommand["op"][]>();
+		const ordersByArm = new Map<string, PaperOrderReceipt[]>();
+		const pendingFills = new Map<string, PaperOrderReceipt[]>();
+		const books = {
+			[`${COND}-${TOK_A}.POLYMARKET`]: {
+				bid: 0.44,
+				ask: 0.46,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${COND}-${TOK_B}.POLYMARKET`]: {
+				bid: 0.54,
+				ask: 0.56,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+		};
+		const mockClient: CatalogReplayClient = {
+			async advance(untilMs) {
+				curMs = untilMs;
+				const fillsResp: Record<
+					string,
+					{ status: number; cursor: number; events: never[] }
+				> = {};
+				const openResp: Record<
+					string,
+					{ status: number; orders: PaperOrderReceipt[] }
+				> = {};
+				for (const aid of ["arm-0", "arm-1", "arm-2"]) {
+					openResp[aid] = { status: 200, orders: ordersByArm.get(aid) ?? [] };
+					fillsResp[aid] = { status: 200, cursor: 0, events: [] };
+				}
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "crypto-root",
+					paperBootId: "crypto-boot-1",
+					exhausted: curMs >= endMs,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					books,
+					open_orders: openResp,
+					fills: fillsResp,
+				};
+			},
+			async state() {
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "crypto-root",
+					paperBootId: "crypto-boot-1",
+					exhausted: false,
+					subscribed: [],
+					books,
+				};
+			},
+			async commandsBatch(cmds) {
+				return {
+					boot_id: "crypto-root",
+					results: cmds.map((c, idx) => {
+						if (c.op === "place_maker") {
+							seq += 1;
+							const aid = c.request.account_id;
+							placedByArm.set(aid, (placedByArm.get(aid) ?? 0) + 1);
+							const rec: PaperOrderReceipt = {
+								order_id: `o-${seq}`,
+								client_order_id: c.request.client_order_id,
+								status: "filled",
+								filled_size_usdc: c.request.limit_price * 5,
+								fill_price: c.request.limit_price,
+								total_shares: 5,
+								submitted_at: new Date(curMs).toISOString(),
+								bootId: "crypto-boot-1",
+								attributes: {
+									tokenId: c.request.token_id,
+									price: c.request.limit_price,
+									originalSize: 5,
+									sizeMatched: 5,
+									side: c.request.side ?? "BUY",
+								},
+							};
+							const arr = ordersByArm.get(aid) ?? [];
+							arr.push(rec);
+							ordersByArm.set(aid, arr);
+							const pf = pendingFills.get(aid) ?? [];
+							pf.push(rec);
+							pendingFills.set(aid, pf);
+							const ops = fillsByArm.get(aid) ?? [];
+							ops.push("place_maker");
+							fillsByArm.set(aid, ops);
+							return {
+								index: idx,
+								op: "place_maker" as const,
+								status: 200,
+								boot_id: "crypto-root",
+								body: rec,
+							};
+						}
+						return {
+							index: idx,
+							op: c.op,
+							status: 404,
+							boot_id: "crypto-root",
+							detail: "noop",
+						};
+					}),
+				};
+			},
+			async placeMaker() {
+				throw new Error("unused");
+			},
+			async cancel() {
+				return true;
+			},
+			async orders() {
+				return [];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+		};
+
+		const report = await runCatalogReplay(
+			mockClient,
+			btcMeta,
+			[
+				{ spec: "ctrl", hash: ctrl.hash, config: ctrl.config },
+				{
+					spec: "bs_iv",
+					hash: bsArm.hash,
+					config: bsArm.config,
+					cryptoFairMode: bsArm.cryptoFairMode,
+				},
+				{
+					spec: "rv_svi_total_var_ensemble",
+					hash: ensArm.hash,
+					config: ensArm.config,
+					cryptoFairMode: ensArm.cryptoFairMode,
+				},
+			],
+			realPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+
+		expect(report.health.accountFaults).toBe(0);
+		expect(placedByArm.get("arm-0") ?? 0).toBe(0);
+		expect(report.arms[0]?.result.fills.length).toBe(0);
+		expect(placedByArm.get("arm-1") ?? 0).toBeGreaterThan(0);
+		expect(report.arms[1]?.result.fills.length).toBeGreaterThan(0);
+		expect(placedByArm.get("arm-2") ?? 0).toBeGreaterThan(0);
+		expect(report.arms[2]?.result.fills.length).toBeGreaterThan(0);
 	});
 });

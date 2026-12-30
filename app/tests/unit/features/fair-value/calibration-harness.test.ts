@@ -368,6 +368,24 @@ describe("Anti-false-kill scoped calibration verdicts", () => {
 		expect(partialFit.devPairedObsUsed).toBe(15);
 		expect(partialFit.usedFallback).toBe(true);
 		expect(partialFit.weightA).toBe(0.5);
+
+		// Non-finite blended modelProb falls back to primary and never pushes NaN.
+		const nanFit = fitDevScalarWeightBlend(
+			partialCandidates.slice(0, 30),
+			(obs, w) => ({
+				eventId: `pt-${String(obs.i).padStart(4, "0")}`,
+				marketId: `pm-${obs.i}`,
+				eventEndMs: baseMs + obs.i * 86_400_000,
+				modelProb: w < 1 && obs.i === 20 ? Number.NaN : obs.y === 1 ? 0.7 : 0.3,
+				marketProb: 0.5,
+				outcome: obs.y,
+			}),
+			{ objective: "brier", minDevEvents: 10 },
+		);
+		expect(nanFit.observations.every((o) => Number.isFinite(o.modelProb))).toBe(
+			true,
+		);
+		expect(nanFit.fallbackObsCount).toBeGreaterThanOrEqual(1);
 	});
 });
 

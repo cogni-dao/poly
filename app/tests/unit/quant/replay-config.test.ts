@@ -128,4 +128,36 @@ describe("scripts/quant/replay-config (task.1791071368)", () => {
 			expect(() => resolveReplayConfig(badSpec), badSpec).toThrow();
 		}
 	});
+
+	it("strips replay-only cryptoFairMode with RIGHT_IDENTITY hash invariance and requires v3", () => {
+		const base = resolveReplayConfig("poly-maker-intelligent");
+		const bs = resolveReplayConfig(
+			"poly-maker-intelligent,cryptoFairMode=bs_iv",
+		);
+		const ens = resolveReplayConfig(
+			"poly-maker-intelligent,cryptoFairMode=rv_svi_total_var_ensemble",
+		);
+		const off = resolveReplayConfig(
+			"poly-maker-intelligent,cryptoFairMode=off",
+		);
+		expect(base.cryptoFairMode).toBeUndefined();
+		expect(bs.cryptoFairMode).toBe("bs_iv");
+		expect(ens.cryptoFairMode).toBe("rv_svi_total_var_ensemble");
+		expect(off.cryptoFairMode).toBeUndefined();
+		expect(bs.hash).toBe(base.hash);
+		expect(ens.hash).toBe(base.hash);
+		expect(off.hash).toBe(base.hash);
+		expect("cryptoFairMode" in ens.config).toBe(false);
+		expect("cryptoFairMode" in ens.overrides).toBe(false);
+
+		for (const badSpec of [
+			"poly-maker-core,cryptoFairMode=bs_iv",
+			"poly-maker-rewards,cryptoFairMode=rv_svi_total_var_ensemble",
+			"poly-maker-intelligent,cryptoFairMode=bogus",
+			"poly-maker-intelligent,cryptoFairMode=unset",
+			"poly-maker-intelligent,cryptoFairMode=true",
+		]) {
+			expect(() => resolveReplayConfig(badSpec), badSpec).toThrow();
+		}
+	});
 });

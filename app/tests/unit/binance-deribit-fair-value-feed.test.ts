@@ -1548,4 +1548,270 @@ describe("BinanceDeribitFairValueFeed opt-in rv_svi_total_var_ensemble mode", ()
 		).toHaveLength(0);
 		feed.close();
 	});
+
+	it("handles klines 429 (60s cap) and 418 (binance_klines_418, Retry-After 120s honored & 999999s capped to 600s)", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const runCase = async (status: number, retryAfter: string) => {
+			const logger = makeFakeLogger();
+			let calls = 0;
+			const feed = createBinanceDeribitFairValueFeed({
+				enabled: true,
+				pricingMode: "rv_svi_total_var_ensemble",
+				ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+				logger,
+				now: () => nowMs,
+				random: () => 0,
+				registerCoalesceMs: 0,
+				rvLookbackDays: 2,
+				webSocketFactory: (url) => new FakeWebSocket(url),
+				fetchImpl: vi.fn(async (rawUrl: string) => {
+					if (rawUrl.includes("/api/v3/klines")) {
+						calls += 1;
+						return new Response("limited", {
+							status,
+							headers: { "retry-after": retryAfter },
+						});
+					}
+					return makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+				}) as unknown as typeof fetch,
+			});
+			const sub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+			await vi.advanceTimersByTimeAsync(0);
+			const log = logger.warnLines.find(
+				(l) =>
+					l.error_code ===
+					(status === 418 ? "binance_klines_418" : "binance_klines_429"),
+			);
+			expect(log).toBeDefined();
+			expect(calls).toBe(1);
+			return { feed, sub, log, getCalls: () => calls };
+		};
+
+		const c429 = await runCase(429, "120");
+		expect(c429.log?.retry_after_ms).toBe(60_000);
+		c429.sub.stop();
+		c429.feed.close();
+
+		const c418Exact = await runCase(418, "120");
+		expect(c418Exact.log?.retry_after_ms).toBe(120_000);
+		nowMs += 119_000;
+		await vi.advanceTimersByTimeAsync(119_000);
+		expect(c418Exact.getCalls()).toBe(1);
+		nowMs += 1_000;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(c418Exact.getCalls()).toBe(2);
+		c418Exact.sub.stop();
+		c418Exact.feed.close();
+
+		const c418Cap = await runCase(418, "999999");
+		expect(c418Cap.log?.retry_after_ms).toBe(600_000);
+		c418Cap.sub.stop();
+		c418Cap.feed.close();
+	});
+
+	it("fails closed on >2 MiB klines response and stale RV", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const oversizedLogger = makeFakeLogger();
+		const oversizedFeed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger: oversizedLogger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			webSocketFactory: (url) => new FakeWebSocket(url),
+			fetchImpl: vi.fn(async (rawUrl: string) => {
+				if (rawUrl.includes("/api/v3/klines")) {
+					return new Response("x", {
+						status: 200,
+						headers: {
+							"content-type": "application/json",
+							"content-length": String(2 * 1024 * 1024 + 10),
+						},
+					});
+				}
+				return makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+			}) as unknown as typeof fetch,
+		});
+		const oversizedSub = oversizedFeed.register(
+			"0xbtc1",
+			BTC_DIGITAL_MARKET,
+			() => {},
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(
+			oversizedLogger.warnLines.some(
+				(l) => l.error_code === "binance_klines_response_too_large",
+			),
+		).toBe(true);
+		expect(oversizedSub.current()).toBeNull();
+		oversizedSub.stop();
+		oversizedFeed.close();
+
+		const sockets: FakeWebSocket[] = [];
+		let failKlines = false;
+		const staleFeed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger: makeFakeLogger(),
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			maxIvAgeMs: 180_000,
+			maxRvAgeMs: 20_000,
+			binanceKlinesPollMs: 300_000,
+			deribitPollMs: 5_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn(async (rawUrl: string) => {
+				if (rawUrl.includes("/api/v3/klines")) {
+					return failKlines
+						? new Response("err", { status: 500 })
+						: makeJsonResponse(makeSynthetic5mKlines(nowMs, 48, 90_000));
+				}
+				return makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+			}) as unknown as typeof fetch,
+		});
+		const staleSub = staleFeed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.open();
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(staleSub.current()?.sourceId).toBe(
+			BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+		);
+
+		failKlines = true;
+		nowMs += 25_000;
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(staleSub.current()).toBeNull();
+		staleSub.stop();
+		staleFeed.close();
+	});
+
+	it("clears surface/SVI caches on stopAllTransport and guards rapid resubscribe-during-abort races", async () => {
+		vi.useFakeTimers();
+		const nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		let deribitCalls = 0;
+		let klinesCalls = 0;
+		let dropDeribit = false;
+		let holdFirstStaleKlines: ((r: Response) => void) | null = null;
+		let holdFirstStaleDeribit: ((r: Response) => void) | null = null;
+		let holdMode = false;
+		const logger = makeFakeLogger();
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			deribitPollMs: 60_000,
+			binanceKlinesPollMs: 60_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn((rawUrl: string) => {
+				if (rawUrl.includes("/api/v3/klines")) {
+					klinesCalls += 1;
+					if (holdMode && holdFirstStaleKlines === null) {
+						return new Promise<Response>((resolve) => {
+							holdFirstStaleKlines = resolve;
+						});
+					}
+					return Promise.resolve(
+						makeJsonResponse(makeSynthetic5mKlines(nowMs, 48, 90_000)),
+					);
+				}
+				deribitCalls += 1;
+				if (holdMode && holdFirstStaleDeribit === null) {
+					return new Promise<Response>((resolve) => {
+						holdFirstStaleDeribit = resolve;
+					});
+				}
+				if (dropDeribit) {
+					return Promise.resolve(new Response("down", { status: 503 }));
+				}
+				return Promise.resolve(
+					makeJsonResponse(makeRichDeribitPayload("BTC", nowMs)),
+				);
+			}) as unknown as typeof fetch,
+		});
+
+		const sub1 = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws1 = sockets[0];
+		if (!ws1) throw new Error("expected first socket");
+		ws1.open();
+		ws1.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub1.current()?.sourceId).toBe(
+			BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+		);
+
+		// Unsubscribe clears cached surface/SVI -> resubscribe with failing Deribit stays null.
+		sub1.stop();
+		dropDeribit = true;
+		const sub2 = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected second socket");
+		ws2.open();
+		ws2.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub2.current()).toBeNull();
+		sub2.stop();
+
+		// Rapid unsubscribe -> resubscribe while stale fetches ignore abort and return 418/500 later.
+		dropDeribit = false;
+		holdMode = true;
+		const prevDeribitCalls = deribitCalls;
+		const prevKlinesCalls = klinesCalls;
+		const sub3 = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(holdFirstStaleDeribit).not.toBeNull();
+		expect(holdFirstStaleKlines).not.toBeNull();
+
+		sub3.stop();
+		const sub4 = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		// Resolve stale generation fetches with 418 / 503; must neither backoff nor block fresh gen polls.
+		holdFirstStaleDeribit?.(
+			new Response("stale", { status: 429, headers: { "retry-after": "60" } }),
+		);
+		holdFirstStaleKlines?.(
+			new Response("stale", { status: 418, headers: { "retry-after": "600" } }),
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(deribitCalls).toBeGreaterThanOrEqual(prevDeribitCalls + 2);
+		expect(klinesCalls).toBeGreaterThanOrEqual(prevKlinesCalls + 2);
+		expect(
+			logger.warnLines.filter((l) => l.error_code === "binance_klines_418"),
+		).toHaveLength(0);
+		const ws4 = sockets[sockets.length - 1];
+		if (!ws4) throw new Error("expected fourth socket");
+		ws4.open();
+		ws4.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub4.current()?.sourceId).toBe(
+			BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+		);
+		sub4.stop();
+		feed.close();
+	});
 });
