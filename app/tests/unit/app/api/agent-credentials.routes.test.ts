@@ -472,6 +472,28 @@ describe("rotate + confirm + revoke", () => {
 		).toBe(404);
 		expect((await ping(other.apiKey)).status).toBe(200);
 
+		const rawRevoke = (rawBody: string) => {
+			setHeaders(`Bearer ${mine.apiKey}`);
+			return revoke(
+				new NextRequest("http://localhost/api/v1/agent/credentials/revoke", {
+					method: "POST",
+					headers: { authorization: `Bearer ${mine.apiKey}` },
+					body: rawBody,
+				}),
+				undefined as never,
+			);
+		};
+		for (const bad of [
+			'{"credentialId":"',
+			"null",
+			'{"credential_id":"00000000-0000-4000-8000-000000000001"}',
+			'{"credentialId":"not-a-uuid"}',
+		]) {
+			const badRes = await rawRevoke(bad);
+			expect(badRes.status).toBe(400);
+			expect((await ping(mine.apiKey)).status).toBe(200);
+		}
+
 		const next = await (await post(rotate as never, mine.apiKey)).json();
 		const res = await post(revoke as never, mine.apiKey);
 		expect(res.status).toBe(200);
@@ -482,6 +504,14 @@ describe("rotate + confirm + revoke", () => {
 		expect((await ping(mine.apiKey)).status).toBe(401);
 		expect((await post(confirm as never, next.apiKey)).status).toBe(401);
 		expect((await ping(other.apiKey)).status).toBe(200);
+
+		const emptyObjRes = await post(revoke as never, other.apiKey, {});
+		expect(emptyObjRes.status).toBe(200);
+		expect(await emptyObjRes.json()).toEqual({
+			credentialId: other.credentialId,
+			revoked: true,
+		});
+		expect((await ping(other.apiKey)).status).toBe(401);
 	});
 });
 

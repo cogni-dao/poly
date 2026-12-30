@@ -32,8 +32,18 @@ export const POST = credentialBearerRoute({
 	routeId: "agent.credentials.revoke",
 	allow: ["active", "renew_only"],
 	async handle({ ctx, request, caller }) {
-		const body = await request.json().catch(() => ({}));
-		const parsed = revokeAgentCredentialOperation.input.safeParse(body ?? {});
+		const raw = await request.text();
+		let body: unknown = {};
+		if (raw.trim() !== "") {
+			try {
+				body = JSON.parse(raw);
+			} catch {
+				return credentialResponse(credentialHttp({ op: "invalid_input" }));
+			}
+		}
+		const parsed = revokeAgentCredentialOperation.input
+			.strict()
+			.safeParse(body);
 		if (!parsed.success) {
 			return credentialResponse(credentialHttp({ op: "invalid_input" }));
 		}
