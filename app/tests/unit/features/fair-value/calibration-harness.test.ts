@@ -340,6 +340,34 @@ describe("Anti-false-kill scoped calibration verdicts", () => {
 		expect(s1.weightA).toBeGreaterThan(0.8);
 		expect(s1.weightA).toBe(s2.weightA);
 		expect(s1.fallbackObsCount).toBe(10);
+
+		// Verify evaluateAtWeight non-null probe before counting devEventsUsed / devPairedObsUsed.
+		const partialCandidates = Array.from({ length: 60 }, (_, i) => ({
+			eventId: `pt-${String(i).padStart(4, "0")}`,
+			eventEndMs: baseMs + i * 86_400_000,
+			hasSecondary: true,
+			outcome: (i % 2 === 0 ? 1 : 0) as 0 | 1,
+			observation: { i, y: (i % 2 === 0 ? 1 : 0) as 0 | 1 },
+		}));
+		const partialFit = fitDevScalarWeightBlend(
+			partialCandidates,
+			(obs) => {
+				if (obs.i < 15) return null;
+				return {
+					eventId: `pt-${String(obs.i).padStart(4, "0")}`,
+					marketId: `pm-${obs.i}`,
+					eventEndMs: baseMs + obs.i * 86_400_000,
+					modelProb: obs.y === 1 ? 0.7 : 0.3,
+					marketProb: 0.5,
+					outcome: obs.y,
+				};
+			},
+			{ objective: "log_loss", minDevEvents: 20 },
+		);
+		expect(partialFit.devEventsUsed).toBe(15);
+		expect(partialFit.devPairedObsUsed).toBe(15);
+		expect(partialFit.usedFallback).toBe(true);
+		expect(partialFit.weightA).toBe(0.5);
 	});
 });
 
@@ -768,6 +796,7 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		expect(res.barrierCoverage.pricedPreTouch).toBe(2);
 		expect(res.horizonBreakdown).toEqual({ dailyEvents: 1, weeklyEvents: 0 });
 		expect(res.trialAccounting.cumulativeTrials).toBe(7);
+		expect(res.approximations).toContain("windowStartMs");
 		expect(res.summaries).toHaveLength(4);
 		expect(res.summaries[0]?.variant).toBe(
 			"barrier_binance_rv_5m_diurnal_gbm_t3",
@@ -969,6 +998,9 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 			["Sheffield Utd", "Sheffield Wed"],
 			["Inter Milan", "AC Milan"],
 			["Atletico Madrid", "Athletic Club"],
+			["Paris FC", "Paris SG"],
+			["Paris FC", "PSG"],
+			["Paris FC", "Paris Saint-Germain"],
 		];
 		for (const [a, b] of derbyPairs) {
 			expect(teamsMatch(a, b), `should NOT match derby: ${a} vs ${b}`).toBe(
@@ -986,6 +1018,8 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 			["AC Milan", "Milan"],
 			["Ath Madrid", "Club Atletico de Madrid"],
 			["Ath Bilbao", "Athletic Club"],
+			["Paris SG", "Paris Saint-Germain"],
+			["Paris FC", "Paris FC"],
 		];
 		for (const [a, b] of validPairs) {
 			expect(teamsMatch(a, b), `should match: ${a} vs ${b}`).toBe(true);

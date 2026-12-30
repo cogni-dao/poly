@@ -37,22 +37,37 @@ import type {
 import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const BINANCE_DERIBIT_SOURCE_ID = "binance_deribit:bs_iv";
+export const BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID =
+	"binance_deribit:rv_svi_total_var_ensemble";
+
+export type BinanceDeribitPricingMode = "bs_iv" | "rv_svi_total_var_ensemble";
 
 const DEFAULT_BINANCE_WS_BASE_URL = "wss://data-stream.binance.vision";
+const DEFAULT_BINANCE_REST_BASE_URL = "https://data-api.binance.vision";
 const DEFAULT_DERIBIT_BASE_URL = "https://www.deribit.com";
 const DEFAULT_DERIBIT_POLL_MS = 30_000;
 const MIN_DERIBIT_POLL_MS = 5_000;
 const DEFAULT_DERIBIT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_IV_AGE_MS = 180_000;
+const DEFAULT_BINANCE_KLINES_POLL_MS = 300_000;
+const MIN_BINANCE_KLINES_POLL_MS = 10_000;
+const DEFAULT_BINANCE_KLINES_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_RV_AGE_MS = 1_800_000;
+const DEFAULT_RV_LOOKBACK_DAYS = 30;
 const DEFAULT_WS_IDLE_TIMEOUT_MS = 15_000;
 const DEFAULT_REGISTER_COALESCE_MS = 50;
 const DEFAULT_PSTAR_EPS = 5e-4;
 const DEFAULT_BLEND_WEIGHT_T3 = 0.25;
 const DEFAULT_CLAMP_EPS = 1e-4;
 const MAX_DERIBIT_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_BINANCE_KLINES_RESPONSE_BYTES = 2 * 1024 * 1024;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60_000;
-const MS_PER_YEAR = 365 * 86_400_000;
+const KLINE_5M_MS = 5 * 60_000;
+const KLINE_WINDOW_MS = 1_000 * KLINE_5M_MS;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const MS_PER_YEAR = 365 * DAY_MS;
 const MIN_SIGMA_ANN = 0.05;
 const MAX_SIGMA_ANN = 5.0;
 const INV_SQRT_2PI = 0.3989422804014327;
@@ -112,11 +127,61 @@ export interface BinanceWsLike {
 	onclose?: ((event: unknown) => void) | null;
 }
 
-export interface BinanceDeribitFairValueFeedConfig {
+export interface BinanceDeribitKlineBar {
+	readonly openMs: number;
+	readonly closeMs: number;
+	readonly close: number;
+}
+
+export interface BinanceDeribitEnsembleSurfaceSlice {
+	readonly expiryMs: number;
+	readonly forward: number;
+	readonly observedAtMs: number;
+	readonly points: readonly DeribitStrikePoint[];
+}
+
+export interface BinanceDeribitEnsembleEvaluator<
+	TSviCache = unknown,
+	TRvCache = unknown,
+> {
+	prepareSurface(
+		slices: readonly BinanceDeribitEnsembleSurfaceSlice[],
+		receiptAtMs: number,
+	): TSviCache | null;
+	prepareRv(
+		klines: readonly BinanceDeribitKlineBar[],
+		asOfMs: number,
+	): TRvCache | null;
+	evaluate(args: {
+		readonly strike: number;
+		readonly direction: "above" | "below";
+		readonly inverted: boolean;
+		readonly expiryAtMs: number;
+		readonly spot: number;
+		readonly spotObservedAtMs: number;
+		readonly rvCache: TRvCache;
+		readonly rvObservedAtMs: number;
+		readonly sviCache: TSviCache;
+		readonly asOfMs: number;
+		readonly maxSpotAgeMs: number;
+		readonly maxRvAgeMs: number;
+		readonly maxSviAgeMs: number;
+	}): number | null;
+}
+
+export interface BinanceDeribitFairValueFeedConfig<
+	TSviCache = unknown,
+	TRvCache = unknown,
+> {
 	readonly enabled?: boolean | undefined;
+	readonly pricingMode?: BinanceDeribitPricingMode | undefined;
+	readonly ensembleEvaluator?:
+		| BinanceDeribitEnsembleEvaluator<TSviCache, TRvCache>
+		| undefined;
 	readonly logger: Pick<LoggerPort, "info" | "warn">;
 	readonly stateEventName?: string;
 	readonly binanceWsBaseUrl?: string;
+	readonly binanceRestBaseUrl?: string | undefined;
 	readonly deribitBaseUrl?: string;
 	readonly webSocketFactory?: (url: string) => BinanceWsLike;
 	readonly fetchImpl?: typeof fetch;
@@ -126,6 +191,10 @@ export interface BinanceDeribitFairValueFeedConfig {
 	readonly deribitPollMs?: number;
 	readonly deribitTimeoutMs?: number;
 	readonly maxIvAgeMs?: number;
+	readonly binanceKlinesPollMs?: number | undefined;
+	readonly binanceKlinesTimeoutMs?: number | undefined;
+	readonly maxRvAgeMs?: number | undefined;
+	readonly rvLookbackDays?: number | undefined;
 	readonly wsIdleTimeoutMs?: number;
 	readonly registerCoalesceMs?: number;
 	readonly pStarEps?: number;
@@ -692,16 +761,45 @@ export function composeExternalFairPorts(
 	};
 }
 
+/** Pure: parse Binance `/api/v3/klines` 5m bars up to `maxCloseMs`, deduplicated and sorted ascending. */
+export function parseBinance5mKlinesResponse(
+	raw: unknown,
+	maxCloseMs: number,
+): BinanceDeribitKlineBar[] | null {
+	if (!Array.isArray(raw) || !Number.isFinite(maxCloseMs)) return null;
+	const byClose = new Map<number, BinanceDeribitKlineBar>();
+	for (const item of raw) {
+		if (!Array.isArray(item) || item.length < 7) continue;
+		const openMs = parseFiniteNum(item[0]);
+		const close = parseFiniteNum(item[4]);
+		const closeMs = parseFiniteNum(item[6]);
+		if (
+			openMs === null ||
+			close === null ||
+			closeMs === null ||
+			openMs < 0 ||
+			close <= 0 ||
+			closeMs <= openMs ||
+			closeMs > maxCloseMs
+		) {
+			continue;
+		}
+		byClose.set(closeMs, { openMs, closeMs, close });
+	}
+	return [...byClose.values()].sort((a, b) => a.closeMs - b.closeMs);
+}
+
 async function readJsonBounded(
 	response: Response,
 	maxBytes: number,
+	tooLargeErrorCode = "deribit_response_too_large",
 ): Promise<unknown> {
 	const contentLengthRaw = response.headers.get("content-length");
 	if (contentLengthRaw !== null) {
 		const contentLength = Number(contentLengthRaw);
 		if (Number.isFinite(contentLength) && contentLength > maxBytes) {
 			await response.body?.cancel?.().catch(() => {});
-			throw new Error("deribit_response_too_large");
+			throw new Error(tooLargeErrorCode);
 		}
 	}
 	if (response.body && typeof response.body.getReader === "function") {
@@ -716,7 +814,7 @@ async function readJsonBounded(
 				total += value.byteLength;
 				if (total > maxBytes) {
 					await reader.cancel().catch(() => {});
-					throw new Error("deribit_response_too_large");
+					throw new Error(tooLargeErrorCode);
 				}
 				chunks.push(value);
 			}
@@ -733,7 +831,7 @@ async function readJsonBounded(
 	}
 	const buf = await response.arrayBuffer();
 	if (buf.byteLength > maxBytes) {
-		throw new Error("deribit_response_too_large");
+		throw new Error(tooLargeErrorCode);
 	}
 	return JSON.parse(new TextDecoder().decode(buf)) as unknown;
 }
@@ -759,15 +857,23 @@ interface StoredFairFact {
 	readonly connectionEpoch: number;
 }
 
-export function createBinanceDeribitFairValueFeed(
-	config: BinanceDeribitFairValueFeedConfig,
+export function createBinanceDeribitFairValueFeed<
+	TSviCache = unknown,
+	TRvCache = unknown,
+>(
+	config: BinanceDeribitFairValueFeedConfig<TSviCache, TRvCache>,
 ): BinanceDeribitFairValueFeed {
 	const now = config.now ?? Date.now;
 	const random = config.random ?? Math.random;
+	const pricingMode: BinanceDeribitPricingMode = config.pricingMode ?? "bs_iv";
+	const ensembleEvaluator = config.ensembleEvaluator;
 	const stateEventName =
 		config.stateEventName ?? EVENT_NAMES.POLY_CRYPTO_FAIR_FEED_STATE;
 	const binanceWsBaseUrl = (
 		config.binanceWsBaseUrl ?? DEFAULT_BINANCE_WS_BASE_URL
+	).replace(/\/+$/, "");
+	const binanceRestBaseUrl = (
+		config.binanceRestBaseUrl ?? DEFAULT_BINANCE_REST_BASE_URL
 	).replace(/\/+$/, "");
 	const deribitBaseUrl = (
 		config.deribitBaseUrl ?? DEFAULT_DERIBIT_BASE_URL
@@ -787,6 +893,22 @@ export function createBinanceDeribitFairValueFeed(
 	const maxIvAgeMs = Math.max(
 		1_000,
 		config.maxIvAgeMs ?? DEFAULT_MAX_IV_AGE_MS,
+	);
+	const binanceKlinesPollMs = Math.max(
+		MIN_BINANCE_KLINES_POLL_MS,
+		config.binanceKlinesPollMs ?? DEFAULT_BINANCE_KLINES_POLL_MS,
+	);
+	const binanceKlinesTimeoutMs = Math.max(
+		500,
+		config.binanceKlinesTimeoutMs ?? DEFAULT_BINANCE_KLINES_TIMEOUT_MS,
+	);
+	const maxRvAgeMs = Math.max(
+		1_000,
+		config.maxRvAgeMs ?? DEFAULT_MAX_RV_AGE_MS,
+	);
+	const rvLookbackDays = Math.min(
+		30,
+		Math.max(1, config.rvLookbackDays ?? DEFAULT_RV_LOOKBACK_DAYS),
 	);
 	const wsIdleTimeoutMs = Math.max(
 		1_000,
@@ -819,6 +941,12 @@ export function createBinanceDeribitFairValueFeed(
 	let deribitBackoffMs = 0;
 	let deribitRateLimitedUntilMs = 0;
 	let deribitAbort: AbortController | null = null;
+	let klinesTimer: ReturnType<typeof setTimeout> | null = null;
+	let klinesInFlight = false;
+	let klinesPending = false;
+	let klinesBackoffMs = 0;
+	let klinesRateLimitedUntilMs = 0;
+	let klinesAbort: AbortController | null = null;
 
 	const subs = new Set<SubEntry>();
 	const specsByCid = new Map<string, CryptoDigitalMarketSpec>();
@@ -826,6 +954,19 @@ export function createBinanceDeribitFairValueFeed(
 	const surfaceByCurrency = new Map<
 		CryptoDeribitCurrency,
 		DeribitOptionSurface
+	>();
+	const sviByCurrency = new Map<
+		CryptoDeribitCurrency,
+		{ readonly cache: TSviCache; readonly receiptAtMs: number }
+	>();
+	const klinesBySymbol = new Map<CryptoSpotSymbol, BinanceDeribitKlineBar[]>();
+	const rvBySymbol = new Map<
+		CryptoSpotSymbol,
+		{
+			readonly cache: TRvCache;
+			readonly observedAtMs: number;
+			readonly receiptAtMs: number;
+		}
 	>();
 	const latestFactsByCid = new Map<string, StoredFairFact>();
 
@@ -865,6 +1006,7 @@ export function createBinanceDeribitFairValueFeed(
 				state,
 				symbol_count: activeSymbols.length,
 				reconnect_attempt: opts?.reconnectAttempt ?? 0,
+				...(pricingMode !== "bs_iv" ? { pricing_mode: pricingMode } : {}),
 				...(opts?.errorCode ? { error_code: opts.errorCode } : {}),
 				...(opts?.currency ? { currency: opts.currency } : {}),
 				...(opts?.retryAfterMs !== undefined && opts.retryAfterMs !== null
@@ -878,6 +1020,17 @@ export function createBinanceDeribitFairValueFeed(
 
 	if (config.enabled !== true) {
 		logState("disabled", { errorCode: "disabled_by_config" });
+		return {
+			getState: () => "disabled",
+			register: () => noopSubscription(),
+			close: () => {
+				closed = true;
+			},
+		};
+	}
+
+	if (pricingMode === "rv_svi_total_var_ensemble" && !ensembleEvaluator) {
+		logState("disabled", { errorCode: "missing_ensemble_evaluator" });
 		return {
 			getState: () => "disabled",
 			register: () => noopSubscription(),
@@ -940,14 +1093,22 @@ export function createBinanceDeribitFairValueFeed(
 		coalesceTimer = clearTimer(coalesceTimer);
 		wsReconnectTimer = clearTimer(wsReconnectTimer);
 		deribitTimer = clearTimer(deribitTimer);
+		klinesTimer = clearTimer(klinesTimer);
 		deribitPending = false;
 		deribitBackoffMs = 0;
 		deribitRateLimitedUntilMs = 0;
+		klinesPending = false;
+		klinesBackoffMs = 0;
+		klinesRateLimitedUntilMs = 0;
 		wsBackoffMs = 0;
 		reconnectAttempt = 0;
 		if (deribitAbort) {
 			deribitAbort.abort();
 			deribitAbort = null;
+		}
+		if (klinesAbort) {
+			klinesAbort.abort();
+			klinesAbort = null;
 		}
 		closeSocket();
 		activeSymbolsKey = "";
@@ -955,6 +1116,8 @@ export function createBinanceDeribitFairValueFeed(
 		activeSymbols = [];
 		activeCurrencies = [];
 		spotBySymbol.clear();
+		klinesBySymbol.clear();
+		rvBySymbol.clear();
 		clearFactsForSymbols();
 		if (currentState !== "disabled") {
 			logState("disabled");
@@ -964,10 +1127,57 @@ export function createBinanceDeribitFairValueFeed(
 	function computeFactForSpec(
 		spec: CryptoDigitalMarketSpec,
 		atMs: number,
-	): { readonly pStar: number; readonly spot: StoredSpot } | null {
+	): {
+		readonly pStar: number;
+		readonly spot: StoredSpot;
+		readonly sourceId: string;
+	} | null {
 		if (!Number.isFinite(atMs) || spec.expiryAtMs <= atMs) return null;
 		const spot = spotBySymbol.get(spec.symbol);
 		if (!spot || spot.connectionEpoch !== connectionEpoch) return null;
+		if (pricingMode === "rv_svi_total_var_ensemble") {
+			if (!ensembleEvaluator) return null;
+			const sviEntry = sviByCurrency.get(spec.currency);
+			if (!sviEntry) return null;
+			const sviAgeMs = atMs - sviEntry.receiptAtMs;
+			if (!Number.isFinite(sviAgeMs) || sviAgeMs < 0 || sviAgeMs > maxIvAgeMs) {
+				return null;
+			}
+			const rvEntry = rvBySymbol.get(spec.symbol);
+			if (!rvEntry) return null;
+			const rvAgeMs = atMs - rvEntry.receiptAtMs;
+			if (!Number.isFinite(rvAgeMs) || rvAgeMs < 0 || rvAgeMs > maxRvAgeMs) {
+				return null;
+			}
+			const pStar = ensembleEvaluator.evaluate({
+				strike: spec.strike,
+				direction: spec.direction,
+				inverted: spec.inverted,
+				expiryAtMs: spec.expiryAtMs,
+				spot: spot.price,
+				spotObservedAtMs: spot.lastLiveAtMs,
+				rvCache: rvEntry.cache,
+				rvObservedAtMs: rvEntry.observedAtMs,
+				sviCache: sviEntry.cache,
+				asOfMs: atMs,
+				maxSpotAgeMs: wsIdleTimeoutMs,
+				maxRvAgeMs,
+				maxSviAgeMs: maxIvAgeMs,
+			});
+			if (
+				pStar === null ||
+				!Number.isFinite(pStar) ||
+				pStar <= 0 ||
+				pStar >= 1
+			) {
+				return null;
+			}
+			return {
+				pStar,
+				spot,
+				sourceId: BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+			};
+		}
 		const surface = surfaceByCurrency.get(spec.currency);
 		if (!surface) return null;
 		const ivAgeMs = atMs - surface.receiptAtMs;
@@ -992,7 +1202,7 @@ export function createBinanceDeribitFairValueFeed(
 			blendWeightT3,
 		});
 		if (pStar === null) return null;
-		return { pStar, spot };
+		return { pStar, spot, sourceId: BINANCE_DERIBIT_SOURCE_ID };
 	}
 
 	function recomputeCondition(conditionId: string, atMs: number): void {
@@ -1281,6 +1491,36 @@ export function createBinanceDeribitFairValueFeed(
 						continue;
 					}
 					surfaceByCurrency.set(currency, surface);
+					if (
+						pricingMode === "rv_svi_total_var_ensemble" &&
+						ensembleEvaluator
+					) {
+						const fitted = ensembleEvaluator.prepareSurface(
+							surface.slices.map((s) => ({
+								expiryMs: s.expiryMs,
+								forward: s.forward,
+								observedAtMs: surface.receiptAtMs,
+								points: s.points,
+							})),
+							receiptAtMs,
+						);
+						if (!fitted) {
+							sviByCurrency.delete(currency);
+							config.logger.warn(
+								{
+									event: stateEventName,
+									state: currentState,
+									symbol_count: activeSymbols.length,
+									currency,
+									pricing_mode: pricingMode,
+									error_code: "deribit_svi_fit_unavailable",
+								},
+								"deribit SVI surface fit unavailable",
+							);
+						} else {
+							sviByCurrency.set(currency, { cache: fitted, receiptAtMs });
+						}
+					}
 					recomputeForCurrency(currency, receiptAtMs);
 				} catch (err) {
 					if (
@@ -1343,6 +1583,256 @@ export function createBinanceDeribitFairValueFeed(
 		}
 	}
 
+	function scheduleNextKlinesPoll(delayMs: number): void {
+		klinesTimer = clearTimer(klinesTimer);
+		if (
+			closed ||
+			pricingMode !== "rv_svi_total_var_ensemble" ||
+			activeSymbols.length === 0
+		) {
+			return;
+		}
+		klinesTimer = setTimeout(() => {
+			klinesTimer = null;
+			void pollBinanceKlinesOnce();
+		}, delayMs);
+		(klinesTimer as { unref?: () => void }).unref?.();
+	}
+
+	async function pollBinanceKlinesOnce(): Promise<void> {
+		if (
+			closed ||
+			pricingMode !== "rv_svi_total_var_ensemble" ||
+			!ensembleEvaluator ||
+			activeSymbols.length === 0
+		) {
+			return;
+		}
+		if (klinesInFlight) {
+			klinesPending = true;
+			return;
+		}
+		if (now() < klinesRateLimitedUntilMs) {
+			scheduleNextKlinesPoll(Math.max(0, klinesRateLimitedUntilMs - now()));
+			return;
+		}
+
+		klinesInFlight = true;
+		let rateLimited = false;
+		let retryAfterMs: number | null = null;
+		const symbols = [...activeSymbols];
+		try {
+			for (const symbol of symbols) {
+				if (closed || !activeSymbols.includes(symbol)) continue;
+				const startNowMs = now();
+				const minStartMs = Math.max(0, startNowMs - rvLookbackDays * DAY_MS);
+				const existing = klinesBySymbol.get(symbol) ?? [];
+				const lastExisting = existing[existing.length - 1];
+				const fetchStartMs =
+					lastExisting !== undefined && lastExisting.closeMs > minStartMs
+						? Math.max(minStartMs, lastExisting.closeMs - 2 * KLINE_5M_MS)
+						: minStartMs;
+				const windows: Array<{ readonly s: number; readonly e: number }> = [];
+				for (
+					let cur = Math.floor(fetchStartMs);
+					cur < startNowMs && windows.length < 12;
+					cur += KLINE_WINDOW_MS
+				) {
+					windows.push({
+						s: cur,
+						e: Math.min(startNowMs, cur + KLINE_WINDOW_MS - 1),
+					});
+				}
+				const fetched: BinanceDeribitKlineBar[] = [];
+				let symbolFailed = false;
+				for (const win of windows) {
+					if (closed || !activeSymbols.includes(symbol)) {
+						symbolFailed = true;
+						break;
+					}
+					const controller = new AbortController();
+					klinesAbort = controller;
+					let timedOut = false;
+					const timer = setTimeout(() => {
+						timedOut = true;
+						controller.abort();
+					}, binanceKlinesTimeoutMs);
+					(timer as { unref?: () => void }).unref?.();
+					try {
+						const url =
+							`${binanceRestBaseUrl}/api/v3/klines?symbol=${symbol}&interval=5m` +
+							`&startTime=${win.s}&endTime=${win.e}&limit=1000`;
+						const response = await fetchImpl(url, {
+							signal: controller.signal,
+							headers: { accept: "application/json" },
+						});
+						if (response.status === 429 || response.status === 418) {
+							rateLimited = true;
+							retryAfterMs = parseRetryAfterMs(
+								response.headers.get("retry-after"),
+								now(),
+							);
+							await response.body?.cancel?.().catch(() => {});
+							config.logger.warn(
+								{
+									event: stateEventName,
+									state: currentState,
+									symbol_count: activeSymbols.length,
+									pricing_mode: pricingMode,
+									error_code: "binance_klines_429",
+									...(retryAfterMs !== null
+										? { retry_after_ms: retryAfterMs }
+										: {}),
+								},
+								"binance klines rate limited; backing off",
+							);
+							symbolFailed = true;
+							break;
+						}
+						if (!response.ok) {
+							await response.body?.cancel?.().catch(() => {});
+							config.logger.warn(
+								{
+									event: stateEventName,
+									state: currentState,
+									symbol_count: activeSymbols.length,
+									pricing_mode: pricingMode,
+									error_code: `binance_klines_http_${response.status}`,
+								},
+								"binance klines fetch failed",
+							);
+							symbolFailed = true;
+							break;
+						}
+						const body = await readJsonBounded(
+							response,
+							MAX_BINANCE_KLINES_RESPONSE_BYTES,
+							"binance_klines_response_too_large",
+						);
+						if (closed || !activeSymbols.includes(symbol)) {
+							symbolFailed = true;
+							break;
+						}
+						const bars = parseBinance5mKlinesResponse(body, now());
+						if (!bars) {
+							config.logger.warn(
+								{
+									event: stateEventName,
+									state: currentState,
+									symbol_count: activeSymbols.length,
+									pricing_mode: pricingMode,
+									error_code: "binance_klines_invalid_payload",
+								},
+								"binance klines payload invalid",
+							);
+							symbolFailed = true;
+							break;
+						}
+						fetched.push(...bars);
+					} catch (err) {
+						symbolFailed = true;
+						if (
+							!closed &&
+							!(err instanceof Error && err.name === "AbortError" && !timedOut)
+						) {
+							const code =
+								err instanceof Error &&
+								err.message === "binance_klines_response_too_large"
+									? "binance_klines_response_too_large"
+									: timedOut
+										? "binance_klines_timeout"
+										: "binance_klines_fetch_error";
+							config.logger.warn(
+								{
+									event: stateEventName,
+									state: currentState,
+									symbol_count: activeSymbols.length,
+									pricing_mode: pricingMode,
+									error_code: code,
+								},
+								"binance klines fetch error",
+							);
+						}
+						break;
+					} finally {
+						clearTimeout(timer);
+						if (klinesAbort === controller) klinesAbort = null;
+					}
+				}
+				if (rateLimited) break;
+				if (symbolFailed || closed || !activeSymbols.includes(symbol)) continue;
+
+				const receiptAtMs = now();
+				const trimBeforeMs =
+					receiptAtMs - rvLookbackDays * DAY_MS - 2 * HOUR_MS;
+				const byClose = new Map<number, BinanceDeribitKlineBar>();
+				for (const bar of existing) {
+					if (bar.closeMs >= trimBeforeMs && bar.closeMs <= receiptAtMs) {
+						byClose.set(bar.closeMs, bar);
+					}
+				}
+				for (const bar of fetched) {
+					if (bar.closeMs >= trimBeforeMs && bar.closeMs <= receiptAtMs) {
+						byClose.set(bar.closeMs, bar);
+					}
+				}
+				const merged = [...byClose.values()].sort(
+					(a, b) => a.closeMs - b.closeMs,
+				);
+				klinesBySymbol.set(symbol, merged);
+				const lastMerged = merged[merged.length - 1];
+				const rvCache =
+					merged.length >= 2
+						? ensembleEvaluator.prepareRv(merged, receiptAtMs)
+						: null;
+				if (!rvCache || !lastMerged) {
+					rvBySymbol.delete(symbol);
+				} else {
+					rvBySymbol.set(symbol, {
+						cache: rvCache,
+						observedAtMs: Math.min(lastMerged.closeMs, receiptAtMs),
+						receiptAtMs,
+					});
+				}
+				recomputeForSymbol(symbol, receiptAtMs);
+			}
+		} finally {
+			klinesInFlight = false;
+			if (
+				!closed &&
+				pricingMode === "rv_svi_total_var_ensemble" &&
+				activeSymbols.length > 0
+			) {
+				if (rateLimited) {
+					klinesPending = false;
+					const base =
+						klinesBackoffMs <= 0
+							? INITIAL_BACKOFF_MS
+							: Math.min(MAX_BACKOFF_MS, klinesBackoffMs * 2);
+					klinesBackoffMs = Math.min(
+						MAX_BACKOFF_MS,
+						retryAfterMs !== null ? Math.max(base, retryAfterMs) : base,
+					);
+					const jitter = Math.round(klinesBackoffMs * 0.2 * random());
+					const delayMs = Math.min(MAX_BACKOFF_MS, klinesBackoffMs + jitter);
+					klinesRateLimitedUntilMs = now() + delayMs;
+					scheduleNextKlinesPoll(delayMs);
+				} else {
+					klinesBackoffMs = 0;
+					klinesRateLimitedUntilMs = 0;
+					if (klinesPending) {
+						klinesPending = false;
+						void pollBinanceKlinesOnce();
+					} else {
+						scheduleNextKlinesPoll(binanceKlinesPollMs);
+					}
+				}
+			} else {
+				klinesPending = false;
+			}
+		}
+	}
+
 	function reconcileSubscriptions(): void {
 		if (closed) return;
 		const nextSpecs = new Map<string, CryptoDigitalMarketSpec>();
@@ -1379,6 +1869,15 @@ export function createBinanceDeribitFairValueFeed(
 		for (const cur of [...surfaceByCurrency.keys()]) {
 			if (!nextCurrenciesSet.has(cur)) surfaceByCurrency.delete(cur);
 		}
+		for (const cur of [...sviByCurrency.keys()]) {
+			if (!nextCurrenciesSet.has(cur)) sviByCurrency.delete(cur);
+		}
+		for (const sym of [...klinesBySymbol.keys()]) {
+			if (!nextSymbolsSet.has(sym)) klinesBySymbol.delete(sym);
+		}
+		for (const sym of [...rvBySymbol.keys()]) {
+			if (!nextSymbolsSet.has(sym)) rvBySymbol.delete(sym);
+		}
 
 		const symbolsChanged = nextKey !== activeSymbolsKey;
 		const nextCurrenciesKey = nextCurrencies.join(",");
@@ -1392,8 +1891,10 @@ export function createBinanceDeribitFairValueFeed(
 			openWs();
 		}
 
-		const missingCurrencySurface = nextCurrencies.some(
-			(cur) => !surfaceByCurrency.has(cur),
+		const missingCurrencySurface = nextCurrencies.some((cur) =>
+			pricingMode === "rv_svi_total_var_ensemble"
+				? !sviByCurrency.has(cur)
+				: !surfaceByCurrency.has(cur),
 		);
 		if (
 			(currenciesChanged ||
@@ -1404,6 +1905,17 @@ export function createBinanceDeribitFairValueFeed(
 			now() >= deribitRateLimitedUntilMs
 		) {
 			void pollDeribitOnce();
+		}
+
+		if (pricingMode === "rv_svi_total_var_ensemble") {
+			const missingSymbolRv = nextSymbols.some((sym) => !rvBySymbol.has(sym));
+			if (
+				(symbolsChanged ||
+					(!klinesInFlight && (missingSymbolRv || klinesTimer === null))) &&
+				now() >= klinesRateLimitedUntilMs
+			) {
+				void pollBinanceKlinesOnce();
+			}
 		}
 	}
 
@@ -1467,7 +1979,7 @@ export function createBinanceDeribitFairValueFeed(
 						pStar: computed.pStar,
 						sigmaModel: null,
 						observedAtMs: computed.spot.lastLiveAtMs,
-						sourceId: BINANCE_DERIBIT_SOURCE_ID,
+						sourceId: computed.sourceId,
 					};
 				},
 				stop() {
@@ -1498,6 +2010,9 @@ export function createBinanceDeribitFairValueFeed(
 			subs.clear();
 			specsByCid.clear();
 			surfaceByCurrency.clear();
+			sviByCurrency.clear();
+			klinesBySymbol.clear();
+			rvBySymbol.clear();
 			stopAllTransport();
 		},
 	};

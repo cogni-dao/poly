@@ -327,6 +327,9 @@ export const serverSchema = z.object({
 	// Optional opt-in keyless Binance spot + Deribit IV external-fair feed for anchored maker lanes (story.5069).
 	// Default off (ABSENT_IS_OLD); set "1" or "true" to enable.
 	POLY_BINANCE_DERIBIT_FAIR_FEED_ENABLED: optionalString,
+	// Optional opt-in pricing mode for Binance/Deribit external-fair feed (story.5074 Slice 3c).
+	// Default absent / "bs_iv" (ABSENT_IS_OLD); set "rv_svi_total_var_ensemble" to opt in.
+	POLY_BINANCE_DERIBIT_FAIR_FEED_MODE: optionalString,
 
 	// Redis (stream plane — ephemeral only)
 	// Per unified-graph-launch spec: REDIS_IS_STREAM_PLANE

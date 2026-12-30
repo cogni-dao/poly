@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
 	BINANCE_DERIBIT_SOURCE_ID,
 	type BinanceWsLike,
 	composeExternalFairPorts,
 	computeCryptoDigitalProb,
 	createBinanceDeribitFairValueFeed,
 	interpolateDeribitSurfaceIv,
+	parseBinance5mKlinesResponse,
 	parseBinanceBookTickerFrame,
 	parseCryptoDigitalMarket,
 	parseDeribitExpiryMs,
@@ -24,6 +28,19 @@ import {
 	type MarketMakerV3Config,
 	planV3Intelligent,
 } from "@/features/algorithms/market-maker/v3-intelligent";
+import {
+	aggregateKlinesToHourlyRv,
+	blendTotalVariance,
+	buildCausalDiurnalVarianceProfile,
+	computeDiurnalVarianceFraction,
+	computeDiurnalVarianceMultiplier,
+	computeRealizedVolFromHourlyRv,
+	createCryptoRvSviEnsembleEvaluator,
+	cryptoDistributionFairValueModel,
+	DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
+	evaluateCryptoDistributionFairValue,
+	fitRawSviSlice,
+} from "@/features/fair-value";
 
 const BASE_NOW_MS = Date.parse("2026-12-30T04:00:00Z");
 const EXPIRY_ISO = "2026-12-31T17:00:00Z";
@@ -985,5 +1002,550 @@ describe("BinanceDeribitFairValueFeed lifecycle and integration", () => {
 		nflSub.stop();
 		btcSub.stop();
 		cryptoFeed.close();
+	});
+});
+
+function makeSynthetic5mKlines(
+	endMs: number,
+	hours: number,
+	basePrice = 90_000,
+): unknown[][] {
+	const barMs = 5 * 60_000;
+	const count = hours * 12;
+	const endAligned = Math.floor(endMs / barMs) * barMs;
+	const start = endAligned - count * barMs;
+	const rows: unknown[][] = [];
+	for (let i = 0; i < count; i += 1) {
+		const openMs = start + i * barMs;
+		const closeMs = openMs + barMs - 1;
+		const wave =
+			((i % 2 === 0 ? 1 : -1) * (120 + (i % 7) * 18) +
+				(Math.floor(i / 12) % 24) * 12) *
+			(basePrice / 90_000);
+		const close = basePrice + wave;
+		rows.push([
+			openMs,
+			String(close),
+			String(close + 40),
+			String(close - 40),
+			String(close),
+			"10.0",
+			closeMs,
+		]);
+	}
+	return rows;
+}
+
+function makeRichDeribitPayload(
+	currency: "BTC" | "ETH",
+	baseNowMs: number,
+	opts?: { readonly ivOffsetPct?: number },
+) {
+	const fwd = currency === "BTC" ? 90_000 : 3_200;
+	const strikes =
+		currency === "BTC"
+			? [80_000, 84_000, 87_000, 90_000, 93_000, 96_000, 100_000]
+			: [2_800, 2_950, 3_075, 3_200, 3_325, 3_450, 3_600];
+	const ivOff = opts?.ivOffsetPct ?? 0;
+	const result = [];
+	for (const exp of ["31DEC26", "2JAN27"] as const) {
+		const baseIv = (exp === "31DEC26" ? 56 : 60) + ivOff;
+		for (const strike of strikes) {
+			const cp = strike < fwd ? "P" : "C";
+			const dist = Math.abs(Math.log(strike / fwd));
+			const markIv = baseIv + dist * 60;
+			result.push({
+				instrument_name: `${currency}-${exp}-${strike}-${cp}`,
+				underlying_price: fwd,
+				mark_iv: markIv,
+				creation_timestamp: baseNowMs,
+			});
+		}
+	}
+	return { result };
+}
+
+describe("BinanceDeribitFairValueFeed opt-in rv_svi_total_var_ensemble mode", () => {
+	it("keeps zero runtime imports from @/features, @/app, or @/core in adapter source", () => {
+		const adapterPath = path.resolve(
+			process.cwd(),
+			"src/adapters/server/market-data/binance-deribit-fair-value-feed.ts",
+		);
+		const src = readFileSync(adapterPath, "utf8");
+		const runtimeImportRe =
+			/^\s*import\s+(?!type\b)(?:[^"']*\s+from\s+)?["']@\/(?:features|app|core)(?:\/|["'])/gm;
+		expect(src.match(runtimeImportRe) ?? []).toEqual([]);
+	});
+
+	it("keeps default bs_iv mode free of klines calls and fails closed without ensembleEvaluator", async () => {
+		vi.useFakeTimers();
+		const logger = makeFakeLogger();
+		const fetchUrls: string[] = [];
+		const sockets: FakeWebSocket[] = [];
+		const bsFeed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger,
+			now: () => BASE_NOW_MS,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn(async (rawUrl: string) => {
+				fetchUrls.push(rawUrl);
+				return makeJsonResponse(makeRichDeribitPayload("BTC", BASE_NOW_MS));
+			}) as unknown as typeof fetch,
+		});
+		const sub = bsFeed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchUrls.some((u) => u.includes("/api/v3/klines"))).toBe(false);
+		expect(fetchUrls.some((u) => u.includes("deribit.com"))).toBe(true);
+		sub.stop();
+		bsFeed.close();
+
+		const missingLogger = makeFakeLogger();
+		const wsFactory = vi.fn(() => new FakeWebSocket("wss://unused"));
+		const fetchSpy = vi.fn();
+		const misconfigured = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			logger: missingLogger,
+			webSocketFactory: wsFactory,
+			fetchImpl: fetchSpy as unknown as typeof fetch,
+		});
+		expect(misconfigured.getState()).toBe("disabled");
+		expect(missingLogger.infoLines).toEqual([
+			expect.objectContaining({
+				state: "disabled",
+				pricing_mode: "rv_svi_total_var_ensemble",
+				error_code: "missing_ensemble_evaluator",
+			}),
+		]);
+		expect(wsFactory).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+		misconfigured.close();
+	});
+
+	it("matches evaluate-fair-value-models rv_svi_total_var_ensemble parity (< 1e-12) and quotes v3 at scale=100 and scale=1000", async () => {
+		vi.useFakeTimers();
+		const nowMs = BASE_NOW_MS;
+		const klinesRaw = makeSynthetic5mKlines(nowMs, 48, 90_000);
+		const deribitRaw = makeRichDeribitPayload("BTC", nowMs);
+		const sockets: FakeWebSocket[] = [];
+		const logger = makeFakeLogger();
+		const fetchImpl = vi.fn(async (rawUrl: string) => {
+			if (rawUrl.includes("/api/v3/klines")) {
+				return makeJsonResponse(klinesRaw);
+			}
+			if (rawUrl.includes("get_book_summary_by_currency")) {
+				return makeJsonResponse(deribitRaw);
+			}
+			return new Response("not found", { status: 404 });
+		});
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			maxIvAgeMs: 180_000,
+			maxRvAgeMs: 1_800_000,
+			wsIdleTimeoutMs: 15_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+		});
+
+		const sub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.open();
+		ws.sendTicker("BTCUSDT", "90495", "90505");
+
+		const fact = sub.current();
+		if (!fact) throw new Error("expected ensemble fact");
+		expect(fact.sourceId).toBe(BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID);
+		expect(fact.sigmaModel).toBeNull();
+		expect(fact.observedAtMs).toBe(nowMs);
+
+		// Independent step-by-step parity matching evaluate-fair-value-models.ts.
+		const spot = 90_500;
+		const msPerYear = 365 * 86_400_000;
+		const hourMs = 3_600_000;
+		const parsedKlines = parseBinance5mKlinesResponse(klinesRaw, nowMs);
+		if (!parsedKlines) throw new Error("expected parsed klines");
+		const hourlyRv = aggregateKlinesToHourlyRv(parsedKlines).filter(
+			(h) => h.hourStartMs + hourMs <= nowMs,
+		);
+		const slice7d = hourlyRv.slice(-168);
+		const slice24h = slice7d.slice(-24);
+		const sigma7d = computeRealizedVolFromHourlyRv(slice7d);
+		const sigma24h = computeRealizedVolFromHourlyRv(slice24h);
+		if (sigma7d === null || sigma24h === null) {
+			throw new Error("expected RV sigmas");
+		}
+		const diurnalProfile = buildCausalDiurnalVarianceProfile(
+			hourlyRv.map((h) => ({
+				hourStartMs: h.hourStartMs,
+				variance: h.rvSumSq,
+			})),
+			nowMs,
+		);
+		const diurnalMult = computeDiurnalVarianceMultiplier(
+			nowMs,
+			EXPIRY_MS,
+			diurnalProfile,
+		);
+		const rvObsMs = Math.min(
+			parsedKlines[parsedKlines.length - 1]?.closeMs ?? nowMs,
+			nowMs,
+		);
+		const rvEst = evaluateCryptoDistributionFairValue(
+			{
+				contractKind: "digital_above",
+				direction: "above",
+				strike: 90_000,
+				spot,
+				spotObservedAtMs: nowMs,
+				sigmaShortAnn: sigma24h,
+				sigmaLongAnn: sigma7d,
+				sigmaObservedAtMs: rvObsMs,
+				expiryAtMs: EXPIRY_MS,
+				asOfMs: nowMs,
+				diurnalVarianceMultiplier: diurnalMult,
+			},
+			{
+				...cryptoDistributionFairValueModel.defaultParams,
+				maxSpotAgeMs: 15_000,
+				maxSigmaAgeMs: 1_800_000,
+				maxSviAgeMs: 180_000,
+			},
+		);
+		if (!rvEst.ok || rvEst.sigmaLogit === null) {
+			throw new Error("expected rvEst");
+		}
+		const rvW = rvEst.sigmaLogit * rvEst.sigmaLogit;
+		const surface = parseDeribitOptionSurface(deribitRaw, "BTC", nowMs);
+		if (!surface) throw new Error("expected parsed surface");
+		const fitted = surface.slices.map((s) => {
+			const tYears = (s.expiryMs - nowMs) / msPerYear;
+			const pts = s.points.map((p) => ({
+				k: Math.log(p.strike / s.forward),
+				w: p.iv * p.iv * tYears,
+			}));
+			const fit = fitRawSviSlice(pts, tYears);
+			if (!fit) throw new Error(`expected fit for ${s.expiry}`);
+			return {
+				expiryMs: s.expiryMs,
+				forward: s.forward,
+				tYears,
+				observedAtMs: nowMs,
+				svi: fit.params,
+			};
+		});
+		const lower = fitted[0];
+		const upper = fitted[1];
+		if (!lower || !upper) throw new Error("expected bracketing slices");
+		const alpha = computeDiurnalVarianceFraction(
+			nowMs,
+			lower.expiryMs,
+			EXPIRY_MS,
+			upper.expiryMs,
+			diurnalProfile,
+		);
+		const bEst = evaluateCryptoDistributionFairValue(
+			{
+				contractKind: "digital_above",
+				direction: "above",
+				strike: 90_000,
+				spot,
+				spotObservedAtMs: nowMs,
+				sigmaShortAnn: sigma24h,
+				sigmaLongAnn: sigma7d,
+				sigmaObservedAtMs: rvObsMs,
+				expiryAtMs: EXPIRY_MS,
+				asOfMs: nowMs,
+				sviBracketingSlices: {
+					lower: {
+						...lower.svi,
+						forward: lower.forward,
+						tYears: lower.tYears,
+						observedAtMs: nowMs,
+					},
+					upper: {
+						...upper.svi,
+						forward: upper.forward,
+						tYears: upper.tYears,
+						observedAtMs: nowMs,
+					},
+					varianceFraction: alpha,
+					targetForward: spot,
+				},
+			},
+			{
+				...cryptoDistributionFairValueModel.defaultParams,
+				maxSpotAgeMs: 15_000,
+				maxSigmaAgeMs: 1_800_000,
+				maxSviAgeMs: 180_000,
+			},
+		);
+		if (!bEst.ok) throw new Error("expected bEst");
+		const sviW =
+			typeof bEst.diagnostics.totalVariance === "number"
+				? bEst.diagnostics.totalVariance
+				: (bEst.sigmaLogit as number) ** 2;
+		const wBlend = blendTotalVariance(
+			rvW,
+			sviW,
+			DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
+		);
+		if (wBlend === null) throw new Error("expected wBlend");
+		const rawTYears = (EXPIRY_MS - nowMs) / msPerYear;
+		const sigmaBlend = Math.sqrt(wBlend / rawTYears);
+		const refEst = evaluateCryptoDistributionFairValue(
+			{
+				contractKind: "digital_above",
+				direction: "above",
+				strike: 90_000,
+				spot,
+				spotObservedAtMs: nowMs,
+				sigmaShortAnn: sigmaBlend,
+				sigmaLongAnn: sigmaBlend,
+				sigmaObservedAtMs: rvObsMs,
+				expiryAtMs: EXPIRY_MS,
+				asOfMs: nowMs,
+				diurnalVarianceMultiplier: 1,
+			},
+			{
+				...cryptoDistributionFairValueModel.defaultParams,
+				maxSpotAgeMs: 15_000,
+				maxSigmaAgeMs: 1_800_000,
+				maxSviAgeMs: 180_000,
+			},
+		);
+		if (!refEst.ok) throw new Error("expected refEst");
+		const expectedPStar = Math.min(1 - 1e-4, Math.max(1e-4, refEst.pStar));
+		expect(Math.abs(fact.pStar - expectedPStar)).toBeLessThan(1e-12);
+
+		const cfg: MarketMakerV3Config = {
+			engineVersion: "v3",
+			pairSum: 0.99,
+			levels: 1,
+			sizeShares: 5,
+			maxSpreadCents: 20,
+			inventoryCapShares: 15,
+			marketCapUsd: 25,
+			realizedLegCap: true,
+			entryPhase: "always_open_until_expiry",
+			maxFeedAgeMs: 1_000,
+			gamma: 0.5,
+			skewMaxLogit: 0.45,
+			queueCostCents: 0,
+			adverseFreezeCents: 0,
+			sellUnwindEnabled: false,
+		};
+		for (const tickSize of [0.01, 0.001]) {
+			const plan = planV3Intelligent(
+				{
+					conditionId: "0xbtc1",
+					nowMs,
+					tokens: [
+						{
+							tokenId: "yes",
+							outcome: "Yes",
+							book: { bestBid: 0.46, bestAsk: 0.54, observedAtMs: nowMs },
+							metadata: {
+								tickSize,
+								minOrderShares: 5,
+								acceptingOrders: true,
+								observedAtMs: nowMs,
+							},
+						},
+						{
+							tokenId: "no",
+							outcome: "No",
+							book: { bestBid: 0.46, bestAsk: 0.54, observedAtMs: nowMs },
+							metadata: {
+								tickSize,
+								minOrderShares: 5,
+								acceptingOrders: true,
+								observedAtMs: nowMs,
+							},
+						},
+					],
+					account: { observedAtMs: nowMs, holdings: [], foreignExposure: [] },
+					game: null,
+					ownOrders: [],
+					endDateMs: EXPIRY_MS,
+					externalFair: fact,
+				},
+				cfg,
+			);
+			expect(plan.status).toBe("quoted");
+			expect(plan.diagnostics.sourceId).toBe(
+				BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+			);
+		}
+		sub.stop();
+		expect(feed.getState()).toBe("disabled");
+		expect(sockets.every((s) => s.closed)).toBe(true);
+		feed.close();
+	});
+
+	it("fails closed in ensemble mode on missing/thin/stale Deribit SVI, missing/short/HTTP-err/stale klines, WS close, and aborts cleanly", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		const logger = makeFakeLogger();
+		let klinesResp: () => Response = () => makeJsonResponse([], 500);
+		let deribitResp: () => Response = () =>
+			makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			deribitPollMs: 10_000,
+			binanceKlinesPollMs: 10_000,
+			maxIvAgeMs: 20_000,
+			maxRvAgeMs: 60_000,
+			wsIdleTimeoutMs: 15_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn(async (rawUrl: string) => {
+				if (rawUrl.includes("/api/v3/klines")) return klinesResp();
+				return deribitResp();
+			}) as unknown as typeof fetch,
+		});
+
+		const sub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.open();
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		// Binance klines 500 -> fail closed.
+		expect(sub.current()).toBeNull();
+		expect(logger.warnLines).toContainEqual(
+			expect.objectContaining({ error_code: "binance_klines_http_500" }),
+		);
+
+		// Short klines (< 13h) -> fail closed.
+		klinesResp = () => makeJsonResponse(makeSynthetic5mKlines(nowMs, 6));
+		nowMs += 10_000;
+		await vi.advanceTimersByTimeAsync(10_000);
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()).toBeNull();
+
+		// Valid klines + thin Deribit (< 5 strikes) -> fail closed.
+		klinesResp = () => makeJsonResponse(makeSynthetic5mKlines(nowMs, 48));
+		deribitResp = () =>
+			makeJsonResponse({
+				result: [
+					{
+						instrument_name: "BTC-31DEC26-90000-C",
+						underlying_price: 90_000,
+						mark_iv: 60,
+						creation_timestamp: nowMs,
+					},
+				],
+			});
+		nowMs += 10_000;
+		await vi.advanceTimersByTimeAsync(10_000);
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()).toBeNull();
+		expect(logger.warnLines).toContainEqual(
+			expect.objectContaining({ error_code: "deribit_svi_fit_unavailable" }),
+		);
+
+		// Valid klines + valid Deribit -> live fact emitted.
+		deribitResp = () => makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+		nowMs += 10_000;
+		await vi.advanceTimersByTimeAsync(10_000);
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()?.sourceId).toBe(
+			BINANCE_DERIBIT_RV_SVI_ENSEMBLE_SOURCE_ID,
+		);
+
+		// Stale Deribit SVI (> maxIvAgeMs) with fresh WS tick -> fail closed.
+		deribitResp = () => makeJsonResponse({}, 500);
+		nowMs += 25_000;
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()).toBeNull();
+
+		// Restore Deribit, then test WS close fails closed.
+		deribitResp = () => makeJsonResponse(makeRichDeribitPayload("BTC", nowMs));
+		await vi.advanceTimersByTimeAsync(10_000);
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		ws.emit("close", {});
+		expect(sub.current()).toBeNull();
+
+		// Past expiry -> fail closed.
+		nowMs = EXPIRY_MS;
+		expect(sub.current()).toBeNull();
+
+		// Unsubscribing closes everything cleanly.
+		sub.stop();
+		expect(feed.getState()).toBe("disabled");
+		feed.close();
+	});
+
+	it("aborts in-flight Binance klines on unsubscribe without logging timeout warnings", async () => {
+		vi.useFakeTimers();
+		let klinesAborted = false;
+		const logger = makeFakeLogger();
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			pricingMode: "rv_svi_total_var_ensemble",
+			ensembleEvaluator: createCryptoRvSviEnsembleEvaluator(),
+			logger,
+			now: () => BASE_NOW_MS,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			rvLookbackDays: 2,
+			webSocketFactory: (url) => new FakeWebSocket(url),
+			fetchImpl: vi.fn((rawUrl: string, init?: RequestInit) => {
+				if (rawUrl.includes("/api/v3/klines")) {
+					return new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => {
+							klinesAborted = true;
+							const err = new Error("aborted");
+							err.name = "AbortError";
+							reject(err);
+						});
+					});
+				}
+				return Promise.resolve(
+					makeJsonResponse(makeRichDeribitPayload("BTC", BASE_NOW_MS)),
+				);
+			}) as unknown as typeof fetch,
+		});
+		const sub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		sub.stop();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(klinesAborted).toBe(true);
+		expect(
+			logger.warnLines.filter((l) => l.error_code === "binance_klines_timeout"),
+		).toHaveLength(0);
+		feed.close();
 	});
 });

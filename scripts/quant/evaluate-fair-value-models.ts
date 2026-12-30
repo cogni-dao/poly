@@ -44,12 +44,14 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	aggregateKlinesToHourlyRv,
 	blendTotalVariance,
 	bonferroniTThreshold,
 	buildCausalDiurnalVarianceProfile,
 	type CalibrationObservation,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
+	computeRealizedVolFromHourlyRv,
 	cryptoDistributionFairValueModel,
 	type DevLogOddsBlendFitResult,
 	type DevScalarWeightFitResult,
@@ -63,14 +65,16 @@ import {
 	type FairValueCalibrationReport,
 	fitDevLogOddsBlend,
 	fitDevScalarWeightBlend,
+	fitRawSviSlice,
+	type HourlyRealizedVarianceBar,
 	type HourlyVarianceSample,
 	type NetOfFeeCalibrationReport,
 	normCdf,
 	type PairedEnsembleObservation,
 	type SharpSportsBookQuote,
+	type SviFitPoint,
 	type SviSliceParams,
 	sportsGameStateFairValueModel,
-	sviDurrlemanG,
 	sviVertexMinVariance,
 	type VenueFeeDescriptor,
 	weatherMetarDistributionFairValueModel,
@@ -946,67 +950,6 @@ interface KlineBar {
 	readonly close: number;
 }
 
-interface HourlyRvBar {
-	readonly hourStartMs: number;
-	readonly closeMs: number;
-	readonly close: number;
-	readonly rvSumSq: number;
-	readonly barCount: number;
-}
-
-function aggregateKlinesToHourlyRv(bars: readonly KlineBar[]): HourlyRvBar[] {
-	if (bars.length < 2) return [];
-	const byHour = new Map<
-		number,
-		{ closeMs: number; close: number; rvSumSq: number; barCount: number }
-	>();
-	for (let i = 1; i < bars.length; i += 1) {
-		const prev = bars[i - 1] as KlineBar;
-		const cur = bars[i] as KlineBar;
-		if (prev.close <= 0 || cur.close <= 0) continue;
-		if (
-			cur.closeMs <= prev.closeMs ||
-			cur.closeMs - prev.closeMs > 2 * HOUR_MS
-		) {
-			continue;
-		}
-		const lr = Math.log(cur.close / prev.close);
-		if (!Number.isFinite(lr)) continue;
-		const anchorMs =
-			Number.isFinite(cur.openMs) && cur.openMs >= 0
-				? cur.openMs
-				: cur.closeMs - 1;
-		const hourStartMs = Math.floor(anchorMs / HOUR_MS) * HOUR_MS;
-		const existing = byHour.get(hourStartMs);
-		if (!existing) {
-			byHour.set(hourStartMs, {
-				closeMs: cur.closeMs,
-				close: cur.close,
-				rvSumSq: lr * lr,
-				barCount: 1,
-			});
-		} else {
-			existing.rvSumSq += lr * lr;
-			existing.barCount += 1;
-			if (cur.closeMs >= existing.closeMs) {
-				existing.closeMs = cur.closeMs;
-				existing.close = cur.close;
-			}
-		}
-	}
-	return [...byHour.entries()]
-		.sort((a, b) => a[0] - b[0])
-		.map(([hourStartMs, v]) => ({ hourStartMs, ...v }));
-}
-
-function realizedVolFromHourlyRv(hours: readonly HourlyRvBar[]): number | null {
-	if (hours.length < 10) return null;
-	let sumSq = 0;
-	for (const h of hours) sumSq += h.rvSumSq;
-	const ann = Math.sqrt((sumSq / hours.length) * 365 * 24);
-	return Number.isFinite(ann) && ann > 0 ? ann : null;
-}
-
 async function fetchBinance5mKlinesRange(
 	symbol: "BTCUSDT" | "ETHUSDT",
 	startMs: number,
@@ -1489,7 +1432,10 @@ export async function runCryptoLiveOos(
 	}
 
 	const klinesBySym = new Map<"BTCUSDT" | "ETHUSDT", KlineBar[]>();
-	const hourlyRvBySym = new Map<"BTCUSDT" | "ETHUSDT", HourlyRvBar[]>();
+	const hourlyRvBySym = new Map<
+		"BTCUSDT" | "ETHUSDT",
+		HourlyRealizedVarianceBar[]
+	>();
 	const dvolBySym = new Map<"BTCUSDT" | "ETHUSDT", DvolBar[]>();
 	if (rawMarkets.length > 0 && Number.isFinite(minEndMs)) {
 		const rangeStart = minEndMs - 31 * DAY_MS;
@@ -1525,7 +1471,7 @@ export async function runCryptoLiveOos(
 	const getDiurnalProfile = (
 		sym: "BTCUSDT" | "ETHUSDT",
 		asOfMs: number,
-		hourlyRv: readonly HourlyRvBar[],
+		hourlyRv: readonly HourlyRealizedVarianceBar[],
 		endIdx: number,
 	): DiurnalVarianceProfile => {
 		const key = `${sym}:${asOfMs}`;
@@ -1562,8 +1508,8 @@ export async function runCryptoLiveOos(
 		if (hIdx < 12) continue;
 		const slice7d = hourlyRv.slice(Math.max(0, hIdx - 167), hIdx + 1);
 		const slice24h = slice7d.slice(-24);
-		const sigma7d = realizedVolFromHourlyRv(slice7d);
-		const sigma24h = realizedVolFromHourlyRv(slice24h);
+		const sigma7d = computeRealizedVolFromHourlyRv(slice7d);
+		const sigma24h = computeRealizedVolFromHourlyRv(slice24h);
 		if (!sigma7d || !sigma24h) continue;
 		const absLogMoneyness = Math.abs(Math.log(rm.strike / spotBar.close));
 		if (absLogMoneyness > 0.3) continue;
@@ -2331,7 +2277,10 @@ export async function runCryptoBarrierOos(
 	}
 
 	const klinesBySym = new Map<"BTCUSDT" | "ETHUSDT", KlineBar[]>();
-	const hourlyRvBySym = new Map<"BTCUSDT" | "ETHUSDT", HourlyRvBar[]>();
+	const hourlyRvBySym = new Map<
+		"BTCUSDT" | "ETHUSDT",
+		HourlyRealizedVarianceBar[]
+	>();
 	if (rawMarkets.length > 0 && Number.isFinite(minEndMs)) {
 		const rangeStart = minEndMs - 38 * DAY_MS;
 		const rangeEnd = maxEndMs;
@@ -2355,7 +2304,7 @@ export async function runCryptoBarrierOos(
 	const getDiurnalProfile = (
 		sym: "BTCUSDT" | "ETHUSDT",
 		asOfMs: number,
-		hourlyRv: readonly HourlyRvBar[],
+		hourlyRv: readonly HourlyRealizedVarianceBar[],
 		endIdx: number,
 	): DiurnalVarianceProfile => {
 		const key = `${sym}:${asOfMs}`;
@@ -2421,8 +2370,8 @@ export async function runCryptoBarrierOos(
 		if (hIdx < 12) continue;
 		const slice7d = hourlyRv.slice(Math.max(0, hIdx - 167), hIdx + 1);
 		const slice24h = slice7d.slice(-24);
-		const sigma7d = realizedVolFromHourlyRv(slice7d);
-		const sigma24h = realizedVolFromHourlyRv(slice24h);
+		const sigma7d = computeRealizedVolFromHourlyRv(slice7d);
+		const sigma24h = computeRealizedVolFromHourlyRv(slice24h);
 		if (!sigma7d || !sigma24h) continue;
 
 		const diurnalProfile = getDiurnalProfile(
@@ -2908,7 +2857,7 @@ export async function runCryptoBarrierOos(
 			tBonfCumulative: r3(bonferroniTThreshold(cumulativeTrials)),
 		},
 		approximations:
-			"SVI reflection uses zero-drift approx; Binance 5m high/low may miss sub-bar or oracle-basis touches; PIT Deribit uses sticky-IV tYears & mean index_price->USDT.",
+			"SVI reflection uses zero-drift approx; windowStartMs inferred as endMs-1d/7d; Binance 5m high/low may miss sub-bar or oracle-basis touches; PIT Deribit uses sticky-IV tYears & mean index_price->USDT.",
 		reopenContext:
 			"Reopens trader-0xdb5 & spike.5050 under anti-false-kill rail with causal calibrated p*(S_t); live capital stays BLOCK RELEASE.",
 		summaries,
@@ -2987,129 +2936,6 @@ function invertCoinBlack76Iv(
 		else hi = mid;
 	}
 	return 0.5 * (lo + hi);
-}
-
-interface SviFitPoint {
-	readonly k: number;
-	readonly w: number;
-}
-
-function fitRawSviSlice(
-	points: readonly SviFitPoint[],
-	tYears: number,
-): {
-	readonly params: SviSliceParams;
-	readonly rmseW: number;
-	readonly rmseVol: number;
-	readonly durrlemanPassRate: number;
-} | null {
-	if (points.length < 5) return null;
-	const meanW = points.reduce((acc, p) => acc + p.w, 0) / points.length;
-	if (!Number.isFinite(meanW) || meanW <= 0) return null;
-
-	const isValid = (p: SviSliceParams): boolean => {
-		if (
-			p.b < 0 ||
-			Math.abs(p.rho) >= 0.99 ||
-			p.sigma <= 0.005 ||
-			p.b * (1 + Math.abs(p.rho)) > 2
-		) {
-			return false;
-		}
-		const wMin = sviVertexMinVariance(p);
-		if (!Number.isFinite(wMin) || wMin <= 0) return false;
-		return true;
-	};
-
-	const loss = (p: SviSliceParams): number => {
-		if (!isValid(p)) return Number.POSITIVE_INFINITY;
-		let sse = 0;
-		for (const pt of points) {
-			const dk = pt.k - p.m;
-			const pred =
-				p.a + p.b * (p.rho * dk + Math.sqrt(dk * dk + p.sigma * p.sigma));
-			const err = pred - pt.w;
-			sse += err * err;
-			const g = sviDurrlemanG(pt.k, p);
-			if (!Number.isFinite(g) || g < 0) sse += 0.01;
-		}
-		return sse / points.length;
-	};
-
-	const initSigma = 0.15;
-	const initB = Math.min(0.5, meanW / 0.5);
-	let best: SviSliceParams = {
-		a: Math.max(1e-6, meanW - initB * initSigma),
-		b: initB,
-		rho: -0.1,
-		m: 0,
-		sigma: initSigma,
-	};
-	let bestLoss = loss(best);
-
-	const starts: SviSliceParams[] = [
-		best,
-		{ a: 0.5 * meanW, b: Math.min(0.3, meanW), rho: -0.3, m: 0, sigma: 0.2 },
-		{ a: 0.5 * meanW, b: Math.min(0.3, meanW), rho: 0.15, m: 0, sigma: 0.1 },
-	];
-	for (const s of starts) {
-		const l = loss(s);
-		if (l < bestLoss) {
-			best = s;
-			bestLoss = l;
-		}
-	}
-
-	const steps = [
-		{ a: 0.2 * meanW, b: 0.15, rho: 0.2, m: 0.1, sigma: 0.08 },
-		{ a: 0.05 * meanW, b: 0.04, rho: 0.05, m: 0.03, sigma: 0.02 },
-		{ a: 0.01 * meanW, b: 0.01, rho: 0.01, m: 0.008, sigma: 0.005 },
-	];
-	const keys = ["a", "b", "rho", "m", "sigma"] as const;
-	for (const step of steps) {
-		for (let iter = 0; iter < 8; iter += 1) {
-			let improved = false;
-			for (const key of keys) {
-				const delta = step[key];
-				for (const sign of [-1, 1]) {
-					const cand: SviSliceParams = {
-						...best,
-						[key]: best[key] + sign * delta,
-					};
-					const l = loss(cand);
-					if (l < bestLoss - 1e-14) {
-						best = cand;
-						bestLoss = l;
-						improved = true;
-					}
-				}
-			}
-			if (!improved) break;
-		}
-	}
-	if (!Number.isFinite(bestLoss)) return null;
-
-	let passCount = 0;
-	let sseClean = 0;
-	let sseVol = 0;
-	for (const pt of points) {
-		const dk = pt.k - best.m;
-		const pred =
-			best.a +
-			best.b * (best.rho * dk + Math.sqrt(dk * dk + best.sigma * best.sigma));
-		sseClean += (pred - pt.w) ** 2;
-		const obsIv = Math.sqrt(Math.max(0, pt.w) / Math.max(1e-9, tYears));
-		const predIv = Math.sqrt(Math.max(0, pred) / Math.max(1e-9, tYears));
-		sseVol += (predIv - obsIv) ** 2;
-		const g = sviDurrlemanG(pt.k, best);
-		if (Number.isFinite(g) && g >= 0) passCount += 1;
-	}
-	return {
-		params: best,
-		rmseW: Math.sqrt(sseClean / points.length),
-		rmseVol: Math.sqrt(sseVol / points.length),
-		durrlemanPassRate: passCount / points.length,
-	};
 }
 
 export async function runCryptoDeribitSviLive(
@@ -4445,6 +4271,7 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
 	verona: "hellas verona",
 	psg: "paris saint germain",
 	"paris sg": "paris saint germain",
+	"paris fc": "paris fc",
 	"st etienne": "saint etienne",
 	marseille: "olympique marseille",
 	lyon: "olympique lyonnais",
@@ -4536,6 +4363,7 @@ const NON_DISTINCTIVE_TOKENS = new Set([
 	"crystal",
 	"union",
 	"dynamo",
+	"paris",
 ]);
 
 function normalizeTeamName(raw: string): string {

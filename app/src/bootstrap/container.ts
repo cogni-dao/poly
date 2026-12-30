@@ -3123,40 +3123,77 @@ function createContainer(): Container {
 							const cryptoFairEnabled =
 								rawCryptoFair === "1" || rawCryptoFair === "true";
 							if (cryptoFairEnabled) {
-								const cryptoFairFeedModule = await import(
-									"@/adapters/server/market-data/binance-deribit-fair-value-feed"
-								);
-								if (!current()) {
-									await marketSources.close();
-									return;
+								const rawCryptoFairMode = (
+									serverEnv().POLY_BINANCE_DERIBIT_FAIR_FEED_MODE ?? ""
+								)
+									.trim()
+									.toLowerCase();
+								const cryptoFairMode:
+									| "bs_iv"
+									| "rv_svi_total_var_ensemble"
+									| null =
+									rawCryptoFairMode === "" || rawCryptoFairMode === "bs_iv"
+										? "bs_iv"
+										: rawCryptoFairMode === "rv_svi_total_var_ensemble"
+											? "rv_svi_total_var_ensemble"
+											: null;
+								if (cryptoFairMode === null) {
+									providerLog.warn(
+										{
+											event: EVENT_NAMES.POLY_CRYPTO_FAIR_FEED_STATE,
+											state: "disabled",
+											symbol_count: 0,
+											reconnect_attempt: 0,
+											error_code: "invalid_pricing_mode",
+										},
+										"unrecognized POLY_BINANCE_DERIBIT_FAIR_FEED_MODE; crypto fair feed disabled",
+									);
+								} else {
+									const cryptoFairFeedModule = await import(
+										"@/adapters/server/market-data/binance-deribit-fair-value-feed"
+									);
+									const ensembleEvaluator =
+										cryptoFairMode === "rv_svi_total_var_ensemble"
+											? (
+													await import("@/features/fair-value")
+												).createCryptoRvSviEnsembleEvaluator()
+											: undefined;
+									if (!current()) {
+										await marketSources.close();
+										return;
+									}
+									const binanceDeribitFairFeed = processSingleton(
+										POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
+										() =>
+											cryptoFairFeedModule.createBinanceDeribitFairValueFeed({
+												enabled: true,
+												pricingMode: cryptoFairMode,
+												ensembleEvaluator,
+												logger: providerLog,
+												stateEventName: EVENT_NAMES.POLY_CRYPTO_FAIR_FEED_STATE,
+												resolveMarket: async (conditionId) =>
+													toExternalFairMarketInfo(
+														await readGammaMarket(conditionId).catch(
+															() => null,
+														),
+													),
+											}),
+									);
+									if (!binanceDeribitFairFeedRegistered) {
+										binanceDeribitFairFeedRegistered = true;
+										_marketMakerQuoteStops.push(async () => {
+											binanceDeribitFairFeed.close();
+											clearProcessSingleton(
+												POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
+											);
+										});
+									}
+									externalFairPort =
+										cryptoFairFeedModule.composeExternalFairPorts([
+											kalshiFairFeed,
+											binanceDeribitFairFeed,
+										]);
 								}
-								const binanceDeribitFairFeed = processSingleton(
-									POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
-									() =>
-										cryptoFairFeedModule.createBinanceDeribitFairValueFeed({
-											enabled: true,
-											logger: providerLog,
-											stateEventName: EVENT_NAMES.POLY_CRYPTO_FAIR_FEED_STATE,
-											resolveMarket: async (conditionId) =>
-												toExternalFairMarketInfo(
-													await readGammaMarket(conditionId).catch(() => null),
-												),
-										}),
-								);
-								if (!binanceDeribitFairFeedRegistered) {
-									binanceDeribitFairFeedRegistered = true;
-									_marketMakerQuoteStops.push(async () => {
-										binanceDeribitFairFeed.close();
-										clearProcessSingleton(
-											POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
-										);
-									});
-								}
-								externalFairPort =
-									cryptoFairFeedModule.composeExternalFairPorts([
-										kalshiFairFeed,
-										binanceDeribitFairFeed,
-									]);
 							}
 						}
 						metarFeed = isRewardsUniverse

@@ -18,16 +18,30 @@ import {
 	buildFairValueEstimate,
 	buildFairValueRefusal,
 	type FairValueModel,
+	type FairValueRefusal,
 	type FairValueResult,
+	toExternalFairFact,
 	validateCausalTimestamp,
 } from "./contract";
 import {
+	aggregateKlinesToHourlyRv,
+	blendTotalVariance,
+	buildCausalDiurnalVarianceProfile,
+	type CryptoKlineBar,
 	clampProb,
+	computeDiurnalVarianceFraction,
+	computeDiurnalVarianceMultiplier,
+	computeRealizedVolFromHourlyRv,
+	type DiurnalVarianceProfile,
 	digitalAboveProb,
 	digitalBucketProb,
 	EPS,
+	fitRawSviSlice,
+	type HourlyRealizedVarianceBar,
+	type HourlyVarianceSample,
 	oneTouchGbmProb,
 	oneTouchReflectionProb,
+	type SviFitPoint,
 	type SviSliceParams,
 	sviBreedenLitzenbergerAboveProb,
 	sviInterpolatedBreedenLitzenbergerAboveProb,
@@ -37,8 +51,16 @@ export const CRYPTO_DISTRIBUTION_MODEL_ID = "crypto-distribution" as const;
 export const CRYPTO_DISTRIBUTION_MODEL_SEMVER = "1.0.0" as const;
 export const CRYPTO_DISTRIBUTION_STATE_SCHEMA =
 	"crypto-distribution-state" as const;
+/**
+ * Frozen DEV-calibrated weight on the RV leg inside `rv_svi_total_var_ensemble`
+ * from story.5074 Slice 3b hosted EU run `8b74dede` (`nDev=442`, `nHoldout=221`,
+ * `0` overlap). Live capital remains `BLOCK RELEASE` until Layer 1 clears Bonferroni.
+ */
+export const DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT = 0.38;
 
-const MS_PER_YEAR = 365 * 86_400_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const MS_PER_YEAR = 365 * DAY_MS;
 
 export type CryptoContractKind =
 	| "digital_above"
@@ -867,3 +889,633 @@ export const cryptoDistributionFairValueModel: FairValueModel<
 	defaultParams: DEFAULT_CRYPTO_DISTRIBUTION_PARAMS,
 	evaluate: evaluateCryptoDistributionFairValue,
 });
+
+export interface CryptoFittedSviExpirySlice {
+	readonly expiryMs: number;
+	readonly forward: number;
+	readonly observedAtMs: number;
+	readonly tYears: number;
+	readonly svi: SviSliceParams;
+}
+
+export interface CryptoRvSviEnsembleState {
+	readonly direction: "above" | "below";
+	readonly strike: number;
+	readonly spot: number;
+	readonly spotObservedAtMs: number;
+	readonly hourlyRv: readonly HourlyRealizedVarianceBar[];
+	readonly rvObservedAtMs: number;
+	readonly sviSlices: readonly CryptoFittedSviExpirySlice[];
+	readonly expiryAtMs: number;
+	readonly asOfMs: number;
+	readonly diurnalProfile?: DiurnalVarianceProfile | null | undefined;
+	readonly inverted?: boolean | undefined;
+}
+
+export interface CryptoRvSviEnsembleParams extends CryptoDistributionParams {
+	readonly rvWeight: number;
+	readonly minCompletedRvHours: number;
+	readonly singleSviMaxTimeRatio: number;
+	readonly diurnalLookbackDays: number;
+	readonly requireSvi: boolean;
+}
+
+export const DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS: CryptoRvSviEnsembleParams =
+	Object.freeze({
+		...DEFAULT_CRYPTO_DISTRIBUTION_PARAMS,
+		maxSigmaAgeMs: 1_800_000,
+		maxSviAgeMs: 180_000,
+		rvWeight: DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
+		minCompletedRvHours: 13,
+		singleSviMaxTimeRatio: 4.0,
+		diurnalLookbackDays: 30,
+		requireSvi: true,
+	});
+
+function areEnsembleParamsValid(params: CryptoRvSviEnsembleParams): boolean {
+	return (
+		areParamsValid(params) &&
+		Number.isFinite(params.rvWeight) &&
+		params.rvWeight >= 0 &&
+		params.rvWeight <= 1 &&
+		Number.isFinite(params.minCompletedRvHours) &&
+		params.minCompletedRvHours >= 10 &&
+		Number.isFinite(params.singleSviMaxTimeRatio) &&
+		params.singleSviMaxTimeRatio >= 1 &&
+		Number.isFinite(params.diurnalLookbackDays) &&
+		params.diurnalLookbackDays > 0
+	);
+}
+
+function scaleSviExpirySlice(
+	slice: CryptoFittedSviExpirySlice,
+	asOfMs: number,
+	maxSviAgeMs: number,
+):
+	| { readonly ok: true; readonly value: CryptoSviSliceInput }
+	| { readonly ok: false; readonly refusal: FairValueRefusal } {
+	const tsCheck = validateCausalTimestamp(
+		slice.observedAtMs,
+		asOfMs,
+		maxSviAgeMs,
+		"svi",
+	);
+	if (!tsCheck.ok) {
+		return {
+			ok: false,
+			refusal: fail(tsCheck.reason, tsCheck.detail, asOfMs) as FairValueRefusal,
+		};
+	}
+	const tNow = (slice.expiryMs - asOfMs) / MS_PER_YEAR;
+	if (
+		!Number.isFinite(slice.forward) ||
+		slice.forward <= 0 ||
+		!Number.isFinite(slice.tYears) ||
+		slice.tYears <= 0 ||
+		!Number.isFinite(tNow) ||
+		tNow <= 0
+	) {
+		return {
+			ok: false,
+			refusal: fail(
+				"invalid_state",
+				"invalid_svi_forward_or_time",
+				asOfMs,
+			) as FairValueRefusal,
+		};
+	}
+	const scale =
+		Math.abs(tNow - slice.tYears) <= 1e-15 ? 1 : tNow / slice.tYears;
+	return {
+		ok: true,
+		value: {
+			a: slice.svi.a * scale,
+			b: slice.svi.b * scale,
+			rho: slice.svi.rho,
+			m: slice.svi.m,
+			sigma: slice.svi.sigma,
+			forward: slice.forward,
+			tYears: tNow,
+			observedAtMs: slice.observedAtMs,
+		},
+	};
+}
+
+function extractTotalVariance(est: {
+	readonly diagnostics: Readonly<Record<string, unknown>>;
+	readonly sigmaLogit: number | null;
+}): number | null {
+	const rawW = est.diagnostics.totalVariance;
+	if (typeof rawW === "number" && Number.isFinite(rawW) && rawW > 0) {
+		return rawW;
+	}
+	if (
+		est.sigmaLogit !== null &&
+		Number.isFinite(est.sigmaLogit) &&
+		est.sigmaLogit > 0
+	) {
+		return est.sigmaLogit * est.sigmaLogit;
+	}
+	return null;
+}
+
+/**
+ * Evaluate the causal `rv_svi_total_var_ensemble` digital-expiry probability
+ * combining diurnal-weighted Binance hourly realized variance with bracketing
+ * (or single upper diurnal-scaled) Deribit SVI Breeden-Litzenberger total variance.
+ */
+export function evaluateCryptoRvSviTotalVarEnsemble(
+	state: CryptoRvSviEnsembleState,
+	params: CryptoRvSviEnsembleParams = DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+): FairValueResult {
+	if (!areEnsembleParamsValid(params)) {
+		return fail(
+			"invalid_params",
+			"invalid_rv_svi_ensemble_params",
+			state.asOfMs,
+		);
+	}
+	if (!Number.isFinite(state.asOfMs) || !Number.isFinite(state.expiryAtMs)) {
+		return fail("invalid_state", "invalid_clock_fields", state.asOfMs);
+	}
+	if (state.expiryAtMs <= state.asOfMs) {
+		return fail("unsupported_contract", "at_or_past_expiry", state.asOfMs);
+	}
+	if (!Number.isFinite(state.spot) || state.spot <= 0) {
+		return fail("invalid_state", "invalid_spot", state.asOfMs);
+	}
+	if (!Number.isFinite(state.strike) || state.strike <= 0) {
+		return fail("invalid_state", "invalid_strike", state.asOfMs);
+	}
+	if (state.direction !== "above" && state.direction !== "below") {
+		return fail("invalid_state", "invalid_direction", state.asOfMs);
+	}
+
+	const spotCheck = validateCausalTimestamp(
+		state.spotObservedAtMs,
+		state.asOfMs,
+		params.maxSpotAgeMs,
+		"spot",
+	);
+	if (!spotCheck.ok) {
+		return fail(spotCheck.reason, spotCheck.detail, state.asOfMs);
+	}
+	const rvCheck = validateCausalTimestamp(
+		state.rvObservedAtMs,
+		state.asOfMs,
+		params.maxSigmaAgeMs,
+		"sigma",
+	);
+	if (!rvCheck.ok) {
+		return fail(rvCheck.reason, rvCheck.detail, state.asOfMs);
+	}
+
+	const completed = state.hourlyRv
+		.filter(
+			(h) =>
+				Number.isFinite(h.hourStartMs) &&
+				Number.isFinite(h.rvSumSq) &&
+				h.rvSumSq >= 0 &&
+				h.hourStartMs + HOUR_MS <= state.asOfMs,
+		)
+		.sort((a, b) => a.hourStartMs - b.hourStartMs);
+	if (completed.length < params.minCompletedRvHours) {
+		return fail("insufficient_history", "insufficient_hourly_rv", state.asOfMs);
+	}
+	const slice7d = completed.slice(-168);
+	const slice24h = slice7d.slice(-24);
+	const sigma7d = computeRealizedVolFromHourlyRv(slice7d);
+	const sigma24h = computeRealizedVolFromHourlyRv(slice24h);
+	if (sigma7d === null || sigma24h === null) {
+		return fail("insufficient_history", "invalid_realized_vol", state.asOfMs);
+	}
+
+	let diurnalProfile: DiurnalVarianceProfile;
+	if (state.diurnalProfile !== undefined && state.diurnalProfile !== null) {
+		diurnalProfile = state.diurnalProfile;
+	} else {
+		const windowStartMs = state.asOfMs - params.diurnalLookbackDays * DAY_MS;
+		const maxDiurnalBars = Math.ceil(params.diurnalLookbackDays * 24) + 1;
+		const samples: HourlyVarianceSample[] = [];
+		for (const h of completed.slice(-maxDiurnalBars)) {
+			if (h.hourStartMs < windowStartMs) continue;
+			samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
+		}
+		diurnalProfile = buildCausalDiurnalVarianceProfile(samples, state.asOfMs);
+	}
+	const diurnalMult = computeDiurnalVarianceMultiplier(
+		state.asOfMs,
+		state.expiryAtMs,
+		diurnalProfile,
+	);
+
+	const rvEst = evaluateCryptoDistributionFairValue(
+		{
+			contractKind: "digital_above",
+			direction: state.direction,
+			strike: state.strike,
+			spot: state.spot,
+			spotObservedAtMs: state.spotObservedAtMs,
+			sigmaShortAnn: sigma24h,
+			sigmaLongAnn: sigma7d,
+			sigmaObservedAtMs: state.rvObservedAtMs,
+			expiryAtMs: state.expiryAtMs,
+			asOfMs: state.asOfMs,
+			diurnalVarianceMultiplier: diurnalMult,
+		},
+		params,
+	);
+	if (!rvEst.ok) return rvEst;
+	const rvW =
+		rvEst.sigmaLogit !== null &&
+		Number.isFinite(rvEst.sigmaLogit) &&
+		rvEst.sigmaLogit > 0
+			? rvEst.sigmaLogit * rvEst.sigmaLogit
+			: null;
+	if (rvW === null) {
+		return fail("invalid_state", "invalid_rv_total_variance", state.asOfMs);
+	}
+
+	const futureSlices = state.sviSlices
+		.filter((s) => Number.isFinite(s.expiryMs) && s.expiryMs > state.asOfMs)
+		.sort((a, b) => a.expiryMs - b.expiryMs);
+	const lowers = futureSlices.filter((s) => s.expiryMs <= state.expiryAtMs);
+	const uppers = futureSlices.filter((s) => s.expiryMs >= state.expiryAtMs);
+	const lower = lowers[lowers.length - 1] ?? null;
+	const upper = uppers[0] ?? null;
+
+	let sviW: number | null = null;
+	let sviPath: "bracketed_interp" | "single_diurnal_scaled" | "rv_fallback" =
+		"rv_fallback";
+	let sviObservedAtMs: number | null = null;
+	let lastSviRefusal: FairValueRefusal | null = null;
+
+	if (lower && upper && lower.expiryMs < upper.expiryMs) {
+		const scaledLower = scaleSviExpirySlice(
+			lower,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		const scaledUpper = scaleSviExpirySlice(
+			upper,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		if (!scaledLower.ok) {
+			if (scaledLower.refusal.reason === "future_observation_leak") {
+				return scaledLower.refusal;
+			}
+			lastSviRefusal = scaledLower.refusal;
+		} else if (!scaledUpper.ok) {
+			if (scaledUpper.refusal.reason === "future_observation_leak") {
+				return scaledUpper.refusal;
+			}
+			lastSviRefusal = scaledUpper.refusal;
+		} else {
+			const alpha = computeDiurnalVarianceFraction(
+				state.asOfMs,
+				lower.expiryMs,
+				state.expiryAtMs,
+				upper.expiryMs,
+				diurnalProfile,
+			);
+			const bEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "digital_above",
+					direction: state.direction,
+					strike: state.strike,
+					spot: state.spot,
+					spotObservedAtMs: state.spotObservedAtMs,
+					sigmaShortAnn: sigma24h,
+					sigmaLongAnn: sigma7d,
+					sigmaObservedAtMs: state.rvObservedAtMs,
+					expiryAtMs: state.expiryAtMs,
+					asOfMs: state.asOfMs,
+					sviBracketingSlices: {
+						lower: scaledLower.value,
+						upper: scaledUpper.value,
+						varianceFraction: alpha,
+						targetForward: state.spot,
+					},
+				},
+				params,
+			);
+			if (bEst.ok) {
+				const extracted = extractTotalVariance(bEst);
+				if (extracted !== null) {
+					sviW = extracted;
+					sviPath = "bracketed_interp";
+					sviObservedAtMs = Math.min(lower.observedAtMs, upper.observedAtMs);
+				}
+			} else {
+				if (bEst.reason === "future_observation_leak") return bEst;
+				lastSviRefusal = bEst;
+			}
+		}
+	}
+
+	if (sviW === null && upper) {
+		const scaledUpper = scaleSviExpirySlice(
+			upper,
+			state.asOfMs,
+			params.maxSviAgeMs,
+		);
+		if (!scaledUpper.ok) {
+			if (scaledUpper.refusal.reason === "future_observation_leak") {
+				return scaledUpper.refusal;
+			}
+			lastSviRefusal = scaledUpper.refusal;
+		} else {
+			const relDiurnal =
+				computeDiurnalVarianceMultiplier(
+					state.asOfMs,
+					state.expiryAtMs,
+					diurnalProfile,
+				) /
+				Math.max(
+					1e-6,
+					computeDiurnalVarianceMultiplier(
+						state.asOfMs,
+						upper.expiryMs,
+						diurnalProfile,
+					),
+				);
+			const sEst = evaluateCryptoDistributionFairValue(
+				{
+					contractKind: "digital_above",
+					direction: state.direction,
+					strike: state.strike,
+					spot: state.spot,
+					spotObservedAtMs: state.spotObservedAtMs,
+					sigmaShortAnn: sigma24h,
+					sigmaLongAnn: sigma7d,
+					sigmaObservedAtMs: state.rvObservedAtMs,
+					expiryAtMs: state.expiryAtMs,
+					asOfMs: state.asOfMs,
+					diurnalVarianceMultiplier: relDiurnal,
+					sviSlice: {
+						...scaledUpper.value,
+						forward: state.spot,
+					},
+				},
+				{
+					...params,
+					maxSviTimeRatio: params.singleSviMaxTimeRatio,
+				},
+			);
+			if (sEst.ok) {
+				const extracted = extractTotalVariance(sEst);
+				if (extracted !== null) {
+					sviW = extracted;
+					sviPath = "single_diurnal_scaled";
+					sviObservedAtMs = upper.observedAtMs;
+				}
+			} else {
+				if (sEst.reason === "future_observation_leak") return sEst;
+				lastSviRefusal = sEst;
+			}
+		}
+	}
+
+	if (sviW === null && params.requireSvi) {
+		return fail(
+			lastSviRefusal?.reason ?? "insufficient_history",
+			lastSviRefusal?.detail ?? "svi_surface_unavailable",
+			state.asOfMs,
+		);
+	}
+
+	const rawTYears = (state.expiryAtMs - state.asOfMs) / MS_PER_YEAR;
+	const wBlend =
+		sviW !== null && params.rvWeight < 1
+			? blendTotalVariance(rvW, sviW, params.rvWeight)
+			: rvW;
+	if (wBlend === null || !Number.isFinite(wBlend) || wBlend <= 0) {
+		return fail(
+			"invalid_state",
+			"invalid_blended_total_variance",
+			state.asOfMs,
+		);
+	}
+	const sigmaBlend = Math.sqrt(wBlend / rawTYears);
+	if (!Number.isFinite(sigmaBlend) || sigmaBlend <= 0) {
+		return fail(
+			"invalid_state",
+			"invalid_blended_total_variance",
+			state.asOfMs,
+		);
+	}
+	const ensEst = evaluateCryptoDistributionFairValue(
+		{
+			contractKind: "digital_above",
+			direction: state.direction,
+			strike: state.strike,
+			spot: state.spot,
+			spotObservedAtMs: state.spotObservedAtMs,
+			sigmaShortAnn: sigmaBlend,
+			sigmaLongAnn: sigmaBlend,
+			sigmaObservedAtMs: state.rvObservedAtMs,
+			expiryAtMs: state.expiryAtMs,
+			asOfMs: state.asOfMs,
+			diurnalVarianceMultiplier: 1,
+		},
+		params,
+	);
+	if (!ensEst.ok) return ensEst;
+	const inverted = state.inverted === true;
+	const pStar = inverted ? 1 - ensEst.pStar : ensEst.pStar;
+	const observedAtMs =
+		sviObservedAtMs !== null
+			? Math.min(state.spotObservedAtMs, state.rvObservedAtMs, sviObservedAtMs)
+			: Math.min(state.spotObservedAtMs, state.rvObservedAtMs);
+	return buildFairValueEstimate({
+		modelId: CRYPTO_DISTRIBUTION_MODEL_ID,
+		modelSemver: CRYPTO_DISTRIBUTION_MODEL_SEMVER,
+		vertical: "crypto",
+		pStar,
+		uncertaintyProb: ensEst.uncertaintyProb,
+		sigmaLogit: ensEst.sigmaLogit,
+		observedAtMs,
+		asOfMs: state.asOfMs,
+		sourceId: "fair_value:crypto_rv_svi_total_var_ensemble",
+		regime:
+			sviPath === "rv_fallback"
+				? "rv_svi_ensemble_rv_fallback"
+				: "rv_svi_total_var_ensemble",
+		diagnostics: {
+			sviPath,
+			rvWeight: params.rvWeight,
+			rvW,
+			sviW,
+			wBlend,
+			sigmaBlend,
+			sigma24h,
+			sigma7d,
+			diurnalMult,
+			rawTYears,
+			inverted,
+		},
+	});
+}
+
+export interface CryptoRvSviEnsembleSurfaceSliceInput {
+	readonly expiryMs: number;
+	readonly forward: number;
+	readonly observedAtMs: number;
+	readonly points: readonly {
+		readonly strike: number;
+		readonly iv: number;
+	}[];
+}
+
+export interface CryptoRvSviSurfaceCache {
+	readonly receiptAtMs: number;
+	readonly slices: readonly CryptoFittedSviExpirySlice[];
+}
+
+export interface CryptoRvSviRvCache {
+	readonly asOfMs: number;
+	readonly hourlyRv: readonly HourlyRealizedVarianceBar[];
+	readonly diurnalProfile: DiurnalVarianceProfile;
+}
+
+export interface CryptoRvSviEnsembleEvaluator {
+	prepareSurface(
+		slices: readonly CryptoRvSviEnsembleSurfaceSliceInput[],
+		receiptAtMs: number,
+	): CryptoRvSviSurfaceCache | null;
+	prepareRv(
+		klines: readonly CryptoKlineBar[],
+		asOfMs: number,
+	): CryptoRvSviRvCache | null;
+	evaluate(args: {
+		readonly strike: number;
+		readonly direction: "above" | "below";
+		readonly inverted: boolean;
+		readonly expiryAtMs: number;
+		readonly spot: number;
+		readonly spotObservedAtMs: number;
+		readonly rvCache: CryptoRvSviRvCache;
+		readonly rvObservedAtMs: number;
+		readonly sviCache: CryptoRvSviSurfaceCache;
+		readonly asOfMs: number;
+		readonly maxSpotAgeMs: number;
+		readonly maxRvAgeMs: number;
+		readonly maxSviAgeMs: number;
+	}): number | null;
+}
+
+/**
+ * Build a pure, stateless `rv_svi_total_var_ensemble` evaluator suitable for
+ * DI injection from `bootstrap/container.ts` into the Binance/Deribit adapter
+ * without creating any adapter -> feature runtime import.
+ */
+export function createCryptoRvSviEnsembleEvaluator(
+	paramsOverride: Partial<CryptoRvSviEnsembleParams> = {},
+): CryptoRvSviEnsembleEvaluator {
+	const baseParams: CryptoRvSviEnsembleParams = Object.freeze({
+		...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+		...paramsOverride,
+	});
+	return {
+		prepareSurface(slices, receiptAtMs) {
+			if (!Number.isFinite(receiptAtMs) || slices.length === 0) return null;
+			const fitted: CryptoFittedSviExpirySlice[] = [];
+			for (const slice of slices) {
+				if (
+					!Number.isFinite(slice.expiryMs) ||
+					slice.expiryMs <= receiptAtMs + 30 * 60_000 ||
+					!Number.isFinite(slice.forward) ||
+					slice.forward <= 0 ||
+					!Number.isFinite(slice.observedAtMs)
+				) {
+					continue;
+				}
+				const tYears = (slice.expiryMs - receiptAtMs) / MS_PER_YEAR;
+				if (!Number.isFinite(tYears) || tYears <= 0) continue;
+				const pts: SviFitPoint[] = [];
+				for (const pt of slice.points) {
+					if (
+						!Number.isFinite(pt.strike) ||
+						pt.strike <= 0 ||
+						!Number.isFinite(pt.iv) ||
+						pt.iv <= 0.05 ||
+						pt.iv >= 3.5
+					) {
+						continue;
+					}
+					const k = Math.log(pt.strike / slice.forward);
+					if (!Number.isFinite(k) || Math.abs(k) > 0.6) continue;
+					pts.push({ k, w: pt.iv * pt.iv * tYears });
+				}
+				if (pts.length < 5) continue;
+				const fit = fitRawSviSlice(pts, tYears);
+				if (!fit) continue;
+				fitted.push({
+					expiryMs: slice.expiryMs,
+					forward: slice.forward,
+					observedAtMs: Math.min(receiptAtMs, slice.observedAtMs),
+					tYears,
+					svi: fit.params,
+				});
+			}
+			if (fitted.length === 0) return null;
+			fitted.sort((a, b) => a.expiryMs - b.expiryMs);
+			return { receiptAtMs, slices: fitted };
+		},
+		prepareRv(klines, asOfMs) {
+			if (!Number.isFinite(asOfMs) || klines.length < 2) return null;
+			const hourlyRv = aggregateKlinesToHourlyRv(klines).filter(
+				(h) => h.hourStartMs + HOUR_MS <= asOfMs,
+			);
+			if (hourlyRv.length < baseParams.minCompletedRvHours) return null;
+			const slice7d = hourlyRv.slice(-168);
+			const slice24h = slice7d.slice(-24);
+			if (
+				computeRealizedVolFromHourlyRv(slice7d) === null ||
+				computeRealizedVolFromHourlyRv(slice24h) === null
+			) {
+				return null;
+			}
+			const windowStartMs = asOfMs - baseParams.diurnalLookbackDays * DAY_MS;
+			const maxDiurnalBars = Math.ceil(baseParams.diurnalLookbackDays * 24) + 1;
+			const samples: HourlyVarianceSample[] = [];
+			for (const h of hourlyRv.slice(-maxDiurnalBars)) {
+				if (h.hourStartMs < windowStartMs) continue;
+				samples.push({ hourStartMs: h.hourStartMs, variance: h.rvSumSq });
+			}
+			const diurnalProfile = buildCausalDiurnalVarianceProfile(samples, asOfMs);
+			return { asOfMs, hourlyRv, diurnalProfile };
+		},
+		evaluate(args) {
+			const sameHour =
+				Number.isFinite(args.asOfMs) &&
+				Number.isFinite(args.rvCache.asOfMs) &&
+				Math.floor(args.asOfMs / HOUR_MS) ===
+					Math.floor(args.rvCache.asOfMs / HOUR_MS);
+			const res = evaluateCryptoRvSviTotalVarEnsemble(
+				{
+					direction: args.direction,
+					strike: args.strike,
+					spot: args.spot,
+					spotObservedAtMs: args.spotObservedAtMs,
+					hourlyRv: args.rvCache.hourlyRv,
+					rvObservedAtMs: args.rvObservedAtMs,
+					sviSlices: args.sviCache.slices,
+					expiryAtMs: args.expiryAtMs,
+					asOfMs: args.asOfMs,
+					diurnalProfile: sameHour ? args.rvCache.diurnalProfile : undefined,
+					inverted: args.inverted,
+				},
+				{
+					...baseParams,
+					maxSpotAgeMs: args.maxSpotAgeMs,
+					maxSigmaAgeMs: args.maxRvAgeMs,
+					maxSviAgeMs: args.maxSviAgeMs,
+				},
+			);
+			const fact = toExternalFairFact(res);
+			return fact?.pStar ?? null;
+		},
+	};
+}
