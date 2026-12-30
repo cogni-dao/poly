@@ -113,6 +113,10 @@ export const MarketMakerPlannerConfigSchema = z
 		netExposureCap: z.boolean().optional(),
 		// Opt-in Layer 2 pricing-regime defensive freeze (task.1791071432); no Zod default (ABSENT_IS_OLD).
 		regimeFreezeEnabled: z.boolean().optional(),
+		// Opt-in strict TP & cap-preservation guard for v3 SELL unwinds (story.5069); no Zod defaults (ABSENT_IS_OLD).
+		sellStrictTpCapGuard: z.boolean().optional(),
+		sellMinTpCents: z.number().finite().min(0).max(50).optional(),
+		postSellCooldownMs: z.number().int().min(0).max(600_000).optional(),
 	})
 	.strict()
 	.superRefine((cfg, ctx) => {
@@ -125,6 +129,9 @@ export const MarketMakerPlannerConfigSchema = z
 			"sellUnwindEnabled",
 			"netExposureCap",
 			"regimeFreezeEnabled",
+			"sellStrictTpCapGuard",
+			"sellMinTpCents",
+			"postSellCooldownMs",
 		] as const;
 		if (cfg.engineVersion !== "v3") {
 			for (const key of v3OnlyKeys) {

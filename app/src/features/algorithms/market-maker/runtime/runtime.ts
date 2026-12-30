@@ -97,6 +97,9 @@ type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly features?: MarketMakerV3Input["features"];
 	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
+	readonly retiredSellShares?: number | undefined;
+	readonly retiredSellCostUsdc?: number | undefined;
+	readonly lastSellAtMs?: number | null | undefined;
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -114,6 +117,9 @@ type MarketMakerCombinedConfig = Omit<
 		| "sellUnwindEnabled"
 		| "netExposureCap"
 		| "regimeFreezeEnabled"
+		| "sellStrictTpCapGuard"
+		| "sellMinTpCents"
+		| "postSellCooldownMs"
 		| "cycleMode"
 	>;
 
@@ -193,6 +199,7 @@ export function marketMakerAccountFacts(
 	options: {
 		readonly hedgeCapBasis?: "unmatched" | undefined;
 		readonly netExposureCap?: boolean | undefined;
+		readonly sellStrictTpCapGuard?: boolean | undefined;
 	} = {},
 ): MarketMakerAccountFacts {
 	const ownRows = rows.filter(
@@ -208,7 +215,9 @@ export function marketMakerAccountFacts(
 	// id (empty last). The two sort keys are dropped here, so no stamp reaches the
 	// hashed facts. Key absent: holdings and facts are exactly as before.
 	const holdings =
-		options.hedgeCapBasis === "unmatched" || options.netExposureCap === true
+		options.hedgeCapBasis === "unmatched" ||
+		options.netExposureCap === true ||
+		options.sellStrictTpCapGuard === true
 			? [...new Set(ownRows.map((row) => row.token_id as string))]
 					.map((tokenId) => {
 						const group = ownRows.filter((row) => row.token_id === tokenId);
@@ -248,7 +257,11 @@ export function marketMakerAccountFacts(
 					}))
 					.sort(byToken);
 	const foreignExposure = rows
-		.filter((row) => row.target_id !== ownTargetId)
+		.filter(
+			(row) =>
+				row.target_id !== ownTargetId &&
+				(row.executed_shares > 0 || row.open_orders > 0),
+		)
 		.map((row) => ({
 			tokenId: row.token_id,
 			algorithmId: row.algorithm_id,
@@ -399,6 +412,8 @@ export function createMarketMakerRuntime(
 	let lastReadFailed = false;
 	const isV1 = deps.assignment.config.engineVersion === "v1";
 	const isV3 = deps.assignment.config.engineVersion === "v3";
+	const isSellStrictGuard =
+		isV3 && deps.assignment.config.sellStrictTpCapGuard === true;
 	const isRewardsBand = deps.assignment.config.rewardsBand !== undefined;
 	// The assignment is fixed for this runtime: parse the config and hash the
 	// assignment ids once, never per evaluation (bug.5283).
@@ -736,6 +751,57 @@ export function createMarketMakerRuntime(
 	 * 208 of 211 candidate-a plans `stale_facts` (2026-12-13 02:02–02:19Z,
 	 * `book age_ms=-8859/-8859`).
 	 */
+	function summarizeOwnSellRetirements(
+		rows: readonly MarketExposureRow[] | null,
+		ownTargetId: string,
+	): {
+		retiredSellShares: number;
+		retiredSellCostUsdc: number;
+		lastSellAtMs: number | null;
+	} {
+		let retiredSellShares = 0;
+		let retiredSellCostUsdc = 0;
+		let lastSellAtMs: number | null = null;
+		let invalidLastSellAtMs: number | null = null;
+		if (rows !== null) {
+			for (const row of rows) {
+				if (row.target_id !== ownTargetId) continue;
+				if (
+					row.retired_sell_shares !== undefined &&
+					Number.isFinite(row.retired_sell_shares) &&
+					row.retired_sell_shares > 0
+				) {
+					retiredSellShares += row.retired_sell_shares;
+				}
+				if (
+					row.retired_sell_cost_usdc !== undefined &&
+					Number.isFinite(row.retired_sell_cost_usdc) &&
+					row.retired_sell_cost_usdc > 0
+				) {
+					retiredSellCostUsdc += row.retired_sell_cost_usdc;
+				}
+				if (row.last_sell_at_ms !== undefined) {
+					if (
+						!Number.isFinite(row.last_sell_at_ms) ||
+						row.last_sell_at_ms < 0
+					) {
+						invalidLastSellAtMs = row.last_sell_at_ms;
+					} else if (
+						lastSellAtMs === null ||
+						row.last_sell_at_ms > lastSellAtMs
+					) {
+						lastSellAtMs = row.last_sell_at_ms;
+					}
+				}
+			}
+		}
+		return {
+			retiredSellShares,
+			retiredSellCostUsdc,
+			lastSellAtMs: invalidLastSellAtMs ?? lastSellAtMs,
+		};
+	}
+
 	function plannerInputFor(
 		input: QuoteDecisionInput,
 		pruneOrderMeta: boolean,
@@ -753,7 +819,11 @@ export function createMarketMakerRuntime(
 						input.ownFills ?? [],
 						deps.targetId,
 						exposure.startedAtMs,
+						isSellStrictGuard ? { trackSellRetirements: true } : undefined,
 					);
+		const sellRetirements = isSellStrictGuard
+			? summarizeOwnSellRetirements(mergedRows, deps.targetId)
+			: null;
 		const baseAccount: MarketMakerAccountFacts | null =
 			exposure === null || mergedRows === null
 				? null
@@ -765,6 +835,12 @@ export function createMarketMakerRuntime(
 							hedgeCapBasis: deps.assignment.config.hedgeCapBasis,
 							...(deps.assignment.config.netExposureCap !== undefined
 								? { netExposureCap: deps.assignment.config.netExposureCap }
+								: {}),
+							...(deps.assignment.config.sellStrictTpCapGuard !== undefined
+								? {
+										sellStrictTpCapGuard:
+											deps.assignment.config.sellStrictTpCapGuard,
+									}
 								: {}),
 						},
 					);
@@ -857,6 +933,7 @@ export function createMarketMakerRuntime(
 				facts.streamingFeatures !== undefined
 					? { streamingFeatures: facts.streamingFeatures }
 					: {}),
+				...(sellRetirements !== null ? sellRetirements : {}),
 			} as MarketMakerCombinedInput,
 		};
 	}

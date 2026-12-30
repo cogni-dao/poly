@@ -10488,4 +10488,421 @@ describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434
 		expect(placedByArm.get("arm-2") ?? 0).toBeGreaterThan(0);
 		expect(report.arms[2]?.result.fills.length).toBeGreaterThan(0);
 	});
+
+	it("wires v3 sellStrictTpCapGuard parity (no adverse dump, flat-state cooldown, cumulative cap preservation) vs rawSELL churn", async () => {
+		const rawResolved = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000,adverseFreezeCents=3,sellUnwindEnabled=true,inventoryCapShares=5,marketCapUsd=60,sizeShares=5",
+		);
+		const guardResolved = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000,adverseFreezeCents=3,sellUnwindEnabled=true,sellStrictTpCapGuard=true,sellMinTpCents=2,postSellCooldownMs=120000,inventoryCapShares=5,marketCapUsd=60,sizeShares=5",
+		);
+		const guardCooldownResolved = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000,adverseFreezeCents=3,sellUnwindEnabled=true,sellStrictTpCapGuard=true,sellMinTpCents=2,postSellCooldownMs=120000,inventoryCapShares=15,marketCapUsd=60,sizeShares=5",
+		);
+
+		const openByAcct = new Map<string, PaperOrderReceipt[]>();
+		const fillsByAcct = new Map<
+			string,
+			NonNullable<CatalogAdvanceResponse["fills"]>[string]["events"]
+		>();
+		const placedWithTs: Array<PlaceMakerRequest & { placedAtMs: number }> = [];
+		let curMs = BASE_MS;
+		let seq = 0;
+		const filledBuyOnce = new Set<string>();
+		const filledSellOnce = new Set<string>();
+
+		// Timeline:
+		// +5s: pStar=0.50, A 0.48/0.52, B 0.48/0.52 -> all arms place opening BUYs.
+		// +10s: fill BUY A (5 @ 0.48) on all arms. pStar drops to 0.41 (adverse_freeze!).
+		//       rawSELL places SELL A at 0.42; strict guards withhold SELL (adverse_freeze_hold).
+		// +15s: fill rawSELL A (5 @ 0.42). rawSELL is flat with reset cap -> re-enters BUYs!
+		// +20s: pStar rebounds to 0.51, A 0.48/0.51, B 0.51/0.52 -> lightLegBestBid(0.51)+basis(0.48)=0.99 > pairSum(0.98) -> strict guards emit TP SELL A >= 0.51.
+		// +25s: fill strict guards' TP SELL A (5 @ >=0.51). arm-1 hits cumulative inventory_cap; arm-2 hits flat-state post_sell_cooldown.
+		// +30s..+40s: steady books pStar=0.50 -> rawSELL keeps quoting; strict guards stay flat/blocked.
+		const bookFor = (tMs: number) => {
+			if (tMs === BASE_MS + 10_000 || tMs === BASE_MS + 15_000) {
+				return { aBid: 0.4, aAsk: 0.42, bBid: 0.58, bAsk: 0.6 };
+			}
+			if (tMs === BASE_MS + 20_000 || tMs === BASE_MS + 25_000) {
+				return { aBid: 0.48, aAsk: 0.51, bBid: 0.51, bAsk: 0.52 };
+			}
+			return { aBid: 0.48, aAsk: 0.52, bBid: 0.48, bAsk: 0.52 };
+		};
+
+		const client: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				curMs = untilMs;
+				if (curMs === BASE_MS + 10_000) {
+					for (const acct of ["arm-0", "arm-1", "arm-2"]) {
+						if (filledBuyOnce.has(acct)) continue;
+						const buyA = (openByAcct.get(acct) ?? []).find(
+							(o) =>
+								o.attributes.tokenId === TOK_A && o.attributes.side === "BUY",
+						);
+						if (!buyA) continue;
+						filledBuyOnce.add(acct);
+						openByAcct.set(
+							acct,
+							(openByAcct.get(acct) ?? []).filter(
+								(o) => o.order_id !== buyA.order_id,
+							),
+						);
+						fillsByAcct.set(acct, [
+							{
+								seq: 1,
+								order_id: buyA.order_id,
+								client_order_id: buyA.client_order_id,
+								token_id: TOK_A,
+								side: "BUY",
+								qty: 5,
+								notional: 2.4,
+								avg_price: 0.48,
+								fee_usdc: 0,
+								maker_rebate_usdc: 0,
+								liquidity: "MAKER",
+								ts_event_ns: curMs * 1_000_000,
+								status: "filled",
+							},
+						]);
+					}
+				}
+				if (curMs === BASE_MS + 15_000 && !filledSellOnce.has("arm-0")) {
+					const sellA = (openByAcct.get("arm-0") ?? []).find(
+						(o) =>
+							o.attributes.tokenId === TOK_A && o.attributes.side === "SELL",
+					);
+					if (sellA) {
+						filledSellOnce.add("arm-0");
+						const px = Number(sellA.attributes.price);
+						openByAcct.set(
+							"arm-0",
+							(openByAcct.get("arm-0") ?? []).filter(
+								(o) => o.order_id !== sellA.order_id,
+							),
+						);
+						fillsByAcct.set("arm-0", [
+							{
+								seq: 2,
+								order_id: sellA.order_id,
+								client_order_id: sellA.client_order_id,
+								token_id: TOK_A,
+								side: "SELL",
+								qty: 5,
+								notional: 5 * px,
+								avg_price: px,
+								fee_usdc: 0,
+								maker_rebate_usdc: 0,
+								liquidity: "MAKER",
+								ts_event_ns: curMs * 1_000_000,
+								status: "filled",
+							},
+						]);
+					}
+				}
+				if (curMs === BASE_MS + 25_000) {
+					for (const acct of ["arm-1", "arm-2"]) {
+						if (filledSellOnce.has(acct)) continue;
+						const sellA = (openByAcct.get(acct) ?? []).find(
+							(o) =>
+								o.attributes.tokenId === TOK_A && o.attributes.side === "SELL",
+						);
+						if (!sellA) continue;
+						filledSellOnce.add(acct);
+						const px = Number(sellA.attributes.price);
+						openByAcct.set(
+							acct,
+							(openByAcct.get(acct) ?? []).filter(
+								(o) => o.order_id !== sellA.order_id,
+							),
+						);
+						fillsByAcct.set(acct, [
+							{
+								seq: 3,
+								order_id: sellA.order_id,
+								client_order_id: sellA.client_order_id,
+								token_id: TOK_A,
+								side: "SELL",
+								qty: 5,
+								notional: 5 * px,
+								avg_price: px,
+								fee_usdc: 0,
+								maker_rebate_usdc: 0,
+								liquidity: "MAKER",
+								ts_event_ns: curMs * 1_000_000,
+								status: "filled",
+							},
+						]);
+					}
+				}
+				const b = bookFor(curMs);
+				const ooMap: NonNullable<CatalogAdvanceResponse["open_orders"]> = {};
+				const fMap: NonNullable<CatalogAdvanceResponse["fills"]> = {};
+				for (const acct of ["arm-0", "arm-1", "arm-2"]) {
+					ooMap[acct] = { status: 200, orders: openByAcct.get(acct) ?? [] };
+					const evs = fillsByAcct.get(acct) ?? [];
+					fMap[acct] = { status: 200, cursor: evs.length, events: evs };
+					fillsByAcct.set(acct, []);
+				}
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "strict-guard-boot",
+					paperBootId: "222222222222",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: b.aBid,
+							ask: b.aAsk,
+							bid_size: 40,
+							ask_size: 40,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: b.bBid,
+							ask: b.bAsk,
+							bid_size: 40,
+							ask_size: 40,
+							epoch: 1,
+						},
+					},
+					open_orders: ooMap,
+					fills: fMap,
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "strict-guard-boot",
+					paperBootId: "222222222222",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async commandsBatch(
+				cmds: readonly CatalogBatchCommand[],
+			): Promise<CatalogBatchCommandsResponse> {
+				const results: CatalogBatchCommandsResponse["results"][number][] = [];
+				for (let i = 0; i < cmds.length; i += 1) {
+					const cmd = cmds[i] as CatalogBatchCommand;
+					if (cmd.op === "cancel") {
+						for (const [acct, list] of openByAcct) {
+							openByAcct.set(
+								acct,
+								list.filter((o) => o.order_id !== cmd.order_id),
+							);
+						}
+						results.push({
+							index: i,
+							op: "cancel",
+							status: 204,
+							boot_id: "222222222222",
+						});
+						continue;
+					}
+					if (cmd.op !== "place_maker") continue;
+					const req = cmd.request;
+					placedWithTs.push({ ...req, placedAtMs: curMs });
+					seq += 1;
+					const rec: PaperOrderReceipt = {
+						order_id: `${req.account_id}-${seq}`,
+						client_order_id: req.client_order_id,
+						status: "open",
+						filled_size_usdc: 0,
+						submitted_at: new Date(curMs).toISOString(),
+						bootId: "222222222222",
+						attributes: {
+							tokenId: req.token_id,
+							price: req.limit_price,
+							originalSize: req.size_usdc / req.limit_price,
+							sizeMatched: 0,
+							side: req.side,
+						},
+					};
+					const list = openByAcct.get(req.account_id) ?? [];
+					list.push(rec);
+					openByAcct.set(req.account_id, list);
+					results.push({
+						index: i,
+						op: "place_maker",
+						status: 200,
+						boot_id: "222222222222",
+						body: rec,
+					});
+				}
+				return {
+					boot_id: "strict-guard-boot",
+					paperBootId: "222222222222",
+					results,
+				};
+			},
+			async placeMaker() {
+				throw new Error("unused");
+			},
+			async cancel() {
+				return true;
+			},
+			async orders(acct: string) {
+				return [...(openByAcct.get(acct) ?? [])];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return { cash: 1_000, free: 1_000, locked: 0, starting_balance: 1_000 };
+			},
+		};
+
+		const noopPlanner = {
+			gameStateKey: marketMakerGameStateKey,
+			plan(): MarketMakerPlan {
+				throw new Error("unused for v3 arms");
+			},
+		};
+
+		const report = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					winnerTokenId: TOK_A,
+					closed: true,
+					endDateIso: "2026-12-29T00:00:00Z",
+				}),
+				endMs: BASE_MS + 40_000,
+				externalSignals: {
+					[KALSHI_ORDERBOOK_STREAM_KEY]: {
+						[COND]: [
+							{
+								atMs: BASE_MS + 5_000,
+								obsTimeMs: BASE_MS + 4_900,
+								payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+							},
+							{
+								atMs: BASE_MS + 10_000,
+								obsTimeMs: BASE_MS + 9_900,
+								payload: { micro_price: 0.41, best_bid: 0.4, best_ask: 0.42 },
+							},
+							{
+								atMs: BASE_MS + 15_000,
+								obsTimeMs: BASE_MS + 14_900,
+								payload: { micro_price: 0.41, best_bid: 0.4, best_ask: 0.42 },
+							},
+							{
+								atMs: BASE_MS + 20_000,
+								obsTimeMs: BASE_MS + 19_900,
+								payload: { micro_price: 0.51, best_bid: 0.5, best_ask: 0.52 },
+							},
+							{
+								atMs: BASE_MS + 25_000,
+								obsTimeMs: BASE_MS + 24_900,
+								payload: { micro_price: 0.51, best_bid: 0.5, best_ask: 0.52 },
+							},
+							{
+								atMs: BASE_MS + 30_000,
+								obsTimeMs: BASE_MS + 29_900,
+								payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+							},
+							{
+								atMs: BASE_MS + 35_000,
+								obsTimeMs: BASE_MS + 34_900,
+								payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+							},
+							{
+								atMs: BASE_MS + 40_000,
+								obsTimeMs: BASE_MS + 39_900,
+								payload: { micro_price: 0.5, best_bid: 0.49, best_ask: 0.51 },
+							},
+						],
+					},
+				},
+			},
+			[
+				{ spec: "raw", config: rawResolved.config, hash: rawResolved.hash },
+				{
+					spec: "strict_guard",
+					config: guardResolved.config,
+					hash: guardResolved.hash,
+				},
+				{
+					spec: "strict_guard_cd",
+					config: guardCooldownResolved.config,
+					hash: guardCooldownResolved.hash,
+				},
+			],
+			noopPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: true,
+			},
+		);
+
+		expect(report.health.accountFaults).toBe(0);
+		const rawSells = placedWithTs.filter(
+			(r) => r.account_id === "arm-0" && r.side === "SELL",
+		);
+		const guardSells = placedWithTs.filter(
+			(r) => r.account_id === "arm-1" && r.side === "SELL",
+		);
+		const cdSells = placedWithTs.filter(
+			(r) => r.account_id === "arm-2" && r.side === "SELL",
+		);
+		// rawSELL dumped at 0.42 (6c below 0.48 basis) and re-entered BUYs after resetting flat.
+		expect(rawSells.length).toBeGreaterThanOrEqual(1);
+		expect(rawSells[0]?.limit_price).toBeLessThan(0.48);
+		const rawRefused = report.arms[0]?.result.refusedByReason ?? {};
+		expect(
+			Object.keys(rawRefused).some((k) => k.startsWith("quoted_v3_normal")),
+		).toBe(true);
+		expect(report.arms[0]?.sellFillsCount).toBe(1);
+		expect(report.arms[0]?.realizedSellPnlUsdc).toBeLessThan(0);
+
+		// strict guard refused adverse dump, waited for TP >= 0.48 + 0.02 = 0.50, then stayed flat/blocked via cumulative inventory_cap.
+		expect(guardSells).toHaveLength(1);
+		expect(guardSells[0]?.limit_price).toBeGreaterThanOrEqual(0.5);
+		expect(report.arms[1]?.sellFillsCount).toBe(1);
+		expect(report.arms[1]?.realizedSellPnlUsdc).toBeGreaterThan(0);
+		const guardRefused = report.arms[1]?.result.refusedByReason ?? {};
+		expect(guardRefused["inventory_cap:inventory_cap"] ?? 0).toBeGreaterThan(0);
+
+		// strict guard with larger cap hits flat-state post_sell_cooldown after TP SELL fill.
+		expect(cdSells).toHaveLength(1);
+		expect(cdSells[0]?.limit_price).toBeGreaterThanOrEqual(0.5);
+		expect(report.arms[2]?.sellFillsCount).toBe(1);
+		const cdRefused = report.arms[2]?.result.refusedByReason ?? {};
+		expect(
+			cdRefused["post_sell_cooldown:post_sell_cooldown"] ?? 0,
+		).toBeGreaterThan(0);
+
+		// rawSELL re-entered BUYs after +15s dump; strict guards placed ZERO BUYs after +25s TP SELL fill.
+		const rawBuysAfterDump = placedWithTs.filter(
+			(r) =>
+				r.account_id === "arm-0" &&
+				r.side === "BUY" &&
+				r.placedAtMs > BASE_MS + 15_000,
+		);
+		const guardBuysAfterSell = placedWithTs.filter(
+			(r) =>
+				r.account_id === "arm-1" &&
+				r.side === "BUY" &&
+				r.placedAtMs > BASE_MS + 25_000,
+		);
+		const cdBuysAfterSell = placedWithTs.filter(
+			(r) =>
+				r.account_id === "arm-2" &&
+				r.side === "BUY" &&
+				r.placedAtMs > BASE_MS + 25_000,
+		);
+		expect(rawBuysAfterDump.length).toBeGreaterThan(0);
+		expect(guardBuysAfterSell).toHaveLength(0);
+		expect(cdBuysAfterSell).toHaveLength(0);
+	});
 });

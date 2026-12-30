@@ -57,6 +57,9 @@ type MarketMakerCombinedInput = Omit<MarketMakerRewardsInput, "ownOrders"> & {
 	readonly externalFair?: MarketMakerExternalFairFact | null | undefined;
 	readonly features?: MarketMakerV3Input["features"];
 	readonly streamingFeatures?: MarketMakerRewardsInput["streamingFeatures"];
+	readonly retiredSellShares?: number | undefined;
+	readonly retiredSellCostUsdc?: number | undefined;
+	readonly lastSellAtMs?: number | null | undefined;
 };
 
 type MarketMakerCombinedConfig = Omit<
@@ -74,6 +77,9 @@ type MarketMakerCombinedConfig = Omit<
 		| "sellUnwindEnabled"
 		| "netExposureCap"
 		| "regimeFreezeEnabled"
+		| "sellStrictTpCapGuard"
+		| "sellMinTpCents"
+		| "postSellCooldownMs"
 	> &
 	LogitOscillatorCycleConfig;
 
@@ -150,6 +156,10 @@ export const MarketMakerConfigSchema = z
 		netExposureCap: z.boolean().optional(),
 		// Opt-in Layer 2 pricing-regime defensive freeze (task.1791071432); no Zod default (ABSENT_IS_OLD).
 		regimeFreezeEnabled: z.boolean().optional(),
+		// Opt-in strict TP & cap-preservation guard for v3 SELL unwinds (story.5069); no Zod defaults (ABSENT_IS_OLD).
+		sellStrictTpCapGuard: z.boolean().optional(),
+		sellMinTpCents: z.number().finite().min(0).max(50).optional(),
+		postSellCooldownMs: z.number().int().min(0).max(600_000).optional(),
 		// Opt-in logit oscillator cycle knobs (ABSENT_IS_OLD, no defaults).
 		cycleMode: z.literal("logit_oscillator").optional(),
 		anchorMode: z.enum(["external_only", "micro_hybrid"]).optional(),
@@ -254,6 +264,9 @@ export const MarketMakerConfigSchema = z
 			"sellUnwindEnabled",
 			"netExposureCap",
 			"regimeFreezeEnabled",
+			"sellStrictTpCapGuard",
+			"sellMinTpCents",
+			"postSellCooldownMs",
 		] as const;
 		if (cfg.engineVersion !== "v3") {
 			for (const key of v3OnlyKeys) {
@@ -276,6 +289,19 @@ export const MarketMakerConfigSchema = z
 				message:
 					'regimeFreezeEnabled cannot be combined with cycleMode "logit_oscillator"',
 			});
+		}
+		for (const key of [
+			"sellStrictTpCapGuard",
+			"sellMinTpCents",
+			"postSellCooldownMs",
+		] as const) {
+			if (cfg[key] !== undefined && cfg.cycleMode === "logit_oscillator") {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: [key],
+					message: `${key} cannot be combined with cycleMode "logit_oscillator"`,
+				});
+			}
 		}
 		if (cfg.engineVersion === "v2" || cfg.engineVersion === "v3") {
 			const purged = [
@@ -560,6 +586,9 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		if (
 			input.externalFair !== undefined ||
 			input.features !== undefined ||
+			input.retiredSellShares !== undefined ||
+			input.retiredSellCostUsdc !== undefined ||
+			input.lastSellAtMs !== undefined ||
 			input.ownOrders.some((order) => order.side !== undefined)
 		) {
 			return splitMarketMakerV3Input(input);
@@ -577,8 +606,11 @@ export const marketMakerDefinition: AlgorithmDefinition<
 		if (
 			f.externalFairFact !== undefined ||
 			f.ownOrderSides !== undefined ||
+			f.retiredSellShares !== undefined ||
+			f.retiredSellCostUsdc !== undefined ||
 			r.externalFairObservedAtMs !== undefined ||
-			r.features !== undefined
+			r.features !== undefined ||
+			r.lastSellAtMs !== undefined
 		) {
 			return joinMarketMakerV3Input(f, r) as MarketMakerInput;
 		}

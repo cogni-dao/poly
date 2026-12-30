@@ -42,7 +42,7 @@ export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_V3_PLANNER_DIGEST =
-	"e4d421e2f4b12bc0215901283b1a037979940002";
+	"8ab02cf1af70d69ed5f3d734cbd97ab8c3b104d0";
 
 /**
  * Planner digest when `config.engineVersion === "v3"` and
@@ -55,7 +55,7 @@ export const MARKET_MAKER_V3_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST =
-	"a00ca62fc212d315eaf6872275636d7d3ebc7989";
+	"a14ffe5be99c0f239c1f3830235c8db673eae9f8";
 
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {
