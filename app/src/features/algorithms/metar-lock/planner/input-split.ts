@@ -5,8 +5,8 @@
  * Module: `@features/algorithms/metar-lock/planner/input-split`
  * Purpose: Losslessly splits a validated `MetarLockInput` into non-ticking
  *   hashed decision `facts` (18 fields including raw `metarObs[]`) and unhashed
- *   per-run observations (`runFacts`: 6 fields including `nowMs`, receipt
- *   timestamps, books, and open orders).
+ *   per-run observations (`runFacts`: 6–8 fields including `nowMs`, receipt
+ *   timestamps, optional per-side book timestamps, books, and open orders).
  * Scope: Pure. Relative imports only. Zero I/O, zero clocks.
  * Invariants:
  *   - JOIN_INVERTS_SPLIT — `joinMetarLockInput(split.facts, split.runFacts)`
@@ -46,6 +46,8 @@ export interface MetarLockSplitFacts {
 export interface MetarLockRunFacts {
 	readonly nowMs: number;
 	readonly bookObservedAtMs: number | null;
+	readonly yesBookObservedAtMs?: number | null | undefined;
+	readonly noBookObservedAtMs?: number | null | undefined;
 	readonly metarReceiptAtMs: number | null;
 	readonly yesBook: MetarLockInput["yesBook"];
 	readonly noBook: MetarLockInput["noBook"];
@@ -84,6 +86,12 @@ export function splitMetarLockInput(input: MetarLockInput): {
 		runFacts: {
 			nowMs: input.nowMs,
 			bookObservedAtMs: input.bookObservedAtMs,
+			...(input.yesBookObservedAtMs !== undefined
+				? { yesBookObservedAtMs: input.yesBookObservedAtMs }
+				: {}),
+			...(input.noBookObservedAtMs !== undefined
+				? { noBookObservedAtMs: input.noBookObservedAtMs }
+				: {}),
 			metarReceiptAtMs: input.metarReceiptAtMs,
 			yesBook: input.yesBook,
 			noBook: input.noBook,
@@ -121,6 +129,12 @@ export function joinMetarLockInput(
 		})),
 		nowMs: runFacts.nowMs,
 		bookObservedAtMs: runFacts.bookObservedAtMs,
+		...(runFacts.yesBookObservedAtMs !== undefined
+			? { yesBookObservedAtMs: runFacts.yesBookObservedAtMs }
+			: {}),
+		...(runFacts.noBookObservedAtMs !== undefined
+			? { noBookObservedAtMs: runFacts.noBookObservedAtMs }
+			: {}),
 		metarReceiptAtMs: runFacts.metarReceiptAtMs,
 		yesBook: runFacts.yesBook,
 		noBook: runFacts.noBook,
