@@ -42,8 +42,8 @@ import {
 	classifyTempContract,
 	type MetarObsPoint,
 	parseBracketBounds,
-	parseIemCsv,
 	parseMetarResolutionSource,
+	parseMetarTempTenthsC,
 	roundTenthsToWhole,
 	VERIFIED_ICAO_TIMEZONES,
 } from "./analyze-0xcd154f05-weather";
@@ -69,7 +69,7 @@ export const PRE_REGISTERED_TRIALS = 8;
 export const MIN_DAYS_GATE = 30;
 export const MIN_EVENTS_GATE = 20;
 export const MAX_LIVE_META_RESULT_BYTES = 24_000;
-export const MAX_OOS_RESULT_BYTES = 220_000;
+export const MAX_OOS_RESULT_BYTES = 250_000;
 export const DUST_MIN_SHARES = 25;
 
 const EPS = 1e-12;
@@ -2813,6 +2813,72 @@ const parseArr = (v: unknown): unknown[] => {
 	return [];
 };
 
+const SPECI_LINE_RE = /^\s*SPECI\b/i;
+
+/** Parses IEM ASOS multi-station CSV (`station,valid,tmpc,metar`) grouped by ICAO. */
+export function parseIemMultiStationCsv(
+	csv: string,
+	stnToIcao: ReadonlyMap<string, string>,
+): Map<string, MetarObsPoint[]> {
+	const out = new Map<string, MetarObsPoint[]>();
+	const lines = csv.split(/\r?\n/);
+	for (let i = 1; i < lines.length; i += 1) {
+		const line = lines[i]?.trim();
+		if (!line || line.startsWith("#")) continue;
+		const c1 = line.indexOf(",");
+		const c2 = c1 >= 0 ? line.indexOf(",", c1 + 1) : -1;
+		const c3 = c2 >= 0 ? line.indexOf(",", c2 + 1) : -1;
+		if (c3 < 0) continue;
+		const stn = line.slice(0, c1).trim().toUpperCase();
+		if (!stn) continue;
+		const icao = stnToIcao.get(stn) ?? stn;
+		const obsMs = Date.parse(
+			`${line
+				.slice(c1 + 1, c2)
+				.trim()
+				.replace(" ", "T")}Z`,
+		);
+		if (!fin(obsMs) || obsMs <= 0) continue;
+		const ts = line.slice(c2 + 1, c3).trim();
+		const rawOb = line.slice(c3 + 1).trim();
+		const temp = ts && ts !== "M" && fin(Number(ts)) ? Number(ts) : null;
+		const tenthsC = parseMetarTempTenthsC(rawOb || null, temp);
+		if (tenthsC === null) continue;
+		const arr = out.get(icao) ?? [];
+		arr.push({
+			obsMs,
+			tenthsC,
+			isSpeci: SPECI_LINE_RE.test(rawOb),
+			rawOb: rawOb || null,
+		});
+		out.set(icao, arr);
+	}
+	return out;
+}
+
+async function fetchIemBatch(
+	entries: ReadonlyArray<[string, { min: number; max: number }]>,
+	reportTypes: string,
+): Promise<Map<string, MetarObsPoint[]> | null> {
+	let minMs = Number.POSITIVE_INFINITY;
+	let maxMs = Number.NEGATIVE_INFINITY;
+	const stnToIcao = new Map<string, string>();
+	const stnParams: string[] = [];
+	for (const [icao, span] of entries) {
+		minMs = Math.min(minMs, span.min);
+		maxMs = Math.max(maxMs, span.max);
+		const stn = /^K[A-Z]{3}$/.test(icao) ? icao.slice(1) : icao;
+		stnToIcao.set(stn.toUpperCase(), icao);
+		stnParams.push(`station=${encodeURIComponent(stn)}`);
+	}
+	const s = new Date(minMs - 8 * DAY_MS);
+	const en = new Date(maxMs + DAY_MS);
+	const url = `${IEM}?${stnParams.join("&")}&data=tmpc,metar&year1=${s.getUTCFullYear()}&month1=${s.getUTCMonth() + 1}&day1=${s.getUTCDate()}&year2=${en.getUTCFullYear()}&month2=${en.getUTCMonth() + 1}&day2=${en.getUTCDate()}&tz=Etc%2FUTC&format=onlycomma&latlon=no&elev=no&missing=M&trace=T&direct=no${reportTypes}`;
+	const csv = await fetchText(url, 45_000, 4);
+	if (!csv) return null;
+	return parseIemMultiStationCsv(csv, stnToIcao);
+}
+
 async function runHistoricalOosShard(opts: {
 	startDate: string;
 	endDate: string;
@@ -2980,19 +3046,43 @@ async function runHistoricalOosShard(opts: {
 		}
 	}
 	const iemData = new Map<string, MetarObsPoint[]>();
+	const usEntries: Array<[string, { min: number; max: number }]> = [];
+	const intlEntries: Array<[string, { min: number; max: number }]> = [];
+	for (const entry of byIcao.entries()) {
+		if (/^K[A-Z]{3}$/.test(entry[0])) usEntries.push(entry);
+		else intlEntries.push(entry);
+	}
+	const groups: Array<{
+		entries: Array<[string, { min: number; max: number }]>;
+		rt: string;
+	}> = [
+		{ entries: usEntries, rt: "&report_type=3" },
+		{ entries: intlEntries, rt: "&report_type=3&report_type=4" },
+	];
+	let batchIdx = 0;
+	for (const g of groups) {
+		for (let i = 0; i < g.entries.length; i += 10) {
+			if (batchIdx > 0) await new Promise((r) => setTimeout(r, 1_500));
+			batchIdx += 1;
+			const chunk = g.entries.slice(i, i + 10);
+			const parsed = await fetchIemBatch(chunk, g.rt);
+			if (parsed) {
+				for (const [icao, obs] of parsed.entries()) iemData.set(icao, obs);
+			} else {
+				for (const single of chunk) {
+					await new Promise((r) => setTimeout(r, 2_000));
+					const one = await fetchIemBatch([single], g.rt);
+					if (one) {
+						for (const [icao, obs] of one.entries()) iemData.set(icao, obs);
+					}
+				}
+			}
+		}
+	}
 	let iemFail = 0;
-	await mapLimit([...byIcao.entries()], 2, async ([icao, span]) => {
-		const stn = /^K[A-Z]{3}$/.test(icao) ? icao.slice(1) : icao;
-		const s = new Date(span.min - 8 * DAY_MS);
-		const en = new Date(span.max + DAY_MS);
-		const rt = /^K[A-Z]{3}$/.test(icao)
-			? "&report_type=3"
-			: "&report_type=3&report_type=4";
-		const url = `${IEM}?station=${encodeURIComponent(stn)}&data=tmpc,metar&year1=${s.getUTCFullYear()}&month1=${s.getUTCMonth() + 1}&day1=${s.getUTCDate()}&year2=${en.getUTCFullYear()}&month2=${en.getUTCMonth() + 1}&day2=${en.getUTCDate()}&tz=Etc%2FUTC&format=onlycomma&latlon=no&elev=no&missing=M&trace=T&direct=no${rt}`;
-		const csv = await fetchText(url, 30_000, 3);
-		if (!csv) iemFail += 1;
-		else iemData.set(icao, parseIemCsv(csv));
-	});
+	for (const icao of byIcao.keys()) {
+		if (!iemData.get(icao)?.length) iemFail += 1;
+	}
 
 	let skippedNoIem = 0;
 	let skippedNoPrice = 0;

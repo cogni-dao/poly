@@ -42,6 +42,7 @@ import {
 	parseBookTelemetry,
 	parseClobMarketTelemetry,
 	parseExtendedMetarResolution,
+	parseIemMultiStationCsv,
 	priceBandFor,
 	renderMarkdownReport,
 	shortArmLabel,
@@ -706,5 +707,31 @@ describe("weather-metar-r2-audit", () => {
 		assert.equal(agg.prodByPriceSource.ph30m?.nFills, 1);
 		assert.equal(agg.prodByQuarter["2026-Q4"]?.nFills, 1);
 		assert.equal(agg.prodExMmmx.nFills, 1);
+	});
+
+	it("parses multi-station IEM ASOS CSV mapping US 3-letter and intl 4-letter ICAOs with SPECI detection", () => {
+		const csv = [
+			"station,valid,tmpc,metar",
+			"# comment line",
+			"LGA,2026-11-15 12:51,10.00,KLGA 151251Z 08007KT 10/05 A3000 RMK T01020050",
+			"LGA,2026-11-15 13:10,11.00,SPECI KLGA 151310Z 08009KT 11/05 A2999",
+			"EGLC,2026-11-15 13:20,9.00,EGLC 151320Z AUTO 09005KT 09/07 Q1010",
+		].join("\n");
+		const map = parseIemMultiStationCsv(
+			csv,
+			new Map([
+				["LGA", "KLGA"],
+				["EGLC", "EGLC"],
+			]),
+		);
+		const lga = map.get("KLGA") ?? [];
+		const eglc = map.get("EGLC") ?? [];
+		assert.equal(lga.length, 2);
+		assert.equal(lga[0]?.tenthsC, 102);
+		assert.equal(lga[0]?.isSpeci, false);
+		assert.equal(lga[1]?.isSpeci, true);
+		assert.equal(eglc.length, 1);
+		assert.equal(eglc[0]?.tenthsC, 90);
+		assert.equal(eglc[0]?.isSpeci, false);
 	});
 });
