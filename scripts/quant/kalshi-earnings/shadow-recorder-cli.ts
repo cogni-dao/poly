@@ -178,7 +178,7 @@ async function main(): Promise<void> {
 	);
 	const peerWeight = Math.max(
 		0,
-		Math.min(0.6, Number(parseFlag(args, "--peer-weight") ?? 0.03)),
+		Math.min(0.6, Number(parseFlag(args, "--peer-weight") ?? 0.12)),
 	);
 	const minNoBidRaw = parseFlag(args, "--min-no-bid");
 	const minNoBidPrice =
