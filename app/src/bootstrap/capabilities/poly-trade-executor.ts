@@ -1360,6 +1360,7 @@ async function buildPaperOnlyExecutor(
 		metrics: deps.metrics,
 	});
 
+	const readCarryOverPosition = paperVenue.readCarryOverPosition;
 	const paperAdapter = new PaperAdapter({
 		...(deps.paperActionDeadlineAt !== undefined
 			? { actionDeadlineAt: deps.paperActionDeadlineAt }
@@ -1380,6 +1381,32 @@ async function buildPaperOnlyExecutor(
 					source: segment.source,
 				},
 				"paper sidecar restarted: account simulator state lost",
+			),
+		...(readCarryOverPosition
+			? {
+					resolveCarryOverPosition: ({ bootId, marketId, tokenId }) =>
+						readCarryOverPosition({
+							billingAccountId,
+							marketId,
+							tokenId,
+							currentBootId: bootId,
+						}),
+				}
+			: {}),
+		onPositionReconciled: (ev) =>
+			deps.logger.info(
+				{
+					event: "adapter.paper.position_reconciled",
+					billing_account_id: billingAccountId,
+					paper_account_id: ev.accountId,
+					token_id: ev.tokenId,
+					boot_id: ev.bootId,
+					reconciled: ev.reconciled,
+					already_reconciled: ev.alreadyReconciled,
+					shares: ev.shares,
+					avg_price: ev.avgPrice,
+				},
+				"paper sidecar prior-boot position reconciled",
 			),
 		...(deps.paperSidecarUrl !== undefined
 			? { sidecarBaseUrl: deps.paperSidecarUrl }

@@ -55,6 +55,55 @@ import { isPostOnlyIntent, isTakerOptIn } from "../post-only.js";
 
 const DEFAULT_SIDECAR_BASE_URL = "http://localhost:9100";
 
+export type PaperCarryOverRead =
+	| {
+			readonly kind: "held";
+			readonly shares: number;
+			readonly avgPrice: number;
+	  }
+	| { readonly kind: "flat" }
+	| { readonly kind: "pending" };
+
+export type PaperCarryOverPositionResolver = (params: {
+	readonly accountId: string;
+	readonly bootId: string;
+	readonly marketId: string;
+	readonly tokenId: string;
+}) => Promise<PaperCarryOverRead>;
+
+export interface PaperPositionReconciledEvent {
+	readonly accountId: string;
+	readonly bootId: string;
+	readonly tokenId: string;
+	readonly reconciled: boolean;
+	readonly alreadyReconciled: boolean;
+	readonly shares: number;
+	readonly avgPrice: number;
+}
+
+/** Process-wide per-`(sidecar, account, bootId, tokenId)` reconciled set (bug.5372). */
+export type PaperReconciledPositions = Set<string>;
+const SHARED_RECONCILED_POSITIONS: PaperReconciledPositions = new Set();
+const INFLIGHT_RECONCILIATIONS = new WeakMap<
+	PaperReconciledPositions,
+	Map<string, Promise<void>>
+>();
+const MAX_RECONCILED_POSITIONS = 4096;
+
+const ReconcilePositionResponseSchema = z.object({
+	bootId: z.string().regex(/^[0-9a-f]{12}$/),
+	reconciled: z.boolean(),
+	alreadyReconciled: z.boolean(),
+	shares: z.number().finite().nonnegative(),
+});
+
+class BootMismatchRetrySentinel extends Error {
+	constructor(readonly nextBoot: string) {
+		super(`boot_id_mismatch:${nextBoot}`);
+		this.name = "BootMismatchRetrySentinel";
+	}
+}
+
 export interface PaperAdapterConfig extends MarketProviderConfig {
 	/** Absolute qualification deadline (epoch ms), enforced by the native helper too. */
 	actionDeadlineAt?: number;
@@ -88,6 +137,12 @@ export interface PaperAdapterConfig extends MarketProviderConfig {
 	onSimulatorLost?: (segment: PaperSimulatorLostSegment) => void;
 	/** Injectable for tests. Defaults to a process-wide map. */
 	bootPins?: PaperBootPins;
+	/** Optional prior-boot position resolver for restart-safe SELLs (bug.5372). */
+	resolveCarryOverPosition?: PaperCarryOverPositionResolver;
+	/** Injectable reconciled-position cache for tests. Defaults to process-wide set. */
+	reconciledPositions?: PaperReconciledPositions;
+	/** Fired once when `/reconcile-position-v1` completes. Must not throw into the adapter. */
+	onPositionReconciled?: (event: PaperPositionReconciledEvent) => void;
 }
 
 const BOOT_SHAPE = /^[0-9a-f]{12}$/;
@@ -107,6 +162,7 @@ export interface PaperSimulatorLostSegment {
 interface BootPin {
 	boot: string;
 	segment: number;
+	supportsPositionReconciliation?: boolean;
 	lost?: PaperSimulatorLostSegment & { listRefused: boolean };
 }
 
@@ -205,6 +261,13 @@ export class PaperAdapter implements MarketProviderPort {
 		| ((segment: PaperSimulatorLostSegment) => void)
 		| undefined;
 	private readonly bootPins: PaperBootPins;
+	private readonly resolveCarryOverPosition:
+		| PaperCarryOverPositionResolver
+		| undefined;
+	private readonly reconciledPositions: PaperReconciledPositions;
+	private readonly onPositionReconciled:
+		| ((event: PaperPositionReconciledEvent) => void)
+		| undefined;
 
 	constructor(config: PaperAdapterConfig = {}) {
 		this.provider = config.providerIdentity ?? "polymarket";
@@ -217,6 +280,10 @@ export class PaperAdapter implements MarketProviderPort {
 		this.readSource = config.readSource;
 		this.onSimulatorLost = config.onSimulatorLost;
 		this.bootPins = config.bootPins ?? SHARED_BOOT_PINS;
+		this.resolveCarryOverPosition = config.resolveCarryOverPosition;
+		this.reconciledPositions =
+			config.reconciledPositions ?? SHARED_RECONCILED_POSITIONS;
+		this.onPositionReconciled = config.onPositionReconciled;
 		this.fetchImpl =
 			config.fetchImpl ?? (globalThis.fetch.bind(globalThis) as typeof fetch);
 	}
@@ -251,13 +318,14 @@ export class PaperAdapter implements MarketProviderPort {
 			intent.side === "BUY" &&
 			intent.attributes?.placement === "market_fok" &&
 			isTakerOptIn(intent);
-		const deadline = maker || taker
-			? Math.min(
-					this.actionDeadlineAt ?? Infinity,
-					intent.dispatch_deadline_at_ms ?? Infinity,
-					Date.now() + SIDECAR_TIMEOUT_MS,
-				)
-			: this.actionDeadlineAt;
+		const deadline =
+			maker || taker
+				? Math.min(
+						this.actionDeadlineAt ?? Infinity,
+						intent.dispatch_deadline_at_ms ?? Infinity,
+						Date.now() + SIDECAR_TIMEOUT_MS,
+					)
+				: this.actionDeadlineAt;
 		const dispatchFence = (
 			intent as OrderIntent & { dispatch_fence?: () => boolean }
 		).dispatch_fence;
@@ -339,6 +407,24 @@ export class PaperAdapter implements MarketProviderPort {
 			});
 		}
 		const body = parsed.data;
+
+		if (intent.side === "SELL" && this.resolveCarryOverPosition !== undefined) {
+			const reconcileDeadline = Math.min(
+				this.actionDeadlineAt ?? Infinity,
+				intent.dispatch_deadline_at_ms ?? Infinity,
+				Date.now() + SIDECAR_TIMEOUT_MS,
+			);
+			await this.ensurePositionReconciledForSell({
+				account,
+				marketId: body.market_id,
+				tokenId: body.token_id,
+				maker,
+				deadline: reconcileDeadline,
+				dispatchFence,
+			});
+			if (dispatchFence && !dispatchFence())
+				throw new PaperDispatchFenceError();
+		}
 
 		let response: Response;
 		try {
@@ -672,10 +758,359 @@ export class PaperAdapter implements MarketProviderPort {
 			segment: segment.segment,
 			lost: { ...segment, listRefused: false },
 		});
+		const stalePrefix = `${this.sidecarBaseUrl}|${this.accountId}|${issuedBoot}|`;
+		for (const reconciledKey of this.reconciledPositions) {
+			if (reconciledKey.startsWith(stalePrefix)) {
+				this.reconciledPositions.delete(reconciledKey);
+			}
+		}
 		try {
 			this.onSimulatorLost?.(segment);
 		} catch {
 			// Observability must never break the adapter.
+		}
+	}
+
+	private rememberReconciled(key: string): void {
+		if (!this.reconciledPositions.has(key)) {
+			while (this.reconciledPositions.size >= MAX_RECONCILED_POSITIONS) {
+				const oldest = this.reconciledPositions.values().next().value;
+				if (oldest === undefined) break;
+				this.reconciledPositions.delete(oldest);
+			}
+		}
+		this.reconciledPositions.add(key);
+	}
+
+	private recordReconciliationCapability(
+		response: Response,
+		version: Record<string, unknown> | null,
+	): void {
+		if (
+			!this.accountId ||
+			!response.ok ||
+			!version ||
+			typeof version !== "object"
+		) {
+			return;
+		}
+		const pin = this.bootPins.get(this.pinKey(this.accountId));
+		if (!pin) return;
+		pin.supportsPositionReconciliation =
+			version.positionReconciliation === "reconcile-position-v1";
+	}
+
+	private inflightReconciliations(): Map<string, Promise<void>> {
+		let map = INFLIGHT_RECONCILIATIONS.get(this.reconciledPositions);
+		if (!map) {
+			map = new Map();
+			INFLIGHT_RECONCILIATIONS.set(this.reconciledPositions, map);
+		}
+		return map;
+	}
+
+	private isCallerAbortError(err: unknown): boolean {
+		if (err instanceof PaperDispatchFenceError) return true;
+		if (err instanceof DOMException) {
+			return err.name === "AbortError" || err.name === "TimeoutError";
+		}
+		if (err instanceof PaperAdapterError) {
+			return (
+				err.details.error_code === "paper_sidecar_unavailable" &&
+				/abort|timeout|deadline/i.test(err.details.reason)
+			);
+		}
+		if (err instanceof Error) {
+			return (
+				err.name === "AbortError" ||
+				err.name === "TimeoutError" ||
+				/abort|timeout|deadline/i.test(err.message)
+			);
+		}
+		return false;
+	}
+
+	/** Ensure boot + `positionReconciliation` capability are read within `deadline`. */
+	private async ensureBootPinned(
+		deadline: number,
+	): Promise<BootPin | undefined> {
+		if (!this.accountId) return undefined;
+		const existing = this.bootPins.get(this.pinKey(this.accountId));
+		if (existing && existing.supportsPositionReconciliation !== undefined) {
+			return existing;
+		}
+		const controller = new AbortController();
+		const timer = setTimeout(
+			() => controller.abort(),
+			Math.max(0, Math.min(SIDECAR_TIMEOUT_MS, deadline - Date.now())),
+		);
+		try {
+			if (Date.now() >= deadline) {
+				throw new Error("paper action deadline exceeded");
+			}
+			const response = await this.fetchImpl(`${this.sidecarBaseUrl}/version`, {
+				signal: controller.signal,
+			});
+			this.observeBoot(response);
+			const version = (await response.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			if (!response.ok || !version || typeof version !== "object") {
+				throw new Error(`version unavailable (${response.status})`);
+			}
+			this.recordReconciliationCapability(response, version);
+			if (Date.now() >= deadline) {
+				throw new Error("paper action deadline exceeded");
+			}
+			return this.bootPins.get(this.pinKey(this.accountId));
+		} catch (err) {
+			throw new PaperAdapterError("paper position reconcile unavailable", {
+				error_code: "paper_sidecar_unavailable",
+				reason: String(err),
+				operation: "placeOrder",
+			});
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	private async runReconcileOnce(params: {
+		account: { accountId: string; startingBalanceUsdc: number };
+		bootId: string;
+		reconcileKey: string;
+		marketId: string;
+		tokenId: string;
+		maker: boolean;
+		deadline: number;
+		dispatchFence: (() => boolean) | undefined;
+	}): Promise<void> {
+		const resolver = this.resolveCarryOverPosition;
+		if (!resolver) return;
+		let carryOver: PaperCarryOverRead;
+		try {
+			carryOver = await resolver({
+				accountId: params.account.accountId,
+				bootId: params.bootId,
+				marketId: params.marketId,
+				tokenId: params.tokenId,
+			});
+		} catch (err) {
+			throw new PaperAdapterError(
+				`paper carry-over position read failed: ${String(err)}`,
+				{
+					error_code: "paper_sidecar_unavailable",
+					reason: "position_reconcile_read_failed",
+					operation: "placeOrder",
+				},
+			);
+		}
+		if (carryOver.kind === "pending") return;
+		if (carryOver.kind === "flat") {
+			this.rememberReconciled(params.reconcileKey);
+			return;
+		}
+		if (
+			!Number.isFinite(carryOver.shares) ||
+			carryOver.shares <= 0 ||
+			!Number.isFinite(carryOver.avgPrice) ||
+			carryOver.avgPrice <= 0 ||
+			carryOver.avgPrice >= 1
+		) {
+			throw new PaperAdapterError("paper carry-over position invalid", {
+				error_code: "paper_sidecar_unavailable",
+				reason: "position_reconcile_invalid",
+				operation: "placeOrder",
+			});
+		}
+		let response: Response;
+		try {
+			response = await this.fetchWithTimeout(
+				`${this.sidecarBaseUrl}/reconcile-position-v1`,
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						account_id: params.account.accountId,
+						starting_balance_usdc: params.account.startingBalanceUsdc,
+						expected_boot_id: params.bootId,
+						action_deadline_at_ms: Math.floor(params.deadline),
+						market_id: params.marketId,
+						token_id: params.tokenId,
+						shares: carryOver.shares,
+						avg_price: carryOver.avgPrice,
+					}),
+				},
+				params.dispatchFence,
+				params.deadline,
+				true,
+			);
+		} catch (err) {
+			if (err instanceof PaperDispatchFenceError) throw err;
+			throw new PaperAdapterError(
+				`paper sidecar unreachable during reconcile: ${String(err)}`,
+				{
+					error_code: "paper_sidecar_unavailable",
+					reason: String(err),
+					operation: "placeOrder",
+				},
+			);
+		}
+		if (response.status === 409) {
+			const text = await this.safeReadText(response);
+			if (sidecarDetail(text) === "boot_id_mismatch") {
+				const nextPin = this.bootPins.get(
+					this.pinKey(params.account.accountId),
+				);
+				if (nextPin && nextPin.boot !== params.bootId) {
+					throw new BootMismatchRetrySentinel(nextPin.boot);
+				}
+				throw new PaperAdapterError(
+					`paper sidecar boot mismatch during reconcile: ${text}`,
+					{
+						error_code: "paper_sidecar_unavailable",
+						reason: "boot_id_mismatch",
+						operation: "placeOrder",
+						http_status: 409,
+						response_body: text,
+					},
+				);
+			}
+			throw new PaperAdapterError(
+				`paper sidecar reconcile failed: 409 ${text}`,
+				{
+					error_code: "paper_sidecar_http_error",
+					reason: text,
+					operation: "placeOrder",
+					http_status: 409,
+					response_body: text,
+				},
+			);
+		}
+		if (!response.ok) {
+			const text = await this.safeReadText(response);
+			const refused =
+				params.maker &&
+				response.status === 422 &&
+				sidecarDetail(text) === "paper_book_unavailable";
+			throw new PaperAdapterError(
+				`paper sidecar reconcile failed: ${response.status} ${text}`,
+				{
+					error_code: refused
+						? "paper_maker_admission_refused"
+						: "paper_sidecar_http_error",
+					reason: text,
+					operation: "placeOrder",
+					http_status: response.status,
+					response_body: text,
+				},
+			);
+		}
+		const rawJson = await response.json().catch(() => null);
+		const parsedResp = ReconcilePositionResponseSchema.safeParse(rawJson);
+		if (!parsedResp.success || parsedResp.data.bootId !== params.bootId) {
+			throw new PaperAdapterError("paper reconcile response boot mismatch", {
+				error_code: "paper_sidecar_unavailable",
+				reason: "position_reconcile_boot_mismatch",
+				operation: "placeOrder",
+			});
+		}
+		this.rememberReconciled(params.reconcileKey);
+		try {
+			this.onPositionReconciled?.({
+				accountId: params.account.accountId,
+				bootId: params.bootId,
+				tokenId: params.tokenId,
+				reconciled: parsedResp.data.reconciled,
+				alreadyReconciled: parsedResp.data.alreadyReconciled,
+				shares: parsedResp.data.shares,
+				avgPrice: carryOver.avgPrice,
+			});
+		} catch {
+			// Observability must never break the adapter.
+		}
+	}
+
+	private async ensurePositionReconciledForSell(params: {
+		account: { accountId: string; startingBalanceUsdc: number };
+		marketId: string;
+		tokenId: string | undefined;
+		maker: boolean;
+		deadline: number;
+		dispatchFence: (() => boolean) | undefined;
+	}): Promise<void> {
+		if (!params.tokenId) return;
+		const inflight = this.inflightReconciliations();
+		let bootRetries = 0;
+		let abortRetries = 0;
+		while (true) {
+			if (params.dispatchFence && !params.dispatchFence()) {
+				throw new PaperDispatchFenceError();
+			}
+			if (Date.now() >= params.deadline) {
+				throw new PaperAdapterError("paper position reconcile deadline spent", {
+					error_code: "paper_sidecar_unavailable",
+					reason: "paper action deadline exceeded",
+					operation: "placeOrder",
+				});
+			}
+			const pin = await this.ensureBootPinned(params.deadline);
+			if (!pin || pin.supportsPositionReconciliation === false) return;
+			const reconcileKey = `${this.sidecarBaseUrl}|${params.account.accountId}|${pin.boot}|${params.tokenId}`;
+			if (this.reconciledPositions.has(reconcileKey)) return;
+
+			const existing = inflight.get(reconcileKey);
+			const isInitiator = existing === undefined;
+			const currentPromise =
+				existing ??
+				this.runReconcileOnce({
+					account: params.account,
+					bootId: pin.boot,
+					reconcileKey,
+					marketId: params.marketId,
+					tokenId: params.tokenId,
+					maker: params.maker,
+					deadline: params.deadline,
+					dispatchFence: params.dispatchFence,
+				});
+			if (isInitiator) {
+				inflight.set(reconcileKey, currentPromise);
+			}
+			try {
+				await currentPromise;
+				return;
+			} catch (err) {
+				if (err instanceof BootMismatchRetrySentinel) {
+					if (bootRetries < 1) {
+						bootRetries += 1;
+						continue;
+					}
+					throw new PaperAdapterError(
+						"paper sidecar boot mismatch during reconcile retry",
+						{
+							error_code: "paper_sidecar_unavailable",
+							reason: "boot_id_mismatch",
+							operation: "placeOrder",
+							http_status: 409,
+						},
+					);
+				}
+				if (
+					!isInitiator &&
+					abortRetries < 1 &&
+					this.isCallerAbortError(err) &&
+					!(params.dispatchFence && !params.dispatchFence()) &&
+					Date.now() < params.deadline
+				) {
+					abortRetries += 1;
+					continue;
+				}
+				throw err;
+			} finally {
+				if (isInitiator && inflight.get(reconcileKey) === currentPromise) {
+					inflight.delete(reconcileKey);
+				}
+			}
 		}
 	}
 
@@ -724,6 +1159,12 @@ export class PaperAdapter implements MarketProviderPort {
 			});
 			this.observeBoot(response);
 			const version = await response.json();
+			this.recordReconciliationCapability(
+				response,
+				version && typeof version === "object"
+					? (version as Record<string, unknown>)
+					: null,
+			);
 			if (
 				!response.ok ||
 				version?.[field] !== expected ||

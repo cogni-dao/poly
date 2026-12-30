@@ -23,6 +23,7 @@ export {
 	type PaperTenantUserResolver,
 } from "./server/execution-venue";
 export {
+	computePaperCarryOverPosition,
 	createPaperVenue,
 	evaluatePaperCapWindows,
 	evaluatePaperGrantPreconditions,
@@ -30,6 +31,7 @@ export {
 	type PaperAccountIdentity,
 	PaperAccountUnavailableError,
 	type PaperAuthorizeResult,
+	type PaperCarryOverFillRow,
 	type PaperGrantFacts,
 	type PaperVenuePort,
 } from "./server/paper-venue";

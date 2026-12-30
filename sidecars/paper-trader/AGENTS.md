@@ -68,7 +68,8 @@ Every response carries header `X-Paper-Boot-Id`; every receipt carries `bootId`.
 | --- | --- | --- | --- |
 | `GET /healthz` | Liveness | `200 {status}` | — |
 | `GET /readyz` | Feed + memory health | `200 {status, feed, memory}` | `503 feed_not_running`; `503 feed_down` when subscribed and down > `PAPER_FEED_DOWN_READY_SECONDS` (30) |
-| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, takerFok, engine, engineVersion, queueMode, placeLatencyMs, cancelLatencyMs, makerRebateEnabled}` | — |
+| `GET /version` | Build + engine identity | `200 {buildSha, bootId, makerAdmission, takerFok, engine, engineVersion, queueMode, placeLatencyMs, cancelLatencyMs, makerRebateEnabled, positionReconciliation?}` (`positionReconciliation` live mode only) | — |
+| `POST /reconcile-position-v1` | Once-per-boot prior-boot LONG position hydration (live mode only; bug.5372) | `200 {bootId, reconciled, alreadyReconciled, shares}` | `404 catalog_mode_disabled`, `409 boot_id_mismatch`/`account_seed_mismatch`, `422 paper_reconcile_invalid`/`paper_market_unavailable`/`paper_book_unavailable`, `503 paper_account_faulted`, `504` |
 | `POST /place-maker-order-v1` | Exact-token post-only maker admission | `200 OrderReceipt` | `422 paper_maker_admission_refused` (would take), other `422` identity refusals, `504 paper_action_expired` |
 | `POST /place-taker-fok-v1` | Exact-token fill-or-kill BUY capped at `limit_price` (task.1791071183) | `200` filled `OrderReceipt` (`attributes.placement=market_fok`, `taker=true`) | `409 fok_no_match`; `422 paper_taker_admission_refused` (SELL, placement ≠ `market_fok`, orderType ≠ `FOK`, identity, off-tick cap), `422 insufficient_balance`, `422 paper_order_rejected`, `504` |
 | `POST /place-order` | Limit order (maker path when `maker_post_only`) | `200 OrderReceipt` | `422` refusal (`paper_book_unavailable`, `paper_outcome_unmapped`, `paper_price_off_tick`, `paper_order_refused`, …), `504`, `503` |

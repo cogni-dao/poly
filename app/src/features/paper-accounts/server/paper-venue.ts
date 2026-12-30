@@ -48,12 +48,14 @@ import {
 	polyWalletConnections,
 	polyWalletGrants,
 } from "@cogni/poly-db-schema";
+import type { PaperCarryOverRead } from "@cogni/poly-market-provider/adapters/paper";
 import type {
 	AuthorizationFailure,
 	OrderIntentSummary,
 } from "@cogni/poly-wallet";
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import { notPositionTerminal } from "@/shared/db/order-ledger-predicates";
 import { recordPlacementStage } from "@/shared/observability/placement-stage";
 import {
 	type PreviewPaperExperimentPort,
@@ -115,6 +117,144 @@ export class PaperAccountUnavailableError extends Error {
 	}
 }
 
+/** Minimal fill row used to compute prior-boot carry-over inventory (bug.5372). */
+export interface PaperCarryOverFillRow {
+	readonly orderId: string | null;
+	readonly clientOrderId: string;
+	readonly side: string | null;
+	readonly status: string;
+	readonly shares: string | number | null;
+	readonly price: string | number | null;
+	readonly filledSizeUsdc: string | number | null;
+	readonly atMs: string | number;
+}
+
+const PAPER_ORDER_BOOT_SHAPE = /^[0-9a-f]{12}$/;
+const SELL_DUST_EPS = 1e-9;
+
+function paperOrderBootId(orderId: string | null): string | null {
+	if (!orderId) return null;
+	const parts = orderId.split("-");
+	if (parts.length !== 3) return null;
+	const boot = parts[1];
+	return boot && PAPER_ORDER_BOOT_SHAPE.test(boot) ? boot : null;
+}
+
+function positiveFinite(raw: string | number | null): number | null {
+	if (raw === null) return null;
+	const n = typeof raw === "number" ? raw : Number(raw);
+	return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Compute prior-boot net LONG carry-over inventory via chronological FIFO
+ * BUY/SELL retirement matching `retireMergedLotsFifo` (`SELL_DUST_EPS = 1e-9`),
+ * netted across all targets and algorithms for one `(account, market, token)`
+ * to mirror NautilusTrader's single `OmsType.NETTING` `PAPER-GATEWAY` position.
+ *
+ * Rows belonging to `currentBootId` are excluded because NT already holds them
+ * in memory. Fails closed if any surviving lot has missing/non-positive cost.
+ *
+ * @public
+ */
+export function computePaperCarryOverPosition(
+	rows: readonly PaperCarryOverFillRow[],
+	currentBootId: string,
+): PaperCarryOverRead {
+	let hasPendingPriorBootBuy = false;
+	const filled: Array<{
+		clientOrderId: string;
+		isSell: boolean;
+		shares: number;
+		costUsdc: number;
+		atMs: number;
+	}> = [];
+	for (const row of rows) {
+		if (paperOrderBootId(row.orderId) === currentBootId) continue;
+		const isSell = (row.side ?? "BUY").toUpperCase() === "SELL";
+		const shares = positiveFinite(row.shares);
+		if (shares === null) {
+			if (
+				!isSell &&
+				(row.status === "pending" ||
+					row.status === "open" ||
+					row.status === "partial")
+			) {
+				hasPendingPriorBootBuy = true;
+			}
+			continue;
+		}
+		const filledUsdc = positiveFinite(row.filledSizeUsdc);
+		const price = positiveFinite(row.price);
+		const costUsdc = filledUsdc ?? (price !== null ? price * shares : 0);
+		const atMsRaw = Number(row.atMs);
+		filled.push({
+			clientOrderId: row.clientOrderId,
+			isSell,
+			shares,
+			costUsdc,
+			atMs: Number.isFinite(atMsRaw) ? atMsRaw : 0,
+		});
+	}
+	filled.sort(
+		(a, b) =>
+			a.atMs - b.atMs ||
+			(a.clientOrderId < b.clientOrderId
+				? -1
+				: a.clientOrderId > b.clientOrderId
+					? 1
+					: 0),
+	);
+	const lots: Array<{ shares: number; costUsdc: number }> = [];
+	for (const row of filled) {
+		if (!row.isSell) {
+			lots.push({ shares: row.shares, costUsdc: row.costUsdc });
+			continue;
+		}
+		let left = row.shares;
+		while (left > SELL_DUST_EPS && lots.length > 0) {
+			const head = lots[0];
+			if (!head) break;
+			if (head.shares <= left + SELL_DUST_EPS) {
+				left -= head.shares;
+				lots.shift();
+			} else {
+				const keep = head.shares - left;
+				head.costUsdc =
+					Number.isFinite(head.costUsdc) && head.costUsdc > 0
+						? head.costUsdc * (keep / head.shares)
+						: head.costUsdc;
+				head.shares = keep;
+				left = 0;
+			}
+		}
+	}
+	let remainingShares = 0;
+	let remainingCost = 0;
+	for (const lot of lots) {
+		if (lot.shares <= SELL_DUST_EPS) continue;
+		if (!Number.isFinite(lot.costUsdc) || lot.costUsdc <= 0) {
+			throw new Error("paper_carry_over_invalid_cost");
+		}
+		remainingShares += lot.shares;
+		remainingCost += lot.costUsdc;
+	}
+	const roundedShares = Number(remainingShares.toFixed(8));
+	if (remainingShares <= SELL_DUST_EPS || roundedShares <= 0) {
+		return hasPendingPriorBootBuy ? { kind: "pending" } : { kind: "flat" };
+	}
+	const rawAvg = remainingCost / remainingShares;
+	if (!Number.isFinite(rawAvg) || rawAvg <= 0) {
+		throw new Error("paper_carry_over_invalid_cost");
+	}
+	const avgPrice = Math.min(0.9999, Math.max(0.0001, rawAvg));
+	return {
+		kind: "held",
+		shares: roundedShares,
+		avgPrice: Number(avgPrice.toFixed(6)),
+	};
+}
+
 /** The paper venue's authorization + identity surface. */
 export interface PaperVenuePort {
 	/** Dedicated experiment checks, injected by the trusted bootstrap. */
@@ -127,6 +267,13 @@ export interface PaperVenuePort {
 		intent: OrderIntentSummary,
 		options?: { clientOrderId: string },
 	): Promise<PaperAuthorizeResult>;
+	/** Prior-boot net LONG inventory for restart reconciliation (bug.5372). */
+	readCarryOverPosition?(params: {
+		billingAccountId: string;
+		marketId: string;
+		tokenId: string;
+		currentBootId: string;
+	}): Promise<PaperCarryOverRead>;
 }
 
 /** The subset of a grant row the decision depends on. */
@@ -463,6 +610,57 @@ export function createPaperVenue(deps: {
 				// FAIL_CLOSED — identical to the live adapter: any DB failure denies.
 				return { ok: false, reason: "backend_unreachable" };
 			}
+		},
+
+		async readCarryOverPosition(params: {
+			billingAccountId: string;
+			marketId: string;
+			tokenId: string;
+			currentBootId: string;
+		}): Promise<PaperCarryOverRead> {
+			const MARKET_PREFIX = "prediction-market:polymarket:";
+			const bare = params.marketId.startsWith(MARKET_PREFIX)
+				? params.marketId.slice(MARKET_PREFIX.length)
+				: params.marketId;
+			const marketCandidates = [
+				...new Set([params.marketId, bare, `${MARKET_PREFIX}${bare}`]),
+			];
+			const atMs = sql<string>`(CASE
+				WHEN ${polyCopyTradeFills.attributes}->>'last_fill_increase_ms' ~ '^[0-9]{1,15}$'
+					THEN (${polyCopyTradeFills.attributes}->>'last_fill_increase_ms')::bigint
+				ELSE ceil(extract(epoch from ${polyCopyTradeFills.updatedAt}) * 1000)::bigint
+			END)`;
+			const filledSizeUsdc = sql<string | null>`CASE
+				WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$'
+					THEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc'
+				ELSE NULL
+			END`;
+			// Uses deps.db (serviceDb), NOT the 1-connection hotPathDb.
+			const rows = await deps.db
+				.select({
+					orderId: polyCopyTradeFills.orderId,
+					clientOrderId: polyCopyTradeFills.clientOrderId,
+					side: sql<string | null>`${polyCopyTradeFills.attributes}->>'side'`,
+					status: polyCopyTradeFills.status,
+					shares: polyCopyTradeFills.shares,
+					price: polyCopyTradeFills.price,
+					filledSizeUsdc,
+					atMs,
+				})
+				.from(polyCopyTradeFills)
+				.where(
+					and(
+						eq(polyCopyTradeFills.billingAccountId, params.billingAccountId),
+						inArray(polyCopyTradeFills.marketId, marketCandidates),
+						eq(polyCopyTradeFills.mode, PAPER_LEDGER_MODE),
+						sql`${polyCopyTradeFills.attributes}->>'token_id' = ${params.tokenId}`,
+						notPositionTerminal,
+						sql`COALESCE(NULLIF(split_part(${polyCopyTradeFills.orderId}, '-', 2), ''), '') IS DISTINCT FROM ${params.currentBootId}`,
+						sql`(${polyCopyTradeFills.shares} > 0 OR (COALESCE(upper(${polyCopyTradeFills.attributes}->>'side'), 'BUY') <> 'SELL' AND ${polyCopyTradeFills.status} IN ('pending', 'open', 'partial')))`,
+					),
+				)
+				.orderBy(asc(atMs), asc(polyCopyTradeFills.clientOrderId));
+			return computePaperCarryOverPosition(rows, params.currentBootId);
 		},
 	};
 }

@@ -56,6 +56,7 @@ from nautilus_trader.common.component import (
     set_backtest_force_stop,
 )
 from nautilus_trader.config import CacheConfig, LoggingConfig, StrategyConfig
+from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.model.currencies import pUSD
 from nautilus_trader.model.data import BookOrder, OrderBookDelta, OrderBookDeltas, TradeTick
 from nautilus_trader.model.enums import (
@@ -63,16 +64,18 @@ from nautilus_trader.model.enums import (
     AggressorSide,
     BookAction,
     BookType,
+    LiquiditySide,
     OmsType,
     OrderSide,
     OrderStatus,
+    OrderType,
     RecordFlag,
     TimeInForce,
 )
-from nautilus_trader.model.events import OrderDenied, OrderFilled, OrderRejected
-from nautilus_trader.model.identifiers import InstrumentId, TradeId, TraderId, Venue
+from nautilus_trader.model.events import OrderAccepted, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted
+from nautilus_trader.model.identifiers import InstrumentId, PositionId, TradeId, TraderId, Venue, VenueOrderId
 from nautilus_trader.model.instruments import BinaryOption
-from nautilus_trader.model.objects import Money, Price
+from nautilus_trader.model.objects import AccountBalance, Money, Price
 from nautilus_trader.trading.strategy import Strategy
 
 from recorder import Recorder, process_memory
@@ -83,6 +86,7 @@ VENUE = Venue("POLYMARKET")
 ENGINE_NAME = "nautilus_trader"
 
 EVENT_ORDER_FILLED = "adapter.paper_sidecar.order_filled"
+EVENT_POSITION_RECONCILED = "adapter.paper_sidecar.position_reconciled"
 EVENT_ACCOUNT_FAULTED = "adapter.paper_sidecar.account_faulted"
 EVENT_FEED_GAP = "adapter.paper_sidecar.feed_gap"
 EVENT_MARKET_UNSUBSCRIBED = "adapter.paper_sidecar.market_unsubscribed"
@@ -438,6 +442,8 @@ class AccountEngine:
         self._open_orders: dict[str, PaperOrder] = {}
         self._open_count_by_iid: dict[InstrumentId, int] = {}
         self._by_nt: dict[Any, PaperOrder] = {}
+        self._reconciled_iids: set[InstrumentId] = set()
+        self._reconcile_seq = 0
         self._seq = 0
         self._track_fill_events = track_fill_events
         self._fill_seq = 0
@@ -691,6 +697,180 @@ class AccountEngine:
                 self._open_count_by_iid[po.iid] = next_count
             else:
                 self._open_count_by_iid.pop(po.iid, None)
+
+    # ── position reconciliation (bug.5372) ─────────────────────────────────
+
+    def is_reconciled(self, iid: InstrumentId) -> bool:
+        return iid in self._reconciled_iids
+
+    def open_position_shares(self, iid: InstrumentId) -> float:
+        position = self.engine.cache.position(PositionId(f"{iid}-{self.gateway.id}"))
+        if position is not None and position.is_open and position.side.name == "LONG":
+            return position.quantity.as_double()
+        return 0.0
+
+    def mark_reconciled_flat(self, iid: InstrumentId) -> tuple[bool, float]:
+        if self.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+        if iid in self._reconciled_iids:
+            return False, self.open_position_shares(iid)
+        self._reconciled_iids.add(iid)
+        return True, self.open_position_shares(iid)
+
+    def reconcile_position(
+        self,
+        *,
+        instrument: Any,
+        shares: float,
+        avg_price: float,
+        ts_ns: int,
+        condition_id: str,
+        token_id: str,
+    ) -> tuple[bool, float]:
+        """Hydrate one prior-boot LONG position natively into NautilusTrader.
+
+        Injects `OrderSubmitted -> OrderAccepted(reconciliation=True) ->
+        OrderFilled(reconciliation=True, commission=0)` once per `(account, iid)`
+        per boot so `OmsType.NETTING` creates or nets into `PositionId(f"{iid}-{gateway.id}")`
+        without adding synthetic orders or fills to `_by_nt`, `self.orders`,
+        `_fill_events`, or the recorder (`RECORD_RAW_ONLY`).
+        """
+        if isinstance(shares, bool) or not math.isfinite(shares) or shares < 0:
+            raise VenueError(422, "paper_reconcile_invalid", "shares_invalid")
+        if shares > 0 and (
+            isinstance(avg_price, bool) or not math.isfinite(avg_price) or not 0.0 < avg_price < 1.0
+        ):
+            raise VenueError(422, "paper_reconcile_invalid", "avg_price_invalid")
+        if self.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+        iid = instrument.id
+        if iid in self._reconciled_iids:
+            return False, self.open_position_shares(iid)
+        if shares == 0:
+            self._reconciled_iids.add(iid)
+            return True, self.open_position_shares(iid)
+        cached = self.engine.cache.instrument(iid)
+        if cached is None:
+            raise VenueError(422, "paper_book_unavailable", "instrument_missing")
+        try:
+            qty = cached.make_qty(shares)
+        except ValueError as exc:
+            if "rounded to zero" not in str(exc):
+                raise
+            self._reconciled_iids.add(iid)
+            return False, self.open_position_shares(iid)
+        if qty.as_double() <= 0:
+            self._reconciled_iids.add(iid)
+            return False, self.open_position_shares(iid)
+        min_px = 10.0 ** (-cached.price_precision)
+        clamped_px = min(1.0 - min_px, max(min_px, avg_price))
+        fill_px = cached.make_price(clamped_px)
+        ts = int(ts_ns) if ts_ns and ts_ns > 0 else int(self.engine.kernel.clock.timestamp_ns())
+        cash_padded_usdc = 0.0
+
+        def apply_reconcile() -> None:
+            nonlocal cash_padded_usdc
+            nt_account = self.engine.portfolio.account(VENUE)
+            if nt_account is None:
+                raise RuntimeError("paper_account_missing")
+            quote_currency = cached.quote_currency
+            bal = nt_account.balance(quote_currency)
+            needed = qty.as_double() * fill_px.as_double()
+            if bal is not None and bal.free.as_double() < needed:
+                scale = 10**quote_currency.precision
+                deficit = needed - bal.free.as_double()
+                pad = (math.ceil(deficit * scale) + 1) / scale
+                cash_padded_usdc = pad
+                nt_account.update_balances(
+                    [
+                        AccountBalance(
+                            total=Money(bal.total.as_double() + pad, quote_currency),
+                            locked=bal.locked,
+                            free=Money(bal.free.as_double() + pad, quote_currency),
+                        )
+                    ]
+                )
+            order = self.gateway.order_factory.market(
+                instrument_id=iid,
+                order_side=OrderSide.BUY,
+                quantity=qty,
+            )
+            self._reconcile_seq += 1
+            recon_id = f"RECON-{self.boot_id}-{self._reconcile_seq}"
+            venue_order_id = VenueOrderId(recon_id)
+            trade_id = TradeId(recon_id)
+            self.engine.kernel.cache.add_order(order, position_id=None)
+            exec_engine = self.engine.kernel.exec_engine
+            exec_engine.process(
+                OrderSubmitted(
+                    trader_id=order.trader_id,
+                    strategy_id=order.strategy_id,
+                    instrument_id=iid,
+                    client_order_id=order.client_order_id,
+                    account_id=nt_account.id,
+                    event_id=UUID4(),
+                    ts_event=ts,
+                    ts_init=ts,
+                )
+            )
+            exec_engine.process(
+                OrderAccepted(
+                    trader_id=order.trader_id,
+                    strategy_id=order.strategy_id,
+                    instrument_id=iid,
+                    client_order_id=order.client_order_id,
+                    venue_order_id=venue_order_id,
+                    account_id=nt_account.id,
+                    event_id=UUID4(),
+                    ts_event=ts,
+                    ts_init=ts,
+                    reconciliation=True,
+                )
+            )
+            exec_engine.process(
+                OrderFilled(
+                    trader_id=order.trader_id,
+                    strategy_id=order.strategy_id,
+                    instrument_id=iid,
+                    client_order_id=order.client_order_id,
+                    venue_order_id=venue_order_id,
+                    account_id=nt_account.id,
+                    trade_id=trade_id,
+                    position_id=None,
+                    order_side=OrderSide.BUY,
+                    order_type=OrderType.MARKET,
+                    last_qty=qty,
+                    last_px=fill_px,
+                    currency=quote_currency,
+                    commission=Money(0, quote_currency),
+                    liquidity_side=LiquiditySide.MAKER,
+                    event_id=UUID4(),
+                    ts_event=ts,
+                    ts_init=ts,
+                    reconciliation=True,
+                )
+            )
+
+        self._guard(apply_reconcile)
+        if self.faulted is not None:
+            raise VenueError(503, "paper_account_faulted")
+        self._reconciled_iids.add(iid)
+        after_shares = self.open_position_shares(iid)
+        log.info(
+            "position reconciled",
+            extra={
+                "event": EVENT_POSITION_RECONCILED,
+                "account_key": self.key,
+                "condition_id": condition_id,
+                "token_id": token_id,
+                "reconciled_shares": qty.as_double(),
+                "avg_price": fill_px.as_double(),
+                "position_shares_after": after_shares,
+                "cash_padded_usdc": cash_padded_usdc,
+                "bootId": self.boot_id,
+            },
+        )
+        return True, after_shares
 
     # ── commands ────────────────────────────────────────────────────────────
 
