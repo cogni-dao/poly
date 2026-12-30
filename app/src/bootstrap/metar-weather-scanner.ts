@@ -19,6 +19,7 @@ import {
 } from "@/adapters/server/market-data/metar-weather-universe-source";
 import {
 	METAR_WEATHER_RANKER_ABSENT_VERSION,
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 	type MetarWeatherHeldMarket,
 	rankMetarWeatherAtVersion,
 	resolveMetarWeatherRankerVersion,
@@ -125,6 +126,9 @@ export function createMetarWeatherScannerService(args: {
 			);
 			if (!resolved) {
 				return { ok: false, reason: "unknown_selector_version" };
+			}
+			if (resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION) {
+				return { ok: false, reason: "selector_mode_mismatch" };
 			}
 			const universe = await readCachedUniverse();
 			const byId = new Map(

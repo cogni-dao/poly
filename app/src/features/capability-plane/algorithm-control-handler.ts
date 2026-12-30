@@ -17,6 +17,7 @@ import { sql } from "drizzle-orm";
 import type { z } from "zod";
 import { ALGORITHM_DEFINITIONS, hashCanonical } from "@/features/algorithms";
 import {
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 	resolveMarketRankerVersion,
 	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
@@ -487,6 +488,16 @@ const applyAlgorithmCommand = async (
 				message: "Unknown METAR weather selector version",
 			};
 		if (
+			input.config.market.kind === "metar_weather_ranked_universe" &&
+			input.config.market.version === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+		)
+			return {
+				status: "invalid_input",
+				code: "selector_mode_mismatch",
+				message:
+					"metar-weather-ranker/daily-low cannot be configured on daily_high poly.metar-lock before daily_low runtime wiring (story.5076 Slice 2)",
+			};
+		if (
 			input.algorithm_id === METAR_LOCK_ALGORITHM_ID &&
 			input.config.config.executionMode === "diagnostic_cross"
 		) {
@@ -797,6 +808,18 @@ const applyAlgorithmCommand = async (
 		};
 	if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
 		const metarPolicy = MetarLockControlPolicySchema.safeParse(control.config);
+		if (
+			metarPolicy.success &&
+			metarPolicy.data.market.kind === "metar_weather_ranked_universe" &&
+			metarPolicy.data.market.version === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+		) {
+			return {
+				status: "invalid_input",
+				code: "selector_mode_mismatch",
+				message:
+					"metar-weather-ranker/daily-low cannot be enabled on daily_high poly.metar-lock before daily_low runtime wiring (story.5076 Slice 2)",
+			};
+		}
 		if (
 			metarPolicy.success &&
 			metarPolicy.data.config.executionMode === "diagnostic_cross"

@@ -259,6 +259,12 @@ export interface MetarObsSnapshot {
 	readonly unparseableTempCount?: number;
 }
 
+export type MetarObsTemperatureMode = "daily_high" | "daily_low";
+
+export interface MetarObsSnapshotOptions {
+	readonly temperatureMode?: MetarObsTemperatureMode | undefined;
+}
+
 export interface MetarObsTimeline {
 	readonly streamKey: typeof AWC_METAR_STREAM_KEY;
 	readonly hasEvents: boolean;
@@ -267,6 +273,7 @@ export interface MetarObsTimeline {
 		dayStartUtcMs: number,
 		dayEndUtcMs: number,
 		nowMs: number,
+		options?: MetarObsSnapshotOptions,
 	): MetarObsSnapshot;
 }
 
@@ -322,16 +329,22 @@ function boundMetarObs(
 		}
 		const maxRoutine = MAX_METAR_OBS_COUNT_BOUND - keepSpeci.length;
 
-		// Preserve observedHigh and its next confirmation obs (so >5.0C glitch filter in plan.ts keeps confirmed jumps).
+		// Preserve BOTH observedHigh and observedLow plus each next confirmation obs (so >5.0C glitch filters keep confirmed jumps/drops).
 		let peakIdx = 0;
+		let troughIdx = 0;
 		for (let i = 1; i < routineSorted.length; i += 1) {
 			const cur = routineSorted[i] as MetarObsEntryLike;
-			const best = routineSorted[peakIdx] as MetarObsEntryLike;
-			if (cur.tempC > best.tempC) peakIdx = i;
+			const bestHigh = routineSorted[peakIdx] as MetarObsEntryLike;
+			const bestLow = routineSorted[troughIdx] as MetarObsEntryLike;
+			if (cur.tempC > bestHigh.tempC) peakIdx = i;
+			if (cur.tempC < bestLow.tempC) troughIdx = i;
 		}
-		const selected = new Set<number>([peakIdx]);
+		const selected = new Set<number>([peakIdx, troughIdx]);
 		if (peakIdx + 1 < routineSorted.length) {
 			selected.add(peakIdx + 1);
+		}
+		if (troughIdx + 1 < routineSorted.length) {
+			selected.add(troughIdx + 1);
 		}
 		for (
 			let i = routineSorted.length - 1;
@@ -385,7 +398,10 @@ export function createMetarObsTimeline(
 			dayStartUtcMs: number,
 			dayEndUtcMs: number,
 			nowMs: number,
+			options?: MetarObsSnapshotOptions,
 		): MetarObsSnapshot {
+			const temperatureMode: MetarObsTemperatureMode =
+				options?.temperatureMode ?? "daily_high";
 			const state = byIcao.get(icao.trim().toUpperCase());
 			if (!state) return { metarObs: [], metarReceiptAtMs: null };
 
@@ -459,7 +475,10 @@ export function createMetarObsTimeline(
 					speciByObs.set(e.obsAtMs, e.tempC);
 				} else {
 					const prev = routineByObs.get(e.obsAtMs);
-					if (prev === undefined || e.tempC < prev) {
+					const shouldReplace =
+						prev === undefined ||
+						(temperatureMode === "daily_low" ? e.tempC > prev : e.tempC < prev);
+					if (shouldReplace) {
 						routineByObs.set(e.obsAtMs, e.tempC);
 					}
 				}

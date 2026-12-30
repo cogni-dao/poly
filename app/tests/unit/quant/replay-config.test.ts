@@ -4,10 +4,13 @@
 import { describe, expect, it } from "vitest";
 import { hashCanonical } from "../../../../app/src/features/algorithms/contract";
 import {
+	normalizeAndResolveMetarSelectorVersion,
 	POLY_MAKER_REWARDS_CONFIG,
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
 	RN1_V2_REWARDS_REFERENCE_CONFIG,
+	resolveMetarDailyLowReplayConfig,
+	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 } from "../../../../scripts/quant/replay-config";
 
@@ -159,5 +162,51 @@ describe("scripts/quant/replay-config (task.1791071368)", () => {
 		]) {
 			expect(() => resolveReplayConfig(badSpec), badSpec).toThrow();
 		}
+	});
+
+	it("resolves isolated metar-weather-ranker/daily-low and enforces maker_only cross-mode separation (story.5076)", () => {
+		expect(normalizeAndResolveMetarSelectorVersion("v1")).toBe(
+			"metar-weather-ranker/v1",
+		);
+		expect(normalizeAndResolveMetarSelectorVersion("daily-low")).toBe(
+			"metar-weather-ranker/daily-low",
+		);
+		expect(
+			normalizeAndResolveMetarSelectorVersion("metar-weather-ranker-daily-low"),
+		).toBe("metar-weather-ranker/daily-low");
+		expect(
+			normalizeAndResolveMetarSelectorVersion("metar-weather-ranker/daily-low"),
+		).toBe("metar-weather-ranker/daily-low");
+		for (const bad of [
+			"",
+			"__proto__",
+			"metar-weather-ranker/bogus",
+			"metar-weather-ranker-v99",
+		]) {
+			expect(() => normalizeAndResolveMetarSelectorVersion(bad), bad).toThrow();
+		}
+
+		const dl = resolveMetarDailyLowReplayConfig("DAILY_LOW");
+		expect(dl.config.temperatureMode).toBe("daily_low");
+		expect(dl.config.executionMode).toBe("maker_only");
+		expect(dl.config.sizeShares).toBe(5);
+		expect(dl.metarSelector?.versionId).toBe("metar-weather-ranker/daily-low");
+
+		for (const badSpec of [
+			"DEFAULT",
+			"DAILY_LOW,executionMode=diagnostic_cross",
+			"DAILY_LOW,crossSlippageCents=1",
+			"DAILY_LOW,postPeakMinLocalHour=14",
+			"DAILY_LOW,metarSelector=v1",
+		]) {
+			expect(
+				() => resolveMetarDailyLowReplayConfig(badSpec),
+				badSpec,
+			).toThrow();
+		}
+
+		expect(() =>
+			resolveMetarLockReplayConfig("DEFAULT,metarSelector=daily-low"),
+		).toThrow();
 	});
 });

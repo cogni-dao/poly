@@ -32,6 +32,11 @@ import {
 	DEFAULT_METAR_LOCK_CONFIG,
 	type MetarLockConfig,
 } from "../../app/src/features/algorithms/metar-lock/planner/plan";
+import {
+	DEFAULT_METAR_DAILY_LOW_CONFIG,
+	type MetarDailyLowConfig,
+} from "../../app/src/features/algorithms/metar-lock/post-trough";
+import { MetarDailyLowConfigSchema } from "../../app/src/features/algorithms/metar-lock/post-trough-schema";
 import { RewardsMakerConfigSchema } from "../../app/src/features/algorithms/rewards-maker/definition";
 import {
 	DEFAULT_REWARDS_MAKER_CONFIG,
@@ -40,6 +45,7 @@ import {
 import {
 	MAX_SCORING_SLOT_CAP_USD,
 	METAR_WEATHER_RANKER_ABSENT_VERSION,
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 	METAR_WEATHER_RANKER_VERSIONS,
 	type MetarWeatherRankerVersion,
 	MIN_SCORING_SLOT_CAP_USD,
@@ -499,9 +505,9 @@ const METAR_SELECTOR_KEYS = new Set([
 	"metarSelectorMaxMarkets",
 ]);
 const METAR_SELECTOR_DASH_RE =
-	/^metar-weather-ranker-v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+	/^metar-weather-ranker-(v[1-9][0-9]*(?:\.[0-9]+)?|[a-z][a-z0-9-]*)$/;
 const METAR_SELECTOR_SLASH_RE =
-	/^metar-weather-ranker\/v([1-9][0-9]*(?:\.[0-9]+)?)$/;
+	/^metar-weather-ranker\/(v[1-9][0-9]*(?:\.[0-9]+)?|[a-z][a-z0-9-]*)$/;
 
 export interface MetarSelectorReplayConfig {
 	readonly versionId: string;
@@ -515,9 +521,17 @@ export interface ResolvedMetarLockReplayConfig {
 	readonly metarSelector: MetarSelectorReplayConfig | null;
 }
 
+export interface ResolvedMetarDailyLowReplayConfig {
+	readonly config: MetarDailyLowConfig;
+	readonly hash: string;
+	readonly overrides: Record<string, number | boolean | string>;
+	readonly metarSelector: MetarSelectorReplayConfig | null;
+}
+
 /**
- * Normalize `v<N>`, `metar-weather-ranker-v<N>`, or `metar-weather-ranker/v<N>`
- * and resolve dynamically via `resolveMetarWeatherRankerVersion`.
+ * Normalize `v<N>`, `daily-low`, `metar-weather-ranker-<id>`, or
+ * `metar-weather-ranker/<id>` and resolve dynamically via
+ * `resolveMetarWeatherRankerVersion`.
  */
 export function normalizeAndResolveMetarSelectorVersion(
 	raw: string,
@@ -533,17 +547,21 @@ export function normalizeAndResolveMetarSelectorVersion(
 		throw new Error(`metarSelector "${raw}" is forbidden or empty`);
 	}
 	let canonicalId: string | null = null;
-	const shortMatch = SELECTOR_SHORTHAND_RE.exec(trimmed);
-	if (shortMatch) {
-		canonicalId = `metar-weather-ranker/v${shortMatch[1]}`;
+	if (trimmed === "daily-low") {
+		canonicalId = METAR_WEATHER_RANKER_DAILY_LOW_VERSION;
 	} else {
-		const dashMatch = METAR_SELECTOR_DASH_RE.exec(trimmed);
-		if (dashMatch) {
-			canonicalId = `metar-weather-ranker/v${dashMatch[1]}`;
+		const shortMatch = SELECTOR_SHORTHAND_RE.exec(trimmed);
+		if (shortMatch) {
+			canonicalId = `metar-weather-ranker/v${shortMatch[1]}`;
 		} else {
-			const slashMatch = METAR_SELECTOR_SLASH_RE.exec(trimmed);
-			if (slashMatch) {
-				canonicalId = `metar-weather-ranker/v${slashMatch[1]}`;
+			const dashMatch = METAR_SELECTOR_DASH_RE.exec(trimmed);
+			if (dashMatch) {
+				canonicalId = `metar-weather-ranker/${dashMatch[1]}`;
+			} else {
+				const slashMatch = METAR_SELECTOR_SLASH_RE.exec(trimmed);
+				if (slashMatch) {
+					canonicalId = `metar-weather-ranker/${slashMatch[1]}`;
+				}
 			}
 		}
 	}
@@ -661,6 +679,11 @@ export function resolveMetarLockReplayConfig(
 		rawOverrides,
 		options?.defaultMetarSelector,
 	);
+	if (metarSelector?.versionId === METAR_WEATHER_RANKER_DAILY_LOW_VERSION) {
+		throw new Error(
+			'daily_high preset "DEFAULT" cannot use metar-weather-ranker/daily-low (use "DAILY_LOW")',
+		);
+	}
 	const merged: Record<string, unknown> = { ...DEFAULT_METAR_LOCK_CONFIG };
 	for (const [key, value] of Object.entries(configOverrides)) {
 		if (FORBIDDEN_OVERRIDE_SEGMENTS.has(key)) {
@@ -678,6 +701,59 @@ export function resolveMetarLockReplayConfig(
 	const parsed = MetarLockConfigSchema.parse(merged);
 	return {
 		config: parsed as MetarLockConfig,
+		hash: hashCanonical(parsed),
+		overrides: configOverrides,
+		metarSelector,
+	};
+}
+
+/**
+ * Resolve `"DAILY_LOW[,k=v...]"` for isolated `daily_low` morning post-trough
+ * hosted replays (`story.5076`). Defaults `metarSelector` to
+ * `metar-weather-ranker/daily-low` (`MMMX` + `ZGSZ` gated), rejects `v1`, and
+ * enforces `maker_only` via `MetarDailyLowConfigSchema`.
+ */
+export function resolveMetarDailyLowReplayConfig(
+	spec: string,
+	options?: { readonly defaultMetarSelector?: string | null },
+): ResolvedMetarDailyLowReplayConfig {
+	const { presetId, overrides: rawOverrides } = parseConfigSpec(spec);
+	if (presetId !== "DAILY_LOW") {
+		throw new Error(
+			`unknown metar-daily-low preset "${presetId}"; expected "DAILY_LOW"`,
+		);
+	}
+	const { configOverrides, metarSelector } = extractMetarSelectorOverrides(
+		rawOverrides,
+		options?.defaultMetarSelector !== undefined
+			? options.defaultMetarSelector
+			: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+	);
+	if (
+		metarSelector !== null &&
+		metarSelector.versionId !== METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+	) {
+		throw new Error(
+			`daily_low preset "DAILY_LOW" requires metarSelector="${METAR_WEATHER_RANKER_DAILY_LOW_VERSION}" (got "${metarSelector.versionId}")`,
+		);
+	}
+	const merged: Record<string, unknown> = { ...DEFAULT_METAR_DAILY_LOW_CONFIG };
+	for (const [key, value] of Object.entries(configOverrides)) {
+		if (FORBIDDEN_OVERRIDE_SEGMENTS.has(key)) {
+			throw new Error(`override key "${key}" is forbidden`);
+		}
+		if (value === "unset") {
+			if (!Object.hasOwn(DEFAULT_METAR_DAILY_LOW_CONFIG, key)) {
+				throw new Error(`cannot unset "${key}": not set on preset "DAILY_LOW"`);
+			}
+			delete merged[key];
+		} else {
+			merged[key] = value;
+		}
+	}
+	const parsed = MetarDailyLowConfigSchema.parse(merged);
+	return {
+		config: parsed as MetarDailyLowConfig,
 		hash: hashCanonical(parsed),
 		overrides: configOverrides,
 		metarSelector,
