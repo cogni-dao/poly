@@ -1189,7 +1189,9 @@ async function runCensus(maxEvents: number, outPath: string, cacheDir: string) {
 		candidate: CrossEventCandidate;
 		metrics: ParityQuoteMetrics[];
 		binFd: FeeDescriptor | null;
+		binTickSize: number;
 		nrFds: Array<FeeDescriptor | null>;
+		nrTickSizes: number[];
 	}> = [];
 
 	for (const c of cleanCandidates.slice(0, 25)) {
@@ -1202,6 +1204,7 @@ async function runCensus(maxEvents: number, outPath: string, cacheDir: string) {
 		const nrYesBooks: NormalizedBook[] = [];
 		const nrNoBooks: NormalizedBook[] = [];
 		const nrFds: Array<FeeDescriptor | null> = [];
+		const nrTickSizes: number[] = [];
 		let ok = true;
 		for (const b of c.negRisk.coveredBuckets) {
 			const info = await fetchClobMarket(b.conditionId, cacheDir);
@@ -1215,6 +1218,7 @@ async function runCensus(maxEvents: number, outPath: string, cacheDir: string) {
 			nrYesBooks.push(yb);
 			nrNoBooks.push(nb);
 			nrFds.push(info?.fd ?? null);
+			nrTickSizes.push(info?.mts ?? yb.tickSize ?? 0.01);
 		}
 		if (!ok) continue;
 
@@ -1235,7 +1239,9 @@ async function runCensus(maxEvents: number, outPath: string, cacheDir: string) {
 			candidate: c,
 			metrics,
 			binFd: binInfo?.fd ?? null,
+			binTickSize: binInfo?.mts ?? binYesBook.tickSize ?? 0.01,
 			nrFds,
+			nrTickSizes,
 		});
 	}
 
@@ -1377,36 +1383,241 @@ async function runCensus(maxEvents: number, outPath: string, cacheDir: string) {
 	return result;
 }
 
+export type ShadowDirection = "dirA" | "dirB";
+export type ShadowDirectionMode = "both" | ShadowDirection;
+
+export interface ShadowBookState {
+	bestBid: number | null;
+	bestAsk: number | null;
+	tickSize: number;
+	bids: Map<number, number>;
+	asks: Map<number, number>;
+}
+
+export interface ShadowFillLedgerEntry {
+	totalShares: number;
+	totalCost: number;
+	fillCount: number;
+}
+
+interface ShadowCensusData {
+	summary?: Record<string, unknown>;
+	auditedPairs: Array<{
+		candidate: CrossEventCandidate;
+		metrics?: ParityQuoteMetrics[];
+		binFd: FeeDescriptor | null;
+		binTickSize?: number;
+		nrFds: Array<FeeDescriptor | null>;
+		nrTickSizes?: number[];
+	}>;
+	track3Audits?: Array<{
+		eventSlug: string;
+		sumCleanYesMid: number;
+		daysToExpiry: number;
+	}>;
+}
+
+/** Evaluate one parity direction (Dir A: YES NR / payoff 1; Dir B: NO NR / payoff k) using per-market tickSize. */
+export function evaluatePairDirection(args: {
+	candidate: CrossEventCandidate;
+	direction: ShadowDirection;
+	books: ReadonlyMap<string, ShadowBookState>;
+	binFd: FeeDescriptor | null;
+	nrFds: ReadonlyArray<FeeDescriptor | null>;
+}): {
+	valid: boolean;
+	payoff: number;
+	sumBid: number;
+	edgeBidBid: number;
+	binTokenId: string;
+	nrTokenIds: string[];
+	legTokens: string[];
+	widestTokenId: string | null;
+	widestTickSize: number;
+	widestBid: number | null;
+	estTakerUnwindFee: number;
+} {
+	const c = args.candidate;
+	const isDirA = args.direction === "dirA";
+	const binTokenId = isDirA
+		? c.binary.polarityNegated
+			? c.binary.yesTokenId
+			: c.binary.noTokenId
+		: c.binary.polarityNegated
+			? c.binary.noTokenId
+			: c.binary.yesTokenId;
+	const nrTokenIds = c.negRisk.coveredBuckets.map((b) =>
+		isDirA ? b.yesTokenId : b.noTokenId,
+	);
+	const legTokens = [binTokenId, ...nrTokenIds];
+	const fds = [args.binFd, ...args.nrFds];
+	const payoff = isDirA ? 1 : c.negRisk.coveredBuckets.length;
+	const empty = {
+		valid: false,
+		payoff,
+		sumBid: 0,
+		edgeBidBid: 0,
+		binTokenId,
+		nrTokenIds,
+		legTokens,
+		widestTokenId: null,
+		widestTickSize: 0.01,
+		widestBid: null,
+		estTakerUnwindFee: 0,
+	};
+	const legBooks = legTokens.map((t) => args.books.get(t));
+	if (
+		legBooks.some((b) => !b || b.bestBid === null) ||
+		legTokens.length === 0
+	) {
+		return empty;
+	}
+	let sumBid = 0;
+	let widestIdx = 0;
+	let widestSpread = -1;
+	for (let i = 0; i < legBooks.length; i++) {
+		const b = legBooks[i] as ShadowBookState;
+		const tick =
+			b.tickSize > 0 && Number.isFinite(b.tickSize) ? b.tickSize : 0.01;
+		sumBid += snapToTick(b.bestBid as number, tick, "BUY");
+		// Only quote two-sided active legs as widest; dead one-sided books (bestAsk=null) have no active ask to anchor spread.
+		const spr = b.bestAsk !== null ? b.bestAsk - (b.bestBid as number) : -1;
+		if (spr > widestSpread) {
+			widestSpread = spr;
+			widestIdx = i;
+		}
+	}
+	let estTakerUnwindFee = 0;
+	for (let i = 0; i < legBooks.length; i++) {
+		if (i === widestIdx) continue;
+		const b = legBooks[i] as ShadowBookState;
+		if (b.bestAsk === null) continue;
+		const f = computeTakerFee(1, b.bestAsk, fds[i]);
+		if (Number.isFinite(f)) estTakerUnwindFee += f;
+	}
+	const wb = legBooks[widestIdx] as ShadowBookState;
+	const wTick =
+		wb.tickSize > 0 && Number.isFinite(wb.tickSize) ? wb.tickSize : 0.01;
+	return {
+		valid: true,
+		payoff,
+		sumBid,
+		edgeBidBid: payoff - sumBid,
+		binTokenId,
+		nrTokenIds,
+		legTokens,
+		widestTokenId: widestSpread >= 0 ? (legTokens[widestIdx] ?? null) : null,
+		widestTickSize: wTick,
+		widestBid:
+			widestSpread >= 0 ? snapToTick(wb.bestBid as number, wTick, "BUY") : null,
+		estTakerUnwindFee,
+	};
+}
+
+/** Additively record a shadow fill across cash, inventory, and per-pair leg ledger (never overwriting repeat fills). */
+export function applyShadowFill(
+	state: {
+		cash: number;
+		inventory: Map<string, number>;
+		pairLegLedger: Map<string, Map<string, ShadowFillLedgerEntry>>;
+	},
+	fill: { pairKey: string; tokenId: string; price: number; shares: number },
+): { cost: number } {
+	const cost = fill.shares * fill.price;
+	state.cash -= cost;
+	state.inventory.set(
+		fill.tokenId,
+		(state.inventory.get(fill.tokenId) ?? 0) + fill.shares,
+	);
+	let legMap = state.pairLegLedger.get(fill.pairKey);
+	if (!legMap) {
+		legMap = new Map<string, ShadowFillLedgerEntry>();
+		state.pairLegLedger.set(fill.pairKey, legMap);
+	}
+	const cur = legMap.get(fill.tokenId) ?? {
+		totalShares: 0,
+		totalCost: 0,
+		fillCount: 0,
+	};
+	cur.totalShares += fill.shares;
+	cur.totalCost += cost;
+	cur.fillCount += 1;
+	legMap.set(fill.tokenId, cur);
+	return { cost };
+}
+
+/** Compute inventory cost and exact cash conservation error from the additive shadow ledger. */
+export function computeShadowReconError(
+	startCash: number,
+	endCash: number,
+	pairLegLedger: ReadonlyMap<
+		string,
+		ReadonlyMap<string, ShadowFillLedgerEntry>
+	>,
+	realizedPnlSim: number,
+): { invCost: number; reconMaxErr: number } {
+	let invCost = 0;
+	for (const legMap of pairLegLedger.values()) {
+		for (const entry of legMap.values()) {
+			invCost += entry.totalCost;
+		}
+	}
+	return {
+		invCost,
+		reconMaxErr: Math.abs(startCash - endCash - invCost - realizedPnlSim),
+	};
+}
+
+function writeResearchResult(payload: unknown): void {
+	const dest = process.env.POLY_RESEARCH_RESULT_FILE;
+	if (!dest) return;
+	try {
+		const raw = JSON.stringify(payload);
+		if (Buffer.byteLength(raw, "utf8") <= 240_000) {
+			mkdirSync(dirname(dest), { recursive: true });
+			writeFileSync(dest, raw);
+		}
+	} catch {
+		// Non-fatal outside hosted sandbox.
+	}
+}
+
 async function runShadow(
-	censusPath: string,
+	censusOrPath: string | ShadowCensusData,
 	durationSec: number,
 	outPath: string,
+	directionMode: ShadowDirectionMode = "both",
 ) {
-	if (!existsSync(censusPath)) {
-		throw new Error(
-			`Census file missing: ${censusPath}. Run --mode census first.`,
-		);
+	let census: ShadowCensusData;
+	if (typeof censusOrPath === "string") {
+		if (!existsSync(censusOrPath)) {
+			throw new Error(
+				`Census file missing: ${censusOrPath}. Run --mode census first.`,
+			);
+		}
+		census = JSON.parse(readFileSync(censusOrPath, "utf8")) as ShadowCensusData;
+	} else {
+		census = censusOrPath;
 	}
-	const census = JSON.parse(readFileSync(censusPath, "utf8")) as {
-		auditedPairs: Array<{
-			candidate: CrossEventCandidate;
-			binFd: FeeDescriptor | null;
-			nrFds: Array<FeeDescriptor | null>;
-		}>;
-		track3Audits: Array<{
-			eventSlug: string;
-			sumCleanYesMid: number;
-			daysToExpiry: number;
-		}>;
-	};
 	const tokenSet = new Set<string>();
+	const seedTicks = new Map<string, number>();
 	const pairs = census.auditedPairs.slice(0, 12);
 	for (const p of pairs) {
+		const bt = p.binTickSize && p.binTickSize > 0 ? p.binTickSize : 0.01;
 		tokenSet.add(p.candidate.binary.yesTokenId);
 		tokenSet.add(p.candidate.binary.noTokenId);
-		for (const b of p.candidate.negRisk.coveredBuckets) {
+		seedTicks.set(p.candidate.binary.yesTokenId, bt);
+		seedTicks.set(p.candidate.binary.noTokenId, bt);
+		for (let i = 0; i < p.candidate.negRisk.coveredBuckets.length; i++) {
+			const b = p.candidate.negRisk.coveredBuckets[i] as NonNullable<
+				(typeof p.candidate.negRisk.coveredBuckets)[number]
+			>;
+			const nt = p.nrTickSizes?.[i];
+			const tick = nt && nt > 0 ? nt : 0.01;
 			tokenSet.add(b.yesTokenId);
 			tokenSet.add(b.noTokenId);
+			seedTicks.set(b.yesTokenId, tick);
+			seedTicks.set(b.noTokenId, tick);
 		}
 		if (tokenSet.size >= 240) break;
 	}
@@ -1415,106 +1626,134 @@ async function runShadow(
 		const emptyOut = {
 			generatedAt: new Date().toISOString(),
 			durationSec,
+			directionMode,
+			censusSummary: census.summary ?? null,
 			subscribedTokens: 0,
+			pairsMonitored: 0,
 			note: "No clean cross-event Binary<->NegRisk pairs available for WS shadow.",
 			reconMaxErr: 0,
 		};
 		mkdirSync(dirname(outPath), { recursive: true });
 		writeFileSync(outPath, JSON.stringify(emptyOut, null, 2));
+		writeResearchResult(emptyOut);
 		console.log("[shadow] 0 clean cross-event pairs to subscribe.");
 		return emptyOut;
 	}
 
-	console.log(
-		`[shadow] Subscribing to ${assetIds.length} tokens across ${pairs.length} Bin<->NR pairs for ${durationSec}s...`,
-	);
-	const books = new Map<
-		string,
-		{
-			bestBid: number | null;
-			bestAsk: number | null;
-			bids: Map<number, number>;
-			asks: Map<number, number>;
+	const dirs: ShadowDirection[] =
+		directionMode === "both" ? ["dirA", "dirB"] : [directionMode];
+	const dirATokens = new Set<string>();
+	const dirBTokens = new Set<string>();
+	const dirBPairByTok = new Map<string, string[]>();
+	for (const p of pairs) {
+		const c = p.candidate;
+		dirATokens.add(
+			c.binary.polarityNegated ? c.binary.yesTokenId : c.binary.noTokenId,
+		);
+		const bBin = c.binary.polarityNegated
+			? c.binary.noTokenId
+			: c.binary.yesTokenId;
+		dirBTokens.add(bBin);
+		dirBPairByTok.set(bBin, [...(dirBPairByTok.get(bBin) ?? []), c.pairId]);
+		for (const b of c.negRisk.coveredBuckets) {
+			dirATokens.add(b.yesTokenId);
+			dirBTokens.add(b.noTokenId);
+			dirBPairByTok.set(b.noTokenId, [
+				...(dirBPairByTok.get(b.noTokenId) ?? []),
+				c.pairId,
+			]);
 		}
-	>();
+	}
+
+	console.log(
+		`[shadow] Subscribing ${assetIds.length} tokens, ${pairs.length} pairs, dirs=${dirs.join(",")}, ${durationSec}s...`,
+	);
+	const books = new Map<string, ShadowBookState>();
 	let frames = 0;
 	let tradeEvents = 0;
+	let dirATradeEvents = 0;
+	let dirBTradeEvents = 0;
+	const dirBTradeEventsByPair = new Map<string, number>();
 	let bookSnapshots = 0;
 	let priceChanges = 0;
 	let reconnects = 0;
-	const edgeObsByPair = new Map<string, number[]>();
+	const edgeObsByKey = new Map<string, number[]>();
 	const dislocActiveStart = new Map<string, number>();
 	const dislocDurationsSec: number[] = [];
+	const unwindFeeByKey = new Map<string, number>();
 
-	// Paper shadow quote state ($0 maker fee, strict trade-through, cash ledger reconciliation)
-	let cash = 1000.0;
-	const startCash = cash;
-	const inventory = new Map<string, number>();
+	const startCash = 1000.0;
+	const simState = {
+		cash: startCash,
+		inventory: new Map<string, number>(),
+		pairLegLedger: new Map<string, Map<string, ShadowFillLedgerEntry>>(),
+	};
 	let simFills = 0;
+	let dirASimFills = 0;
+	let dirBSimFills = 0;
 	let simPairsEvaluated = 0;
 	const realizedPnlSim = 0;
 	const activeBids = new Map<
 		string,
 		{
 			pairId: string;
+			pairKey: string;
+			direction: ShadowDirection;
+			tokenId: string;
 			price: number;
 			shares: number;
 			placedAt: number;
-			leg: "BIN" | "NR";
 		}
-	>();
-	const pairLegState = new Map<
-		string,
-		{ filledLegs: Map<string, { px: number; sh: number }> }
 	>();
 
 	const evaluatePairs = (tsMs: number) => {
 		for (const p of pairs) {
 			const c = p.candidate;
-			const binTok = c.binary.polarityNegated
-				? c.binary.yesTokenId
-				: c.binary.noTokenId;
-			const binBook = books.get(binTok);
-			if (!binBook || binBook.bestBid === null || binBook.bestAsk === null)
-				continue;
-			const nrBooks = c.negRisk.coveredBuckets.map((b) =>
-				books.get(b.yesTokenId),
-			);
-			if (nrBooks.some((b) => !b || b.bestBid === null || b.bestAsk === null))
-				continue;
+			for (const dir of dirs) {
+				const key = `${dir}:${c.pairId}`;
+				const ev = evaluatePairDirection({
+					candidate: c,
+					direction: dir,
+					books,
+					binFd: p.binFd,
+					nrFds: p.nrFds,
+				});
+				if (!ev.valid) continue;
+				simPairsEvaluated += 1;
+				const arr = edgeObsByKey.get(key) ?? [];
+				arr.push(ev.edgeBidBid);
+				if (arr.length > 5000) arr.shift();
+				edgeObsByKey.set(key, arr);
+				unwindFeeByKey.set(key, ev.estTakerUnwindFee);
 
-			simPairsEvaluated += 1;
-			const sumBid =
-				(binBook.bestBid as number) +
-				nrBooks.reduce((s, b) => s + (b?.bestBid ?? 0), 0);
-			const edgeBidBid = 1 - sumBid;
-			const arr = edgeObsByPair.get(c.pairId) ?? [];
-			arr.push(edgeBidBid);
-			if (arr.length > 5000) arr.shift();
-			edgeObsByPair.set(c.pairId, arr);
-
-			if (edgeBidBid >= 0.02) {
-				if (!dislocActiveStart.has(c.pairId)) {
-					dislocActiveStart.set(c.pairId, tsMs);
+				const bidKey = `${dir}:${ev.widestTokenId ?? ""}`;
+				if (
+					ev.edgeBidBid >= 0.02 &&
+					ev.widestTokenId !== null &&
+					ev.widestBid !== null
+				) {
+					if (!dislocActiveStart.has(key)) dislocActiveStart.set(key, tsMs);
+					if (!activeBids.has(bidKey) && simState.cash >= 10) {
+						activeBids.set(bidKey, {
+							pairId: c.pairId,
+							pairKey: key,
+							direction: dir,
+							tokenId: ev.widestTokenId,
+							price: ev.widestBid,
+							shares: 10,
+							placedAt: tsMs,
+						});
+					}
+				} else {
+					const st = dislocActiveStart.get(key);
+					if (st !== undefined) {
+						dislocDurationsSec.push((tsMs - st) / 1000);
+						dislocActiveStart.delete(key);
+					}
+					for (const [bk, ord] of activeBids) {
+						if (ord.pairKey === key) activeBids.delete(bk);
+					}
 				}
-				// Place shadow passive BUY on widest leg (10 shares) if not already resting
-				if (!activeBids.has(binTok) && cash >= 10) {
-					const px = snapToTick(binBook.bestBid as number, 0.01, "BUY");
-					activeBids.set(binTok, {
-						pairId: c.pairId,
-						price: px,
-						shares: 10,
-						placedAt: tsMs,
-						leg: "BIN",
-					});
-				}
-			} else {
-				const st = dislocActiveStart.get(c.pairId);
-				if (st !== undefined) {
-					dislocDurationsSec.push((tsMs - st) / 1000);
-					dislocActiveStart.delete(c.pairId);
-				}
-				activeBids.delete(binTok);
 			}
 		}
 	};
@@ -1551,11 +1790,14 @@ async function runShadow(
 					return;
 				}
 				const msgs = Array.isArray(parsed) ? parsed : [parsed];
+				let sawBook = false;
+				let sawTrade = false;
 				for (const m of msgs) {
 					if (!m || typeof m !== "object") continue;
 					const msg = m as Record<string, unknown>;
 					const et = String(msg.event_type ?? "");
 					if (et === "book") {
+						sawBook = true;
 						bookSnapshots += 1;
 						const aid = String(msg.asset_id ?? "");
 						if (!aid) continue;
@@ -1577,9 +1819,15 @@ async function runShadow(
 							const sz = Number(l.size);
 							if (sz > 0) asksMap.set(px, sz);
 						}
+						const rawTick = Number(msg.tick_size);
+						const tickSize =
+							Number.isFinite(rawTick) && rawTick > 0
+								? rawTick
+								: (seedTicks.get(aid) ?? 0.01);
 						books.set(aid, {
 							bestBid: bidsMap.size > 0 ? Math.max(...bidsMap.keys()) : null,
 							bestAsk: asksMap.size > 0 ? Math.min(...asksMap.keys()) : null,
+							tickSize,
 							bids: bidsMap,
 							asks: asksMap,
 						});
@@ -1601,32 +1849,44 @@ async function runShadow(
 							b.bestAsk = b.asks.size > 0 ? Math.min(...b.asks.keys()) : null;
 						}
 					} else if (et === "last_trade_price") {
+						sawTrade = true;
 						tradeEvents += 1;
 						const aid = String(msg.asset_id ?? "");
+						if (dirATokens.has(aid)) dirATradeEvents += 1;
+						if (dirBTokens.has(aid)) {
+							dirBTradeEvents += 1;
+							for (const pid of dirBPairByTok.get(aid) ?? []) {
+								dirBTradeEventsByPair.set(
+									pid,
+									(dirBTradeEventsByPair.get(pid) ?? 0) + 1,
+								);
+							}
+						}
 						const px = Number(msg.price);
 						const sz = Number(msg.size ?? 0);
-						const rest = activeBids.get(aid);
-						if (
-							rest &&
-							px < rest.price &&
-							sz > 0 &&
-							now >= rest.placedAt + 200
-						) {
-							const fillSh = Math.min(rest.shares, sz);
-							const cost = fillSh * rest.price;
-							cash -= cost;
-							inventory.set(aid, (inventory.get(aid) ?? 0) + fillSh);
-							simFills += 1;
-							const st = pairLegState.get(rest.pairId) ?? {
-								filledLegs: new Map(),
-							};
-							st.filledLegs.set(aid, { px: rest.price, sh: fillSh });
-							pairLegState.set(rest.pairId, st);
-							activeBids.delete(aid);
+						for (const [bk, rest] of activeBids) {
+							if (
+								rest.tokenId === aid &&
+								px < rest.price &&
+								sz > 0 &&
+								now >= rest.placedAt + 200
+							) {
+								const fillSh = Math.min(rest.shares, sz);
+								applyShadowFill(simState, {
+									pairKey: rest.pairKey,
+									tokenId: aid,
+									price: rest.price,
+									shares: fillSh,
+								});
+								simFills += 1;
+								if (rest.direction === "dirA") dirASimFills += 1;
+								else dirBSimFills += 1;
+								activeBids.delete(bk);
+							}
 						}
 					}
 				}
-				if (frames % 25 === 0) evaluatePairs(now);
+				if (sawBook || sawTrade || frames % 25 === 0) evaluatePairs(now);
 			});
 
 			ws.addEventListener("close", () => {
@@ -1654,10 +1914,8 @@ async function runShadow(
 		}
 	}
 
-	// Mark-to-mid reconciliation check
-	let invCost = 0;
 	let invMtm = 0;
-	for (const [aid, sh] of inventory) {
+	for (const [aid, sh] of simState.inventory) {
 		const b = books.get(aid);
 		const mid =
 			b?.bestBid !== null && b?.bestAsk !== null && b
@@ -1665,40 +1923,63 @@ async function runShadow(
 				: (b?.bestBid ?? b?.bestAsk ?? 0);
 		invMtm += sh * mid;
 	}
-	for (const st of pairLegState.values()) {
-		for (const f of st.filledLegs.values()) {
-			invCost += f.px * f.sh;
-		}
-	}
-	const reconMaxErr = Math.abs(startCash - cash - invCost - realizedPnlSim);
-
-	// Close right-censored active dislocations
+	const { invCost, reconMaxErr } = computeShadowReconError(
+		startCash,
+		simState.cash,
+		simState.pairLegLedger,
+		realizedPnlSim,
+	);
 	const closedAtEnd = Date.now();
 	for (const st of dislocActiveStart.values()) {
 		dislocDurationsSec.push((closedAtEnd - st) / 1000);
 	}
 
-	const pairSummaries = [...edgeObsByPair.entries()].map(([pairId, obs]) => ({
-		pairId,
-		observations: obs.length,
-		p50EdgeBidBid: sortedQuantile(obs, 0.5),
-		p75EdgeBidBid: sortedQuantile(obs, 0.75),
-		p90EdgeBidBid: sortedQuantile(obs, 0.9),
-		maxEdgeBidBid: Math.max(...obs),
-	}));
+	const pairSummaries = [...edgeObsByKey.entries()].map(([key, obs]) => {
+		const [direction, ...rest] = key.split(":");
+		const pairId = rest.join(":");
+		const p50 = sortedQuantile(obs, 0.5);
+		const estFee = unwindFeeByKey.get(key) ?? 0;
+		return {
+			direction,
+			pairId,
+			observations: obs.length,
+			p50EdgeBidBid: p50,
+			p75EdgeBidBid: sortedQuantile(obs, 0.75),
+			p90EdgeBidBid: sortedQuantile(obs, 0.9),
+			maxEdgeBidBid: Math.max(...obs),
+			estTakerUnwindFee: estFee,
+			p50NetAfterUnwindFee: p50 - estFee,
+			dirBTradeEvents:
+				direction === "dirB" ? (dirBTradeEventsByPair.get(pairId) ?? 0) : 0,
+		};
+	});
 
 	const out = {
 		generatedAt: new Date().toISOString(),
 		durationSec: (Date.now() - startMs) / 1000,
+		directionMode,
+		censusSummary: census.summary ?? null,
+		pairsAuditedRest: pairs.map((p) => ({
+			pairId: p.candidate.pairId,
+			daysToExpiry: p.candidate.daysToExpiry,
+			binTickSize: p.binTickSize ?? 0.01,
+			nrTickSizes: p.nrTickSizes ?? [],
+			binFd: p.binFd,
+			metrics25: p.metrics?.[1] ?? null,
+		})),
 		subscribedTokens: assetIds.length,
 		pairsMonitored: pairs.length,
 		frames,
 		bookSnapshots,
 		priceChanges,
 		tradeEvents,
+		dirATradeEvents,
+		dirBTradeEvents,
 		reconnects,
 		simPairsEvaluated,
 		simFills,
+		dirASimFills,
+		dirBSimFills,
 		openInventoryCostUsd: invCost,
 		openInventoryMtmUsd: invMtm,
 		mtmPnlUsd: invMtm - invCost,
@@ -1716,6 +1997,7 @@ async function runShadow(
 	};
 	mkdirSync(dirname(outPath), { recursive: true });
 	writeFileSync(outPath, JSON.stringify(out, null, 2));
+	writeResearchResult(out);
 	console.log(`[shadow] Done -> ${outPath}`);
 	console.log(JSON.stringify(out, null, 2));
 	return out;
@@ -1729,6 +2011,10 @@ function parseFlag(args: string[], flag: string): string | undefined {
 async function main() {
 	const args = process.argv.slice(2);
 	const mode = parseFlag(args, "--mode") ?? "census";
+	const rawDir = parseFlag(args, "--direction") ?? "both";
+	if (rawDir !== "both" && rawDir !== "dirA" && rawDir !== "dirB") {
+		throw new Error(`Unknown --direction ${rawDir}; expected both|dirA|dirB`);
+	}
 	const maxEvents = Number(parseFlag(args, "--max-events") ?? "1600");
 	const durationSec = Number(parseFlag(args, "--duration-sec") ?? "900");
 	const cacheDir = resolve(
@@ -1740,11 +2026,17 @@ async function main() {
 	const shadowOut = resolve(parseFlag(args, "--out") ?? DEFAULT_SHADOW_OUT);
 
 	if (mode === "census") {
-		await runCensus(maxEvents, censusOut, cacheDir);
+		const res = await runCensus(maxEvents, censusOut, cacheDir);
+		writeResearchResult(res);
 	} else if (mode === "shadow") {
-		await runShadow(censusOut, durationSec, shadowOut);
+		await runShadow(censusOut, durationSec, shadowOut, rawDir);
+	} else if (mode === "census-and-shadow") {
+		const res = await runCensus(maxEvents, censusOut, cacheDir);
+		await runShadow(res, durationSec, shadowOut, rawDir);
 	} else {
-		throw new Error(`Unknown --mode ${mode}; expected census or shadow`);
+		throw new Error(
+			`Unknown --mode ${mode}; expected census, shadow, or census-and-shadow`,
+		);
 	}
 }
 
