@@ -31,7 +31,7 @@ export const METAR_LOCK_CONFIG_CONTRACT = "metar-lock-config-contract" as const;
 export const HARD_UPPER_TAIL_BAN_PRICE = 0.96;
 export const MAX_METAR_AGE_SEC = 4200;
 export const MAX_BOOK_AGE_SEC = 30;
-export const MAX_METAR_OBS_COUNT = 96;
+export const MAX_METAR_OBS_COUNT = 256;
 
 const EPS = 1e-9;
 const GLITCH_JUMP_TENTHS_C = 50;

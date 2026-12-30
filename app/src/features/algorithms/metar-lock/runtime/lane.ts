@@ -25,6 +25,7 @@ import type {
 import type {
 	AssignmentGuardVerdict,
 	AssignmentRiskGuard,
+	AssignmentRiskReading,
 } from "@/features/assignment-guards";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
@@ -154,6 +155,59 @@ function requiredEntryCostUsd(policy: MetarLockControlPolicy): number {
 	return Math.max(0.01, policy.config.sizeShares * policy.config.maxEntryPrice);
 }
 
+interface EventReservation {
+	readonly keys: readonly string[];
+	readonly unfilledUsd: number;
+}
+
+function canonicalEventKeys(
+	eventId: string,
+	eventSlug: string,
+	groupMap: Readonly<Record<string, string>> | undefined,
+): string[] {
+	const out = new Set<string>();
+	for (const raw of [eventId, eventSlug]) {
+		const key = raw.trim().toLowerCase();
+		if (key.length === 0) continue;
+		out.add(key);
+		if (groupMap !== undefined && Object.hasOwn(groupMap, key)) {
+			const group = groupMap[key];
+			if (typeof group === "string" && group.length > 0) {
+				out.add(group);
+			}
+		}
+	}
+	return [...out];
+}
+
+function eventReservationUsd(
+	candKeys: readonly string[],
+	reservations: readonly EventReservation[],
+): number {
+	if (candKeys.length === 0 || reservations.length === 0) return 0;
+	const reachable = new Set(candKeys);
+	const visited = new Set<number>();
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (let i = 0; i < reservations.length; i++) {
+			if (visited.has(i)) continue;
+			const res = reservations[i];
+			if (!res) continue;
+			if (res.keys.some((k) => reachable.has(k))) {
+				visited.add(i);
+				for (const k of res.keys) reachable.add(k);
+				changed = true;
+			}
+		}
+	}
+	let total = 0;
+	for (const idx of visited) {
+		total += reservations[idx]?.unfilledUsd ?? 0;
+	}
+	return total;
+}
+
 export function startMetarLockLane(
 	deps: MetarLockLaneDeps,
 ): MetarLockLaneHandle {
@@ -172,6 +226,7 @@ export function startMetarLockLane(
 		{
 			readonly candidate: MetarLockSlotCandidate;
 			readonly handle: MetarLockSlotHandle;
+			readonly reservedUsd: number;
 		}
 	>();
 
@@ -186,7 +241,10 @@ export function startMetarLockLane(
 		await Promise.allSettled(entries.map((entry) => entry.handle.stop(mode)));
 	}
 
-	async function evaluateGuard(): Promise<AssignmentGuardVerdict> {
+	async function evaluateGuard(): Promise<{
+		readonly verdict: AssignmentGuardVerdict;
+		readonly reading: AssignmentRiskReading | null;
+	}> {
 		const ctx = {
 			log: deps.logger,
 			nowMs: now(),
@@ -194,28 +252,35 @@ export function startMetarLockLane(
 			activeMarkets: activeSlots.size,
 		};
 		const pre = deps.guard.refuseBeforeRead(ctx);
-		if (pre) return pre;
+		if (pre) return { verdict: pre, reading: null };
 		try {
 			const reading = await deps.guard.read();
-			return deps.guard.readingArrived(reading, {
-				...ctx,
-				nowMs: now(),
-				live: !stopped && isCurrent(),
-				activeMarkets: activeSlots.size,
-			});
+			return {
+				verdict: deps.guard.readingArrived(reading, {
+					...ctx,
+					nowMs: now(),
+					live: !stopped && isCurrent(),
+					activeMarkets: activeSlots.size,
+				}),
+				reading,
+			};
 		} catch (error) {
-			return deps.guard.readFailed(error, {
-				...ctx,
-				nowMs: now(),
-				live: !stopped && isCurrent(),
-				activeMarkets: activeSlots.size,
-			});
+			return {
+				verdict: deps.guard.readFailed(error, {
+					...ctx,
+					nowMs: now(),
+					live: !stopped && isCurrent(),
+					activeMarkets: activeSlots.size,
+				}),
+				reading: null,
+			};
 		}
 	}
 
 	async function runPoll(): Promise<void> {
 		if (stopped || !isCurrent()) return;
-		const guardVerdict = await evaluateGuard();
+		const { verdict: guardVerdict, reading: guardReading } =
+			await evaluateGuard();
 		if (stopped || !isCurrent()) return;
 
 		if (guardVerdict.kind === "halt") {
@@ -309,6 +374,32 @@ export function startMetarLockLane(
 			effectiveSlotCap > 0 &&
 			activeSlots.size < maxSlots
 		) {
+			const groupMap = guardReading?.eventGroupByKey;
+			const reservations: EventReservation[] = [];
+			let reservedTotalUsd = 0;
+			for (const entry of activeSlots.values()) {
+				const entryScoped = deps.guard.scopedCapacityUsd?.({
+					conditionId: entry.candidate.conditionId,
+					eventId: entry.candidate.eventId,
+					eventSlug: entry.candidate.eventSlug,
+				});
+				const unfilledUsd = Math.max(
+					0,
+					entry.reservedUsd - (entryScoped?.marketOpenCostUsd ?? 0),
+				);
+				if (unfilledUsd > 0) {
+					reservations.push({
+						keys: canonicalEventKeys(
+							entry.candidate.eventId,
+							entry.candidate.eventSlug,
+							groupMap,
+						),
+						unfilledUsd,
+					});
+					reservedTotalUsd += unfilledUsd;
+				}
+			}
+
 			for (const candidate of eligible) {
 				if (stopped || !isCurrent()) break;
 				if (activeSlots.size >= maxSlots) break;
@@ -320,17 +411,49 @@ export function startMetarLockLane(
 					configuredMarketCapUsd: minOrderCostUsd,
 					targetLiveSlots: maxSlots,
 				});
+				const candKeys = canonicalEventKeys(
+					candidate.eventId,
+					candidate.eventSlug,
+					groupMap,
+				);
+				let effectiveMaxCostUsd = effectiveSlotCap;
 				if (scoped !== undefined) {
 					if (!scoped.allowed || scoped.remainingUsd + 1e-6 < minOrderCostUsd) {
 						const reason = scoped.reason ?? "open_cost_cap";
 						skippedByCap[reason] = (skippedByCap[reason] ?? 0) + 1;
 						continue;
 					}
+					const assignmentRemainingAfterReserve =
+						scoped.assignmentRemainingUsd - reservedTotalUsd;
+					if (assignmentRemainingAfterReserve + 1e-6 < minOrderCostUsd) {
+						skippedByCap.open_cost_cap = (skippedByCap.open_cost_cap ?? 0) + 1;
+						continue;
+					}
+					effectiveMaxCostUsd = Math.min(
+						effectiveSlotCap,
+						scoped.remainingUsd,
+						assignmentRemainingAfterReserve,
+					);
+					if (policy.risk.maxEventCostUsd !== undefined) {
+						const reservedEventUsd = eventReservationUsd(
+							candKeys,
+							reservations,
+						);
+						const eventRemainingAfterReserve =
+							policy.risk.maxEventCostUsd -
+							scoped.eventOpenCostUsd -
+							reservedEventUsd;
+						if (eventRemainingAfterReserve + 1e-6 < minOrderCostUsd) {
+							skippedByCap.event_cost_cap =
+								(skippedByCap.event_cost_cap ?? 0) + 1;
+							continue;
+						}
+						effectiveMaxCostUsd = Math.min(
+							effectiveMaxCostUsd,
+							eventRemainingAfterReserve,
+						);
+					}
 				}
-				const effectiveMaxCostUsd =
-					scoped !== undefined
-						? Math.min(effectiveSlotCap, scoped.remainingUsd)
-						: effectiveSlotCap;
 				try {
 					const handle = await deps.startSlot({
 						candidate,
@@ -340,7 +463,16 @@ export function startMetarLockLane(
 						await handle.stop();
 						break;
 					}
-					activeSlots.set(candidate.conditionId, { candidate, handle });
+					activeSlots.set(candidate.conditionId, {
+						candidate,
+						handle,
+						reservedUsd: minOrderCostUsd,
+					});
+					reservations.push({
+						keys: candKeys,
+						unfilledUsd: minOrderCostUsd,
+					});
+					reservedTotalUsd += minOrderCostUsd;
 				} catch (error) {
 					deps.logger.warn(
 						{

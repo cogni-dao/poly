@@ -436,6 +436,127 @@ describe("startMetarLockLane scoped event/market caps and halt handling", () => 
 		await lane.stop();
 		expect(stoppedSlots).toEqual([COND_C]);
 	});
+
+	it("reserves unfilled slot capacity across same-poll and subsequent-poll correlated event siblings", async () => {
+		const policy = makePolicy(
+			{
+				maxMarkets: 4,
+				risk: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+					maxMarketCostUsd: 25,
+					maxEventCostUsd: 25,
+				},
+			},
+			{ sizeShares: 20, maxEntryPrice: 0.95 }, // requiredEntryCostUsd = 19.00
+		);
+		const emptyReading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [],
+			marks: [],
+			trackScopedOpenCost: true,
+		});
+		const guard = createAssignmentRiskGuard({
+			limits: { ...policy.risk, startMs: BASE_NOW_MS - 86_400_000 },
+			read: async () => emptyReading,
+		});
+		const started: string[] = [];
+		const lane = startMetarLockLane({
+			billingAccountId: "acct-1",
+			assignmentId: "metar-lock:preview",
+			policy,
+			guard,
+			logger: makeLogger(),
+			pollMs: 60_000,
+			now: () => BASE_NOW_MS,
+			getCandidates: async () => ({
+				selectorVersion: "metar-weather-ranker/v1",
+				scanComplete: true,
+				candidates: [
+					// First Milan bracket reserves $19 of the $25 maxEventCostUsd cap.
+					candidate(COND_A, "98765", "highest-temp-milan", 1),
+					// Correlated siblings in the same event (id match and slug alias) must wait.
+					candidate(COND_B, "98765", "highest-temp-milan", 2),
+					candidate(COND_C, "", "highest-temp-milan", 3),
+					// Unrelated Denver event still gets admitted.
+					candidate(
+						"0x4444444444444444444444444444444444444444444444444444444444444444",
+						"11111",
+						"highest-temp-denver",
+						4,
+					),
+				],
+			}),
+			startSlot: async ({ candidate: c }) => {
+				started.push(c.conditionId);
+				return { stop: async () => {} };
+			},
+		});
+		await lane.pollNow();
+		expect(started).toEqual([
+			COND_A,
+			"0x4444444444444444444444444444444444444444444444444444444444444444",
+		]);
+		// Subsequent poll while COND_A remains unfilled must still block siblings.
+		await lane.pollNow();
+		expect(started).toEqual([
+			COND_A,
+			"0x4444444444444444444444444444444444444444444444444444444444444444",
+		]);
+		await lane.stop();
+	});
+
+	it("accepts default extractDayMetarObservations output count (256) through runtime.decide", async () => {
+		const startMs = Date.parse("2026-12-24T00:00:00.000Z");
+		const endMs = Date.parse("2026-12-25T00:00:00.000Z");
+		const records = Array.from({ length: 300 }, (_, i) => ({
+			obsTime: Math.floor(startMs / 1_000) + i * 240,
+			temp: 5 + (i % 4) * 0.2,
+			metarType: i % 5 === 0 ? "SPECI" : "METAR",
+		}));
+		const obs = extractDayMetarObservations({
+			dayStartUtcMs: startMs,
+			dayEndUtcMs: endMs,
+			fixedCadenceMinutes: new Set([0, 20, 40]),
+			records,
+		});
+		expect(obs).toHaveLength(256);
+		const lastObsMs = obs[obs.length - 1]?.obsAtMs ?? endMs - 1_000;
+		const evalNowMs = lastObsMs + 60_000;
+		const runtime = createMetarLockRuntime({
+			assignment: {
+				assignmentId: "metar-lock:preview",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: COND_A,
+				yesTokenId: "yes-token-a",
+				noTokenId: "no-token-a",
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			},
+			targetId: metarLockTargetId(COND_A),
+			implementationRevision: IMPL_REV,
+			facts: makeFactsFeed(
+				makeFacts({
+					metarObs: obs,
+					dayEndUtcMs: endMs,
+					bookObservedAtMs: evalNowMs - 1_000,
+					metarReceiptAtMs: evalNowMs - 2_000,
+				}),
+			).feed,
+			readMarketExposure: async () => [],
+			now: () => evalNowMs,
+		});
+		await runtime.refreshAccount();
+		const dec = await runtime.decide({
+			nowMs: evalNowMs,
+			correlationId: "corr-256-obs",
+			trigger: { reason: "book_change", observedAtMs: evalNowMs },
+			ownOrders: [],
+		});
+		expect(dec.status).not.toBe("blocked");
+	});
 });
 
 describe("metar-weather-parser extensions", () => {
