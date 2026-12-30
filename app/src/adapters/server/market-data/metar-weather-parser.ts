@@ -748,18 +748,93 @@ export function parseWeatherMarketSpec(args: {
 	};
 }
 
+export type MetarTemperatureContractKind =
+	| "daily_high"
+	| "daily_low"
+	| "unknown";
+
+export interface MetarTemperatureContractInput {
+	readonly eventSlug?: string | null | undefined;
+	readonly eventTitle?: string | null | undefined;
+	readonly marketSlug?: string | null | undefined;
+	readonly question?: string | null | undefined;
+}
+
+const DAILY_LOW_TEMP_RE =
+	/\b(?:lowest|minimum|min|coldest)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:low|min(?:imum)?)\s+temp(?:erature)?\b|\blow\s+temp(?:erature)?\b/;
+const DAILY_HIGH_TEMP_RE =
+	/\b(?:highest|maximum|max)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:high|max(?:imum)?)\s+temp(?:erature)?\b/;
+
+function normalizeContractText(raw: string): string {
+	return raw
+		.trim()
+		.toLowerCase()
+		.replace(/['’]+/g, "")
+		.replace(/[-_]+/g, " ")
+		.replace(/\s+/g, " ");
+}
+
 /**
- * Parses a Polymarket daily METAR weather market including top-tail `above`
- * brackets for `poly.metar-lock` and `metar-weather-ranker`. Leaves
+ * Fail-closed temperature contract classifier for `poly.metar-lock`.
+ * Returns `"daily_high"` only when explicit daily-high wording appears and
+ * zero daily-low wording appears across all provided metadata fields.
+ */
+export function classifyMetarTemperatureContract(
+	input: MetarTemperatureContractInput,
+): MetarTemperatureContractKind {
+	const fields = [
+		input.eventSlug,
+		input.eventTitle,
+		input.marketSlug,
+		input.question,
+	]
+		.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+		.map(normalizeContractText);
+	if (fields.length === 0) return "unknown";
+	let hasLow = false;
+	let hasHigh = false;
+	for (const f of fields) {
+		if (DAILY_LOW_TEMP_RE.test(f)) hasLow = true;
+		if (DAILY_HIGH_TEMP_RE.test(f)) hasHigh = true;
+	}
+	if (hasLow && hasHigh) return "unknown";
+	if (hasLow) return "daily_low";
+	if (hasHigh) return "daily_high";
+	return "unknown";
+}
+
+export function isDailyHighMetarContract(
+	input: MetarTemperatureContractInput,
+): boolean {
+	return classifyMetarTemperatureContract(input) === "daily_high";
+}
+
+/**
+ * Parses a Polymarket daily-high METAR weather market including top-tail `above`
+ * brackets for `poly.metar-lock` and `metar-weather-ranker`. Fails closed on
+ * daily-low, contradictory, or ambiguous contracts. Leaves
  * `parseWeatherMarketSpec()` unchanged for rewards floor consumers.
  */
 export function parseWeatherFullMarketSpec(args: {
 	readonly resolutionSource?: string | null | undefined;
 	readonly groupItemTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
+	readonly eventTitle?: string | null | undefined;
+	readonly marketSlug?: string | null | undefined;
 }): WeatherFullMarketSpec | null {
 	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
 	if (!dayWindow) return null;
+	if (
+		!isDailyHighMetarContract({
+			eventSlug: args.eventSlug,
+			eventTitle: args.eventTitle,
+			marketSlug: args.marketSlug,
+			question: args.question,
+		})
+	) {
+		return null;
+	}
 
 	const title = args.groupItemTitle?.trim();
 	const bracket =

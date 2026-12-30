@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { VERIFIED_ICAO_TIMEZONES } from "@/adapters/server/market-data/metar-weather-parser";
 import { hashCanonical } from "@/features/algorithms/contract";
 import { MARKET_MAKER_PLANNER_DIGEST } from "@/features/algorithms/market-maker/runtime/planner-digest";
+import { METAR_LOCK_PLANNER_DIGEST } from "@/features/algorithms/metar-lock/runtime/planner-digest";
 import { REWARDS_MAKER_PLANNER_DIGEST } from "@/features/algorithms/rewards-maker/runtime/planner-digest";
 import {
 	DEFAULT_METAR_WEATHER_ALLOWED_ICAOS,
@@ -291,6 +292,83 @@ describe("metar-weather-ranker/v1", () => {
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
 			"sha256:b8550b05cf4a77b5d7efbd7d9bc2d4cdf601c86422e23c6171a9b085ff03dca1",
+		);
+		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
+			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
+		);
+	});
+
+	it("excludes non-held lowest-temperature, contradictory, and ambiguous markets in rankMetarWeatherAtVersion while preserving HELD_PRESERVATION, missing_field precedence, and permutation invariance (bug.5373)", () => {
+		const version = resolveMetarWeatherRankerVersion(
+			METAR_WEATHER_RANKER_VERSION,
+		);
+		expect(version).not.toBeNull();
+		if (!version) return;
+
+		const high = makeCandidate({
+			conditionId: "c-high",
+			eventId: "ev-high",
+			eventSlug: "highest-temperature-in-nyc-on-december-29-2026",
+			question: "Will the highest temperature in NYC be 40-41°F?",
+		});
+		const low = makeCandidate({
+			conditionId: "c-low",
+			eventId: "ev-low",
+			eventSlug: "lowest-temperature-in-sao-paulo-on-december-29-2026",
+			question: "Will the lowest temperature in Sao Paulo be 18°C?",
+		});
+		const heldLow = makeCandidate({
+			conditionId: "c-held-low",
+			eventId: "ev-held-low",
+			eventSlug: "lowest-temperature-in-nyc-on-december-29-2026",
+			question: "Will the lowest temperature in NYC be 33°F or below?",
+		});
+		const contradict = makeCandidate({
+			conditionId: "c-contradict",
+			eventId: "ev-con",
+			eventSlug: "highest-temperature-in-nyc-on-december-29-2026",
+			question: "Will the lowest temperature in NYC be 33°F or below?",
+		});
+		const ambig = makeCandidate({
+			conditionId: "c-ambig",
+			eventId: "ev-ambig",
+			eventSlug: "temperature-in-nyc-on-december-29-2026",
+			question: "Will the temperature in NYC be 40°F or higher?",
+		});
+		const missingIdentity = makeCandidate({
+			conditionId: "c-missing-id",
+			eventId: "",
+			eventSlug: "lowest-temperature-in-nyc-on-december-29-2026",
+		});
+
+		const r1 = rankMetarWeatherAtVersion(
+			version,
+			makeRequest({
+				markets: [high, low, low, heldLow, contradict, ambig, missingIdentity],
+				held: [{ conditionId: "c-held-low" }],
+				liveSlots: 5,
+			}),
+		);
+		const r2 = rankMetarWeatherAtVersion(
+			version,
+			makeRequest({
+				markets: [missingIdentity, ambig, contradict, heldLow, low, high, low],
+				held: [{ conditionId: "c-held-low" }],
+				liveSlots: 5,
+			}),
+		);
+		expect(JSON.stringify(r1)).toBe(JSON.stringify(r2));
+		expect(r1.ranked.map((r) => r.conditionId).sort()).toEqual([
+			"c-held-low",
+			"c-high",
+		]);
+		expect(r1.excludedByReason.non_daily_high_market).toBe(3);
+		expect(r1.excludedByReason.missing_field).toBe(1);
+		expect(r1.keep).toEqual([
+			{ conditionId: "c-held-low", rank: r1.keep[0]?.rank },
+		]);
+		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
+			"sha256:95318b2f24963dbfe404bdd375744fcd52121c876191f51e7b61ca264ebcb9c7",
 		);
 	});
 });

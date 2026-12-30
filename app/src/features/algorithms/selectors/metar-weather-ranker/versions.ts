@@ -16,11 +16,14 @@
  */
 
 import {
+	filterDailyHighMetarCandidates,
+	type MetarWeatherVersionedRankRequest,
+	type MetarWeatherVersionedRankResult,
+} from "./daily-high-guard";
+import {
 	METAR_WEATHER_RANKER_CONFIG,
 	METAR_WEATHER_RANKER_VERSION,
 	type MetarWeatherRankerConfig,
-	type MetarWeatherRankRequest,
-	type MetarWeatherRankResult,
 	rankMetarWeatherMarkets,
 } from "./rules/rank-metar-weather";
 
@@ -47,13 +50,23 @@ export function resolveMetarWeatherRankerVersion(
 	return config ? { id, config } : null;
 }
 
-/** Rank one complete daily weather universe snapshot at a resolved version. */
+/** Rank one complete daily-high weather universe snapshot at a resolved version. */
 export function rankMetarWeatherAtVersion(
 	version: MetarWeatherRankerVersion,
-	request: MetarWeatherRankRequest,
-): MetarWeatherRankResult {
+	request: MetarWeatherVersionedRankRequest,
+): MetarWeatherVersionedRankResult {
+	const { surviving, nonDailyHighExcluded } =
+		filterDailyHighMetarCandidates(request);
+	const base = rankMetarWeatherMarkets(
+		{ ...request, markets: surviving },
+		version.config,
+	);
 	return {
-		...rankMetarWeatherMarkets(request, version.config),
+		...base,
 		version: version.id,
+		excludedByReason: {
+			...base.excludedByReason,
+			non_daily_high_market: nonDailyHighExcluded,
+		},
 	};
 }

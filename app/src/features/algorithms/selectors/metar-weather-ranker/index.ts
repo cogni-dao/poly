@@ -14,6 +14,16 @@
 export const METAR_WEATHER_RANKER_SELECTOR_ID = "metar-weather-ranker";
 
 export {
+	classifyMetarTemperatureContract,
+	isDailyHighMetarContract,
+	type MetarTemperatureContractInput,
+	type MetarTemperatureContractKind,
+	type MetarWeatherVersionedCandidateInput,
+	type MetarWeatherVersionedExclusionCounts,
+	type MetarWeatherVersionedRankRequest,
+	type MetarWeatherVersionedRankResult,
+} from "./daily-high-guard";
+export {
 	DEFAULT_METAR_WEATHER_ALLOWED_ICAOS,
 	DEFAULT_METAR_WEATHER_BLOCKED_ICAOS,
 	METAR_WEATHER_RANKER_CONFIG,

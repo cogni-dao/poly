@@ -16,6 +16,7 @@
 import { z } from "zod";
 import {
 	computeStationAfternoonUtcOffsetMin,
+	isDailyHighMetarContract,
 	parseMetarBracketBounds,
 	parseWeatherLocalDayWindow,
 	type WeatherTempUnit,
@@ -32,6 +33,7 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 
 const GammaWeatherMarketSchema = z.object({
 	conditionId: z.string().optional(),
+	slug: z.string().optional(),
 	question: z.string().optional(),
 	groupItemTitle: z.string().optional(),
 	resolutionSource: z.string().optional(),
@@ -51,6 +53,7 @@ const GammaWeatherMarketSchema = z.object({
 const GammaWeatherEventSchema = z.object({
 	id: z.union([z.string(), z.number()]).optional(),
 	slug: z.string().optional(),
+	title: z.string().optional(),
 	resolutionSource: z.string().optional(),
 	markets: z.array(GammaWeatherMarketSchema).optional(),
 });
@@ -377,6 +380,16 @@ export function createMetarWeatherUniverseSource(args?: {
 							m.resolutionSource?.trim() || ev.resolutionSource?.trim() || "";
 						const dayWindow = parseWeatherLocalDayWindow(resolutionSource);
 						if (!dayWindow) continue;
+						if (
+							!isDailyHighMetarContract({
+								eventSlug,
+								eventTitle: ev.title,
+								marketSlug: m.slug,
+								question: m.question,
+							})
+						) {
+							continue;
+						}
 						const offsetMin = computeStationAfternoonUtcOffsetMin(
 							dayWindow.icao,
 							dayWindow.dayEndUtcMs,

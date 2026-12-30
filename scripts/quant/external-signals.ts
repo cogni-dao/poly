@@ -233,6 +233,7 @@ export interface MetarObsEntryLike {
 export interface MetarObsSnapshot {
 	readonly metarObs: readonly MetarObsEntryLike[];
 	readonly metarReceiptAtMs: number | null;
+	readonly unparseableTempCount?: number;
 }
 
 export interface MetarObsTimeline {
@@ -257,6 +258,7 @@ interface RawMetarObsEntry {
 interface MetarObsStationState {
 	readonly cursor: ExternalSignalCursor<MetarPayload>;
 	readonly entries: RawMetarObsEntry[];
+	readonly unparseableObsTimes: number[];
 }
 
 function isExplicitSpeciRecord(rec: RawMetarRecord): boolean {
@@ -347,6 +349,7 @@ export function createMetarObsTimeline(
 			byIcao.set(icao, {
 				cursor: createExternalSignalCursor(sorted),
 				entries: [],
+				unparseableObsTimes: [],
 			});
 		}
 	}
@@ -375,7 +378,10 @@ export function createMetarObsTimeline(
 				}
 				const rawRecord = toRawMetarRecord(ev);
 				const tenthsC = parseMetarTempTenthsC(rawRecord);
-				if (tenthsC === null) continue;
+				if (tenthsC === null) {
+					state.unparseableObsTimes.push(ev.obsTimeMs);
+					continue;
+				}
 				state.entries.push({
 					atMs: ev.atMs,
 					obsAtMs: ev.obsTimeMs,
@@ -385,8 +391,21 @@ export function createMetarObsTimeline(
 				});
 			}
 
+			let unparseableTempCount = 0;
+			for (const obsMs of state.unparseableObsTimes) {
+				if (obsMs >= dayStartUtcMs && obsMs < dayEndUtcMs && obsMs <= nowMs) {
+					unparseableTempCount += 1;
+				}
+			}
+			const unparseableField =
+				unparseableTempCount > 0 ? { unparseableTempCount } : {};
+
 			if (state.entries.length === 0) {
-				return { metarObs: [], metarReceiptAtMs: null };
+				return {
+					metarObs: [],
+					metarReceiptAtMs: null,
+					...unparseableField,
+				};
 			}
 
 			// Run cadence detection over ALL causal records seen up to nowMs (incl. cold backfill), using epoch seconds.
@@ -424,7 +443,11 @@ export function createMetarObsTimeline(
 			}
 
 			if (routineByObs.size === 0 && speciByObs.size === 0) {
-				return { metarObs: [], metarReceiptAtMs: null };
+				return {
+					metarObs: [],
+					metarReceiptAtMs: null,
+					...unparseableField,
+				};
 			}
 
 			const routineSorted: MetarObsEntryLike[] = [...routineByObs.entries()]
@@ -437,6 +460,7 @@ export function createMetarObsTimeline(
 			return {
 				metarObs: boundMetarObs(routineSorted, speciSorted),
 				metarReceiptAtMs: maxReceiptAtMs,
+				...unparseableField,
 			};
 		},
 	};

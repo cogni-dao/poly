@@ -135,6 +135,7 @@ export function createMetarWeatherScannerService(args: {
 					conditionId: item.conditionId,
 					eventId: item.eventId,
 					eventSlug: item.eventSlug,
+					question: item.question,
 					stationIcao: item.stationIcao,
 					bracketLabel: item.bracketLabel,
 					unit: item.unit,
