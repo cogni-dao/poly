@@ -42,6 +42,7 @@ import {
 	aggregateKlinesToHourlyRv,
 	assignChronologicalEventSplits,
 	buildCausalDiurnalVarianceProfile,
+	type CalibrationObservation,
 	clampProb,
 	computeDiurnalVarianceMultiplier,
 	computePolymarketPerShareFee,
@@ -865,6 +866,14 @@ export interface UserPnlPoint {
 	readonly timestamp?: number;
 	readonly p?: number;
 	readonly pnl?: number;
+	readonly position_pnl?: number;
+	readonly realized_pnl?: number;
+	readonly unrealized_pnl?: number;
+	readonly wallet_income?: number;
+	readonly maker_rebate?: number;
+	readonly taker_rebate?: number;
+	readonly reward_income?: number;
+	readonly fees_refunded?: number;
 }
 export interface PositionRowV2 {
 	readonly token_id: string;
@@ -1400,13 +1409,22 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 	const pts = points
 		.map((pt) => ({
 			t: toTsSec(pt.t ?? pt.timestamp),
-			p: num(pt.p ?? pt.pnl),
+			p: num(pt.position_pnl ?? pt.p ?? pt.pnl),
+			raw: pt,
 		}))
 		.filter((pt) => pt.t > 0)
 		.sort((a, b) => a.t - b.t);
 	if (pts.length === 0) {
 		return {
 			totalPnlUsd: null as number | null,
+			realizedPnlUsd: null as number | null,
+			unrealizedPnlUsd: null as number | null,
+			walletIncomeUsd: null as number | null,
+			makerRebateUsd: null as number | null,
+			takerRebateUsd: null as number | null,
+			rewardIncomeUsd: null as number | null,
+			feesRefundedUsd: null as number | null,
+			rebateShareOfPnlPct: null as number | null,
 			startPnlUsd: null as number | null,
 			endPnlUsd: null as number | null,
 			days: 0,
@@ -1420,10 +1438,30 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 		const dd = peak - pt.p;
 		if (dd > maxDd) maxDd = dd;
 	}
-	const first = pts[0] as { t: number; p: number };
-	const last = pts[pts.length - 1] as { t: number; p: number };
+	const first = pts[0] as { t: number; p: number; raw: UserPnlPoint };
+	const last = pts[pts.length - 1] as {
+		t: number;
+		p: number;
+		raw: UserPnlPoint;
+	};
+	const realized = num(last.raw.realized_pnl);
+	const unrealized = num(last.raw.unrealized_pnl);
+	const walletIncome = num(last.raw.wallet_income);
+	const makerRebate = num(last.raw.maker_rebate);
+	const takerRebate = num(last.raw.taker_rebate);
+	const rewardIncome = num(last.raw.reward_income);
+	const feesRefunded = num(last.raw.fees_refunded);
+	const totalRebates = makerRebate + takerRebate + rewardIncome + walletIncome;
 	return {
 		totalPnlUsd: r2(last.p),
+		realizedPnlUsd: r2(realized),
+		unrealizedPnlUsd: r2(unrealized),
+		walletIncomeUsd: r2(walletIncome),
+		makerRebateUsd: r2(makerRebate),
+		takerRebateUsd: r2(takerRebate),
+		rewardIncomeUsd: r2(rewardIncome),
+		feesRefundedUsd: r2(feesRefunded),
+		rebateShareOfPnlPct: last.p > 0 ? r2((totalRebates / last.p) * 100) : null,
 		startPnlUsd: r2(first.p),
 		endPnlUsd: r2(last.p),
 		days: r2((last.t - first.t) / 86_400),
@@ -3681,7 +3719,7 @@ async function runForensicsMode(
 		});
 	}
 
-	// Fetch Gamma meta, /v2/trades (taker_only=true + 1 page false), CLOB fd for sampled conds
+	// Fetch Gamma meta (closed=true + fallback condition_id), /v2/trades, CLOB fd for sampled conds
 	const metaByCond = new Map<string, GammaMarketMeta>();
 	const tapeByCond = new Map<string, MarketTradePrint[]>();
 	const allCondTapeByCond = new Map<string, MarketTradePrint[]>();
@@ -3690,14 +3728,35 @@ async function runForensicsMode(
 		string,
 		{ notional: number; count: number }
 	>();
+	let gammaMissing = 0;
+	let sampleMissingCid: string | null = null;
+
+	const findExactGamma = (
+		raw: unknown,
+		cid: string,
+	): Record<string, unknown> | null => {
+		if (!Array.isArray(raw)) return null;
+		for (const item of raw) {
+			if (
+				item &&
+				typeof item === "object" &&
+				String(
+					(item as Record<string, unknown>).conditionId ?? "",
+				).toLowerCase() === cid
+			) {
+				return item as Record<string, unknown>;
+			}
+		}
+		return null;
+	};
 
 	await mapPool(
 		sampled,
 		4,
 		async (s) => {
-			const [mkts, fdRes] = await Promise.all([
+			const [mktsClosed, fdRes] = await Promise.all([
 				fetchJson<Record<string, unknown>[]>(
-					`${GAMMA_API}/markets?condition_ids=${s.cid}`,
+					`${GAMMA_API}/markets?condition_ids=${encodeURIComponent(s.cid)}&closed=true`,
 					rec("gamma"),
 					{ minGapMs: 70, maxConc: 4 },
 				),
@@ -3707,9 +3766,29 @@ async function runForensicsMode(
 					{ minGapMs: 80, maxConc: 4, maxRetries: 1 },
 				),
 			]);
-			const firstM = Array.isArray(mkts) ? mkts[0] : null;
-			const meta = firstM ? parseGammaMarket(firstM) : null;
-			if (!meta) return;
+			let matchedM = findExactGamma(mktsClosed, s.cid);
+			if (!matchedM) {
+				const mktsAny = await fetchJson<Record<string, unknown>[]>(
+					`${GAMMA_API}/markets?condition_ids=${encodeURIComponent(s.cid)}`,
+					rec("gamma"),
+					{ minGapMs: 70, maxConc: 4 },
+				);
+				matchedM = findExactGamma(mktsAny, s.cid);
+			}
+			if (!matchedM) {
+				const mktsSing = await fetchJson<Record<string, unknown>[]>(
+					`${GAMMA_API}/markets?condition_id=${encodeURIComponent(s.cid)}&closed=true`,
+					rec("gamma"),
+					{ minGapMs: 70, maxConc: 4 },
+				);
+				matchedM = findExactGamma(mktsSing, s.cid);
+			}
+			const meta = matchedM ? parseGammaMarket(matchedM) : null;
+			if (!meta) {
+				gammaMissing += 1;
+				if (sampleMissingCid === null) sampleMissingCid = s.cid;
+				return;
+			}
 			metaByCond.set(s.cid, meta);
 			const parsedFd = parseClobFeeResponse(fdRes);
 			const firstP = s.pos[0] as ClassifiedPosition;
@@ -3791,6 +3870,10 @@ async function runForensicsMode(
 		"BTCUSDT" | "ETHUSDT",
 		Array<{ s: number; e: number }>
 	> = { BTCUSDT: [], ETHUSDT: [] };
+	const m1ExtraWinsBySym: Record<
+		"BTCUSDT" | "ETHUSDT",
+		Array<{ s: number; e: number }>
+	> = { BTCUSDT: [], ETHUSDT: [] };
 	const perpWindowsBySym: Record<
 		"BTCUSDT" | "ETHUSDT",
 		Array<{ s: number; e: number }>
@@ -3816,11 +3899,27 @@ async function runForensicsMode(
 				e: tsMs + 10 * MIN_MS,
 			});
 		}
-		if (meta && meta.startMs > 0) {
-			perpWindowsBySym[sym].push({
-				s: meta.startMs - 2 * MIN_MS,
-				e: meta.startMs + 5 * MIN_MS,
+		if (meta) {
+			const parsed = parseForensicsContract({
+				title: meta.question,
+				slug: meta.slug,
+				eventTitle: meta.eventTitle,
+				eventSlug: meta.eventSlug,
+				endMs: meta.endMs,
+				startMs: meta.startMs,
 			});
+			if (parsed?.windowStartMs && parsed.windowStartMs > 0) {
+				m1ExtraWinsBySym[sym].push({
+					s: parsed.windowStartMs - 2 * MIN_MS,
+					e: parsed.windowStartMs + 2 * MIN_MS,
+				});
+			}
+			if (meta.startMs > 0) {
+				perpWindowsBySym[sym].push({
+					s: meta.startMs - 2 * MIN_MS,
+					e: meta.startMs + 5 * MIN_MS,
+				});
+			}
 		}
 	}
 
@@ -3845,9 +3944,9 @@ async function runForensicsMode(
 			h1BySym.set(sym, k1h);
 			rvBySym.set(sym, aggregateKlinesToHourlyRv(k1h));
 
-			const merged1s = mergeWindows(fillWindowsBySym[sym], 120_000).slice(
+			const merged1s = mergeWindows(fillWindowsBySym[sym], 300_000).slice(
 				0,
-				65,
+				120,
 			);
 			const s1Map = new Map<number, Kline>();
 			const m1Map = new Map<number, Kline>();
@@ -3873,6 +3972,28 @@ async function runForensicsMode(
 						"1m",
 						w.s - 5 * MIN_MS,
 						w.e + 5 * MIN_MS,
+						rec("bnSpot"),
+						{ maxChunks: 2, minRemainMs: 35_000 },
+					);
+					for (const b of bars1m) m1Map.set(b.openMs, b);
+				},
+				35_000,
+			);
+			const mergedM1Extra = mergeWindows(
+				m1ExtraWinsBySym[sym],
+				15 * MIN_MS,
+			).slice(0, 60);
+			await mapPool(
+				mergedM1Extra,
+				4,
+				async (w) => {
+					const bars1m = await fetchBinanceKlinesRange(
+						BINANCE_API,
+						"/api/v3/klines",
+						sym,
+						"1m",
+						w.s,
+						w.e,
 						rec("bnSpot"),
 						{ maxChunks: 2, minRemainMs: 35_000 },
 					);
@@ -3986,7 +4107,7 @@ async function runForensicsMode(
 			const prof = buildDiurnalProfileCausal(rvBars, tsMs);
 			const diurnalMult =
 				prof && meta.endMs > tsMs
-					? computeDiurnalVarianceMultiplier(prof, tsMs, meta.endMs)
+					? computeDiurnalVarianceMultiplier(tsMs, meta.endMs, prof)
 					: 1;
 			analyzed.push(
 				analyzeGo1000MidbandFill({
@@ -4122,11 +4243,12 @@ async function runForensicsMode(
 				pnlUsd: pCurve.totalPnlUsd,
 				makerNotionalPct: tr13.makerNotionalPct,
 				midbandSharePct: midShare,
-				rebateShareOfPnlPct: null,
+				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
 			});
 			e0Peers.push({
 				wallet: pw,
 				pnlUsd: pCurve.totalPnlUsd,
+				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
 				days: pCurve.days,
 				makerCountPct: tr13.makerCountPct,
 				makerSharePct: tr13.makerSharePct,
@@ -4237,6 +4359,17 @@ async function runForensicsMode(
 			takerTrades: takerTrades.length,
 			postDec09BtcEthConds: allPost.length,
 			sampledConds: sampled.length,
+			gammaMatched: metaByCond.size,
+			gammaMissing,
+			sampleMissingCid,
+			condsWithTape: tapeByCond.size,
+			counterpartiesFound: counterpartyNotional.size,
+			s1BarsBtc: s1BySym.get("BTCUSDT")?.length ?? 0,
+			s1BarsEth: s1BySym.get("ETHUSDT")?.length ?? 0,
+			m1BarsBtc: m1BySym.get("BTCUSDT")?.length ?? 0,
+			m1BarsEth: m1BySym.get("ETHUSDT")?.length ?? 0,
+			p1BarsBtc: p1BySym.get("BTCUSDT")?.length ?? 0,
+			p1BarsEth: p1BySym.get("ETHUSDT")?.length ?? 0,
 			analyzedFills: analyzed.length,
 		},
 		regimeAttributionRule: "fill_first_buy_ts_fallback_pos_ts",
@@ -4396,6 +4529,7 @@ async function runBacktestMode(
 	}> = [];
 	const seen1hClusterHour = new Set<string>();
 	const chosen1hHourSlots: number[] = [];
+	const updown1hSampleTitles: string[] = [];
 	for (
 		let off = 0;
 		off < 1500 && updown1hCands.length < target1hClusters * 2;
@@ -4414,10 +4548,19 @@ async function runBacktestMode(
 				if (!meta?.closed || !meta.settlePrices || !meta.yesTokenId) {
 					continue;
 				}
+				if (updown1hSampleTitles.length < 5 && meta.question) {
+					updown1hSampleTitles.push(meta.question);
+				}
 				const sp = meta.settlePrices[meta.yesTokenId];
 				if (sp !== 0 && sp !== 1) continue;
 				const parsed = parseUpdown1hTitleWindow(meta.question, meta.endMs);
 				if (!parsed) continue;
+				if (
+					meta.endMs <= 0 ||
+					Math.abs(meta.endMs - parsed.windowEndMs) > 15 * MIN_MS
+				) {
+					continue;
+				}
 				if (parsed.windowEndMs > nowMs - 2 * HOUR_MS) continue;
 				const hourKey = new Date(parsed.windowStartMs)
 					.toISOString()
@@ -4763,29 +4906,40 @@ async function runBacktestMode(
 	}
 	const splitItems = [...clusterMeta.entries()]
 		.sort((a, b) => a[1] - b[1])
-		.map(([eventId, timestampMs]) => ({ eventId, timestampMs }));
-	const splitRes = assignChronologicalEventSplits(splitItems, {
-		devFraction: 0.3,
-		valFraction: 0.35,
+		.map(([eventId, eventEndMs]) => ({ eventId, eventEndMs }));
+	const splitObs: CalibrationObservation[] = splitItems.map((it) => ({
+		eventId: it.eventId,
+		marketId: it.eventId,
+		eventEndMs: it.eventEndMs,
+		modelProb: 0.5,
+		marketProb: 0.5,
+		outcome: 0 as 0 | 1,
+	}));
+	const splitRes = assignChronologicalEventSplits(splitObs, {
+		dev: 0.3,
+		val: 0.35,
+		holdout: 0.35,
 	});
-	const splitOfCluster = new Map<string, "dev" | "val" | "holdout">();
-	for (const [id, sp] of splitRes.splitByEventId.entries()) {
-		splitOfCluster.set(id, sp);
+	const splitOfCluster = new Map<string, "DEV" | "VAL" | "HOLDOUT">();
+	for (const row of splitRes.assigned) {
+		splitOfCluster.set(row.eventId, row.split);
 	}
 	const devClusters = splitItems
-		.filter((x) => splitOfCluster.get(x.eventId) === "dev")
+		.filter((x) => splitOfCluster.get(x.eventId) === "DEV")
 		.map((x) => x.eventId);
 	const valClusters = splitItems
-		.filter((x) => splitOfCluster.get(x.eventId) === "val")
+		.filter((x) => splitOfCluster.get(x.eventId) === "VAL")
 		.map((x) => x.eventId);
 	const holdoutClusters = splitItems
-		.filter((x) => splitOfCluster.get(x.eventId) === "holdout")
+		.filter((x) => splitOfCluster.get(x.eventId) === "HOLDOUT")
 		.map((x) => x.eventId);
 	const oosClusters = [...valClusters, ...holdoutClusters];
 	const overlapCount =
+		splitRes.overlapCount +
 		devClusters.filter(
 			(c) => valClusters.includes(c) || holdoutClusters.includes(c),
-		).length + valClusters.filter((c) => holdoutClusters.includes(c)).length;
+		).length +
+		valClusters.filter((c) => holdoutClusters.includes(c)).length;
 
 	const marketsByCluster = new Map<string, BacktestMarket[]>();
 	for (const m of markets) {
@@ -4796,7 +4950,7 @@ async function runBacktestMode(
 	const devStrictCutoffMs = Math.max(
 		0,
 		...markets
-			.filter((m) => splitOfCluster.get(m.clusterId) === "dev")
+			.filter((m) => splitOfCluster.get(m.clusterId) === "DEV")
 			.map((m) => m.endMs),
 	);
 
@@ -4805,15 +4959,19 @@ async function runBacktestMode(
 		m: BacktestMarket,
 		volScale: number,
 		cal: LogitCalParams | null,
+		profOverride?: DiurnalVarianceProfile | null,
 	) => {
 		const rvBars = rvBySym.get(m.symbol) ?? [];
+		const prof =
+			profOverride !== undefined
+				? profOverride
+				: buildDiurnalProfileCausal(rvBars, m.decisionStartMs);
 		return (tMs: number, spot: number, spotObsMs: number): number | null => {
 			if (tMs >= m.endMs || !Number.isFinite(spot) || spot <= 0) return null;
 			const rv = computeCausalRvAt(rvBars, tMs);
 			if (!rv) return null;
-			const prof = buildDiurnalProfileCausal(rvBars, tMs);
 			const dm = prof
-				? computeDiurnalVarianceMultiplier(prof, tMs, m.endMs)
+				? computeDiurnalVarianceMultiplier(tMs, m.endMs, prof)
 				: 1;
 			const res = evaluateCryptoDistributionFairValue(
 				{
@@ -4843,8 +5001,16 @@ async function runBacktestMode(
 	// DEV calibration: volScaleDev minimizing Brier on DEV snapshots
 	const devMarkets = markets.filter(
 		(m) =>
-			splitOfCluster.get(m.clusterId) === "dev" && m.endMs <= devStrictCutoffMs,
+			splitOfCluster.get(m.clusterId) === "DEV" && m.endMs <= devStrictCutoffMs,
 	);
+	const profByCond = new Map<string, DiurnalVarianceProfile | null>();
+	for (const m of markets) {
+		const rvBars = rvBySym.get(m.symbol) ?? [];
+		profByCond.set(
+			m.conditionId,
+			buildDiurnalProfileCausal(rvBars, m.decisionStartMs),
+		);
+	}
 	let bestVolScale = 1.0;
 	let bestBrier = Number.POSITIVE_INFINITY;
 	for (const vs of [0.8, 0.9, 1.0, 1.1, 1.25]) {
@@ -4852,7 +5018,7 @@ async function runBacktestMode(
 		let cnt = 0;
 		for (const m of devMarkets) {
 			const bars = m1BySym.get(m.symbol) ?? [];
-			const pricer = makePricer(m, vs, null);
+			const pricer = makePricer(m, vs, null, profByCond.get(m.conditionId));
 			const span = m.endMs - m.decisionStartMs;
 			for (const frac of [0.25, 0.5, 0.75]) {
 				const t = m.decisionStartMs + Math.floor(span * frac);
@@ -4873,7 +5039,12 @@ async function runBacktestMode(
 	const devCalPairs: Array<{ p: number; y: 0 | 1 }> = [];
 	for (const m of devMarkets) {
 		const bars = m1BySym.get(m.symbol) ?? [];
-		const pricer = makePricer(m, bestVolScale, null);
+		const pricer = makePricer(
+			m,
+			bestVolScale,
+			null,
+			profByCond.get(m.conditionId),
+		);
 		const span = m.endMs - m.decisionStartMs;
 		for (const frac of [0.25, 0.5, 0.75]) {
 			const t = m.decisionStartMs + Math.floor(span * frac);
@@ -4884,6 +5055,35 @@ async function runBacktestMode(
 		}
 	}
 	const logitCalDev = fitLogitCalOnDev(devCalPairs);
+
+	// Precompute O(1) causal p* lookup maps once per market (raw & calibrated)
+	const rawPMapByCond = new Map<string, Map<number, number>>();
+	const calPMapByCond = new Map<string, Map<number, number>>();
+	for (const m of markets) {
+		const bars = m1BySym.get(m.symbol) ?? [];
+		const pricerRaw = makePricer(
+			m,
+			bestVolScale,
+			null,
+			profByCond.get(m.conditionId),
+		);
+		const rawMap = new Map<number, number>();
+		const calMap = new Map<number, number>();
+		const loBar = firstAtOrAfterIdx(bars, m.decisionStartMs, (b) => b.closeMs);
+		const hiBar = causalLastIdx(bars, m.endMs - MIN_MS, (b) => b.closeMs);
+		if (loBar >= 0 && hiBar >= loBar) {
+			for (let bi = loBar; bi <= hiBar; bi += 1) {
+				const b = bars[bi] as Kline;
+				const p = pricerRaw(b.closeMs, b.close, b.closeMs);
+				if (p !== null) {
+					rawMap.set(b.closeMs, p);
+					calMap.set(b.closeMs, priceLogitCalibrated(p, logitCalDev));
+				}
+			}
+		}
+		rawPMapByCond.set(m.conditionId, rawMap);
+		calPMapByCond.set(m.conditionId, calMap);
+	}
 
 	const runArmOnClusters = (
 		arm: MidbandArmDef,
@@ -4906,11 +5106,10 @@ async function runBacktestMode(
 				(DEFAULT_NOTIONAL_USD * (stress.notionalMult ?? 1)) / ms.length;
 			for (const m of ms) {
 				const bars = m1BySym.get(m.symbol) ?? [];
-				const pricer = makePricer(
-					m,
-					bestVolScale,
-					arm.useCal ? logitCalDev : null,
-				);
+				const pMap =
+					(arm.useCal ? calPMapByCond : rawPMapByCond).get(m.conditionId) ??
+					new Map<number, number>();
+				const pricer = (tMs: number): number | null => pMap.get(tMs) ?? null;
 				const tr =
 					arm.kind === "maker"
 						? simulateMidbandMakerReprice({
@@ -5082,6 +5281,7 @@ async function runBacktestMode(
 			strikeParityChecked,
 			strikeParityMatched,
 			strikeParityPct: pct(strikeParityMatched, strikeParityChecked),
+			...(updown1hCands.length === 0 ? { updown1hSampleTitles } : {}),
 			liveFdByFamSym: Object.fromEntries(
 				[...fdByFamSym.entries()].map(([k, v]) => [k, v.rate]),
 			),

@@ -19,6 +19,7 @@ import {
 	computeArmStats,
 	computeCscvPbo,
 	computeFiveTermMarkout,
+	computeUserPnlSummary,
 	dedupeTradePages,
 	deflatedSharpeRatio,
 	fetchPaginatedWallet,
@@ -244,6 +245,27 @@ describe("go1000-midband-alpha-study", () => {
 		assert.equal(pos?.settlePrice, 0.5);
 		assert.equal(pos?.won, null);
 		assert.ok(pos && Math.abs(pos.notionalUsd - 60) < 0.05);
+
+		const pnl = computeUserPnlSummary([
+			{
+				timestamp: 1700000000,
+				position_pnl: 1000,
+				realized_pnl: 1000,
+				unrealized_pnl: 0,
+			},
+			{
+				timestamp: 1700086400,
+				position_pnl: 2500,
+				realized_pnl: 2400,
+				unrealized_pnl: 100,
+				maker_rebate: 250,
+				reward_income: 50,
+			},
+		]);
+		assert.equal(pnl.totalPnlUsd, 2500);
+		assert.equal(pnl.realizedPnlUsd, 2400);
+		assert.equal(pnl.makerRebateUsd, 250);
+		assert.equal(pnl.rebateShareOfPnlPct, 12);
 	});
 
 	it("parses family, cadence, daily_above, and DST-aware updown_1h windows", () => {
@@ -287,6 +309,14 @@ describe("go1000-midband-alpha-study", () => {
 		assert.equal(est?.symbol, "ETHUSDT");
 		assert.equal(est?.windowStartMs, Date.UTC(2026, 11, 15, 14, 0, 0));
 		assert.equal(est?.windowEndMs, Date.UTC(2026, 11, 15, 15, 0, 0));
+
+		const singleHour = parseUpdown1hTitleWindow(
+			"Bitcoin Up or Down - December 15, 9AM ET",
+			Date.UTC(2026, 11, 15, 15, 0, 0),
+		);
+		assert.equal(singleHour?.symbol, "BTCUSDT");
+		assert.equal(singleHour?.windowStartMs, Date.UTC(2026, 11, 15, 14, 0, 0));
+		assert.equal(singleHour?.windowEndMs, Date.UTC(2026, 11, 15, 15, 0, 0));
 
 		assert.equal(
 			parseUpdown1hTitleWindow(
