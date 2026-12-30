@@ -15,6 +15,7 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
+	classifyMetarTemperatureContract,
 	computeRoutineMetarHigh,
 	computeRoutineMetarSnapshot,
 	computeStationAfternoonUtcOffsetMin,
@@ -22,9 +23,12 @@ import {
 	extractDayMetarObservations,
 	filterRoutineCadenceRecords,
 	getVerifiedIcaoTimezone,
+	isDailyHighMetarContract,
 	type MetarBracketBounds,
 	type MetarFeedSource,
 	type MetarRawObservation,
+	type MetarTemperatureContractInput,
+	type MetarTemperatureContractKind,
 	parseMetarBracketBounds,
 	parseRoutineMetarTenthsC,
 	parseTgftpMetar,
@@ -41,6 +45,7 @@ import {
 } from "./metar-weather-parser";
 
 export {
+	classifyMetarTemperatureContract,
 	computeRoutineMetarHigh,
 	computeRoutineMetarSnapshot,
 	computeStationAfternoonUtcOffsetMin,
@@ -48,9 +53,12 @@ export {
 	extractDayMetarObservations,
 	filterRoutineCadenceRecords,
 	getVerifiedIcaoTimezone,
+	isDailyHighMetarContract,
 	type MetarBracketBounds,
 	type MetarFeedSource,
 	type MetarRawObservation,
+	type MetarTemperatureContractInput,
+	type MetarTemperatureContractKind,
 	parseMetarBracketBounds,
 	parseRoutineMetarTenthsC,
 	parseTgftpMetar,

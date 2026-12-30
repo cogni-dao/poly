@@ -16,8 +16,10 @@
  */
 
 import {
+	classifyMetarTemperatureContract,
 	getVerifiedIcaoUtcOffsetMin,
 	parseWeatherFullMarketSpec,
+	parseWeatherLocalDayWindow,
 	parseWeatherMarketSpec,
 	type WeatherFullMarketSpec,
 	type WeatherMarketSpec,
@@ -59,9 +61,9 @@ import type {
 import { planRewardsMakerWithFeatures } from "../../app/src/features/algorithms/rewards-maker/regime-gate";
 import {
 	classifyMarket,
-	type MetarWeatherCandidateInput,
 	type MetarWeatherHeldMarket,
 	type MetarWeatherRankerVersion,
+	type MetarWeatherVersionedCandidateInput,
 	type RewardsBookLevel,
 	type RewardsCandidateCategory,
 	type RewardsCandidateInput,
@@ -3574,6 +3576,11 @@ export async function runCatalogReplay(
 		string,
 		WeatherFullMarketSpec | null
 	>();
+	const metarNonDailyHighReasonByCond = new Map<
+		string,
+		| "non_daily_high_weather_market:daily_low"
+		| "non_daily_high_weather_market:ambiguous"
+	>();
 	const metarTokensByCond = new Map<
 		string,
 		{
@@ -3585,14 +3592,35 @@ export async function runCatalogReplay(
 	>();
 	if (isMetarLock) {
 		for (const m of markets) {
-			metarWeatherSpecByCond.set(
-				m.conditionId,
-				parseWeatherFullMarketSpec({
-					resolutionSource: m.resolutionSource,
-					groupItemTitle: m.groupItemTitle,
+			const fullSpec = parseWeatherFullMarketSpec({
+				resolutionSource: m.resolutionSource,
+				groupItemTitle: m.groupItemTitle,
+				question: m.question,
+				eventSlug: m.eventSlug,
+				marketSlug: m.marketSlug,
+			});
+			metarWeatherSpecByCond.set(m.conditionId, fullSpec);
+			if (
+				fullSpec === null &&
+				parseWeatherLocalDayWindow(m.resolutionSource) !== null
+			) {
+				const kind = classifyMetarTemperatureContract({
+					eventSlug: m.eventSlug,
+					marketSlug: m.marketSlug,
 					question: m.question,
-				}),
-			);
+				});
+				if (kind === "daily_low") {
+					metarNonDailyHighReasonByCond.set(
+						m.conditionId,
+						"non_daily_high_weather_market:daily_low",
+					);
+				} else if (kind === "unknown") {
+					metarNonDailyHighReasonByCond.set(
+						m.conditionId,
+						"non_daily_high_weather_market:ambiguous",
+					);
+				}
+			}
 			const t0Label = (m.tokens[0].tapeOutcome ?? m.tokens[0].outcome)
 				.trim()
 				.toLowerCase();
@@ -3647,7 +3675,7 @@ export async function runCatalogReplay(
 	): void => {
 		const st = arm.metarSelectorState;
 		if (!st) return;
-		const candidates: MetarWeatherCandidateInput[] = [];
+		const candidates: MetarWeatherVersionedCandidateInput[] = [];
 		const held: MetarWeatherHeldMarket[] = [];
 		for (const m of markets) {
 			const spec = metarWeatherSpecByCond.get(m.conditionId);
@@ -3677,6 +3705,8 @@ export async function runCatalogReplay(
 				conditionId: m.conditionId,
 				eventId: eventSlug,
 				eventSlug,
+				marketSlug: m.marketSlug,
+				question: m.question,
 				stationIcao: spec.icao,
 				bracketLabel: spec.bracketLabel,
 				unit: spec.unit,
@@ -4779,8 +4809,11 @@ export async function runCatalogReplay(
 			fairA = null;
 			gameKey = "metar-lock";
 			if (!spec || !tokPair) {
-				arm.refusedByReason.non_metar_weather_market =
-					(arm.refusedByReason.non_metar_weather_market ?? 0) + 1;
+				const skipReason =
+					metarNonDailyHighReasonByCond.get(m.conditionId) ??
+					"non_metar_weather_market";
+				arm.refusedByReason[skipReason] =
+					(arm.refusedByReason[skipReason] ?? 0) + 1;
 				arm.plans += 1;
 				planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
 				planIntents = [];
@@ -4806,32 +4839,48 @@ export async function runCatalogReplay(
 					const metarSnap = (
 						metarObsTimeline as NonNullable<typeof metarObsTimeline>
 					).snapshotAt(spec.icao, spec.dayStartUtcMs, spec.dayEndUtcMs, nowMs);
-					const toBookTop = (
+					const classifyMetarBookSnapshot = (
 						b: CatalogBookSnapshot | undefined,
-					): MetarLockBookTop | null => {
+					): {
+						readonly book: MetarLockBookTop | null;
+						readonly status:
+							| "ok"
+							| "absent_book"
+							| "one_sided_book"
+							| "crossed_book";
+					} => {
+						if (!b || (b.bid === null && b.ask === null)) {
+							return { book: null, status: "absent_book" };
+						}
 						if (
-							!b ||
 							b.bid === null ||
 							b.ask === null ||
 							!Number.isFinite(b.bid) ||
 							!Number.isFinite(b.ask) ||
 							b.bid <= 0 ||
-							b.ask >= 1 ||
-							b.ask < b.bid
+							b.bid >= 1 ||
+							b.ask <= 0 ||
+							b.ask >= 1
 						) {
-							return null;
+							return { book: null, status: "one_sided_book" };
+						}
+						if (b.ask <= b.bid + EPS) {
+							return { book: null, status: "crossed_book" };
 						}
 						return {
-							bestBid: b.bid,
-							bestAsk: b.ask,
-							...(b.bid_size !== null &&
-							Number.isFinite(b.bid_size) &&
-							b.bid_size >= 0
-								? { bidQueueAheadSh: b.bid_size }
-								: {}),
+							book: {
+								bestBid: b.bid,
+								bestAsk: b.ask,
+								...(b.bid_size !== null &&
+								Number.isFinite(b.bid_size) &&
+								b.bid_size >= 0
+									? { bidQueueAheadSh: b.bid_size }
+									: {}),
+							},
+							status: "ok",
 						};
 					};
-					const yesBook = toBookTop(
+					const yesSnap = classifyMetarBookSnapshot(
 						lookupBook(
 							snap.books,
 							booksLower,
@@ -4839,7 +4888,7 @@ export async function runCatalogReplay(
 							tokPair.yesTokenId,
 						),
 					);
-					const noBook = toBookTop(
+					const noSnap = classifyMetarBookSnapshot(
 						lookupBook(
 							snap.books,
 							booksLower,
@@ -4847,6 +4896,8 @@ export async function runCatalogReplay(
 							tokPair.noTokenId,
 						),
 					);
+					const yesBook = yesSnap.book;
+					const noBook = noSnap.book;
 					const flags = resolveMetarMarketPitFlags(m, nowMs);
 					const eventSlug =
 						m.eventSlug && m.eventSlug.trim() !== ""
@@ -4884,7 +4935,7 @@ export async function runCatalogReplay(
 							metarObs: metarSnap.metarObs,
 							nowMs,
 							bookObservedAtMs:
-								yesBook !== null || noBook !== null ? nowMs : null,
+								yesBook !== null && noBook !== null ? nowMs : null,
 							metarReceiptAtMs: metarSnap.metarReceiptAtMs,
 							yesBook,
 							noBook,
@@ -4896,7 +4947,30 @@ export async function runCatalogReplay(
 						typeof mlPlan.diagnostics.detail === "string"
 							? mlPlan.diagnostics.detail
 							: null;
-					const rk = detail ? `${mlPlan.reason}:${detail}` : mlPlan.reason;
+					let rk = detail ? `${mlPlan.reason}:${detail}` : mlPlan.reason;
+					if (
+						mlPlan.reason === "invalid_input" &&
+						detail === "missing_book_timestamp"
+					) {
+						const bookReason =
+							yesSnap.status === "crossed_book" ||
+							noSnap.status === "crossed_book"
+								? "crossed_book"
+								: yesSnap.status === "one_sided_book" ||
+										noSnap.status === "one_sided_book"
+									? "one_sided_book"
+									: "absent_book";
+						rk = `invalid_input:${bookReason}`;
+					} else if (
+						mlPlan.reason === "invalid_input" &&
+						detail === "invalid_metar_obs" &&
+						metarSnap.metarObs.length === 0
+					) {
+						rk =
+							(metarSnap.unparseableTempCount ?? 0) > 0
+								? "invalid_input:unparseable_temp_c"
+								: "invalid_input:empty_metar_obs";
+					}
 					arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
 					arm.plans += 1;
 					planCancels = mlPlan.cancellations.map((c) => ({

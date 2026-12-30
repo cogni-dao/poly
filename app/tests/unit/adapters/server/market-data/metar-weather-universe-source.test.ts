@@ -12,8 +12,10 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { classifyMetarTemperatureContract as classifyParserContract } from "@/adapters/server/market-data/metar-weather-parser";
 import { createMetarWeatherUniverseSource } from "@/adapters/server/market-data/metar-weather-universe-source";
 import { createMetarWeatherScannerService } from "@/bootstrap/metar-weather-scanner";
+import { classifyMetarTemperatureContract as classifySelectorContract } from "@/features/algorithms/selectors";
 
 const NOW_MS = Date.parse("2026-12-30T03:00:00Z");
 const RESOLUTION_DATE = "2026-12-31T05:00:00Z"; // 2026-12-31T00:00 EST (+3h = 05:00Z)
@@ -701,6 +703,184 @@ describe("createMetarWeatherUniverseSource /events/keyset pagination (story.5073
 				"gamma_weather_truncated",
 			]);
 			expect(cachedAfterFailOut.snapshot.candidates).toHaveLength(2);
+		}
+	});
+
+	it("excludes lowest-temperature, contradictory, and ambiguous METAR events without false pagination stalls and matches selector classifier parity (bug.5373)", async () => {
+		const resUrl = `https://aviationweather.gov/api/data/metar?ids=SBGR&format=raw&date=${RESOLUTION_DATE}`;
+		const cases = [
+			{
+				eventSlug: "highest-temperature-in-nyc-on-december-29-2026",
+				eventTitle: "Highest temperature in NYC on December 29?",
+				marketSlug: "highest-temperature-in-nyc-on-december-29-2026-40-41f",
+				question: "Will the highest temperature in NYC be 40-41°F?",
+				expected: "daily_high",
+			},
+			{
+				eventSlug: "lowest-temperature-in-sao-paulo-on-december-29-2026",
+				eventTitle: "Lowest temperature in Sao Paulo on December 29?",
+				marketSlug: "lowest-temperature-in-sao-paulo-on-december-29-2026-18c",
+				question: "Will the lowest temperature in Sao Paulo be 18°C?",
+				expected: "daily_low",
+			},
+			{
+				eventSlug: "low-temperature-in-miami-on-december-29-2026",
+				eventTitle: "",
+				marketSlug: "",
+				question: "Will Miami stay at 50°F?",
+				expected: "daily_low",
+			},
+			{
+				eventSlug: "highest-temperature-in-nyc-on-december-29-2026",
+				eventTitle: "Highest temperature in NYC",
+				marketSlug: "nyc-temp",
+				question: "Will the lowest temperature in NYC be 33°F or below?",
+				expected: "unknown",
+			},
+			{
+				eventSlug: "average-temperature-in-nyc-on-december-29-2026",
+				eventTitle: "Average temperature in NYC",
+				marketSlug: "nyc-avg",
+				question: "Will the temperature in NYC be 40°F or higher?",
+				expected: "unknown",
+			},
+			{
+				eventSlug: "temperature-in-london-on-december-29-2026",
+				eventTitle: "",
+				marketSlug: "",
+				question: "Will the temperature in London be 10°C or lower?",
+				expected: "unknown",
+			},
+			{
+				eventSlug: "",
+				eventTitle: "",
+				marketSlug: "",
+				question: "",
+				expected: "unknown",
+			},
+		] as const;
+
+		for (const c of cases) {
+			expect(classifyParserContract(c), c.eventSlug).toBe(c.expected);
+			expect(classifySelectorContract(c), c.eventSlug).toBe(c.expected);
+		}
+
+		// Page 0 contains ONLY lowest-temperature events; pagination must NOT stall.
+		const pages = [
+			{
+				events: [
+					{
+						id: "201",
+						slug: "lowest-temperature-in-sao-paulo-on-december-29-2026",
+						title: "Lowest temperature in Sao Paulo on December 29?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xlow-1",
+								slug: "lowest-temperature-in-sao-paulo-on-december-29-2026-18c",
+								question:
+									"Will the lowest temperature in Sao Paulo be 18°C on December 29?",
+								groupItemTitle: "18°C",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["low-1-y", "low-1-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+							},
+						],
+					},
+					{
+						id: "202",
+						slug: "highest-temperature-in-nyc-on-december-29-2026",
+						title: "Highest temperature in NYC on December 29?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xcontradict",
+								question:
+									"Will the lowest temperature in NYC be 33°F or below on December 29?",
+								groupItemTitle: "33°F or below",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["con-y", "con-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+							},
+						],
+					},
+				],
+				nextCursor: "c-next",
+			},
+			{
+				events: [
+					{
+						id: "203",
+						slug: "temperature-in-sao-paulo-on-december-29-2026",
+						title: "Temperature in Sao Paulo on December 29?",
+						resolutionSource: resUrl,
+						markets: [
+							{
+								conditionId: "0xambig",
+								question:
+									"Will the temperature in Sao Paulo be 25°C or higher?",
+								groupItemTitle: "25°C or higher",
+								resolutionSource: resUrl,
+								clobTokenIds: JSON.stringify(["amb-y", "amb-n"]),
+								orderPriceMinTickSize: 0.01,
+								orderMinSize: 5,
+								closed: false,
+								acceptingOrders: true,
+							},
+						],
+					},
+					makeMetarEvent({
+						id: "204",
+						slug: "highest-temperature-in-nyc-on-december-30-2026",
+						conditionId: "0xhigh-1",
+						icao: "KLGA",
+						bracketLabel: "42-43°F",
+					}),
+				],
+				nextCursor: null,
+			},
+		];
+
+		let pageIdx = 0;
+		const source = createMetarWeatherUniverseSource({
+			gammaBaseUrl: "https://gamma.test",
+			pageSize: 2,
+			maxPages: 5,
+			now: () => NOW_MS,
+			fetchFn: async () => {
+				const p = pages[pageIdx++];
+				return keysetResponse(p?.events ?? [], p?.nextCursor);
+			},
+		});
+		const read = await source.read();
+		expect(read.scanComplete).toBe(true);
+		expect(read.warnings).toEqual([]);
+		expect(read.eventsScanned).toBe(4);
+		expect(read.pagesFetched).toBe(2);
+		expect(read.items.map((i) => i.conditionId)).toEqual(["0xhigh-1"]);
+
+		pageIdx = 0;
+		const scanner = createMetarWeatherScannerService({
+			source,
+			cacheTtlMs: 60_000,
+			now: () => NOW_MS,
+		});
+		const out = await scanner.getCandidates({
+			held: [],
+			liveSlots: 5,
+			limit: 10,
+		});
+		expect(out.ok).toBe(true);
+		if (out.ok) {
+			expect(out.snapshot.candidates.map((c) => c.item.conditionId)).toEqual([
+				"0xhigh-1",
+			]);
 		}
 	});
 });
