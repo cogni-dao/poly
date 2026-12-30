@@ -18,10 +18,12 @@ import {
 	analyzeTrap12Signatures,
 	analyzeUserPnlCurve,
 	classifyMarketStrict,
+	computeGlobalMakerStats,
 	isKnownWallet,
 	reconstructEventCashflow,
 	type SlimPosition,
 	screenCurveCandidate,
+	type TradeRowV2,
 	type UserPnlPoint,
 } from "./wallet-archaeology-2026q4";
 
@@ -135,6 +137,25 @@ describe("wallet-archaeology-2026q4 guards", () => {
 		const tech = classifyMarketStrict("When will OpenAI release GPT 6.3?");
 		assert.equal(tech.category, "tech_ai");
 		assert.equal(tech.scopeExcluded, false);
+
+		// Review Finding #2 regressions: vs. sports fixture, snow, silver, Hormuz
+		assert.equal(
+			classifyMarketStrict("England vs. Argentina").category,
+			"sports",
+		);
+		assert.equal(
+			classifyMarketStrict("Where will it snow on Christmas 2026?").category,
+			"weather",
+		);
+		assert.equal(
+			classifyMarketStrict("Will Silver (SI) hit__ by end of June?").category,
+			"macro_econ",
+		);
+		const hormuz = classifyMarketStrict(
+			"Strait of Hormuz traffic returns to normal by Oct 31?",
+		);
+		assert.equal(hormuz.category, "geopolitics_conflict");
+		assert.equal(hormuz.ethicsBlocked, true);
 	});
 
 	it("verifies exact $0.00 /v2/user-pnl accounting identities and screens luck/subsidy illusions", () => {
@@ -255,7 +276,7 @@ describe("wallet-archaeology-2026q4 guards", () => {
 			totalConditionsInEvent: 3,
 			activityTruncated: false,
 			openPositions: openPos,
-			// Synthetic raw /v2/positions sum inflated +168% vs true cashflow $14.30
+			// Synthetic raw /v2/positions sum inflated vs true cashflow $18.30
 			rawPositionsTotalPnl: 38.32,
 			activityRows: [
 				{ type: "TRADE", side: "BUY", size: 10, price: 0.4, usdc_size: 4.0 },
@@ -354,5 +375,52 @@ describe("wallet-archaeology-2026q4 guards", () => {
 		assert.equal(anatomy.ethicsBlockedEvents, 1);
 		assert.equal(anatomy.categoryBreakdown.sports?.events, 1);
 		assert.equal(anatomy.categoryBreakdown.weather, undefined);
+
+		// Overlapping ethicsBlocked + politics event counted ONCE in blockedAbsEventPnlUsd; tweets_mentions included.
+		const overlapAnatomy = analyzeTrap12Signatures([
+			{
+				...mkPos("p1", "c-pol", "2026 Senate Election", 0.5, 1000, 2000),
+				eid: "ev-overlap",
+			},
+			{
+				...mkPos("p2", "c-geo", "US strike on Iran", 0.5, 500, 1000),
+				eid: "ev-overlap",
+			},
+			{
+				...mkPos("p3", "c-tw", "Elon Musk # tweets", 0.5, 250, 500),
+				eid: "ev-tweets",
+			},
+		]);
+		assert.equal(overlapAnatomy.ethicsBlockedEvents, 1);
+		assert.equal(overlapAnatomy.blockedAbsEventPnlUsd, 1750);
+		assert.equal(overlapAnatomy.totalAbsEventPnlUsd, 1750);
+	});
+
+	it("matches global maker fills via multiset key without dropping recent pure-maker trades", () => {
+		const mkT = (
+			tx: string,
+			ts: number,
+			sz: string,
+			px: string,
+			side = "BUY",
+		): TradeRowV2 => ({
+			transaction_hash: tx,
+			token_id: "tok1",
+			side,
+			size: sz,
+			price: px,
+			timestamp: ts,
+		});
+		// 20 allRows: 18 newer pure-maker rows (ts > max taker ts=100) + 2 duplicate-shape rows at ts=100 (1 taker, 1 maker).
+		const allRows: TradeRowV2[] = [];
+		for (let i = 0; i < 18; i++) {
+			allRows.push(mkT(`0xmk${i}`, 200 + i, "10.0000", "0.5000"));
+		}
+		allRows.push(mkT("0xdup", 100, "5.0000", "0.4000"));
+		allRows.push(mkT("0xdup", 100, "5.0", "0.4"));
+		const tkrRows: TradeRowV2[] = [mkT("0xdup", 100, "5", "0.40")];
+		const stats = computeGlobalMakerStats(allRows, tkrRows, true, false);
+		assert.equal(stats.makerCountPct, 95);
+		assert.ok(stats.makerNotionalPct !== null && stats.makerNotionalPct > 90);
 	});
 });

@@ -113,13 +113,13 @@ export interface StrictClassification {
 }
 
 const GEOPOLITICS_CONFLICT_RE =
-	/\b(iran|israel|ukraine|russia|russian|gaza|hamas|hezbollah|taiwan|north korea|cuba|venezuela|ceasefire|airstrike|military strike|invade|invasion|missile|nuclear|war with|nato strike|coup)\b/i;
+	/\b(iran|israel|ukraine|russia|russian|gaza|hamas|hezbollah|taiwan|north korea|cuba|venezuela|ceasefire|airstrike|military strike|invade|invasion|missile|nuclear|war with|nato strike|coup|hormuz)\b/i;
 
 const POLITICS_RE =
 	/\b(election|electoral|president|presidential|senate|senator|house of representatives|governor|mayor|mayoral|parliament|parliamentary|prime minister|chancellor|trump|biden|nominee|primary|congress|cabinet|minister|approval rating|government shutdown|impeach|veto|democrat|democratic|republican|party win|referendum|ballot|coalition)\b/i;
 
 const MACRO_ECON_RE =
-	/\b(fed|fomc|federal reserve|interest rate|rate cut|rate hike|bps|cpi|inflation|gdp|unemployment|nonfarm|payroll|recession|tariff|treasury|yield curve|ecb|boj|bank of england|central bank|crude oil|wti|brent|gold price|silver price|s&p 500|sp500|nasdaq|dow jones|earnings|ipo)\b/i;
+	/\b(fed|fomc|federal reserve|interest rate|rate cut|rate hike|bps|cpi|inflation|gdp|unemployment|nonfarm|payroll|recession|tariff|treasury|yield curve|ecb|boj|bank of england|central bank|crude oil|wti|brent|oil|gold|silver|s&p 500|sp500|nasdaq|dow jones|earnings|ipo)\b/i;
 
 const SPORTS_RE =
 	/\b(nba|nfl|nhl|mlb|ncaa|cfb|cbb|soccer|football|epl|ucl|tennis|atp|wta|itf|mma|ufc|boxing|golf|pga|cricket|f1|formula 1|esports|cs2|csgo|dota|lol|valorant|super bowl|world cup|stanley cup|world series|premier league|champions league|la liga|serie a|bundesliga|mvp|ballon d'or|heisman|cy young|playoffs|championship)\b/i;
@@ -128,7 +128,7 @@ const TWEETS_RE =
 	/\b(tweet|tweets|post count|elon musk.*post|mentions|truth social|say.*times|word.*said)\b/i;
 
 const WEATHER_RE =
-	/\b(highest temperature|lowest temperature|daily high|daily low|high temperature|low temperature|weather|rainfall|snowfall|hurricane|tornado|celsius|fahrenheit|°[cf]|precipitation)\b/i;
+	/\b(highest temperature|lowest temperature|daily high|daily low|high temperature|low temperature|weather|rainfall|snow(?:ed|ing|fall)?|hurricane|tornado|celsius|fahrenheit|°[cf]|precipitation)\b/i;
 
 const CRYPTO_ASSET_RE =
 	/\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|dogecoin|doge|bnb|crypto|cardano|ada|sui|avax|hyperliquid|hype|chainlink|link|litecoin|ltc|zcash|zec|airdrop|fdv|tge)\b/i;
@@ -235,6 +235,14 @@ export function classifyMarketStrict(text: string): StrictClassification {
 			category: "culture",
 			ethicsBlocked: false,
 			scopeExcluded: false,
+			speedExcluded: false,
+		};
+	}
+	if (/\bvs\.?\s/i.test(raw)) {
+		return {
+			category: "sports",
+			ethicsBlocked: false,
+			scopeExcluded: true,
 			speedExcluded: false,
 		};
 	}
@@ -612,6 +620,7 @@ export interface EventCashflowAudit {
 	makerNotionalPct: number | null;
 	tradesAll: number;
 	tradesTakerOnly: number;
+	tradesTruncated?: boolean;
 }
 
 /**
@@ -635,6 +644,7 @@ export function reconstructEventCashflow(args: {
 	tradesTakerOnly?: number;
 	allNotional?: number;
 	takerNotional?: number;
+	tradesTruncated?: boolean;
 }): EventCashflowAudit {
 	const counts: Record<string, number> = {};
 	let tradeBuyUsdc = 0;
@@ -763,6 +773,7 @@ export function reconstructEventCashflow(args: {
 			allNot > 0 ? r2(Math.max(0, (1 - tkrNot / allNot) * 100)) : null,
 		tradesAll,
 		tradesTakerOnly,
+		tradesTruncated: Boolean(args.tradesTruncated),
 	};
 }
 
@@ -795,6 +806,8 @@ export interface Trap12Anatomy {
 	ethicsBlockedEvents: number;
 	ethicsBlockedRawPnlUsd: number;
 	politicsMacroRawPnlUsd: number;
+	blockedAbsEventPnlUsd: number;
+	totalAbsEventPnlUsd: number;
 }
 
 /** Detect Trap #12 paired-mint (`avgYes+avgNo<0.90`) and low-basis single-leg artifacts with strict category classification. */
@@ -891,6 +904,16 @@ export function analyzeTrap12Signatures(
 	let ethicsBlockedEvents = 0;
 	let ethicsBlockedRawPnlUsd = 0;
 	let politicsMacroRawPnlUsd = 0;
+	let blockedAbsEventPnlUsd = 0;
+	let totalAbsEventPnlUsd = 0;
+	const EXCLUDED_CATS = new Set<StrictCategory>([
+		"geopolitics_conflict",
+		"politics",
+		"macro_econ",
+		"sports",
+		"tweets_mentions",
+		"crypto_speed_5m15m",
+	]);
 	for (const g of byEv.values()) {
 		const entry = catAgg[g.cat] ?? {
 			events: 0,
@@ -903,12 +926,17 @@ export function analyzeTrap12Signatures(
 		entry.rawPnlUsd = r2(entry.rawPnlUsd + g.pnl);
 		entry.openCostUsd = r2(entry.openCostUsd + g.openCost);
 		catAgg[g.cat] = entry;
+		totalAbsEventPnlUsd += Math.abs(g.pnl);
 		if (g.ethics) {
 			ethicsBlockedEvents += 1;
 			ethicsBlockedRawPnlUsd += g.pnl;
 		}
 		if (g.cat === "politics" || g.cat === "macro_econ") {
 			politicsMacroRawPnlUsd += g.pnl;
+		}
+		// Count each blocked/excluded event exactly once (no double-counting ethics + politics/macro).
+		if (g.ethics || EXCLUDED_CATS.has(g.cat)) {
+			blockedAbsEventPnlUsd += Math.abs(g.pnl);
 		}
 	}
 
@@ -929,6 +957,69 @@ export function analyzeTrap12Signatures(
 		ethicsBlockedEvents,
 		ethicsBlockedRawPnlUsd: r2(ethicsBlockedRawPnlUsd),
 		politicsMacroRawPnlUsd: r2(politicsMacroRawPnlUsd),
+		blockedAbsEventPnlUsd: r2(blockedAbsEventPnlUsd),
+		totalAbsEventPnlUsd: r2(totalAbsEventPnlUsd),
+	};
+}
+
+/** Match global `/v2/trades` `taker_only=false` vs `true` using a multiset key without dropping recent pure-maker fills. */
+export function computeGlobalMakerStats(
+	allRows: readonly TradeRowV2[],
+	takerRows: readonly TradeRowV2[],
+	allTruncated: boolean,
+	takerTruncated: boolean,
+): { makerCountPct: number | null; makerNotionalPct: number | null } {
+	if (allRows.length === 0) {
+		return { makerCountPct: null, makerNotionalPct: null };
+	}
+	if (!allTruncated && !takerTruncated) {
+		const allNot = allRows.reduce((s, r) => s + num(r.size) * num(r.price), 0);
+		const tkrNot = takerRows.reduce(
+			(s, r) => s + num(r.size) * num(r.price),
+			0,
+		);
+		return {
+			makerCountPct: r2(
+				Math.max(0, (1 - takerRows.length / allRows.length) * 100),
+			),
+			makerNotionalPct:
+				allNot > 0 ? r2(Math.max(0, (1 - tkrNot / allNot) * 100)) : null,
+		};
+	}
+	if (takerRows.length === 0) {
+		return { makerCountPct: null, makerNotionalPct: null };
+	}
+	const keyOf = (r: TradeRowV2) =>
+		`${String(r.transaction_hash ?? "").toLowerCase()}:${r.token_id ?? ""}:${String(r.side ?? "").toUpperCase()}:${num(r.size).toFixed(4)}:${num(r.price).toFixed(4)}`;
+	const minTkrTs = Math.min(...takerRows.map((r) => num(r.timestamp)));
+	const tkrCounts = new Map<string, number>();
+	for (const r of takerRows) {
+		const k = keyOf(r);
+		tkrCounts.set(k, (tkrCounts.get(k) ?? 0) + 1);
+	}
+	let compCnt = 0;
+	let mkrCnt = 0;
+	let compNot = 0;
+	let mkrNot = 0;
+	for (const r of allRows) {
+		// Only exclude rows older than truncated taker page; DESC from now always covers latest taker fills.
+		if (takerTruncated && num(r.timestamp) < minTkrTs) continue;
+		compCnt += 1;
+		const not = num(r.size) * num(r.price);
+		compNot += not;
+		const k = keyOf(r);
+		const rem = tkrCounts.get(k) ?? 0;
+		if (rem > 0) {
+			tkrCounts.set(k, rem - 1);
+		} else {
+			mkrCnt += 1;
+			mkrNot += not;
+		}
+	}
+	if (compCnt < 20) return { makerCountPct: null, makerNotionalPct: null };
+	return {
+		makerCountPct: r2((mkrCnt / compCnt) * 100),
+		makerNotionalPct: compNot > 0 ? r2((mkrNot / compNot) * 100) : null,
 	};
 }
 
@@ -1393,6 +1484,7 @@ async function runTrap12Residual(
 		let tradesTaker = 0;
 		let allNot = 0;
 		let tkrNot = 0;
+		let tradesTrunc = false;
 		for (const cid of cids) {
 			condsUsed += 1;
 			try {
@@ -1401,6 +1493,10 @@ async function runTrap12Residual(
 				if (a.truncated) actTrunc = true;
 				const ta = await fetchTradesForWallet(wallet, false, 2, cacheDir, cid);
 				const tt = await fetchTradesForWallet(wallet, true, 2, cacheDir, cid);
+				if (ta.truncated || tt.truncated) {
+					tradesTrunc = true;
+					continue;
+				}
 				tradesAll += ta.rows.length;
 				tradesTaker += tt.rows.length;
 				for (const t of ta.rows) allNot += num(t.size) * num(t.price);
@@ -1430,6 +1526,7 @@ async function runTrap12Residual(
 				tradesTakerOnly: tradesTaker,
 				allNotional: allNot,
 				takerNotional: tkrNot,
+				tradesTruncated: tradesTrunc,
 			}),
 		);
 	}
@@ -1539,54 +1636,14 @@ async function deepAuditCandidate(
 	}
 	const trAll = await fetchTradesForWallet(wallet, false, 4, cacheDir);
 	const trTkr = await fetchTradesForWallet(wallet, true, 4, cacheDir);
-	const tradeKey = (r: TradeRowV2) =>
-		`${String(r.transaction_hash ?? "").toLowerCase()}:${r.token_id ?? ""}:${num(r.size).toFixed(4)}`;
-	let makerCountPct: number | null = null;
-	let makerNotionalPct: number | null = null;
-	if (trAll.rows.length > 0 && !trAll.truncated && !trTkr.truncated) {
-		makerCountPct = r2(
-			Math.max(0, (1 - trTkr.rows.length / trAll.rows.length) * 100),
-		);
-		const allNot = trAll.rows.reduce(
-			(s, r) => s + num(r.size) * num(r.price),
-			0,
-		);
-		const tkrNot = trTkr.rows.reduce(
-			(s, r) => s + num(r.size) * num(r.price),
-			0,
-		);
-		if (allNot > 0)
-			makerNotionalPct = r2(Math.max(0, (1 - tkrNot / allNot) * 100));
-	} else if (trAll.rows.length > 0 && trTkr.rows.length > 0) {
-		const minTkrTs = Math.min(...trTkr.rows.map((r) => num(r.timestamp)));
-		const maxTkrTs = Math.max(...trTkr.rows.map((r) => num(r.timestamp)));
-		const tkrSet = new Set(trTkr.rows.map(tradeKey));
-		let compCnt = 0;
-		let mkrCnt = 0;
-		let compNot = 0;
-		let mkrNot = 0;
-		for (const r of trAll.rows) {
-			const ts = num(r.timestamp);
-			if (
-				(trTkr.truncated && ts < minTkrTs) ||
-				(trAll.truncated && ts > maxTkrTs)
-			)
-				continue;
-			compCnt += 1;
-			const not = num(r.size) * num(r.price);
-			compNot += not;
-			if (!tkrSet.has(tradeKey(r))) {
-				mkrCnt += 1;
-				mkrNot += not;
-			}
-		}
-		if (compCnt >= 20) {
-			makerCountPct = r2((mkrCnt / compCnt) * 100);
-			if (compNot > 0) makerNotionalPct = r2((mkrNot / compNot) * 100);
-		}
-	}
+	const { makerCountPct, makerNotionalPct } = computeGlobalMakerStats(
+		trAll.rows,
+		trTkr.rows,
+		trAll.truncated,
+		trTkr.truncated,
+	);
 
-	// Exact per-condition execution mode (bypasses global 2,000-row cap) + global MERGE/CONVERSION/SPLIT probes.
+	// Exact per-condition execution mode (bypasses global 2,000-row cap) + global CONVERSION/SPLIT probes.
 	const topByPnlCids = [
 		...new Set(
 			[...book.deduped]
@@ -1602,11 +1659,13 @@ async function deepAuditCandidate(
 	let pcTkrSh = 0;
 	let pcBuyAll = 0;
 	let pcSellAll = 0;
+	let pcCondsAgg = 0;
 	for (const cid of topByPnlCids) {
 		try {
 			const ca = await fetchTradesForWallet(wallet, false, 3, cacheDir, cid);
 			const ct = await fetchTradesForWallet(wallet, true, 3, cacheDir, cid);
 			if (ca.truncated || ct.truncated) continue;
+			pcCondsAgg += 1;
 			pcAll += ca.rows.length;
 			pcTkr += ct.rows.length;
 			for (const r of ca.rows) {
@@ -1631,7 +1690,7 @@ async function deepAuditCandidate(
 		probeGlobalActivityType(wallet, "SPLIT", cacheDir),
 	]);
 	const perCondExec = {
-		conditionsSampled: topByPnlCids.length,
+		conditionsSampled: pcCondsAgg,
 		tradesAll: pcAll,
 		tradesTakerOnly: pcTkr,
 		buyCount: pcBuyAll,
@@ -1654,25 +1713,11 @@ async function deepAuditCandidate(
 		fdSamples.push({ cid: r.cid, fd: info?.fd ?? null });
 	}
 
-	const totalAbsCat = Object.values(anatomy.categoryBreakdown).reduce(
-		(s, g) => s + Math.abs(g.rawPnlUsd),
-		0,
-	);
-	const blockedAbs =
-		Math.abs(anatomy.ethicsBlockedRawPnlUsd) +
-		Math.abs(anatomy.politicsMacroRawPnlUsd) +
-		Math.abs(anatomy.categoryBreakdown.crypto_speed_5m15m?.rawPnlUsd ?? 0);
 	const blockedSharePct =
-		totalAbsCat > 0 ? r2((blockedAbs / totalAbsCat) * 100) : 0;
-	const cleanTargetAbs =
-		Math.abs(anatomy.categoryBreakdown.weather?.rawPnlUsd ?? 0) +
-		Math.abs(anatomy.categoryBreakdown.crypto_barrier?.rawPnlUsd ?? 0) +
-		Math.abs(anatomy.categoryBreakdown.tech_ai?.rawPnlUsd ?? 0) +
-		Math.abs(anatomy.categoryBreakdown.culture?.rawPnlUsd ?? 0) +
-		Math.abs(anatomy.categoryBreakdown.crypto_other?.rawPnlUsd ?? 0) +
-		Math.abs(anatomy.categoryBreakdown.other?.rawPnlUsd ?? 0);
-	const cleanTargetSharePct =
-		totalAbsCat > 0 ? r2((cleanTargetAbs / totalAbsCat) * 100) : 0;
+		anatomy.totalAbsEventPnlUsd > 0
+			? r2((anatomy.blockedAbsEventPnlUsd / anatomy.totalAbsEventPnlUsd) * 100)
+			: 0;
+	const cleanTargetSharePct = r2(Math.max(0, 100 - blockedSharePct));
 
 	const ethicsClean = anatomy.ethicsBlockedEvents === 0 && blockedSharePct < 25;
 	const rebateIndep = curve.subsidySharePct < 30 && curve.rewardSharePct < 20;
@@ -1686,7 +1731,9 @@ async function deepAuditCandidate(
 		ethicsClean &&
 		rebateIndep &&
 		cleanTargetSharePct >= 50 &&
-		!book.closedTruncated
+		!book.openTruncated &&
+		!book.closedTruncated &&
+		!book.redeemableTruncated
 			? "CANDIDATE_UNPROVEN"
 			: "FILTERED_OUT";
 

@@ -1489,7 +1489,7 @@ export function evaluatePairDirection(args: {
 	}
 	let estTakerUnwindFee = 0;
 	for (let i = 0; i < legBooks.length; i++) {
-		if (i === widestIdx) continue;
+		if (widestSpread >= 0 && i === widestIdx) continue;
 		const b = legBooks[i] as ShadowBookState;
 		if (b.bestAsk === null) continue;
 		const f = computeTakerFee(1, b.bestAsk, fds[i]);
