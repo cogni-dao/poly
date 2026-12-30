@@ -1999,6 +1999,31 @@ export function evaluateCohort(
 				.map((m) => canonicalEventSlug(m.eventSlug)),
 		).size,
 	};
+	const lastPairs = markets
+		.filter((m) => m.prints.length > 0)
+		.map((m) => ({
+			lastP: (m.prints[m.prints.length - 1] as NormalizedPrint).pYes,
+			firstP: (m.prints[0] as NormalizedPrint).pYes,
+			y: m.winnerYes,
+		}));
+	const nPol = Math.max(1, lastPairs.length);
+	const meanLast = lastPairs.reduce((s, r) => s + r.lastP, 0) / nPol;
+	const meanFirst = lastPairs.reduce((s, r) => s + r.firstP, 0) / nPol;
+	const meanY = lastPairs.reduce((s, r) => s + r.y, 0) / nPol;
+	const brierLast =
+		lastPairs.reduce((s, r) => s + (r.lastP - r.y) ** 2, 0) / nPol;
+	let covLY = 0;
+	let varL = 0;
+	let varY = 0;
+	for (const r of lastPairs) {
+		const dl = r.lastP - meanLast;
+		const dy = r.y - meanY;
+		covLY += dl * dy;
+		varL += dl * dl;
+		varY += dy * dy;
+	}
+	const pearsonLastY =
+		varL > 1e-12 && varY > 1e-12 ? covLY / Math.sqrt(varL * varY) : 0;
 	return {
 		mode,
 		generatedAt: new Date().toISOString(),
@@ -2015,6 +2040,15 @@ export function evaluateCohort(
 		prefixPass,
 		prefixTotal,
 		fiveTermReconMaxErr: maxReconErr,
+		polarityAudit: {
+			n: lastPairs.length,
+			meanFirstPrint: r4(meanFirst),
+			meanLastPrint: r4(meanLast),
+			actualYesWinRate: r4(meanY),
+			brierLast: r4(brierLast),
+			pearsonLastY: r4(pearsonLastY),
+			ok: lastPairs.length === 0 || (pearsonLastY > 0.5 && brierLast < 0.25),
+		},
 		devCalib: {
 			rvRatioQ: r4(calib.rvRatioQ),
 			rho1Q: r4(calib.rho1Q),
@@ -2175,14 +2209,16 @@ interface DiscoveredCandidate {
 	winnerYes: 0 | 1;
 }
 
-function winnerFromGamma(m: GammaMarket): 0 | 1 | null {
-	const ps = parseJsonArr(m.outcomePrices).map(Number);
+/**
+ * Maps Gamma binary `outcomePrices` to outcome[0] ("YES") settlement payoff:
+ * returns `1` when outcomes[0] won (`["1", "0"]`), `0` when outcomes[1] won (`["0", "1"]`).
+ */
+export function winnerYesFromOutcomePrices(raw: unknown): 0 | 1 | null {
+	const ps = parseJsonArr(raw).map(Number);
 	if (ps.length !== 2) return null;
-	return (ps[0] as number) >= 0.99 && (ps[1] as number) <= 0.01
-		? 0
-		: (ps[1] as number) >= 0.99 && (ps[0] as number) <= 0.01
-			? 1
-			: null;
+	if ((ps[0] as number) >= 0.99 && (ps[1] as number) <= 0.01) return 1;
+	if ((ps[1] as number) >= 0.99 && (ps[0] as number) <= 0.01) return 0;
+	return null;
 }
 
 function pickMarketFromEvent(
@@ -2197,7 +2233,7 @@ function pickMarketFromEvent(
 	const mkts = (ev.markets ?? []).filter(
 		(m) =>
 			m.conditionId &&
-			winnerFromGamma(m) !== null &&
+			winnerYesFromOutcomePrices(m.outcomePrices) !== null &&
 			parseJsonArr(m.outcomes).length === 2,
 	);
 	if (mkts.length === 0) return null;
@@ -2207,7 +2243,7 @@ function pickMarketFromEvent(
 			Number(a.volumeNum ?? a.volume ?? 0),
 	);
 	const m = mkts[0] as GammaMarket,
-		winnerYes = winnerFromGamma(m) as 0 | 1;
+		winnerYes = winnerYesFromOutcomePrices(m.outcomePrices) as 0 | 1;
 	const endDateMs =
 		Date.parse(
 			m.endDate ?? ev.endDate ?? m.closedTime ?? ev.closedTime ?? "",
@@ -2340,7 +2376,7 @@ async function runR2OosMode(maxEvents: number): Promise<unknown> {
 					`${CLOB_BASE}/clob-markets/${c.conditionId}`,
 					8_000,
 				),
-				fetchConditionTrades(c.conditionId, 3),
+				fetchConditionTrades(c.conditionId, 5),
 			]);
 			if (tr.truncated) truncatedConds += 1;
 			const fd = cm?.fd ?? null,

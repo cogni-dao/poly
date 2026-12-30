@@ -39,6 +39,7 @@ import {
 	simulateSingleArm,
 	snapToTick,
 	verifyPrefixInvariance,
+	winnerYesFromOutcomePrices,
 } from "./regime-classifier-audit";
 
 describe("regime-classifier-audit", () => {
@@ -418,12 +419,22 @@ describe("regime-classifier-audit", () => {
 		assert.equal((report.pairs[0] as { dM60C?: number }).dM60C, 1);
 	});
 
+	it("maps Gamma outcomePrices to YES (outcome[0]) payoff without index inversion", () => {
+		assert.equal(winnerYesFromOutcomePrices('["1", "0"]'), 1);
+		assert.equal(winnerYesFromOutcomePrices('["0", "1"]'), 0);
+		assert.equal(winnerYesFromOutcomePrices(["0.999", "0.001"]), 1);
+		assert.equal(winnerYesFromOutcomePrices(["0.001", "0.999"]), 0);
+		assert.equal(winnerYesFromOutcomePrices('["0.5", "0.5"]'), null);
+	});
+
 	it("runs deterministic 120-event fixture with 5-term conservation and compact JSON", () => {
 		const mkts = buildFixtureMarkets(120);
 		assert.equal(mkts.length, 120);
 		const cohort = evaluateCohort(mkts, "fixture", {});
 		assert.equal(cohort.devValOverlap, 0);
 		assert.equal(cohort.lockboxEvents, 0);
+		assert.equal(cohort.polarityAudit.ok, true);
+		assert.ok(cohort.polarityAudit.pearsonLastY > 0.5);
 		assert.ok(
 			cohort.prefixPass === cohort.prefixTotal && cohort.prefixTotal > 0,
 		);
