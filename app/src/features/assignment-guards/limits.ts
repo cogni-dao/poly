@@ -101,6 +101,8 @@ export interface AssignmentRiskReading {
 		| undefined;
 	/** Optional open cost grouped by normalized explicit Gamma `eventId`/`eventSlug`. */
 	readonly openCostByEventUsd?: Readonly<Record<string, number>> | undefined;
+	/** Optional equivalence-group root per event alias key so `eventId` and `eventSlug` never bypass or double-count. */
+	readonly eventGroupByKey?: Readonly<Record<string, string>> | undefined;
 	/** Optional open cost from rows lacking explicit `eventId`/`eventSlug` (counted fail-closed against `maxEventCostUsd`). */
 	readonly unmappedEventOpenCostUsd?: number | undefined;
 	/** Optional sequential e-process evaluation; omitted when `risk.eProcess` is unset. */
@@ -139,22 +141,20 @@ export function eventKeyOfMark(
 	return explicit || conditionId.trim().toLowerCase();
 }
 
-function explicitEventKeyOfMark(
-	mark: AssignmentMarketMark | undefined,
-): string | null {
-	const explicit =
-		mark?.eventId?.trim().toLowerCase() ||
-		mark?.eventSlug?.trim().toLowerCase();
-	return explicit && explicit.length > 0 ? explicit : null;
-}
-
-function sortedRecordFromMap(
-	map: ReadonlyMap<string, number>,
-): Readonly<Record<string, number>> {
+function sortedRecordFromMap<T>(
+	map: ReadonlyMap<string, T>,
+): Readonly<Record<string, T>> {
 	const keys = [...map.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-	const out: Record<string, number> = {};
+	const out: Record<string, T> = {};
 	for (const key of keys) {
-		out[key] = map.get(key) ?? 0;
+		const value = map.get(key);
+		if (value === undefined) continue;
+		Object.defineProperty(out, key, {
+			value,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
 	}
 	return out;
 }
@@ -170,11 +170,35 @@ function readRecordUsd(
 		: 0;
 }
 
+function readStrictRecordUsd(
+	record: Readonly<Record<string, number>> | undefined,
+	key: string,
+): number | null {
+	if (record === undefined) return null;
+	if (!Object.hasOwn(record, key)) return 0;
+	const value = record[key];
+	return typeof value === "number" && Number.isFinite(value)
+		? Math.max(0, value)
+		: null;
+}
+
+function eventKeysOfMark(mark: AssignmentMarketMark | undefined): {
+	readonly idKey: string;
+	readonly slugKey: string;
+} {
+	return {
+		idKey: mark?.eventId?.trim().toLowerCase() || "",
+		slugKey: mark?.eventSlug?.trim().toLowerCase() || "",
+	};
+}
+
 function priceOf(
 	marks: ReadonlyMap<string, AssignmentMarketMark>,
 	row: AlgorithmExposureRow,
 ): number | null {
-	const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
+	const mark = marks.get(
+		conditionIdOfMarketId(row.market_id).trim().toLowerCase(),
+	);
 	if (!mark?.tokens || !mark.outcomePrices || row.token_id === null) {
 		return null;
 	}
@@ -208,7 +232,7 @@ export function measureAssignmentRisk(input: {
 	readonly trackScopedOpenCost?: boolean | undefined;
 }): AssignmentRiskReading {
 	const marks = new Map(
-		input.marks.map((mark) => [mark.conditionId.toLowerCase(), mark]),
+		input.marks.map((mark) => [mark.conditionId.trim().toLowerCase(), mark]),
 	);
 	let unmarkedShares = 0;
 	const loss = (rows: readonly AlgorithmExposureRow[], count: boolean) =>
@@ -246,24 +270,63 @@ export function measureAssignmentRisk(input: {
 	const condOpenMap = input.trackScopedOpenCost
 		? new Map<string, number>()
 		: null;
-	const eventOpenMap = input.trackScopedOpenCost
+	const groupOpenMap = input.trackScopedOpenCost
 		? new Map<string, number>()
 		: null;
+	const parent = new Map<string, string>();
+	const findRoot = (key: string): string => {
+		if (!parent.has(key)) parent.set(key, key);
+		let root = key;
+		while (true) {
+			const next = parent.get(root);
+			if (next === undefined || next === root) break;
+			root = next;
+		}
+		let cur = key;
+		while (cur !== root) {
+			const next = parent.get(cur);
+			parent.set(cur, root);
+			if (next === undefined) break;
+			cur = next;
+		}
+		return root;
+	};
+	const unionKeys = (a: string, b: string): void => {
+		const rootA = findRoot(a);
+		const rootB = findRoot(b);
+		if (rootA === rootB) return;
+		if (rootA < rootB) parent.set(rootB, rootA);
+		else parent.set(rootA, rootB);
+	};
+	if (input.trackScopedOpenCost) {
+		for (const mark of input.marks) {
+			const { idKey, slugKey } = eventKeysOfMark(mark);
+			if (idKey.length > 0 && slugKey.length > 0) {
+				unionKeys(idKey, slugKey);
+			} else if (idKey.length > 0) {
+				findRoot(idKey);
+			} else if (slugKey.length > 0) {
+				findRoot(slugKey);
+			}
+		}
+	}
 	let unmappedEventOpenCostUsd = 0;
 	const openCostUsd = input.total.reduce((sum, row) => {
-		const condKey = conditionIdOfMarketId(row.market_id).toLowerCase();
+		const condKey = conditionIdOfMarketId(row.market_id).trim().toLowerCase();
 		const mark = marks.get(condKey);
 		if (mark?.closed === true) return sum;
-		if (condOpenMap && eventOpenMap) {
+		if (condOpenMap && groupOpenMap) {
 			condOpenMap.set(
 				condKey,
 				(condOpenMap.get(condKey) ?? 0) + row.executed_usdc,
 			);
-			const eventKey = explicitEventKeyOfMark(mark);
-			if (eventKey !== null) {
-				eventOpenMap.set(
-					eventKey,
-					(eventOpenMap.get(eventKey) ?? 0) + row.executed_usdc,
+			const { idKey, slugKey } = eventKeysOfMark(mark);
+			const anyKey = idKey.length > 0 ? idKey : slugKey;
+			if (anyKey.length > 0) {
+				const root = findRoot(anyKey);
+				groupOpenMap.set(
+					root,
+					(groupOpenMap.get(root) ?? 0) + row.executed_usdc,
 				);
 			} else {
 				unmappedEventOpenCostUsd += row.executed_usdc;
@@ -271,6 +334,27 @@ export function measureAssignmentRisk(input: {
 		}
 		return sum + row.executed_usdc;
 	}, 0);
+	const eventOpenMap =
+		condOpenMap !== null && groupOpenMap !== null
+			? new Map<string, number>()
+			: null;
+	const eventGroupMap =
+		condOpenMap !== null && groupOpenMap !== null
+			? new Map<string, string>()
+			: null;
+	if (
+		eventOpenMap !== null &&
+		eventGroupMap !== null &&
+		groupOpenMap !== null
+	) {
+		for (const key of parent.keys()) {
+			const root = findRoot(key);
+			const totalUsd = groupOpenMap.get(root);
+			if (totalUsd === undefined) continue;
+			eventOpenMap.set(key, totalUsd);
+			eventGroupMap.set(key, root);
+		}
+	}
 	const eProcessReading = input.eProcess
 		? evaluateSequentialEProcess(
 				computeSettledEventReturns(
@@ -286,10 +370,11 @@ export function measureAssignmentRisk(input: {
 		totalLossUsd,
 		openCostUsd,
 		unmarkedShares,
-		...(condOpenMap !== null && eventOpenMap !== null
+		...(condOpenMap !== null && eventOpenMap !== null && eventGroupMap !== null
 			? {
 					openCostByConditionUsd: sortedRecordFromMap(condOpenMap),
 					openCostByEventUsd: sortedRecordFromMap(eventOpenMap),
+					eventGroupByKey: sortedRecordFromMap(eventGroupMap),
 					unmappedEventOpenCostUsd,
 				}
 			: {}),
@@ -404,24 +489,105 @@ export function scopedExposureCapacityUsd(
 		Number.isFinite(reading.openCostUsd)
 			? Math.max(0, limits.maxOpenCostUsd - Math.max(0, reading.openCostUsd))
 			: 0;
-	const marketOpenCostUsd = readRecordUsd(
-		reading.openCostByConditionUsd,
-		condKey,
-	);
-	const eventKey =
-		input.eventId?.trim().toLowerCase() ||
-		input.eventSlug?.trim().toLowerCase() ||
-		"";
-	const unmapped =
-		typeof reading.unmappedEventOpenCostUsd === "number" &&
-		Number.isFinite(reading.unmappedEventOpenCostUsd) &&
-		reading.unmappedEventOpenCostUsd > 0
-			? reading.unmappedEventOpenCostUsd
-			: 0;
-	const eventOpenCostUsd =
-		(eventKey.length > 0
-			? readRecordUsd(reading.openCostByEventUsd, eventKey)
-			: 0) + unmapped;
+	const idKey = input.eventId?.trim().toLowerCase() || "";
+	const slugKey = input.eventSlug?.trim().toLowerCase() || "";
+	const hasEventKey = idKey.length > 0 || slugKey.length > 0;
+
+	let marketOpenCostUsd = 0;
+	if (limits.maxMarketCostUsd !== undefined) {
+		const strictMarket = readStrictRecordUsd(
+			reading.openCostByConditionUsd,
+			condKey,
+		);
+		if (strictMarket === null) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "reading_unavailable",
+				marketOpenCostUsd: 0,
+				eventOpenCostUsd: 0,
+				assignmentRemainingUsd,
+			};
+		}
+		marketOpenCostUsd = strictMarket;
+	} else {
+		marketOpenCostUsd = readRecordUsd(reading.openCostByConditionUsd, condKey);
+	}
+
+	let eventOpenCostUsd = 0;
+	if (limits.maxEventCostUsd !== undefined) {
+		if (
+			reading.openCostByEventUsd === undefined ||
+			typeof reading.unmappedEventOpenCostUsd !== "number" ||
+			!Number.isFinite(reading.unmappedEventOpenCostUsd)
+		) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "reading_unavailable",
+				marketOpenCostUsd,
+				eventOpenCostUsd: 0,
+				assignmentRemainingUsd,
+			};
+		}
+		if (!hasEventKey) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "event_id_missing",
+				marketOpenCostUsd,
+				eventOpenCostUsd: Math.max(0, reading.unmappedEventOpenCostUsd),
+				assignmentRemainingUsd,
+			};
+		}
+		const idCost =
+			idKey.length > 0
+				? readStrictRecordUsd(reading.openCostByEventUsd, idKey)
+				: 0;
+		const slugCost =
+			slugKey.length > 0
+				? readStrictRecordUsd(reading.openCostByEventUsd, slugKey)
+				: 0;
+		if (idCost === null || slugCost === null) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "reading_unavailable",
+				marketOpenCostUsd,
+				eventOpenCostUsd: 0,
+				assignmentRemainingUsd,
+			};
+		}
+		const unmapped = Math.max(0, reading.unmappedEventOpenCostUsd);
+		let mappedEventUsd = 0;
+		if (idKey.length > 0 && slugKey.length > 0) {
+			const groupMap = reading.eventGroupByKey;
+			const sameGroup =
+				idKey === slugKey ||
+				(groupMap !== undefined &&
+					Object.hasOwn(groupMap, idKey) &&
+					Object.hasOwn(groupMap, slugKey) &&
+					groupMap[idKey] === groupMap[slugKey]);
+			mappedEventUsd = sameGroup
+				? Math.max(idCost, slugCost)
+				: idCost + slugCost;
+		} else {
+			mappedEventUsd = idKey.length > 0 ? idCost : slugCost;
+		}
+		eventOpenCostUsd = mappedEventUsd + unmapped;
+	} else {
+		const fallbackEventKey = idKey || slugKey;
+		const fallbackUnmapped =
+			typeof reading.unmappedEventOpenCostUsd === "number" &&
+			Number.isFinite(reading.unmappedEventOpenCostUsd) &&
+			reading.unmappedEventOpenCostUsd > 0
+				? reading.unmappedEventOpenCostUsd
+				: 0;
+		eventOpenCostUsd =
+			(fallbackEventKey.length > 0
+				? readRecordUsd(reading.openCostByEventUsd, fallbackEventKey)
+				: 0) + fallbackUnmapped;
+	}
 
 	if (assignmentRemainingUsd <= 0) {
 		return {
@@ -467,16 +633,6 @@ export function scopedExposureCapacityUsd(
 
 	let eventRemainingUsd: number | null = null;
 	if (limits.maxEventCostUsd !== undefined) {
-		if (eventKey.length === 0) {
-			return {
-				allowed: false,
-				remainingUsd: 0,
-				reason: "event_id_missing",
-				marketOpenCostUsd,
-				eventOpenCostUsd,
-				assignmentRemainingUsd,
-			};
-		}
 		if (
 			!Number.isFinite(limits.maxEventCostUsd) ||
 			limits.maxEventCostUsd <= 0

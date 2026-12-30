@@ -523,6 +523,7 @@ describe("assignment guard scoped per-market and correlated event caps (story.50
 		});
 		expect(Object.hasOwn(measured, "openCostByConditionUsd")).toBe(false);
 		expect(Object.hasOwn(measured, "openCostByEventUsd")).toBe(false);
+		expect(Object.hasOwn(measured, "eventGroupByKey")).toBe(false);
 		expect(Object.hasOwn(measured, "unmappedEventOpenCostUsd")).toBe(false);
 		const plainGuard = createAssignmentRiskGuard({ limits: LIMITS });
 		plainGuard.readingArrived(reading({ openCostUsd: 20 }), ctx());
@@ -794,5 +795,220 @@ describe("assignment guard scoped per-market and correlated event caps (story.50
 		expect(scoped.openCostByConditionUsd).toEqual({ [COND_A]: 12 });
 		expect(scoped.openCostByEventUsd).toEqual({ "highest-temp-milan": 12 });
 		expect(scoped.unmappedEventOpenCostUsd).toBe(0);
+
+		const marketOnly = await createAssignmentRiskReader({
+			limits: { ...LIMITS, maxMarketCostUsd: 25 },
+			algorithmId: "poly.market-maker.two-sided",
+			now: () => NOW,
+			exposureWindows,
+			readMarks,
+		})();
+		expect(marketOnly.openCostByConditionUsd).toEqual({ [COND_A]: 12 });
+
+		const eventOnly = await createAssignmentRiskReader({
+			limits: { ...LIMITS, maxEventCostUsd: 40 },
+			algorithmId: "poly.market-maker.two-sided",
+			now: () => NOW,
+			exposureWindows,
+			readMarks,
+		})();
+		expect(eventOnly.openCostByEventUsd).toEqual({ "highest-temp-milan": 12 });
+		expect(eventOnly.eventGroupByKey).toEqual({
+			"highest-temp-milan": "highest-temp-milan",
+		});
+	});
+
+	it("fails closed when scoped open-cost maps or unmapped totals are missing or non-finite", () => {
+		const baseReading = reading({ openCostUsd: 10 });
+		expect(
+			scopedExposureCapacityUsd({
+				reading: baseReading,
+				limits: { ...LIMITS, maxMarketCostUsd: 25 },
+				conditionId: COND_A,
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: {
+					...baseReading,
+					openCostByConditionUsd: { [COND_A]: Number.NaN },
+				},
+				limits: { ...LIMITS, maxMarketCostUsd: 25 },
+				conditionId: COND_A,
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: {
+					...baseReading,
+					openCostByConditionUsd: { [COND_A]: Number.POSITIVE_INFINITY },
+				},
+				limits: { ...LIMITS, maxMarketCostUsd: 25 },
+				conditionId: COND_A,
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: baseReading,
+				limits: { ...LIMITS, maxEventCostUsd: 40 },
+				conditionId: COND_A,
+				eventId: "98765",
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: {
+					...baseReading,
+					openCostByEventUsd: { "98765": 10 },
+				},
+				limits: { ...LIMITS, maxEventCostUsd: 40 },
+				conditionId: COND_A,
+				eventId: "98765",
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: {
+					...baseReading,
+					openCostByEventUsd: { "98765": 10 },
+					unmappedEventOpenCostUsd: Number.NaN,
+				},
+				limits: { ...LIMITS, maxEventCostUsd: 40 },
+				conditionId: COND_A,
+				eventId: "98765",
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: {
+					...baseReading,
+					openCostByEventUsd: { "98765": Number.POSITIVE_INFINITY },
+					unmappedEventOpenCostUsd: 0,
+				},
+				limits: { ...LIMITS, maxEventCostUsd: 40 },
+				conditionId: COND_A,
+				eventId: "98765",
+			}),
+		).toMatchObject({
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+		});
+	});
+
+	it("reconciles eventId and eventSlug aliases without bypass or double counting, and conservatively sums unlinked keys", () => {
+		const aliased = measureAssignmentRisk({
+			nightStartMs: guardNightStartMs(NOW),
+			night: [],
+			total: [row(COND_A, 25), row(COND_B, 15)],
+			marks: [
+				{
+					conditionId: COND_A,
+					closed: false,
+					tokens: [{ tokenId: `${COND_A}-yes` }],
+					outcomePrices: [0.5],
+					eventId: "98765",
+					eventSlug: "highest-temp-milan",
+				},
+				{
+					conditionId: COND_B,
+					closed: false,
+					tokens: [{ tokenId: `${COND_B}-yes` }],
+					outcomePrices: [0.5],
+					eventId: null,
+					eventSlug: "highest-temp-milan",
+				},
+			],
+			trackScopedOpenCost: true,
+		});
+		expect(aliased.openCostByEventUsd).toEqual({
+			"98765": 40,
+			"highest-temp-milan": 40,
+		});
+		expect(aliased.eventGroupByKey).toEqual({
+			"98765": "98765",
+			"highest-temp-milan": "98765",
+		});
+		for (const target of [
+			{ eventId: null, eventSlug: "highest-temp-milan" },
+			{ eventId: "98765", eventSlug: null },
+			{ eventId: "98765", eventSlug: "highest-temp-milan" },
+		]) {
+			expect(
+				scopedExposureCapacityUsd({
+					reading: aliased,
+					limits: SCOPED_LIMITS,
+					conditionId: COND_C,
+					...target,
+				}),
+			).toMatchObject({
+				allowed: false,
+				remainingUsd: 0,
+				reason: "event_cost_cap",
+				eventOpenCostUsd: 40,
+			});
+		}
+
+		// Unlinked marks (one carries only eventId, the other only eventSlug) sum conservatively.
+		const unlinked = measureAssignmentRisk({
+			nightStartMs: guardNightStartMs(NOW),
+			night: [],
+			total: [row(COND_A, 20), row(COND_B, 15)],
+			marks: [
+				{
+					conditionId: COND_A,
+					closed: false,
+					tokens: [{ tokenId: `${COND_A}-yes` }],
+					outcomePrices: [0.5],
+					eventId: "98765",
+				},
+				{
+					conditionId: COND_B,
+					closed: false,
+					tokens: [{ tokenId: `${COND_B}-yes` }],
+					outcomePrices: [0.5],
+					eventSlug: "highest-temp-milan",
+				},
+			],
+			trackScopedOpenCost: true,
+		});
+		expect(
+			scopedExposureCapacityUsd({
+				reading: unlinked,
+				limits: SCOPED_LIMITS,
+				conditionId: COND_C,
+				eventId: "98765",
+				eventSlug: "highest-temp-milan",
+			}),
+		).toMatchObject({
+			allowed: true,
+			remainingUsd: 5,
+			reason: null,
+			eventOpenCostUsd: 35,
+		});
 	});
 });
