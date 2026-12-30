@@ -24,10 +24,10 @@ import {
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
+  computeValidMid,
   copyTradeAttemptsSelect,
   decodeAttemptCursor,
   encodeAttemptCursor,
-  extractTokenMidFromSnapshot,
   foldCorrelatedFillStatus,
   getRecentAttemptsForAccount,
   InvalidAttemptCursorError,
@@ -510,27 +510,15 @@ describe("attempt tape bounds", () => {
     expect(foldCorrelatedFillStatus(["pending", "canceled"], false)).toBe("pending");
   });
 
-  it("extracts mid with rawBestBid/rawBestAsk overlay and refuses crossed or one-sided books", () => {
-    const snap = [
-      { tokenId: "tok-a", book: { bestBid: 0.4, bestAsk: 0.42 } },
-      { tokenId: "tok-b", book: { bestBid: 0.5, bestAsk: 0.5 } },
-    ];
-    expect(
-      extractTokenMidFromSnapshot(
-        snap,
-        [{ rawBestBid: 0.405, rawBestAsk: null }],
-        "tok-a",
-      ),
-    ).toBeCloseTo(0.4125, 8);
-    expect(extractTokenMidFromSnapshot(snap, null, "tok-b")).toBeNull();
-    expect(
-      extractTokenMidFromSnapshot(
-        [{ tokenId: "tok-c", book: { bestBid: 0.6, bestAsk: 0.5 } }],
-        null,
-        "tok-c",
-      ),
-    ).toBeNull();
-    expect(extractTokenMidFromSnapshot(snap, null, "missing")).toBeNull();
+  it("computes valid two-sided mid and refuses crossed, one-sided, boundary, or null prices", () => {
+    expect(computeValidMid(0.405, 0.42)).toBeCloseTo(0.4125, 8);
+    expect(computeValidMid("0.49", "0.51")).toBeCloseTo(0.5, 8);
+    expect(computeValidMid(0.5, 0.5)).toBeNull();
+    expect(computeValidMid(0.6, 0.5)).toBeNull();
+    expect(computeValidMid(0, 0.5)).toBeNull();
+    expect(computeValidMid(0.5, 1)).toBeNull();
+    expect(computeValidMid(null, 0.5)).toBeNull();
+    expect(computeValidMid(0.5, undefined)).toBeNull();
   });
 
   it("hydrates 2-leg 1-filled/1-canceled without coalescing intended_token_id and covers BUY/SELL markout_60s + all unavailable reasons", async () => {
@@ -648,7 +636,7 @@ describe("attempt tape bounds", () => {
         });
         return [
           makeAgg("corr-buy", {}),
-          makeAgg("corr-sell", { filled_token_id: "tok-no", filled_side: "SELL", filled_notional_usdc: "6.0" }),
+          makeAgg("corr-sell", { filled_token_id: "tok-no", filled_side: "SELL", filled_notional_usdc: "5.0" }),
           makeAgg("corr-multi", { filled_token_count: 2 }),
           makeAgg("corr-horizon", { filled_at: "2026-10-05T12:09:30.000Z" }),
           makeAgg("corr-expired", {}),
@@ -685,24 +673,24 @@ describe("attempt tape bounds", () => {
             decided_at: "2026-10-05T12:02:05.000Z",
             input_snapshot_id: snapId,
             snapshot_present: true,
-            snap_tokens: [{ tokenId: "tok-yes", book: { bestBid: 0.49, bestAsk: 0.51 } }],
-            run_tokens: [{ rawBestBid: 0.49, rawBestAsk: 0.51 }],
+            best_bid: 0.49,
+            best_ask: 0.51,
           },
           {
             attempt_id: "11111111-1111-4111-8111-111111111202",
             decided_at: "2026-10-05T12:02:05.000Z",
             input_snapshot_id: snapId,
             snapshot_present: true,
-            snap_tokens: [{ tokenId: "tok-no", book: { bestBid: 0.49, bestAsk: 0.51 } }],
-            run_tokens: null,
+            best_bid: 0.49,
+            best_ask: 0.51,
           },
           {
             attempt_id: "11111111-1111-4111-8111-111111111206",
             decided_at: "2026-10-05T12:02:05.000Z",
             input_snapshot_id: snapId,
             snapshot_present: false,
-            snap_tokens: null,
-            run_tokens: null,
+            best_bid: null,
+            best_ask: null,
           },
         ];
       }
@@ -718,7 +706,9 @@ describe("attempt tape bounds", () => {
     expect(PolyAccountRecentAttemptsResponseSchema.safeParse(res).success).toBe(true);
     expect(markoutSqlObserved).toContain("AND d2.mode = k.mode");
     expect(markoutSqlObserved).toContain("AND (d2.intent->>'market_id') = k.market_id");
-    expect(markoutSqlObserved).toContain("ORDER BY d2.decided_at ASC, d2.id ASC");
+    expect(markoutSqlObserved).toContain("jsonb_array_elements");
+    expect(markoutSqlObserved).toContain("WITH ORDINALITY");
+    expect(markoutSqlObserved).toContain("ORDER BY k.attempt_id, m.decided_at ASC, m.id ASC");
 
     const byId = new Map(res?.attempts.map((a) => [a.attempt_id, a]));
     const buy = byId.get("11111111-1111-4111-8111-111111111201");
@@ -753,10 +743,13 @@ describe("attempt tape bounds", () => {
     expect(sell?.markout_60s).toMatchObject({
       availability: "available",
       side: "SELL",
-      fill_price: 0.6,
+      fill_price: 0.5,
       mid_60s: 0.5,
-      markout_cents: 10,
+      markout_cents: 0,
     });
+    if (sell?.markout_60s?.availability === "available") {
+      expect(Object.is(sell.markout_60s.markout_cents, 0)).toBe(true);
+    }
 
     expect(byId.get("11111111-1111-4111-8111-111111111203")?.markout_60s).toEqual({ availability: "unavailable", reason: "no_filled_leg" });
     expect(byId.get("11111111-1111-4111-8111-111111111204")?.markout_60s).toEqual({ availability: "unavailable", reason: "multi_token_fill_ambiguous" });

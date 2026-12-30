@@ -24,7 +24,8 @@
  *   - ZERO_MS_PUSH: no `500 ms` emit throttle; pushes synchronously on initial
  *     snapshot, BBO tick change, `|ΔmicroPrice| >= 5e-4`, or valid -> `null`.
  *   - ZERO_SECRET_LOGS: emits state, ticker_count, reconnect_attempt, error_code,
- *     expected_seq, got_seq, sid, frame_type, update_in_flight only.
+ *     expected_seq, got_seq, sid, frame_type, update_in_flight,
+ *     liveness_age_ms, book_change_age_ms only.
  * Side-effects: outbound Kalshi REST `/events` and WS v2 `orderbook_delta` reads.
  * Links: https://poly.cognidao.org/knowledge/poly-sports-data-feeds,
  *   work/items/task.1791071406

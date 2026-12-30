@@ -844,7 +844,7 @@ async function hydrateCorrelatedMakerFills(
     row.exec_filled_null_side_count = resolvedSide ? 0 : 1;
     row.exec_filled_shares = directShares;
     row.exec_filled_price =
-      directPrice !== null
+      directPrice !== null && Number.isFinite(directPrice) && directPrice >= 0
         ? directPrice
         : notional !== null && directShares > 0
           ? round6(notional / directShares)
@@ -1078,7 +1078,12 @@ async function hydrateLegMarksAndResolutions(
     const quotes = normalizeMakerQuotes(row.intended_quotes);
     if (quotes.length > 0) {
       rowQuotes.set(row, quotes);
-      for (const leg of quotes) registerPair(leg.token_id, cidLower);
+      for (const leg of quotes) {
+        if (quotes.length === 1 && leg.token_id === row.intended_token_id) {
+          continue;
+        }
+        registerPair(leg.token_id, cidLower);
+      }
     }
     if (
       row.intended_token_id === null &&
@@ -1184,6 +1189,11 @@ async function hydrateLegMarksAndResolutions(
       const marks = new Map<string, PolyAttemptMark>();
       const resolutions = new Map<string, PolyAttemptOutcomeResolution>();
       for (const leg of quotes) {
+        if (quotes.length === 1 && leg.token_id === row.intended_token_id) {
+          marks.set(leg.token_id, toMark(row));
+          resolutions.set(leg.token_id, toResolution(row));
+          continue;
+        }
         const key = `${cidLower}\u0000${leg.token_id}`;
         marks.set(
           leg.token_id,
@@ -1222,56 +1232,19 @@ async function hydrateLegMarksAndResolutions(
   }
 }
 
-function parseJsonValue(raw: unknown): unknown {
-  if (typeof raw !== "string") return raw;
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Pure helper: extract a valid two-sided mid `(bestBid + bestAsk) / 2` for
- * `tokenId` from `canonical_input->'tokens'` overlaid with index-aligned
- * `run_facts->'tokens'` raw prices (`input-split.ts:53,76-77`).
+ * Pure helper: validate a two-sided book top (`0 < bestBid < bestAsk < 1`)
+ * and return its mid `(bestBid + bestAsk) / 2`, or `null` otherwise.
  */
-export function extractTokenMidFromSnapshot(
-  rawSnapTokens: unknown,
-  rawRunTokens: unknown,
-  tokenId: string,
+export function computeValidMid(
+  rawBestBid: string | number | null | undefined,
+  rawBestAsk: string | number | null | undefined,
 ): number | null {
-  const snapTokens = parseJsonValue(rawSnapTokens);
-  if (!Array.isArray(snapTokens)) return null;
-  const idx = snapTokens.findIndex(
-    (entry) =>
-      entry !== null &&
-      typeof entry === "object" &&
-      (entry as Record<string, unknown>).tokenId === tokenId,
-  );
-  if (idx < 0) return null;
-  const tokenEntry = snapTokens[idx] as Record<string, unknown>;
-  const book = tokenEntry.book;
-  if (!book || typeof book !== "object") return null;
-  const bookRecord = book as Record<string, unknown>;
-  const runTokens = parseJsonValue(rawRunTokens);
-  const runEntry =
-    Array.isArray(runTokens) &&
-    runTokens[idx] !== null &&
-    typeof runTokens[idx] === "object"
-      ? (runTokens[idx] as Record<string, unknown>)
-      : null;
-  const bestBid =
-    typeof runEntry?.rawBestBid === "number"
-      ? runEntry.rawBestBid
-      : bookRecord.bestBid;
-  const bestAsk =
-    typeof runEntry?.rawBestAsk === "number"
-      ? runEntry.rawBestAsk
-      : bookRecord.bestAsk;
+  if (rawBestBid === null || rawBestBid === undefined) return null;
+  if (rawBestAsk === null || rawBestAsk === undefined) return null;
+  const bestBid = Number(rawBestBid);
+  const bestAsk = Number(rawBestAsk);
   if (
-    typeof bestBid !== "number" ||
-    typeof bestAsk !== "number" ||
     !Number.isFinite(bestBid) ||
     !Number.isFinite(bestAsk) ||
     bestBid <= 0 ||
@@ -1300,8 +1273,8 @@ type Markout60sDbRow = {
   decided_at: Date | string;
   input_snapshot_id: string | null;
   snapshot_present: boolean | null;
-  snap_tokens: unknown;
-  run_tokens: unknown;
+  best_bid: string | number | null;
+  best_ask: string | number | null;
 };
 
 const MARKOUT_60S_CANDIDATE_LIMIT = 25;
@@ -1309,17 +1282,21 @@ const MARKOUT_60S_CANDIDATE_LIMIT = 25;
 /**
  * Exact batched SQL for `m60` markout lookup, exported so
  * `copy-trade-attempts-query-plan.int.test.ts` can `EXPLAIN ANALYZE` it
- * under `appDb` + RLS.
+ * under `appDb` + RLS. Projects only scalar `best_bid`/`best_ask` in SQL so
+ * `bookHistory`/`bookHistoryFrames` never cross the wire into Node V8.
  */
 export function markout60sLookupQuery(
   accountId: string,
   candidates: readonly Markout60sLookupCandidate[],
   capturedAt: string,
 ): SQL {
+  if (candidates.length === 0) {
+    throw new Error("markout60s_candidates_empty");
+  }
   const valueRows = sql.join(
     candidates.map(
       (c) =>
-        sql`(${c.attemptId}::text, ${c.algorithmId}::text, ${c.mode}::text, ${c.marketId}::text, ${c.t60Iso}::timestamptz, ${c.t180Iso}::timestamptz)`,
+        sql`(${c.attemptId}::text, ${c.algorithmId}::text, ${c.mode}::text, ${c.marketId}::text, ${c.tokenId}::text, ${c.t60Iso}::timestamptz, ${c.t180Iso}::timestamptz)`,
     ),
     sql`, `,
   );
@@ -1329,20 +1306,47 @@ export function markout60sLookupQuery(
       m.decided_at,
       m.input_snapshot_id,
       m.snapshot_present,
-      m.snap_tokens,
-      m.run_tokens
-    FROM (VALUES ${valueRows}) AS k(attempt_id, algorithm_id, mode, market_id, t60, t180)
+      m.best_bid,
+      m.best_ask
+    FROM (VALUES ${valueRows}) AS k(attempt_id, algorithm_id, mode, market_id, token_id, t60, t180)
     CROSS JOIN LATERAL (
       SELECT
+        d2.id,
         d2.decided_at,
         d2.input_snapshot_id,
         (s.input_snapshot_id IS NOT NULL) AS snapshot_present,
-        s.canonical_input->'tokens' AS snap_tokens,
-        d2.intent->'run_facts'->'tokens' AS run_tokens
+        tok.best_bid,
+        tok.best_ask
       FROM poly_copy_trade_decisions d2
       LEFT JOIN poly_algorithm_input_snapshots s
         ON s.billing_account_id = ${accountId}
        AND s.input_snapshot_id = d2.input_snapshot_id
+      LEFT JOIN LATERAL (
+        SELECT
+          CASE
+            WHEN jsonb_typeof(CASE WHEN jsonb_typeof(d2.intent->'run_facts'->'tokens') = 'array' THEN (d2.intent->'run_facts'->'tokens'->(t.ord::int - 1))->'rawBestBid' ELSE NULL END) = 'number'
+              THEN ((d2.intent->'run_facts'->'tokens'->(t.ord::int - 1))->>'rawBestBid')::double precision
+            WHEN jsonb_typeof((t.elem->'book')->'bestBid') = 'number'
+              THEN ((t.elem->'book')->>'bestBid')::double precision
+            ELSE NULL
+          END AS best_bid,
+          CASE
+            WHEN jsonb_typeof(CASE WHEN jsonb_typeof(d2.intent->'run_facts'->'tokens') = 'array' THEN (d2.intent->'run_facts'->'tokens'->(t.ord::int - 1))->'rawBestAsk' ELSE NULL END) = 'number'
+              THEN ((d2.intent->'run_facts'->'tokens'->(t.ord::int - 1))->>'rawBestAsk')::double precision
+            WHEN jsonb_typeof((t.elem->'book')->'bestAsk') = 'number'
+              THEN ((t.elem->'book')->>'bestAsk')::double precision
+            ELSE NULL
+          END AS best_ask
+        FROM jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(s.canonical_input->'tokens') = 'array'
+              THEN s.canonical_input->'tokens'
+            ELSE '[]'::jsonb
+          END
+        ) WITH ORDINALITY AS t(elem, ord)
+        WHERE t.elem->>'tokenId' = k.token_id
+        LIMIT 1
+      ) tok ON TRUE
       WHERE d2.billing_account_id = ${accountId}
         AND d2.algorithm_id = k.algorithm_id
         AND d2.algorithm_id IS NOT NULL
@@ -1353,6 +1357,7 @@ export function markout60sLookupQuery(
       ORDER BY d2.decided_at ASC, d2.id ASC
       LIMIT ${MARKOUT_60S_CANDIDATE_LIMIT}
     ) m
+    ORDER BY k.attempt_id, m.decided_at ASC, m.id ASC
   `;
 }
 
@@ -1385,7 +1390,9 @@ async function hydrateMarkout60s(
       row.exec_filled_side_count !== 1 ||
       (row.exec_filled_null_side_count ?? 0) > 0 ||
       !row.exec_filled_side ||
-      row.exec_filled_price === null
+      typeof row.exec_filled_price !== "number" ||
+      !Number.isFinite(row.exec_filled_price) ||
+      row.exec_filled_price < 0
     ) {
       row.markout_60s = {
         availability: "unavailable",
@@ -1445,18 +1452,14 @@ async function hydrateMarkout60s(
       if (r.input_snapshot_id !== null && r.snapshot_present === false) {
         sawExpired = true;
       }
-      const mid60s = extractTokenMidFromSnapshot(
-        r.snap_tokens,
-        r.run_tokens,
-        candidate.tokenId,
-      );
+      const mid60s = computeValidMid(r.best_bid, r.best_ask);
       if (mid60s === null) continue;
       const observedAt = toIso(r.decided_at);
       if (!observedAt) continue;
       const sign = candidate.side === "BUY" ? 1 : -1;
       const markoutCents =
         Math.round(sign * (mid60s - candidate.fillPrice) * 100 * 10_000) /
-        10_000;
+          10_000 || 0;
       resolved = {
         availability: "available",
         horizon_sec: 60,

@@ -3,6 +3,7 @@
 
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import {
 	KalshiWsClient,
 	type KalshiWsLike,
@@ -435,8 +436,80 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 			}),
 		});
 		expect(client.getLiveness()?.connectionEpoch).toBe(2);
+
+		// Repeated pongs over >60s disarm idle_watchdog on orderbook_delta.
+		for (let i = 0; i < 32; i++) {
+			nowMs += 2_000;
+			vi.advanceTimersByTime(2_000);
+			ws2.emitPong();
+		}
+		expect(ws2.terminated).toBe(0);
+		expect(ws2.closed).toHaveLength(0);
+		expect(client.getLiveness()?.connectionEpoch).toBe(2);
 		client.stop();
 		vi.useRealTimers();
+	});
+
+	it("round-trips RFC 6455 ping/pong via default ws factory against a local WebSocketServer", async () => {
+		const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+		await new Promise<void>((resolve) =>
+			wss.once("listening", () => resolve()),
+		);
+		const addr = wss.address();
+		if (!addr || typeof addr === "string") {
+			wss.close();
+			throw new Error("expected tcp address");
+		}
+		let pingsReceived = 0;
+		wss.on("connection", (ws) => {
+			ws.on("ping", () => {
+				pingsReceived += 1;
+			});
+			ws.on("message", (raw) => {
+				const msg = JSON.parse(raw.toString()) as { cmd?: string };
+				if (msg.cmd === "subscribe") {
+					ws.send(
+						JSON.stringify({
+							type: "subscribed",
+							msg: { channel: "orderbook_delta", sid: 11 },
+						}),
+					);
+				}
+			});
+		});
+
+		const client = new KalshiWsClient({
+			apiKey: "key-loopback-test",
+			apiSecret: TEST_RSA_PEM,
+			wsUrl: `ws://127.0.0.1:${addr.port}`,
+			channel: "orderbook_delta",
+			keepaliveIntervalMs: 500,
+			pongTimeoutMs: 1_000,
+		});
+		try {
+			client.start();
+			client.subscribeTickers(["KXNFLGAME-LOOP"]);
+			const startedAt = Date.now();
+			let initialLiveMs: number | null = null;
+			while (Date.now() - startedAt < 2_500) {
+				const live = client.getLiveness();
+				if (live !== null) {
+					if (initialLiveMs === null) {
+						initialLiveMs = live.lastLiveAtMs;
+					} else if (pingsReceived >= 1 && live.lastLiveAtMs > initialLiveMs) {
+						break;
+					}
+				}
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(pingsReceived).toBeGreaterThanOrEqual(1);
+			expect(client.getLiveness()?.lastLiveAtMs ?? 0).toBeGreaterThan(
+				initialLiveMs ?? Number.POSITIVE_INFINITY,
+			);
+		} finally {
+			client.stop();
+			await new Promise<void>((resolve) => wss.close(() => resolve()));
+		}
 	});
 
 	it("preserves 20s keepalive default on ticker channel", () => {

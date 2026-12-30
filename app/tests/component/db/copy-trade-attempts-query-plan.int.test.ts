@@ -38,7 +38,12 @@
 import { randomUUID } from "node:crypto";
 import { toUserId, userActor } from "@cogni/ids";
 import type { PolyAccountRecentAttemptsQuery } from "@cogni/poly-node-contracts";
-import { polyMarketMetadata } from "@cogni/poly-db-schema/trader-activity";
+import { polyAlgorithmInputSnapshots } from "@cogni/poly-db-schema/copy-trade";
+import {
+  polyMarketMetadata,
+  polyMarketOutcomes,
+  polyMarketPriceHistory,
+} from "@cogni/poly-db-schema/trader-activity";
 import { getSeedDb } from "@tests/_fixtures/db/seed-client";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -534,31 +539,337 @@ describe("copy-trade attempt tape query plan", () => {
     }
   }, 60_000);
 
-  it("seeks the algorithm tape index for batched markout_60s lookup with no decisions Seq Scan", async () => {
-    const query = markout60sLookupQuery(
-      targetAccountId,
-      [
-        {
-          attemptId: randomUUID(),
-          algorithmId: "poly.market-maker.two-sided",
-          mode: "paper",
-          marketId: `prediction-market:polymarket:0x${"f1".repeat(32)}`,
-          tokenId: "1001",
-          side: "BUY",
-          fillPrice: 0.48,
-          t60Iso: "2025-01-01T00:01:00.000Z",
-          t180Iso: "2025-01-01T00:03:00.000Z",
+  it("seeks the algorithm tape index for batched markout_60s lookup and hydrates real Postgres multi-leg marks, rawBestBid/rawBestAsk overlay, and snapshot_expired", async () => {
+    const cidM60 = `0x${"e3".repeat(32)}`;
+    const marketId = `prediction-market:polymarket:${cidM60}`;
+    const algoVer = `sha256:${"a".repeat(64)}`;
+    const cfgHash = `sha256:${"b".repeat(64)}`;
+    const snapLiveId = `sha256:${"d".repeat(64)}`;
+    const snapMissingId = `sha256:${"e".repeat(64)}`;
+    const decEntry = randomUUID();
+    const decMarkout = randomUUID();
+    const decExp = randomUUID();
+    const decExpMarkout = randomUUID();
+    const fillAtMs = Date.parse("2026-10-16T11:00:05.000Z");
+    const expFillAtMs = Date.parse("2026-10-16T10:50:05.000Z");
+
+    try {
+      await seedDb.insert(polyAlgorithmInputSnapshots).values({
+        billingAccountId: targetAccountId,
+        createdByUserId: targetUserId,
+        inputSnapshotId: snapLiveId,
+        algorithmId: "poly.market-maker.two-sided",
+        inputContractVersion: "market-maker-facts-v2",
+        canonicalInput: {
+          conditionId: cidM60,
+          tokens: [
+            {
+              tokenId: "3001",
+              outcome: "Yes",
+              book: { bestBid: 0.49, bestAsk: 0.51 },
+              bookHistory: [{ bestBid: 0.48, bestAsk: 0.5 }],
+            },
+          ],
         },
-      ],
-      CAPTURED_AT,
-    );
-    const document = readExplainDocument(await explain(query));
-    const nodes = flattenPlan(document.Plan);
-    expect(
-      nodes.find((node) => node["Index Name"] === ALGO_TAPE_INDEX),
-    ).toBeDefined();
-    expect(hasDecisionsSeqScan(nodes)).toBe(false);
-    expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
-    expect(document["Execution Time"]).toBeLessThan(PLAN_EXECUTION_BUDGET_MS);
+        quality: { validation: "validated" },
+      });
+      await seedDb.insert(polyMarketPriceHistory).values({
+        asset: "3001",
+        fidelity: "1h",
+        ts: new Date("2026-10-16T11:02:00.000Z"),
+        price: "0.52000000",
+      });
+      await seedDb.insert(polyMarketOutcomes).values({
+        conditionId: cidM60,
+        tokenId: "3001",
+        outcome: "winner",
+        payout: "1.00000000",
+        resolvedAt: new Date("2026-10-16T11:05:00.000Z"),
+        updatedAt: new Date("2026-10-16T11:05:00.000Z"),
+      });
+      await seedDb.insert(polyCopyTradeDecisions).values([
+        {
+          id: decEntry,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:decision:1",
+          outcome: "placed",
+          reason: "quoted",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapLiveId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-live",
+          decidedAt: new Date("2026-10-16T11:00:00.000Z"),
+          intent: {
+            market_id: marketId,
+            condition_id: cidM60,
+            plan: {
+              quotes: [
+                { tokenId: "3001", outcome: "Yes", level: 0, limitPrice: 0.45, shares: 10, sizeUsdc: 4.5 },
+                { tokenId: "3002", outcome: "No", level: 0, limitPrice: 0.52, shares: 10, sizeUsdc: 5.2 },
+              ],
+              cancels: [],
+            },
+          },
+        },
+        {
+          id: decMarkout,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:decision:2",
+          outcome: "skipped",
+          reason: "unchanged_plan",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapLiveId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-mark",
+          decidedAt: new Date("2026-10-16T11:01:10.000Z"),
+          intent: {
+            market_id: marketId,
+            condition_id: cidM60,
+            run_facts: {
+              tokens: [{ rawBestBid: 0.495, rawBestAsk: 0.505 }],
+            },
+          },
+        },
+        {
+          id: decExp,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:decision:3",
+          outcome: "placed",
+          reason: "quoted",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapMissingId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-exp",
+          decidedAt: new Date("2026-10-16T10:50:00.000Z"),
+          intent: {
+            market_id: marketId,
+            condition_id: cidM60,
+            plan: {
+              quotes: [
+                { tokenId: "3001", outcome: "Yes", level: 0, limitPrice: 0.44, shares: 10, sizeUsdc: 4.4 },
+                { tokenId: "3002", outcome: "No", level: 0, limitPrice: 0.53, shares: 10, sizeUsdc: 5.3 },
+              ],
+              cancels: [],
+            },
+          },
+        },
+        {
+          id: decExpMarkout,
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:decision:4",
+          outcome: "skipped",
+          reason: "unchanged_plan",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapMissingId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-exp-mark",
+          decidedAt: new Date("2026-10-16T10:51:10.000Z"),
+          intent: {
+            market_id: marketId,
+            condition_id: cidM60,
+          },
+        },
+      ]);
+      await seedDb.insert(polyCopyTradeFills).values([
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:3001:0",
+          clientOrderId: "m60-sess:3001:0",
+          marketId,
+          observedAt: new Date("2026-10-16T11:00:01.000Z"),
+          status: "filled",
+          mode: "paper",
+          price: "0.45",
+          shares: "10",
+          feesUsdc: "0",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapLiveId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-live",
+          attributes: {
+            token_id: "3001",
+            side: "BUY",
+            filled_size_usdc: "4.5",
+            last_fill_increase_ms: fillAtMs,
+          },
+        },
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:3002:0",
+          clientOrderId: "m60-sess:3002:0",
+          marketId,
+          observedAt: new Date("2026-10-16T11:00:02.000Z"),
+          status: "canceled",
+          mode: "paper",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapLiveId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-live",
+          attributes: {
+            token_id: "3002",
+            reason: "stale_bid",
+          },
+        },
+        {
+          billingAccountId: targetAccountId,
+          createdByUserId: targetUserId,
+          targetId,
+          fillId: "m60-sess:exp-3001:0",
+          clientOrderId: "m60-sess:exp-3001:0",
+          marketId,
+          observedAt: new Date("2026-10-16T10:50:01.000Z"),
+          status: "filled",
+          mode: "paper",
+          price: "0.44",
+          shares: "10",
+          feesUsdc: "0",
+          algorithmId: "poly.market-maker.two-sided",
+          algorithmVersionId: algoVer,
+          configHash: cfgHash,
+          inputSnapshotId: snapMissingId,
+          assignmentId: "market-maker:local",
+          correlationId: "corr-m60-exp",
+          attributes: {
+            token_id: "3001",
+            side: "BUY",
+            filled_size_usdc: "4.4",
+            last_fill_increase_ms: expFillAtMs,
+          },
+        },
+      ]);
+
+      const query = markout60sLookupQuery(
+        targetAccountId,
+        [
+          {
+            attemptId: decEntry,
+            algorithmId: "poly.market-maker.two-sided",
+            mode: "paper",
+            marketId,
+            tokenId: "3001",
+            side: "BUY",
+            fillPrice: 0.45,
+            t60Iso: "2026-10-16T11:01:05.000Z",
+            t180Iso: "2026-10-16T11:03:05.000Z",
+          },
+        ],
+        CAPTURED_AT,
+      );
+      const document = readExplainDocument(await explain(query));
+      const nodes = flattenPlan(document.Plan);
+      expect(
+        nodes.find((node) => node["Index Name"] === ALGO_TAPE_INDEX),
+      ).toBeDefined();
+      expect(hasDecisionsSeqScan(nodes)).toBe(false);
+      expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
+      expect(document["Execution Time"]).toBeLessThan(PLAN_EXECUTION_BUDGET_MS);
+
+      const page = await withTenantScope(
+        appDb,
+        userActor(toUserId(targetUserId)),
+        (tx) =>
+          getRecentAttemptsForAccount(
+            tx,
+            {
+              billing_account_id: targetAccountId,
+              mode: "paper",
+              outcome: "placed",
+              algorithm_id: "poly.market-maker.two-sided",
+              since: "2026-10-16T10:45:00.000Z",
+              until: "2026-10-16T11:05:00.000Z",
+              limit: 10,
+            },
+            targetAccountId,
+          ),
+      );
+      const byId = new Map(page?.attempts.map((a) => [a.attempt_id, a]));
+      const liveAttempt = byId.get(decEntry);
+      expect(liveAttempt?.intended.token_id).toBeNull();
+      expect(liveAttempt?.intended.quotes?.[0]?.mark).toEqual({
+        availability: "available",
+        price: 0.52,
+        observed_at: "2026-10-16T11:02:00.000Z",
+      });
+      expect(liveAttempt?.intended.quotes?.[1]?.outcome_resolution).toEqual({
+        availability: "unavailable",
+        reason: "market_unresolved",
+      });
+      expect(liveAttempt?.mark).toEqual({
+        availability: "available",
+        price: 0.52,
+        observed_at: "2026-10-16T11:02:00.000Z",
+      });
+      expect(liveAttempt?.outcome_resolution).toEqual({
+        availability: "resolved",
+        resolution: "winner",
+        payout: 1,
+        resolved_at: "2026-10-16T11:05:00.000Z",
+      });
+      expect(liveAttempt?.markout_60s).toEqual({
+        availability: "available",
+        horizon_sec: 60,
+        side: "BUY",
+        fill_price: 0.45,
+        mid_60s: 0.5,
+        markout_cents: 5,
+        observed_at: "2026-10-16T11:01:10.000Z",
+        source: "decision_book_top",
+      });
+      expect(byId.get(decExp)?.markout_60s).toEqual({
+        availability: "unavailable",
+        reason: "snapshot_expired",
+      });
+    } finally {
+      await seedDb
+        .delete(polyCopyTradeFills)
+        .where(eq(polyCopyTradeFills.billingAccountId, targetAccountId));
+      await seedDb
+        .delete(polyCopyTradeDecisions)
+        .where(
+          inArray(polyCopyTradeDecisions.id, [
+            decEntry,
+            decMarkout,
+            decExp,
+            decExpMarkout,
+          ]),
+        );
+      await seedDb
+        .delete(polyAlgorithmInputSnapshots)
+        .where(eq(polyAlgorithmInputSnapshots.billingAccountId, targetAccountId));
+      await seedDb
+        .delete(polyMarketPriceHistory)
+        .where(eq(polyMarketPriceHistory.asset, "3001"));
+      await seedDb
+        .delete(polyMarketOutcomes)
+        .where(eq(polyMarketOutcomes.conditionId, cidM60));
+    }
   }, 60_000);
 });
