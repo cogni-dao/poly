@@ -1388,7 +1388,7 @@ class Venue:
         self.markets: dict[str, Market] = {}
         self.market_by_iid: dict[InstrumentId, Market] = {}
         self.subscribed: set[str] = set()
-        self.slate: Any = None  # record-only market slate (slate.py), preview only
+        self.slate: Any = None  # record-only market slate (slate.py)
         self._housekeeping: Optional[asyncio.Task] = None
 
     @property

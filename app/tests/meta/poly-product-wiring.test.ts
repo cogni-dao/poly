@@ -132,13 +132,27 @@ describe("Poly product wiring", () => {
 		const secrets = readRepoFile(".cogni/secrets-catalog.yaml");
 		const blocks = secrets.split(/\n {2}- name: /);
 		for (const secretName of ["KALSHI_API_KEY", "KALSHI_API_SECRET"]) {
-			const block = blocks.find((entry) =>
-				entry.startsWith(`${secretName}\n`),
-			);
+			const block = blocks.find((entry) => entry.startsWith(`${secretName}\n`));
 			expect(block, `missing ${secretName} block`).toBeDefined();
 			expect(block).toMatch(/^ {4}workloads: \[app, paper-trader\]$/m);
 			expect(block).toMatch(/^ {4}required: false$/m);
 			expect(block).not.toContain("sandbox");
 		}
+	});
+
+	it("declares PAPER_RECORD_SLATE as workload capability config without DEPLOY_ENVIRONMENT branching", () => {
+		const workload = readRepoFile(".cogni/workloads/poly.yaml");
+		const secrets = readRepoFile(".cogni/secrets-catalog.yaml");
+		const slate = readRepoFile("sidecars/paper-trader/slate.py");
+		const paperTraderSection = workload.split("\n  paper-trader:\n")[1] ?? "";
+		const paperTraderBlock =
+			paperTraderSection.split("\nservice:\n")[0] ?? paperTraderSection;
+
+		expect(paperTraderBlock).toMatch(
+			/^ {4}variables:\n(?: {6}.*\n)* {6}PAPER_RECORD_SLATE: "true"$/m,
+		);
+		expect(secrets).not.toContain("PAPER_RECORD_SLATE");
+		expect(slate).not.toContain("DEPLOY_ENVIRONMENT");
+		expect(slate).not.toContain("slate_not_preview");
 	});
 });
