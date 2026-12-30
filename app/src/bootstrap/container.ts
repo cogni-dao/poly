@@ -510,6 +510,9 @@ export const SPORTS_UNIVERSE_SOURCE_KEY =
 /** task.1791071406 — one shared Kalshi WS v2 orderbook_delta externalFair feed per process (v3 lanes only). */
 export const POLY_KALSHI_FAIR_VALUE_FEED_KEY =
 	"poly.market-data.kalshi-fair-value-feed";
+/** story.5069 — opt-in keyless Binance spot + Deribit IV externalFair feed per process (default off). */
+export const POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY =
+	"poly.market-data.binance-deribit-fair-value-feed";
 /** task.1791071401, task.1791071402 — one shared active-slot Gamma eventProbSum reader per process. */
 export const GAMMA_EVENT_PROB_SUM_READER_KEY =
 	"poly.market-data.gamma-event-prob-sum-reader";
@@ -819,6 +822,16 @@ function clearKalshiFairValueFeed(): void {
 	clearProcessSingleton(POLY_KALSHI_FAIR_VALUE_FEED_KEY);
 }
 
+/** story.5069 — close and forget the shared opt-in Binance/Deribit externalFair feed (tests and reset). */
+function clearBinanceDeribitFairValueFeed(): void {
+	const held = processSingleton<
+		| import("@/adapters/server/market-data/binance-deribit-fair-value-feed").BinanceDeribitFairValueFeed
+		| null
+	>(POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY, () => null);
+	held?.close();
+	clearProcessSingleton(POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY);
+}
+
 /**
  * Reset the singleton container.
  * For tests only - allows fresh container between test runs.
@@ -833,6 +846,7 @@ export function resetContainer(): void {
 	clearProcessSingleton("poly.market-data.short-horizon-crypto-source");
 	clearProcessSingleton("poly.volatility.scanner-service");
 	clearKalshiFairValueFeed();
+	clearBinanceDeribitFairValueFeed();
 	clearGameReadStats();
 	_webhookRegistrations = null;
 	// task.5016 — retire the elector first (releases the advisory lock,
@@ -2888,6 +2902,7 @@ function createContainer(): Container {
 				// strictly once per startBackgroundJobs lifecycle (never in per-lane stopLane
 				// or boot catch, so sibling v3 lanes stay alive).
 				let kalshiFairFeedRegistered = false;
+				let binanceDeribitFairFeedRegistered = false;
 				const toExternalFairMarketInfo = (
 					market:
 						| import("@/features/algorithms/market-maker/runtime").MarketMakerGameMarket
@@ -3065,6 +3080,9 @@ function createContainer(): Container {
 						let kalshiFairFeed:
 							| import("@/adapters/server/market-data/kalshi-fair-value-feed").KalshiFairValueFeed
 							| null = null;
+						let externalFairPort:
+							| import("@/features/algorithms/market-maker/runtime").MarketMakerExternalFairPort
+							| null = null;
 						if (isV3Engine && !isRewardsUniverse) {
 							const kalshiFairFeedModule = await import(
 								"@/adapters/server/market-data/kalshi-fair-value-feed"
@@ -3095,6 +3113,50 @@ function createContainer(): Container {
 									kalshiFairFeed?.close();
 									clearProcessSingleton(POLY_KALSHI_FAIR_VALUE_FEED_KEY);
 								});
+							}
+							externalFairPort = kalshiFairFeed;
+							const rawCryptoFair = (
+								serverEnv().POLY_BINANCE_DERIBIT_FAIR_FEED_ENABLED ?? ""
+							)
+								.trim()
+								.toLowerCase();
+							const cryptoFairEnabled =
+								rawCryptoFair === "1" || rawCryptoFair === "true";
+							if (cryptoFairEnabled) {
+								const cryptoFairFeedModule = await import(
+									"@/adapters/server/market-data/binance-deribit-fair-value-feed"
+								);
+								if (!current()) {
+									await marketSources.close();
+									return;
+								}
+								const binanceDeribitFairFeed = processSingleton(
+									POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
+									() =>
+										cryptoFairFeedModule.createBinanceDeribitFairValueFeed({
+											enabled: true,
+											logger: providerLog,
+											stateEventName: EVENT_NAMES.POLY_CRYPTO_FAIR_FEED_STATE,
+											resolveMarket: async (conditionId) =>
+												toExternalFairMarketInfo(
+													await readGammaMarket(conditionId).catch(() => null),
+												),
+										}),
+								);
+								if (!binanceDeribitFairFeedRegistered) {
+									binanceDeribitFairFeedRegistered = true;
+									_marketMakerQuoteStops.push(async () => {
+										binanceDeribitFairFeed.close();
+										clearProcessSingleton(
+											POLY_BINANCE_DERIBIT_FAIR_VALUE_FEED_KEY,
+										);
+									});
+								}
+								externalFairPort =
+									cryptoFairFeedModule.composeExternalFairPorts([
+										kalshiFairFeed,
+										binanceDeribitFairFeed,
+									]);
 							}
 						}
 						metarFeed = isRewardsUniverse
@@ -3385,10 +3447,10 @@ function createContainer(): Container {
 									logger: providerLog,
 									lane: resolvedLane.lane,
 									mode: laneVenue,
-									...(kalshiFairFeed
+									...(externalFairPort
 										? {
 												externalFair: {
-													port: kalshiFairFeed,
+													port: externalFairPort,
 													market: toExternalFairMarketInfo(market),
 												},
 											}

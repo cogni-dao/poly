@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	BINANCE_DERIBIT_SOURCE_ID,
+	type BinanceWsLike,
+	composeExternalFairPorts,
+	computeCryptoDigitalProb,
+	createBinanceDeribitFairValueFeed,
+	interpolateDeribitSurfaceIv,
+	parseBinanceBookTickerFrame,
+	parseCryptoDigitalMarket,
+	parseDeribitExpiryMs,
+	parseDeribitOptionSurface,
+} from "@/adapters/server/market-data/binance-deribit-fair-value-feed";
+import {
+	createMarketMakerFactsFeed,
+	type MarketMakerExternalFairFact,
+	type MarketMakerExternalFairMarketInfo,
+	type MarketMakerExternalFairPort,
+} from "@/features/algorithms/market-maker/runtime";
+import {
+	type MarketMakerV3Config,
+	planV3Intelligent,
+} from "@/features/algorithms/market-maker/v3-intelligent";
+
+const BASE_NOW_MS = Date.parse("2026-12-30T04:00:00Z");
+const EXPIRY_ISO = "2026-12-31T17:00:00Z";
+const EXPIRY_MS = Date.parse(EXPIRY_ISO);
+
+const BTC_DIGITAL_MARKET: MarketMakerExternalFairMarketInfo = {
+	conditionId: "0xbtc1",
+	eventSlug: "bitcoin-above-on-december-31",
+	marketSlug: "bitcoin-above-90000-on-december-31",
+	seriesSlug: "btc-daily",
+	eventTitle: "Bitcoin above ___ on December 31?",
+	marketTitle:
+		"Will the price of Bitcoin be above $90,000 on December 31, 2026?",
+	sportsMarketType: null,
+	outcomes: ["Yes", "No"],
+	gameStartMs: null,
+	endDate: EXPIRY_ISO,
+};
+
+const ETH_DIGITAL_INVERTED: MarketMakerExternalFairMarketInfo = {
+	conditionId: "0xeth1",
+	eventSlug: "ethereum-below-on-december-31",
+	marketSlug: "ethereum-below-3k-on-december-31",
+	seriesSlug: "eth-daily",
+	eventTitle: "Ethereum below ___ on December 31?",
+	marketTitle: "ETH below $3.5k on Dec 31, 2026, 12pm ET?",
+	sportsMarketType: null,
+	outcomes: ["No", "Yes"],
+	gameStartMs: null,
+	endDate: EXPIRY_ISO,
+};
+
+const NFL_MARKET: MarketMakerExternalFairMarketInfo = {
+	conditionId: "0xnfl1",
+	eventSlug: "nfl-buf-ne-2026-12-31",
+	marketSlug: "nfl-buf-ne-2026-12-31",
+	seriesSlug: "nfl",
+	eventTitle: "Bills vs. Patriots",
+	marketTitle: "Bills vs. Patriots",
+	sportsMarketType: "moneyline",
+	outcomes: ["Patriots", "Bills"],
+	gameStartMs: BASE_NOW_MS,
+	endDate: EXPIRY_ISO,
+};
+
+function makeFakeLogger() {
+	const infoLines: Record<string, unknown>[] = [];
+	const warnLines: Record<string, unknown>[] = [];
+	return {
+		infoLines,
+		warnLines,
+		info(obj: Record<string, unknown>) {
+			infoLines.push(obj);
+		},
+		warn(obj: Record<string, unknown>) {
+			warnLines.push(obj);
+		},
+	};
+}
+
+class FakeWebSocket implements BinanceWsLike {
+	readonly url: string;
+	readyState = 0;
+	closed = false;
+	private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+	constructor(url: string) {
+		this.url = url;
+	}
+
+	addEventListener(
+		type: "open" | "message" | "error" | "close",
+		listener: (event: unknown) => void,
+	): void {
+		let set = this.listeners.get(type);
+		if (!set) {
+			set = new Set();
+			this.listeners.set(type, set);
+		}
+		set.add(listener);
+	}
+
+	removeEventListener(
+		type: "open" | "message" | "error" | "close",
+		listener: (event: unknown) => void,
+	): void {
+		this.listeners.get(type)?.delete(listener);
+	}
+
+	emit(
+		type: "open" | "message" | "error" | "close",
+		event: unknown = {},
+	): void {
+		for (const listener of [...(this.listeners.get(type) ?? [])]) {
+			listener(event);
+		}
+	}
+
+	open(): void {
+		this.readyState = 1;
+		this.emit("open", {});
+	}
+
+	sendTicker(
+		symbol: "BTCUSDT" | "ETHUSDT",
+		bid: string,
+		ask: string,
+		bidQty = "2.0",
+		askQty = "2.0",
+	): void {
+		this.emit("message", {
+			data: JSON.stringify({
+				stream: `${symbol.toLowerCase()}@bookTicker`,
+				data: { s: symbol, b: bid, a: ask, B: bidQty, A: askQty },
+			}),
+		});
+	}
+
+	close(): void {
+		this.closed = true;
+		this.readyState = 3;
+	}
+}
+
+function makeDeribitPayload(
+	currency: "BTC" | "ETH",
+	opts?: { readonly ivPct?: number; readonly forward?: number },
+) {
+	const iv = opts?.ivPct ?? 60;
+	const fwd = opts?.forward ?? (currency === "BTC" ? 90_000 : 3_200);
+	const lowK = currency === "BTC" ? 85_000 : 3_000;
+	const highK = currency === "BTC" ? 95_000 : 3_500;
+	return {
+		result: [
+			{
+				instrument_name: `${currency}-31DEC26-${lowK}-P`,
+				underlying_price: fwd,
+				mark_iv: iv + 4,
+				creation_timestamp: BASE_NOW_MS,
+			},
+			{
+				instrument_name: `${currency}-31DEC26-${lowK}-C`,
+				underlying_price: fwd,
+				mark_iv: iv + 10,
+				creation_timestamp: BASE_NOW_MS - 1_000,
+			},
+			{
+				instrument_name: `${currency}-31DEC26-${fwd}-C`,
+				underlying_price: fwd,
+				mark_iv: iv,
+				creation_timestamp: BASE_NOW_MS,
+			},
+			{
+				instrument_name: `${currency}-31DEC26-${highK}-C`,
+				underlying_price: fwd,
+				mark_iv: iv + 2,
+				creation_timestamp: BASE_NOW_MS,
+			},
+			{
+				instrument_name: `${currency}-2JAN27-${fwd}-C`,
+				underlying_price: fwd,
+				mark_iv: iv + 5,
+				creation_timestamp: BASE_NOW_MS,
+			},
+		],
+	};
+}
+
+function makeJsonResponse(
+	body: unknown,
+	status = 200,
+	headers?: Record<string, string>,
+) {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: {
+			"content-type": "application/json",
+			...(headers ?? {}),
+		},
+	});
+}
+
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+describe("BinanceDeribitFairValueFeed pure parsers and pricing", () => {
+	it("parses valid BTC/ETH daily and hourly digital markets and rejects non-digital shapes", () => {
+		const btc = parseCryptoDigitalMarket(BTC_DIGITAL_MARKET);
+		expect(btc).toEqual({
+			conditionId: "0xbtc1",
+			symbol: "BTCUSDT",
+			currency: "BTC",
+			strike: 90_000,
+			direction: "above",
+			inverted: false,
+			expiryAtMs: EXPIRY_MS,
+		});
+
+		const eth = parseCryptoDigitalMarket(ETH_DIGITAL_INVERTED);
+		expect(eth).toEqual({
+			conditionId: "0xeth1",
+			symbol: "ETHUSDT",
+			currency: "ETH",
+			strike: 3_500,
+			direction: "below",
+			inverted: true,
+			expiryAtMs: EXPIRY_MS,
+		});
+
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will BTC be over $95k on Dec 31, 2026?",
+			})?.strike,
+		).toBe(95_000);
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will Bitcoin close under $88,500 on December 31, 2026?",
+			}),
+		).toMatchObject({ strike: 88_500, direction: "below" });
+
+		// Rejections
+		expect(parseCryptoDigitalMarket(NFL_MARKET)).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will Bitcoin reach $100,000 before January?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will Bitcoin dip to $80,000 on December 31?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will Bitcoin be between $88,000 and $92,000 on Dec 31?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Bitcoin up or down on December 31?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will BTC ETF inflows be above $500m on Dec 31?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				marketTitle: "Will BTC dominance be above 55% on Dec 31?",
+			}),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({ ...BTC_DIGITAL_MARKET, endDate: null }),
+		).toBeNull();
+		expect(
+			parseCryptoDigitalMarket({
+				...BTC_DIGITAL_MARKET,
+				outcomes: ["Up", "Down"],
+			}),
+		).toBeNull();
+	});
+
+	it("parses Binance bookTicker micro-price and rejects malformed/crossed frames", () => {
+		const frame = JSON.stringify({
+			stream: "btcusdt@bookTicker",
+			data: { s: "BTCUSDT", b: "90000", a: "90010", B: "3", A: "1" },
+		});
+		const parsed = parseBinanceBookTickerFrame(frame);
+		expect(parsed).toEqual({
+			symbol: "BTCUSDT",
+			bestBid: 90_000,
+			bestAsk: 90_010,
+			microPrice: 90_007.5,
+		});
+		expect(
+			parseBinanceBookTickerFrame(
+				JSON.stringify({ s: "ETHUSDT", b: "3200", a: "3202" }),
+			),
+		).toEqual({
+			symbol: "ETHUSDT",
+			bestBid: 3_200,
+			bestAsk: 3_202,
+			microPrice: 3_201,
+		});
+		expect(
+			parseBinanceBookTickerFrame(
+				JSON.stringify({ s: "SOLUSDT", b: "150", a: "151" }),
+			),
+		).toBeNull();
+		expect(
+			parseBinanceBookTickerFrame(
+				JSON.stringify({ s: "BTCUSDT", b: "90020", a: "90010" }),
+			),
+		).toBeNull();
+		expect(parseBinanceBookTickerFrame("not-json")).toBeNull();
+	});
+
+	it("validates Deribit expiries, selects OTM surface points, and interpolates IV cleanly", () => {
+		expect(parseDeribitExpiryMs("31DEC26")).toBe(
+			Date.parse("2026-12-31T08:00:00Z"),
+		);
+		expect(parseDeribitExpiryMs("31FEB27")).toBeNull();
+		expect(parseDeribitExpiryMs("0JAN27")).toBeNull();
+
+		const surface = parseDeribitOptionSurface(
+			makeDeribitPayload("BTC"),
+			"BTC",
+			BASE_NOW_MS,
+		);
+		if (!surface) throw new Error("expected BTC surface");
+		// Strike 85_000 picks P (iv=0.64) rather than C (iv=0.70)
+		expect(surface.slices[0]?.points[0]).toEqual({
+			strike: 85_000,
+			iv: 0.64,
+		});
+		const interp = interpolateDeribitSurfaceIv(
+			surface,
+			90_000,
+			Date.parse("2027-01-01T08:00:00Z"),
+			BASE_NOW_MS,
+		);
+		if (interp === null) throw new Error("expected interpolated IV");
+		expect(interp).toBeGreaterThan(0.6);
+		expect(interp).toBeLessThan(0.65);
+
+		// Calendar inversion falls back to nearest expiry flat IV without returning NaN.
+		const invertedSurface = parseDeribitOptionSurface(
+			{
+				result: [
+					{
+						instrument_name: "BTC-31DEC26-90000-C",
+						underlying_price: 90_000,
+						mark_iv: 120,
+						creation_timestamp: BASE_NOW_MS,
+					},
+					{
+						instrument_name: "BTC-2JAN27-90000-C",
+						underlying_price: 90_000,
+						mark_iv: 30,
+						creation_timestamp: BASE_NOW_MS,
+					},
+				],
+			},
+			"BTC",
+			BASE_NOW_MS,
+		);
+		if (!invertedSurface) throw new Error("expected inverted surface");
+		expect(
+			interpolateDeribitSurfaceIv(
+				invertedSurface,
+				90_000,
+				Date.parse("2026-12-31T12:00:00Z"),
+				BASE_NOW_MS,
+			),
+		).toBeCloseTo(1.2, 6);
+	});
+
+	it("preserves digital probability symmetry, orientation, monotonicity, and strict interior clamps", () => {
+		const above = computeCryptoDigitalProb({
+			spot: 91_000,
+			strike: 90_000,
+			sigmaAnn: 0.6,
+			tYears: 1 / 365,
+			direction: "above",
+			inverted: false,
+		});
+		const below = computeCryptoDigitalProb({
+			spot: 91_000,
+			strike: 90_000,
+			sigmaAnn: 0.6,
+			tYears: 1 / 365,
+			direction: "below",
+			inverted: false,
+		});
+		const invertedAbove = computeCryptoDigitalProb({
+			spot: 91_000,
+			strike: 90_000,
+			sigmaAnn: 0.6,
+			tYears: 1 / 365,
+			direction: "above",
+			inverted: true,
+		});
+		if (above === null || below === null || invertedAbove === null) {
+			throw new Error("expected valid probabilities");
+		}
+		expect(above + below).toBeCloseTo(1, 10);
+		expect(above + invertedAbove).toBeCloseTo(1, 10);
+
+		const higherSpot = computeCryptoDigitalProb({
+			spot: 93_000,
+			strike: 90_000,
+			sigmaAnn: 0.6,
+			tYears: 1 / 365,
+			direction: "above",
+			inverted: false,
+		});
+		if (higherSpot === null) throw new Error("expected higherSpot probability");
+		expect(higherSpot).toBeGreaterThan(above);
+		expect(
+			computeCryptoDigitalProb({
+				spot: 1_000_000,
+				strike: 90_000,
+				sigmaAnn: 0.1,
+				tYears: 1 / 365,
+				direction: "above",
+				inverted: false,
+			}),
+		).toBe(1 - 1e-4);
+	});
+});
+
+describe("BinanceDeribitFairValueFeed lifecycle and integration", () => {
+	it("stays completely disabled with zero WS/REST/resolve calls when enabled is omitted or false", () => {
+		const logger = makeFakeLogger();
+		const wsFactory = vi.fn(() => new FakeWebSocket("wss://unused"));
+		const fetchImpl = vi.fn();
+		const resolveMarket = vi.fn(async () => BTC_DIGITAL_MARKET);
+
+		const feed = createBinanceDeribitFairValueFeed({
+			logger,
+			webSocketFactory: wsFactory,
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+			resolveMarket,
+		});
+		expect(feed.getState()).toBe("disabled");
+		expect(logger.infoLines).toEqual([
+			expect.objectContaining({
+				state: "disabled",
+				symbol_count: 0,
+				reconnect_attempt: 0,
+				error_code: "disabled_by_config",
+			}),
+		]);
+		const sub = feed.register("0xbtc1", null, () => {});
+		expect(sub.current()).toBeNull();
+		expect(wsFactory).not.toHaveBeenCalled();
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(resolveMarket).not.toHaveBeenCalled();
+		sub.stop();
+		feed.close();
+	});
+
+	it("opens lazily only for crypto digital markets, emits facts, enforces liveness & fail-closed rules, and closes on empty", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		const fetchImpl = vi.fn(async () =>
+			makeJsonResponse(makeDeribitPayload("BTC")),
+		);
+		const logger = makeFakeLogger();
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			maxIvAgeMs: 120_000,
+			wsIdleTimeoutMs: 10_000,
+			deribitPollMs: 60_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+		});
+
+		// Sports market opens zero sockets or REST requests.
+		const sportsSub = feed.register("0xnfl1", NFL_MARKET, () => {});
+		expect(sportsSub.current()).toBeNull();
+		expect(sockets).toHaveLength(0);
+		expect(fetchImpl).not.toHaveBeenCalled();
+
+		const updates: number[] = [];
+		const btcSub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, (ts) => {
+			updates.push(ts);
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sockets).toHaveLength(1);
+		expect(sockets[0]?.url).toContain("btcusdt@bookTicker");
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected first socket");
+		ws.open();
+		expect(feed.getState()).toBe("live");
+
+		ws.sendTicker("BTCUSDT", "90495", "90505");
+		const fact1 = btcSub.current();
+		if (!fact1) throw new Error("expected initial fact");
+		expect(fact1.sourceId).toBe(BINANCE_DERIBIT_SOURCE_ID);
+		expect(fact1.sigmaModel).toBeNull();
+		expect(fact1.observedAtMs).toBe(nowMs);
+		expect(updates).toHaveLength(1);
+
+		// Quiet same-price frame advances observedAtMs without emitting a duplicate push.
+		nowMs += 2_000;
+		ws.sendTicker("BTCUSDT", "90495", "90505");
+		expect(btcSub.current()?.observedAtMs).toBe(nowMs);
+		expect(updates).toHaveLength(1);
+
+		// Large move emits synchronously.
+		nowMs += 500;
+		ws.sendTicker("BTCUSDT", "92000", "92010");
+		expect(btcSub.current()?.pStar).toBeGreaterThan(fact1.pStar);
+		expect(updates).toHaveLength(2);
+
+		// WS close triggers reconnect fail-closed.
+		ws.emit("close", {});
+		expect(feed.getState()).toBe("reconnecting");
+		expect(btcSub.current()).toBeNull();
+
+		// Reconnect after 1s backoff (jitter=0).
+		nowMs += 1_000;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(sockets.length).toBeGreaterThanOrEqual(2);
+		const ws2 = sockets[sockets.length - 1];
+		if (!ws2) throw new Error("expected reconnect socket");
+		ws2.open();
+		ws2.sendTicker("BTCUSDT", "91000", "91010");
+		expect(btcSub.current()).not.toBeNull();
+
+		// Idle timeout fails closed.
+		nowMs += 10_000;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(feed.getState()).toBe("reconnecting");
+		expect(btcSub.current()).toBeNull();
+
+		// Stale Deribit IV (> maxIvAgeMs) fails closed even while WS is live with fresh spot.
+		nowMs += 130_000;
+		const ws3 = sockets[sockets.length - 1];
+		if (!ws3) throw new Error("expected post-idle socket");
+		ws3.open();
+		ws3.sendTicker("BTCUSDT", "91000", "91010");
+		expect(btcSub.current()).toBeNull();
+
+		// Stopping last sub closes socket and transitions disabled.
+		btcSub.stop();
+		sportsSub.stop();
+		expect(feed.getState()).toBe("disabled");
+		expect(sockets.every((s) => s.closed)).toBe(true);
+		feed.close();
+	});
+
+	it("backs off on Deribit 429 Retry-After, fails closed on oversized body, and fails closed past expiry", async () => {
+		vi.useFakeTimers();
+		let nowMs = BASE_NOW_MS;
+		const sockets: FakeWebSocket[] = [];
+		let callCount = 0;
+		const fetchImpl = vi.fn(async () => {
+			callCount += 1;
+			if (callCount === 1) {
+				return makeJsonResponse({ error: "rate_limited" }, 429, {
+					"retry-after": "5",
+				});
+			}
+			if (callCount === 2) {
+				return new Response("x".repeat(2 * 1024 * 1024 + 16), {
+					status: 200,
+					headers: { "content-length": String(2 * 1024 * 1024 + 16) },
+				});
+			}
+			return makeJsonResponse(makeDeribitPayload("BTC"));
+		});
+		const logger = makeFakeLogger();
+
+		const feed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger,
+			now: () => nowMs,
+			random: () => 0,
+			registerCoalesceMs: 0,
+			deribitPollMs: 5_000,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: fetchImpl as unknown as typeof fetch,
+		});
+
+		const sub = feed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected socket");
+		ws.open();
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()).toBeNull();
+		expect(logger.warnLines).toContainEqual(
+			expect.objectContaining({
+				error_code: "deribit_429",
+				retry_after_ms: 5_000,
+			}),
+		);
+
+		// Retry-After backoff fires -> oversized body rejected cleanly.
+		nowMs += 5_000;
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(sub.current()).toBeNull();
+		expect(logger.warnLines).toContainEqual(
+			expect.objectContaining({
+				error_code: "deribit_response_too_large",
+			}),
+		);
+
+		// Next poll succeeds -> live fact emitted.
+		nowMs += 5_000;
+		await vi.advanceTimersByTimeAsync(5_000);
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+		expect(sub.current()).not.toBeNull();
+
+		// Past market expiry -> fails closed.
+		nowMs = EXPIRY_MS;
+		expect(sub.current()).toBeNull();
+		sub.stop();
+		feed.close();
+	});
+
+	it("composes Kalshi and Binance/Deribit ports without crosstalk and feeds planV3Intelligent at scale=100 and scale=1000", async () => {
+		vi.useFakeTimers();
+		const nowMs = BASE_NOW_MS;
+		const kalshiFact: MarketMakerExternalFairFact = {
+			pStar: 0.54,
+			sigmaModel: null,
+			observedAtMs: nowMs,
+			sourceId: "kalshi_orderbook:orderbook_delta",
+		};
+		const kalshiStub: MarketMakerExternalFairPort = {
+			register(cid) {
+				return {
+					current: () => (cid === "0xnfl1" ? kalshiFact : null),
+					stop: () => {},
+				};
+			},
+		};
+		const sockets: FakeWebSocket[] = [];
+		const cryptoFeed = createBinanceDeribitFairValueFeed({
+			enabled: true,
+			logger: makeFakeLogger(),
+			now: () => nowMs,
+			registerCoalesceMs: 0,
+			webSocketFactory: (url) => {
+				const ws = new FakeWebSocket(url);
+				sockets.push(ws);
+				return ws;
+			},
+			fetchImpl: vi.fn(async () =>
+				makeJsonResponse(makeDeribitPayload("BTC")),
+			) as unknown as typeof fetch,
+		});
+
+		const composed = composeExternalFairPorts([kalshiStub, cryptoFeed]);
+		const nflSub = composed.register("0xnfl1", NFL_MARKET, () => {});
+		const btcSub = composed.register("0xbtc1", BTC_DIGITAL_MARKET, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		if (!ws) throw new Error("expected composed crypto socket");
+		ws.open();
+		ws.sendTicker("BTCUSDT", "90000", "90010");
+
+		expect(nflSub.current()).toEqual(kalshiFact);
+		const btcFact = btcSub.current();
+		if (!btcFact) throw new Error("expected BTC fact");
+		expect(btcFact.sourceId).toBe(BINANCE_DERIBIT_SOURCE_ID);
+		expect(btcFact.pStar).toBeGreaterThan(0.4);
+		expect(btcFact.pStar).toBeLessThan(0.6);
+
+		const cfg: MarketMakerV3Config = {
+			engineVersion: "v3",
+			pairSum: 0.99,
+			levels: 1,
+			sizeShares: 5,
+			maxSpreadCents: 20,
+			inventoryCapShares: 15,
+			marketCapUsd: 25,
+			realizedLegCap: true,
+			entryPhase: "always_open_until_expiry",
+			maxFeedAgeMs: 1_000,
+			gamma: 0.5,
+			skewMaxLogit: 0.45,
+			queueCostCents: 0,
+			adverseFreezeCents: 0,
+			sellUnwindEnabled: false,
+		};
+
+		for (const tickSize of [0.01, 0.001]) {
+			const plan = planV3Intelligent(
+				{
+					conditionId: "0xbtc1",
+					nowMs,
+					tokens: [
+						{
+							tokenId: "yes",
+							outcome: "Yes",
+							book: {
+								bestBid: 0.46,
+								bestAsk: 0.54,
+								observedAtMs: nowMs,
+							},
+							metadata: {
+								tickSize,
+								minOrderShares: 5,
+								acceptingOrders: true,
+								observedAtMs: nowMs,
+							},
+						},
+						{
+							tokenId: "no",
+							outcome: "No",
+							book: {
+								bestBid: 0.46,
+								bestAsk: 0.54,
+								observedAtMs: nowMs,
+							},
+							metadata: {
+								tickSize,
+								minOrderShares: 5,
+								acceptingOrders: true,
+								observedAtMs: nowMs,
+							},
+						},
+					],
+					account: {
+						observedAtMs: nowMs,
+						holdings: [],
+						foreignExposure: [],
+					},
+					game: null,
+					ownOrders: [],
+					endDateMs: EXPIRY_MS,
+					externalFair: btcFact,
+				},
+				cfg,
+			);
+			expect(plan.status).toBe("quoted");
+			expect(plan.reason).toBe("quoted_v3_normal");
+			expect(plan.diagnostics.sourceId).toBe(BINANCE_DERIBIT_SOURCE_ID);
+		}
+
+		// Verify createMarketMakerFactsFeed forwards the composed externalFair fact cleanly.
+		const factsFeed = createMarketMakerFactsFeed({
+			assignment: {
+				assignmentId: "a-crypto",
+				billingAccountId: "b-crypto",
+				createdByUserId: "u-crypto",
+				conditionId: "0xbtc1",
+				tokens: [
+					{ tokenId: "yes", outcome: "Yes" },
+					{ tokenId: "no", outcome: "No" },
+				],
+				config: cfg,
+			},
+			books: {
+				subscribe: () => () => {},
+				current: () => null,
+			},
+			readMetadata: async () => ({
+				tickSize: 0.01,
+				minOrderShares: 5,
+				acceptingOrders: true,
+				observedAtMs: nowMs,
+			}),
+			readGame: async () => null,
+			wallNow: () => nowMs,
+			logger: {
+				debug: () => {},
+				info: () => {},
+				warn: () => {},
+				error: () => {},
+				child() {
+					return this;
+				},
+			},
+			externalFair: {
+				port: composed,
+				market: BTC_DIGITAL_MARKET,
+			},
+		});
+		expect(factsFeed.current()?.externalFair).toEqual(btcFact);
+		factsFeed.stop();
+
+		nflSub.stop();
+		btcSub.stop();
+		cryptoFeed.close();
+	});
+});
