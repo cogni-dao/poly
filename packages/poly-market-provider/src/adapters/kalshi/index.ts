@@ -70,6 +70,7 @@ export {
   type KalshiWsClientConfig,
   type KalshiWsFactory,
   type KalshiWsLike,
+  type KalshiWsLiveness,
   type KalshiWsResyncReason,
   type KalshiWsStateEvent,
   MAX_KALSHI_SUBSCRIBED_TICKERS,

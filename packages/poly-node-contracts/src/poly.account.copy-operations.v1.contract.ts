@@ -203,6 +203,70 @@ export type PolyAccountRecentAttemptsOwnerQuery = z.infer<
   typeof PolyAccountRecentAttemptsOwnerQuerySchema
 >;
 
+/**
+ * Whether a mark price / market resolution is ON FILE for this attempt's token.
+ * Availability only — this capability reports whether the fact exists and when
+ * it was observed, and never invents a price for an unpriced token.
+ */
+export const PolyAttemptMarkSchema = z.discriminatedUnion("availability", [
+  z.object({
+    availability: z.literal("available"),
+    price: z.number().nonnegative(),
+    observed_at: IsoTimestampSchema,
+  }),
+  z.object({
+    availability: z.literal("unavailable"),
+    reason: z.enum(["no_mark_on_file", "no_token_id_on_attempt"]),
+  }),
+]);
+export type PolyAttemptMark = z.infer<typeof PolyAttemptMarkSchema>;
+
+export const PolyAttemptOutcomeResolutionSchema = z.discriminatedUnion(
+  "availability",
+  [
+    z.object({
+      availability: z.literal("resolved"),
+      resolution: z.enum(["winner", "loser", "unknown"]),
+      payout: z.number().nullable(),
+      resolved_at: IsoTimestampSchema.nullable(),
+    }),
+    z.object({
+      availability: z.literal("unavailable"),
+      reason: z.enum(["market_unresolved", "no_token_id_on_attempt"]),
+    }),
+  ],
+);
+export type PolyAttemptOutcomeResolution = z.infer<
+  typeof PolyAttemptOutcomeResolutionSchema
+>;
+
+export const PolyAttemptMarkout60sSchema = z.discriminatedUnion(
+  "availability",
+  [
+    z.object({
+      availability: z.literal("available"),
+      horizon_sec: z.literal(60),
+      side: z.enum(["BUY", "SELL"]),
+      fill_price: z.number().nonnegative(),
+      mid_60s: z.number().gt(0).lt(1),
+      markout_cents: z.number().finite(),
+      observed_at: IsoTimestampSchema,
+      source: z.literal("decision_book_top"),
+    }),
+    z.object({
+      availability: z.literal("unavailable"),
+      reason: z.enum([
+        "no_filled_leg",
+        "multi_token_fill_ambiguous",
+        "horizon_incomplete",
+        "no_mid_at_60s",
+        "snapshot_expired",
+      ]),
+    }),
+  ],
+);
+export type PolyAttemptMarkout60s = z.infer<typeof PolyAttemptMarkout60sSchema>;
+
 export const PolyAttemptQuoteLegSchema = z.object({
   token_id: z.string(),
   outcome: z.string().nullable(),
@@ -210,6 +274,8 @@ export const PolyAttemptQuoteLegSchema = z.object({
   limit_price: z.number().nonnegative(),
   shares: z.number().nonnegative(),
   size_usdc: z.number().nonnegative(),
+  mark: PolyAttemptMarkSchema.optional(),
+  outcome_resolution: PolyAttemptOutcomeResolutionSchema.optional(),
 });
 export type PolyAttemptQuoteLeg = z.infer<typeof PolyAttemptQuoteLegSchema>;
 
@@ -276,39 +342,6 @@ export const PolyAttemptExecutedSchema = z.discriminatedUnion("availability", [
   }),
 ]);
 
-/**
- * Whether a mark price / market resolution is ON FILE for this attempt's token.
- * Availability only — this capability reports whether the fact exists and when
- * it was observed, and never invents a price for an unpriced token.
- */
-export const PolyAttemptMarkSchema = z.discriminatedUnion("availability", [
-  z.object({
-    availability: z.literal("available"),
-    price: z.number().nonnegative(),
-    observed_at: IsoTimestampSchema,
-  }),
-  z.object({
-    availability: z.literal("unavailable"),
-    reason: z.enum(["no_mark_on_file", "no_token_id_on_attempt"]),
-  }),
-]);
-
-export const PolyAttemptOutcomeResolutionSchema = z.discriminatedUnion(
-  "availability",
-  [
-    z.object({
-      availability: z.literal("resolved"),
-      resolution: z.enum(["winner", "loser", "unknown"]),
-      payout: z.number().nullable(),
-      resolved_at: IsoTimestampSchema.nullable(),
-    }),
-    z.object({
-      availability: z.literal("unavailable"),
-      reason: z.enum(["market_unresolved", "no_token_id_on_attempt"]),
-    }),
-  ],
-);
-
 export const PolyCopyTradeAttemptSchema = z.object({
   /** The decision row's uuid. Stable, and half of the keyset cursor. */
   attempt_id: z.string().uuid(),
@@ -358,6 +391,7 @@ export const PolyCopyTradeAttemptSchema = z.object({
   executed: PolyAttemptExecutedSchema,
   mark: PolyAttemptMarkSchema,
   outcome_resolution: PolyAttemptOutcomeResolutionSchema,
+  markout_60s: PolyAttemptMarkout60sSchema.optional(),
 });
 export type PolyCopyTradeAttempt = z.infer<typeof PolyCopyTradeAttemptSchema>;
 

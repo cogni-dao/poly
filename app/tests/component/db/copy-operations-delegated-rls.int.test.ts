@@ -940,6 +940,7 @@ describe("copy-operations delegated RLS", () => {
         "mark",
         "market_id",
         "market_title",
+        "markout_60s",
         "mode",
         "outcome_label",
         "outcome_resolution",

@@ -5,9 +5,9 @@
  * Module: `@cogni/poly-market-provider/adapters/kalshi/kalshi-ws.client`
  * Purpose: Strictly read-only Kalshi WS v2 stream client (`ticker` or
  *   `orderbook_delta`) implementing exact `id` / `sid` / `update_subscription`
- *   / `unsubscribe` protocol over `globalThis.WebSocket(url, { headers })` or
- *   an injected socket with optional RFC 6455 `.ping()`/`pong`.
- * Scope: Subpath export only (imports `signKalshiRequest` which uses
+ *   / `unsubscribe` protocol over `ws` (Node RFC 6455 `.ping()`/`.on("pong")`/
+ *   `.terminate()`) or an injected socket with optional RFC 6455 ping/pong.
+ * Scope: Subpath export only (imports `ws` and `signKalshiRequest` which uses
  *   `node:crypto` — NEVER re-exported from root barrel). Zero env vars.
  * Invariants:
  *   - READ_ONLY: only emits `subscribe`, `update_subscription`, `unsubscribe`.
@@ -21,6 +21,7 @@
  * @public
  */
 
+import NodeWebSocket from "ws";
 import type {
 	VenueQuoteUpdateListener,
 	VenueStreamPort,
@@ -39,6 +40,9 @@ const ORDERBOOK_IDLE_WATCHDOG_MS = 60_000;
 const TICKER_NO_PING_IDLE_WATCHDOG_MS = 120_000;
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
+const ORDERBOOK_KEEPALIVE_INTERVAL_MS = 2_000;
+const ORDERBOOK_PONG_TIMEOUT_MS = 2_000;
+const MIN_KEEPALIVE_MS = 500;
 const UPDATE_ACK_TIMEOUT_MS = 5_000;
 const UPDATE_ERROR_COOLDOWN_MS = 5_000;
 const RESYNC_FALLBACK_TIMEOUT_MS = 2_000;
@@ -52,6 +56,11 @@ export type KalshiWsResyncReason =
 	| "socket_error"
 	| "empty_subscriptions";
 
+export interface KalshiWsLiveness {
+	readonly connectionEpoch: number;
+	readonly lastLiveAtMs: number;
+}
+
 export interface KalshiOrderbookFrame {
 	readonly type: "orderbook_snapshot" | "orderbook_delta";
 	readonly marketTicker: string;
@@ -60,13 +69,16 @@ export interface KalshiOrderbookFrame {
 	readonly msg: Readonly<Record<string, unknown>>;
 	readonly rawFrame: Readonly<Record<string, unknown>>;
 	readonly receiptTimeMs: number;
+	readonly connectionEpoch?: number;
 }
 
 export interface KalshiWsLike {
 	readonly readyState: number;
 	send(data: string): void;
 	close(code?: number, reason?: string): void;
+	terminate?(): void;
 	ping?(): void;
+	on?(event: "pong", listener: () => void): void;
 	addEventListener(
 		type: "open" | "message" | "error" | "close",
 		listener: (event: unknown) => void,
@@ -148,12 +160,7 @@ function defaultWebSocketFactory(
 	url: string,
 	headers: Record<string, string>,
 ): KalshiWsLike {
-	// Narrow cast avoids DOM lib collapsing Node/undici WebSocketInit to `{}`.
-	const WsCtor = globalThis.WebSocket as unknown as new (
-		wsUrl: string,
-		init: { headers: Record<string, string> },
-	) => KalshiWsLike;
-	return new WsCtor(url, { headers });
+	return new NodeWebSocket(url, { headers }) as unknown as KalshiWsLike;
 }
 
 function parseOptionalFloat(raw: unknown): number | null {
@@ -232,6 +239,8 @@ export class KalshiWsClient implements VenueStreamPort {
 	private pingTimer: ReturnType<typeof setInterval> | null = null;
 	private pongTimer: ReturnType<typeof setTimeout> | null = null;
 	private pendingCloseCode: string | null = null;
+	private connectionEpoch = 0;
+	private lastLiveAtMs: number | null = null;
 
 	private nextCmdId = 1;
 	private sid: number | null = null;
@@ -276,13 +285,21 @@ export class KalshiWsClient implements VenueStreamPort {
 			INITIAL_BACKOFF_MS,
 			config.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS,
 		);
+		const defaultKeepaliveMs =
+			this.channel === "orderbook_delta"
+				? ORDERBOOK_KEEPALIVE_INTERVAL_MS
+				: DEFAULT_KEEPALIVE_INTERVAL_MS;
+		const defaultPongTimeoutMs =
+			this.channel === "orderbook_delta"
+				? ORDERBOOK_PONG_TIMEOUT_MS
+				: DEFAULT_PONG_TIMEOUT_MS;
 		this.keepaliveIntervalMs = Math.max(
-			1_000,
-			config.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS,
+			MIN_KEEPALIVE_MS,
+			config.keepaliveIntervalMs ?? defaultKeepaliveMs,
 		);
 		this.pongTimeoutMs = Math.max(
-			1_000,
-			config.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS,
+			MIN_KEEPALIVE_MS,
+			config.pongTimeoutMs ?? defaultPongTimeoutMs,
 		);
 		this.now = config.now ?? (() => Date.now());
 		this.random = config.random ?? (() => Math.random());
@@ -294,6 +311,25 @@ export class KalshiWsClient implements VenueStreamPort {
 
 	getState(): VenueStreamState {
 		return this.state;
+	}
+
+	getLiveness(): KalshiWsLiveness | null {
+		if (
+			this.stopped ||
+			this.state !== "live" ||
+			this.socket === null ||
+			this.socket.readyState !== 1 ||
+			this.sid === null ||
+			this.resyncingSid !== null ||
+			this.pendingCloseCode !== null ||
+			this.lastLiveAtMs === null
+		) {
+			return null;
+		}
+		return {
+			connectionEpoch: this.connectionEpoch,
+			lastLiveAtMs: this.lastLiveAtMs,
+		};
 	}
 
 	getSnapshot(venueMarketId: string): VenueTickerUpdate | null {
@@ -362,6 +398,7 @@ export class KalshiWsClient implements VenueStreamPort {
 	stop(): void {
 		this.stopped = true;
 		this.pendingCloseCode = null;
+		this.lastLiveAtMs = null;
 		this.seqGapTimesMs = [];
 		this.clearTimers();
 		const sock = this.socket;
@@ -498,6 +535,23 @@ export class KalshiWsClient implements VenueStreamPort {
 		this.subscribedTickers.clear();
 	}
 
+	private closeOrTerminate(
+		sock: KalshiWsLike,
+		code: number,
+		reason: string,
+		forceTerminate: boolean,
+	): void {
+		try {
+			if (forceTerminate && typeof sock.terminate === "function") {
+				sock.terminate();
+			} else {
+				sock.close(code, reason);
+			}
+		} catch {
+			// Force disconnect handling on next cycle.
+		}
+	}
+
 	private startKeepalive(sock: KalshiWsLike): void {
 		if (typeof sock.ping !== "function") return;
 		if (this.pingTimer) {
@@ -512,11 +566,8 @@ export class KalshiWsClient implements VenueStreamPort {
 					this.pongTimer = null;
 					if (!this.stopped && this.socket === sock) {
 						this.pendingCloseCode = "pong_timeout";
-						try {
-							sock.close(4000, "pong_timeout");
-						} catch {
-							// Force disconnect handling on next cycle.
-						}
+						this.lastLiveAtMs = null;
+						this.closeOrTerminate(sock, 4000, "pong_timeout", true);
 					}
 				}, this.pongTimeoutMs);
 				this.pongTimer.unref?.();
@@ -543,11 +594,8 @@ export class KalshiWsClient implements VenueStreamPort {
 			this.idleTimer = null;
 			if (!this.stopped && this.socket) {
 				this.pendingCloseCode = "idle_watchdog";
-				try {
-					this.socket.close(4000, "idle_watchdog");
-				} catch {
-					// Force disconnect handling on next cycle.
-				}
+				this.lastLiveAtMs = null;
+				this.closeOrTerminate(this.socket, 4000, "idle_watchdog", true);
 			}
 		}, timeoutMs);
 		this.idleTimer.unref?.();
@@ -573,6 +621,7 @@ export class KalshiWsClient implements VenueStreamPort {
 		if (this.stopped || this.socket) return;
 		this.clearTimers();
 		this.resetSubscriptionState();
+		this.lastLiveAtMs = null;
 		this.setState(
 			this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
 			null,
@@ -591,6 +640,8 @@ export class KalshiWsClient implements VenueStreamPort {
 		sock.addEventListener("open", () => {
 			if (this.socket !== sock || this.stopped) return;
 			this.pendingCloseCode = null;
+			this.connectionEpoch += 1;
+			this.lastLiveAtMs = null;
 			this.reconnectAttempt = 0;
 			this.setState("live", null);
 			this.reconcileSubscriptions();
@@ -599,21 +650,30 @@ export class KalshiWsClient implements VenueStreamPort {
 		});
 
 		if (typeof sock.ping === "function") {
-			try {
-				(
-					sock as {
-						addEventListener: (
-							type: string,
-							listener: (event: unknown) => void,
-						) => void;
-					}
-				).addEventListener("pong", () => {
-					if (this.socket !== sock || this.stopped) return;
-					this.clearPongTimer();
-					this.resetIdleWatchdog();
-				});
-			} catch {
-				// Ignore sockets that expose ping() without DOM-style "pong" events.
+			const onPong = () => {
+				if (this.socket !== sock || this.stopped) return;
+				this.clearPongTimer();
+				this.resetIdleWatchdog();
+				if (this.pendingCloseCode === null && this.resyncingSid === null) {
+					this.lastLiveAtMs = this.now();
+				}
+			};
+			if (typeof sock.on === "function") {
+				// ws v8 EventTarget.addEventListener silently ignores "pong"; bind via EventEmitter.
+				sock.on("pong", onPong);
+			} else {
+				try {
+					(
+						sock as {
+							addEventListener: (
+								type: string,
+								listener: (event: unknown) => void,
+							) => void;
+						}
+					).addEventListener("pong", onPong);
+				} catch {
+					// Ignore sockets that expose ping() without DOM-style "pong" events.
+				}
 			}
 		}
 
@@ -632,6 +692,7 @@ export class KalshiWsClient implements VenueStreamPort {
 
 		sock.addEventListener("error", () => {
 			if (this.socket !== sock || this.stopped) return;
+			this.lastLiveAtMs = null;
 			this.setState("error", "ws_error");
 			this.onResync?.("socket_error");
 		});
@@ -640,6 +701,7 @@ export class KalshiWsClient implements VenueStreamPort {
 			if (this.socket !== sock) return;
 			const pending = this.pendingCloseCode;
 			this.pendingCloseCode = null;
+			this.lastLiveAtMs = null;
 			this.socket = null;
 			this.resetSubscriptionState();
 			this.clearTimers();
@@ -704,6 +766,7 @@ export class KalshiWsClient implements VenueStreamPort {
 
 		const oldSid = this.sid;
 		const sock = this.socket;
+		this.lastLiveAtMs = null;
 		if (
 			oldSid === null ||
 			sock === null ||
@@ -777,6 +840,7 @@ export class KalshiWsClient implements VenueStreamPort {
 		}
 
 		if (this.desiredTickers.size === 0) {
+			this.lastLiveAtMs = null;
 			this.sendCommand({
 				id: this.nextCmdId++,
 				cmd: "unsubscribe",
@@ -894,6 +958,9 @@ export class KalshiWsClient implements VenueStreamPort {
 		}
 
 		if (frame.type === "ok") {
+			if (this.resyncingSid === null) {
+				this.lastLiveAtMs = this.now();
+			}
 			const matchingUpdate =
 				this.pendingUpdate !== null && frameId === this.pendingUpdate.id
 					? this.pendingUpdate
@@ -951,6 +1018,7 @@ export class KalshiWsClient implements VenueStreamPort {
 			if (ackSid !== null) {
 				this.sid = ackSid;
 				this.lastSeq = null;
+				this.lastLiveAtMs = this.now();
 				this.reconcileSubscriptions();
 			}
 			return;
@@ -1064,6 +1132,8 @@ export class KalshiWsClient implements VenueStreamPort {
 					? msg.market_ticker.trim().toUpperCase()
 					: "";
 			if (!marketTicker) return;
+			const receiptTimeMs = this.now();
+			this.lastLiveAtMs = receiptTimeMs;
 			try {
 				this.onOrderbookFrame?.({
 					type: frame.type,
@@ -1072,7 +1142,8 @@ export class KalshiWsClient implements VenueStreamPort {
 					seq,
 					msg,
 					rawFrame: frame as Readonly<Record<string, unknown>>,
-					receiptTimeMs: this.now(),
+					receiptTimeMs,
+					connectionEpoch: this.connectionEpoch,
 				});
 			} catch {
 				// Isolate listener failures.
@@ -1119,6 +1190,7 @@ export class KalshiWsClient implements VenueStreamPort {
 			liquidityUsd,
 			asOfMs,
 		};
+		this.lastLiveAtMs = this.now();
 		this.latestQuotes.set(ticker, update);
 		for (const listener of this.listeners) {
 			try {

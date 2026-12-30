@@ -3,6 +3,7 @@
 
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import {
 	KalshiWsClient,
 	type KalshiWsLike,
@@ -303,6 +304,240 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 		client.subscribeTickers(["T1"]);
 		vi.advanceTimersByTime(60);
 		expect(sockets[0]?.closed[0]).toMatchObject({ code: 4000 });
+		client.stop();
+		vi.useRealTimers();
+	});
+
+	it("sends RFC 6455 pings every 2s on orderbook_delta, binds .on('pong'), tracks getLiveness(), and terminates on missed pong", () => {
+		vi.useFakeTimers();
+		let nowMs = 1_798_265_000_000;
+		class FakeNodeWs extends FakeWs {
+			pings = 0;
+			terminated = 0;
+			private readonly pongHandlers: (() => void)[] = [];
+
+			ping(): void {
+				this.pings += 1;
+			}
+
+			terminate(): void {
+				this.terminated += 1;
+				this.readyState = 3;
+				this.emit("close", { code: 1006 });
+			}
+
+			on(event: "pong", listener: () => void): void {
+				if (event === "pong") this.pongHandlers.push(listener);
+			}
+
+			emitPong(): void {
+				for (const h of this.pongHandlers) h();
+			}
+		}
+
+		const sockets: FakeNodeWs[] = [];
+		const states: { state: string; errorCode: string | null }[] = [];
+		const client = new KalshiWsClient({
+			apiKey: "key-test-123",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			now: () => nowMs,
+			random: () => 0,
+			webSocketFactory: () => {
+				const ws = new FakeNodeWs();
+				sockets.push(ws);
+				return ws;
+			},
+			onStateChange: (ev) => {
+				states.push({ state: ev.state, errorCode: ev.errorCode });
+			},
+		});
+
+		client.start();
+		client.subscribeTickers(["KXNFLGAME-TEST"]);
+		const ws1 = sockets[0];
+		if (!ws1) throw new Error("expected socket 1");
+		ws1.emit("open");
+		// Not live until subscribed ack assigns sid.
+		expect(client.getLiveness()).toBeNull();
+
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 7 },
+			}),
+		});
+		expect(client.getLiveness()).toEqual({
+			connectionEpoch: 1,
+			lastLiveAtMs: nowMs,
+		});
+
+		// Quiet slate: RFC 6455 ping fires at 2_000 ms; pong advances lastLiveAtMs and resets idle timer.
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.pings).toBe(1);
+		nowMs += 150;
+		ws1.emitPong();
+		expect(client.getLiveness()).toEqual({
+			connectionEpoch: 1,
+			lastLiveAtMs: nowMs,
+		});
+
+		// seq_gap resync clears liveness until resubscribed.
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 7,
+				seq: 1,
+				msg: { market_ticker: "KXNFLGAME-TEST" },
+			}),
+		});
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 7,
+				seq: 5,
+				msg: { market_ticker: "KXNFLGAME-TEST" },
+			}),
+		});
+		expect(client.getLiveness()).toBeNull();
+
+		// Unsubscribed + re-subscribed restores liveness on same epoch.
+		ws1.emit("message", {
+			data: JSON.stringify({ type: "unsubscribed", sid: 7 }),
+		});
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 8 },
+			}),
+		});
+		expect(client.getLiveness()?.connectionEpoch).toBe(1);
+
+		// Missed pong forces terminate() (no 30s close hang) and clears liveness.
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.pings).toBe(2);
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.terminated).toBe(1);
+		expect(client.getLiveness()).toBeNull();
+		expect(states.some((s) => s.errorCode === "pong_timeout")).toBe(true);
+
+		// Reconnect increments connectionEpoch.
+		vi.advanceTimersByTime(1_000);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected socket 2");
+		ws2.emit("open");
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 9 },
+			}),
+		});
+		expect(client.getLiveness()?.connectionEpoch).toBe(2);
+
+		// Repeated pongs over >60s disarm idle_watchdog on orderbook_delta.
+		for (let i = 0; i < 32; i++) {
+			nowMs += 2_000;
+			vi.advanceTimersByTime(2_000);
+			ws2.emitPong();
+		}
+		expect(ws2.terminated).toBe(0);
+		expect(ws2.closed).toHaveLength(0);
+		expect(client.getLiveness()?.connectionEpoch).toBe(2);
+		client.stop();
+		vi.useRealTimers();
+	});
+
+	it("round-trips RFC 6455 ping/pong via default ws factory against a local WebSocketServer", async () => {
+		const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+		await new Promise<void>((resolve) =>
+			wss.once("listening", () => resolve()),
+		);
+		const addr = wss.address();
+		if (!addr || typeof addr === "string") {
+			wss.close();
+			throw new Error("expected tcp address");
+		}
+		let pingsReceived = 0;
+		wss.on("connection", (ws) => {
+			ws.on("ping", () => {
+				pingsReceived += 1;
+			});
+			ws.on("message", (raw) => {
+				const msg = JSON.parse(raw.toString()) as { cmd?: string };
+				if (msg.cmd === "subscribe") {
+					ws.send(
+						JSON.stringify({
+							type: "subscribed",
+							msg: { channel: "orderbook_delta", sid: 11 },
+						}),
+					);
+				}
+			});
+		});
+
+		const client = new KalshiWsClient({
+			apiKey: "key-loopback-test",
+			apiSecret: TEST_RSA_PEM,
+			wsUrl: `ws://127.0.0.1:${addr.port}`,
+			channel: "orderbook_delta",
+			keepaliveIntervalMs: 500,
+			pongTimeoutMs: 1_000,
+		});
+		try {
+			client.start();
+			client.subscribeTickers(["KXNFLGAME-LOOP"]);
+			const startedAt = Date.now();
+			let initialLiveMs: number | null = null;
+			while (Date.now() - startedAt < 2_500) {
+				const live = client.getLiveness();
+				if (live !== null) {
+					if (initialLiveMs === null) {
+						initialLiveMs = live.lastLiveAtMs;
+					} else if (pingsReceived >= 1 && live.lastLiveAtMs > initialLiveMs) {
+						break;
+					}
+				}
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(pingsReceived).toBeGreaterThanOrEqual(1);
+			expect(client.getLiveness()?.lastLiveAtMs ?? 0).toBeGreaterThan(
+				initialLiveMs ?? Number.POSITIVE_INFINITY,
+			);
+		} finally {
+			client.stop();
+			await new Promise<void>((resolve) => wss.close(() => resolve()));
+		}
+	});
+
+	it("preserves 20s keepalive default on ticker channel", () => {
+		vi.useFakeTimers();
+		let pings = 0;
+		class FakeTickerWs extends FakeWs {
+			ping(): void {
+				pings += 1;
+			}
+			on(_event: "pong", _listener: () => void): void {}
+		}
+		let sock: FakeTickerWs | null = null;
+		const client = new KalshiWsClient({
+			apiKey: "key-test-123",
+			apiSecret: TEST_RSA_PEM,
+			channel: "ticker",
+			webSocketFactory: () => {
+				sock = new FakeTickerWs();
+				return sock;
+			},
+		});
+		client.start();
+		client.subscribeTickers(["KXNBAGAME-TEST"]);
+		sock?.emit("open");
+		vi.advanceTimersByTime(19_000);
+		expect(pings).toBe(0);
+		vi.advanceTimersByTime(1_000);
+		expect(pings).toBe(1);
 		client.stop();
 		vi.useRealTimers();
 	});

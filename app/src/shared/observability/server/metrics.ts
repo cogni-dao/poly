@@ -335,6 +335,14 @@ export const polyPolymarketHttpResponsesTotal = getOrCreateCounter(
   ["api", "status_class"] as const
 );
 
+export const polyKalshiWsPongTimeoutsTotal = getOrCreateCounter(
+  "poly_kalshi_ws_pong_timeouts_total",
+  "Total Kalshi WebSocket RFC 6455 pong timeouts forcing reconnect",
+  ["channel"] as const
+);
+polyKalshiWsPongTimeoutsTotal.inc({ channel: "orderbook_delta" }, 0);
+polyKalshiWsPongTimeoutsTotal.inc({ channel: "ticker" }, 0);
+
 // =============================================================================
 // User-boundary geo/domain alignment (task.1791071341): zero raw IPs; closed
 // label sets pre-zeroed at boot so poly.geo-domain-alignment@1 sees series.
