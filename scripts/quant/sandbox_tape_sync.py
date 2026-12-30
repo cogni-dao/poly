@@ -808,6 +808,7 @@ def sync_selected_roots(
         "roots": roots_out,
         "totalRoots": selection["totalRoots"],
         "inWindowRoots": selection["inWindowRoots"],
+        "skippedOverBudgetRoots": selection["skippedOverBudgetRoots"],
         "selectedBytes": selection["selectedBytes"],
         "selectedObjects": selection["selectedObjects"],
         "downloadedObjects": downloaded_objects,

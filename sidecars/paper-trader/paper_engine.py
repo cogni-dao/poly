@@ -217,6 +217,32 @@ def _engine_instrument(instrument: Any, target_prec: int) -> Any:
     )
 
 
+def _instrument_at_ts(instrument: Any, ts_ns: int) -> Any:
+    if not isinstance(instrument, BinaryOption) or instrument.ts_init >= ts_ns:
+        return instrument
+    return BinaryOption(
+        instrument_id=instrument.id,
+        raw_symbol=instrument.raw_symbol,
+        outcome=instrument.outcome,
+        description=instrument.description,
+        asset_class=instrument.asset_class,
+        currency=instrument.quote_currency,
+        price_increment=instrument.price_increment,
+        price_precision=instrument.price_precision,
+        size_increment=instrument.size_increment,
+        size_precision=instrument.size_precision,
+        activation_ns=instrument.activation_ns,
+        expiration_ns=instrument.expiration_ns,
+        max_quantity=instrument.max_quantity,
+        min_quantity=instrument.min_quantity,
+        maker_fee=instrument.maker_fee,
+        taker_fee=instrument.taker_fee,
+        ts_event=max(instrument.ts_event, ts_ns),
+        ts_init=max(instrument.ts_init, ts_ns),
+        info=instrument.info,
+    )
+
+
 def _align_delta(delta: OrderBookDelta, target_prec: int) -> OrderBookDelta:
     if delta.action == BookAction.CLEAR or delta.order is None or delta.order.price.precision == target_prec:
         return delta
@@ -573,7 +599,7 @@ class AccountEngine:
 
     # ── book start ──────────────────────────────────────────────────────────
 
-    def _ensure_instrument(self, feed: MarketFeed, iid: InstrumentId) -> None:
+    def _ensure_instrument(self, feed: MarketFeed, iid: InstrumentId, *, min_ts_ns: Optional[int] = None) -> None:
         instrument = feed.instrument(iid)
         if instrument is None:
             raise VenueError(422, "paper_book_unavailable", "instrument_missing")
@@ -596,7 +622,7 @@ class AccountEngine:
             ):
                 if instrument.price_increment.raw != cached.price_increment.raw:
                     self._detached_book_state.pop(iid, None)
-                self.run([instrument])
+                self.run([_instrument_at_ts(instrument, min_ts_ns) if min_ts_ns is not None else instrument])
             else:
                 self._cached_prec[iid] = cached.price_precision
 
@@ -1734,6 +1760,104 @@ class Venue:
             "market feed gap",
             extra={"event": EVENT_FEED_GAP, "tokens": len(iids), "tainted_orders": tainted},
         )
+
+    def on_boot_stitch(
+        self,
+        feed: Any,
+        new_state: Any,
+        *,
+        seamless_iids: set[InstrumentId],
+        gapped_iids: set[InstrumentId],
+        stale_iids: set[InstrumentId],
+        snap_ts: int,
+        boot_overlap_ok: bool,
+    ) -> int:
+        """Preserve accounts, cash, LONG positions, and fill history across a
+        simulated catalog boot handoff. Seamless tokens reseed active engines
+        in place; gapped/dropped tokens cancel resting orders to release locked
+        cash and drop their books."""
+        was_batching = self._batching
+        self.flush_replay_batch()
+
+        def _clear_account_token_meta(account: AccountEngine, iid: InstrumentId) -> None:
+            account.epochs.pop(iid, None)
+            account._synced_book_seq.pop(iid, None)
+            account._detached_book_state.pop(iid, None)
+
+        def _discard_holder(iid: InstrumentId, account: AccountEngine) -> None:
+            holders = self.token_engines.get(iid)
+            if holders is not None:
+                holders.discard(account)
+                if not holders:
+                    self.token_engines.pop(iid, None)
+            active = self._active_token_engines.get(iid)
+            if active is not None:
+                active.discard(account)
+                if not active:
+                    self._active_token_engines.pop(iid, None)
+
+        for iid in stale_iids:
+            ready_in_new = boot_overlap_ok and (
+                iid in new_state.subscribed
+                and iid in new_state.raw
+                and iid in new_state.books
+                and iid in new_state.instruments
+            )
+            for account in list(self.accounts.values()):
+                _clear_account_token_meta(account, iid)
+                if not ready_in_new and account.faulted is None and iid in account.instruments:
+                    account.drop_book(iid, snap_ts)
+                elif not ready_in_new:
+                    account._book_loaded.discard(iid)
+                _discard_holder(iid, account)
+            self.token_engines.pop(iid, None)
+            self._active_token_engines.pop(iid, None)
+
+        for iid in seamless_iids:
+            book = new_state.books[iid]
+            new_seq = new_state.book_seq[iid]
+            wire_ep = feed.epoch(iid)
+            for account in list(self.accounts.values()):
+                if account.faulted is not None:
+                    continue
+                if not account.has_open_on(iid):
+                    _clear_account_token_meta(account, iid)
+                    _discard_holder(iid, account)
+                    continue
+                account._ensure_instrument(feed, iid, min_ts_ns=snap_ts)
+                if account.faulted is not None:
+                    continue
+                account.run([book.to_deltas_c(snap_ts, snap_ts)])
+                if account.faulted is None:
+                    account.epochs[iid] = wire_ep
+                    account._book_loaded.add(iid)
+                    account._detached_book_state.pop(iid, None)
+                    account._synced_book_seq[iid] = new_seq
+                    self.token_engines.setdefault(iid, set()).add(account)
+                    if was_batching and self._catalog_lazy_dispatch:
+                        self._active_token_engines.setdefault(iid, set()).add(account)
+
+        canceled_orders = 0
+        for iid in gapped_iids:
+            for account in list(self.accounts.values()):
+                if account.faulted is None:
+                    for po in list(account.open_orders()):
+                        if po.iid == iid and account.cancel(po):
+                            canceled_orders += 1
+                    if account.faulted is None:
+                        account.drop_book(iid, snap_ts)
+                    else:
+                        _clear_account_token_meta(account, iid)
+                        account._book_loaded.discard(iid)
+                else:
+                    _clear_account_token_meta(account, iid)
+                    account._book_loaded.discard(iid)
+            self.token_engines.pop(iid, None)
+            self._active_token_engines.pop(iid, None)
+
+        if was_batching:
+            self.begin_replay_batch()
+        return canceled_orders
 
     # ── upkeep ──────────────────────────────────────────────────────────────
 

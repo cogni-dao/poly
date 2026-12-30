@@ -80,6 +80,8 @@ WAVE_MB=""
 CYCLE_MS="5000"
 STARTING_BALANCE_USDC=""
 REPLAY_ENGINE="catalog"
+BOOT_CONTINUITY_MODE="reset"
+SKIPPED_OVER_BUDGET_ROOTS=0
 DATASET_ID=""
 DATASET_SPLIT=""
 CONFIRM_LOCKBOX="false"
@@ -460,6 +462,7 @@ WAVE_MB="$(jq -r '.waveMb // 768' "$REQUEST_FILE")"
 CYCLE_MS="$(jq -r '.cycleMs // 5000' "$REQUEST_FILE")"
 STARTING_BALANCE_USDC="$(jq -r 'if has("startingBalanceUsdc") and .startingBalanceUsdc != null then (.startingBalanceUsdc | tostring) else "" end' "$REQUEST_FILE")"
 REPLAY_ENGINE="$(jq -r 'if has("replayEngine") and .replayEngine != null then .replayEngine else "catalog" end' "$REQUEST_FILE")"
+BOOT_CONTINUITY_MODE="$(jq -r 'if has("bootContinuityMode") and .bootContinuityMode != null then .bootContinuityMode else "reset" end' "$REQUEST_FILE")"
 DATASET_ID="$(jq -r '.datasetId // ""' "$REQUEST_FILE")"
 DATASET_SPLIT="$(jq -r '.split // ""' "$REQUEST_FILE")"
 CONFIRM_LOCKBOX="$(jq -r '.confirmLockbox // false' "$REQUEST_FILE")"
@@ -491,6 +494,7 @@ if [ -n "$STARTING_BALANCE_USDC" ]; then
   [[ "$STARTING_BALANCE_USDC" =~ ^[0-9]+$ ]] && [ "$STARTING_BALANCE_USDC" -ge 100 ] && [ "$STARTING_BALANCE_USDC" -le 10000000 ] || fail_with "invalid_request" "startingBalanceUsdc must be an integer in 100..10000000" 1
 fi
 [ "$REPLAY_ENGINE" = "catalog" ] || fail_with "invalid_request" "hosted legacy replayEngine is retired; use catalog" 1
+[ "$BOOT_CONTINUITY_MODE" = "reset" ] || [ "$BOOT_CONTINUITY_MODE" = "stitched" ] || fail_with "invalid_request" "bootContinuityMode must be reset or stitched" 1
 [ "$SKIP_PARITY" = "true" ] || [ "$SKIP_PARITY" = "false" ] || fail_with "invalid_request" "skipParity must be boolean" 1
 [ "$FORCE_PARITY" = "true" ] || [ "$FORCE_PARITY" = "false" ] || fail_with "invalid_request" "forceParity must be boolean" 1
 if [ "$SKIP_PARITY" = "true" ] && [ "$FORCE_PARITY" = "true" ]; then
@@ -858,7 +862,7 @@ print(claimed)
     fail_with "$code" "$msg" 1
   fi
   echo "[backtest] dataset=${DATASET_ID} split=${DATASET_SPLIT} datasetManifestSha256=${DATASET_MANIFEST_SHA256}"
-  printf '{"roots":[],"selectedBytes":0,"selectedObjects":0,"reusedObjects":0,"downloadedObjects":0,"evictedRoots":0,"cacheBytes":0}\n' > "$SYNC_JSON"
+  printf '{"roots":[],"selectedBytes":0,"selectedObjects":0,"reusedObjects":0,"downloadedObjects":0,"evictedRoots":0,"cacheBytes":0,"skippedOverBudgetRoots":0}\n' > "$SYNC_JSON"
   DS_ROOT_COUNT="$(jq -r 'length' "$DATASET_ROOTS_JSON")"
   PROTECTED_ROOT_ARGS=()
   for ((pri=0; pri<DS_ROOT_COUNT; pri++)); do
@@ -900,7 +904,7 @@ print(claimed)
     if [ "$cum_bytes" -gt "$max_tape_bytes" ]; then
       fail_with "tape_budget_exceeded" "cumulative manifest tape bytes (${cum_bytes}) exceeded maxTapeMb (${MAX_TAPE_MB} MiB)" 1
     fi
-    jq -sc '.[0] as $acc | .[1] as $cur | {roots: ($acc.roots + ($cur.roots // [])), selectedBytes: ($acc.selectedBytes + ($cur.selectedBytes // 0)), selectedObjects: ($acc.selectedObjects + ($cur.selectedObjects // 0)), reusedObjects: ($acc.reusedObjects + ($cur.reusedObjects // 0)), downloadedObjects: ($acc.downloadedObjects + ($cur.downloadedObjects // 0)), evictedRoots: ($acc.evictedRoots + ($cur.evictedRoots // 0)), cacheBytes: ($cur.cacheBytes // $acc.cacheBytes)}' "$SYNC_JSON" "$one_sync" > "${SYNC_JSON}.tmp"
+    jq -sc '.[0] as $acc | .[1] as $cur | {roots: ($acc.roots + ($cur.roots // [])), selectedBytes: ($acc.selectedBytes + ($cur.selectedBytes // 0)), selectedObjects: ($acc.selectedObjects + ($cur.selectedObjects // 0)), reusedObjects: ($acc.reusedObjects + ($cur.reusedObjects // 0)), downloadedObjects: ($acc.downloadedObjects + ($cur.downloadedObjects // 0)), evictedRoots: ($acc.evictedRoots + ($cur.evictedRoots // 0)), cacheBytes: ($cur.cacheBytes // $acc.cacheBytes), skippedOverBudgetRoots: (($acc.skippedOverBudgetRoots // 0) + ($cur.skippedOverBudgetRoots // 0))}' "$SYNC_JSON" "$one_sync" > "${SYNC_JSON}.tmp"
     mv "${SYNC_JSON}.tmp" "$SYNC_JSON"
   done
   while IFS= read -r rp; do
@@ -926,6 +930,13 @@ elif ! POLY_TAPE_S3_ENDPOINT="$S3_ENDPOINT" \
   fail_with "$code" "$msg" 1
 fi
 unset S3_ENDPOINT S3_BUCKET S3_READ_KEY_ID S3_READ_SECRET
+SKIPPED_OVER_BUDGET_ROOTS="$(jq -r '.skippedOverBudgetRoots // 0' "$SYNC_JSON" 2>/dev/null || echo 0)"
+if ! [[ "$SKIPPED_OVER_BUDGET_ROOTS" =~ ^[0-9]+$ ]]; then
+  SKIPPED_OVER_BUDGET_ROOTS=0
+fi
+if [ "$SKIPPED_OVER_BUDGET_ROOTS" -gt 0 ]; then
+  echo "[backtest] WARNING: tape sync skipped ${SKIPPED_OVER_BUDGET_ROOTS} root(s) due to maxTapeMb=${MAX_TAPE_MB} budget; replay window is incomplete" >&2
+fi
 
 # Dedicated liveOrdersReplay branch (bug.5351): skips parity-plan/parity-record,
 # sandbox_backtest_cache.py, catalog_meta, Node permission/bundle checks, and catalog_replay.
@@ -1611,9 +1622,9 @@ PY
     CATALOG_URLS+=("http://127.0.0.1:${shard_port}")
     if [ -n "$shard_cond_file" ]; then
       CATALOG_COND_FILES+=("$shard_cond_file")
-      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_CONDITIONS_FILE="$shard_cond_file" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
+      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_BOOT_MODE="$BOOT_CONTINUITY_MODE" PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_CONDITIONS_FILE="$shard_cond_file" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
     else
-      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
+      (cd "$REPO_DIR/sidecars/paper-trader" && exec env -i PATH="$SAFE_REPLAY_PATH" HOME="$SIDECAR_TMP" TMPDIR="$SIDECAR_TMP" PAPER_FEED=catalog PAPER_CATALOG_BOOT_MODE="$BOOT_CONTINUITY_MODE" PAPER_CATALOG_ROOTS="$ROOTS_CSV" PAPER_CATALOG_STORAGE_OPTIONS="" PAPER_RECORD_URI="" "$PY_BIN" -m uvicorn server:app --host 127.0.0.1 --port "$shard_port" --log-level warning) > "$shard_log" 2>&1 &
     fi
     CATALOG_SIDECAR_PIDS+=("$!")
   done
@@ -1677,6 +1688,8 @@ except Exception:
     if [ "$SHARD_COUNT" -eq 1 ]; then
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-url "${CATALOG_URLS[0]}" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
       if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+      if [ "$BOOT_CONTINUITY_MODE" != "reset" ]; then catalog_cmd+=(--boot-mode "$BOOT_CONTINUITY_MODE"); fi
+      if [ "$SKIPPED_OVER_BUDGET_ROOTS" -gt 0 ]; then catalog_cmd+=(--skipped-over-budget-roots "$SKIPPED_OVER_BUDGET_ROOTS"); fi
       if [ -n "$CONDITIONS_FILE" ]; then
         BUNDLE_COND_JSON="${CANDIDATE_INPUTS_DIR}/conditions.json"
         copy_clean_input_file "$CONDITIONS_FILE" "$BUNDLE_COND_JSON"
@@ -1693,11 +1706,15 @@ except Exception:
       CONDS_CSV="$(IFS=,; echo "${BUNDLE_COND_FILES[*]}")"
       catalog_cmd=("$CANDIDATE_NODE_BIN" "--max-old-space-size=${HEAP_MB}" --permission "--allow-fs-read=${BUNDLE_DIR_REAL}" "--allow-fs-read=${OUT_DIR_REAL}" "--allow-fs-write=${OUT_DIR_REAL}" "${BUNDLE_DIR_REAL}/catalog-replay.mjs" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$BUNDLE_META_REAL" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
       if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+      if [ "$BOOT_CONTINUITY_MODE" != "reset" ]; then catalog_cmd+=(--boot-mode "$BOOT_CONTINUITY_MODE"); fi
+      if [ "$SKIPPED_OVER_BUDGET_ROOTS" -gt 0 ]; then catalog_cmd+=(--skipped-over-budget-roots "$SKIPPED_OVER_BUDGET_ROOTS"); fi
     fi
     verify_clean_permission_dirs "$BUNDLE_DIR_REAL" "$OUT_DIR_REAL"
   elif [ "$SHARD_COUNT" -eq 1 ]; then
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-url "${CATALOG_URLS[0]}" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
     if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+    if [ "$BOOT_CONTINUITY_MODE" != "reset" ]; then catalog_cmd+=(--boot-mode "$BOOT_CONTINUITY_MODE"); fi
+    if [ "$SKIPPED_OVER_BUDGET_ROOTS" -gt 0 ]; then catalog_cmd+=(--skipped-over-budget-roots "$SKIPPED_OVER_BUDGET_ROOTS"); fi
     if [ -n "$CONDITIONS_FILE" ]; then
       catalog_cmd+=(--conditions-file "$CONDITIONS_FILE")
     fi
@@ -1706,6 +1723,8 @@ except Exception:
     CONDS_CSV="$(IFS=,; echo "${CATALOG_COND_FILES[*]}")"
     catalog_cmd=("$TSX_BIN" "${REPLAY_REPO_DIR}/scripts/quant/catalog-replay.ts" --sidecar-urls "$URLS_CSV" --shard-conditions-files "$CONDS_CSV" --meta "$CATALOG_META_JSON" --config "$CONFIG" --versus "$VERSUS" --cycle-ms "$CYCLE_MS" ${STARTING_BALANCE_USDC:+--starting-balance-usdc "$STARTING_BALANCE_USDC"} --json-out "$CATALOG_JSON_OUT")
     if [ "$ALGORITHM_ID" != "poly.market-maker.two-sided" ]; then catalog_cmd+=(--algorithm-id "$ALGORITHM_ID"); fi
+    if [ "$BOOT_CONTINUITY_MODE" != "reset" ]; then catalog_cmd+=(--boot-mode "$BOOT_CONTINUITY_MODE"); fi
+    if [ "$SKIPPED_OVER_BUDGET_ROOTS" -gt 0 ]; then catalog_cmd+=(--skipped-over-budget-roots "$SKIPPED_OVER_BUDGET_ROOTS"); fi
   fi
 
   kill_pid_tree() {
@@ -2234,6 +2253,9 @@ pat = re.compile(
     r"readErrors (\d+), instrumentUpdates (\d+), bookResets (\d+), "
     r"stateLostEvents (\d+), accountFaults (\d+), placeRefused (\d+)"
     r"(?:,\s+freeBalanceRejects (\d+))?"
+    r"(?:,\s+bootHandoffsSeamless (\d+))?"
+    r"(?:,\s+bootHandoffsGapped (\d+))?"
+    r"(?:,\s+bootGapCanceledOrders (\d+))?"
     r"(?:\s+(\{.*\}))?\s*$"
 )
 result = None
@@ -2255,7 +2277,13 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
         }
         if m.group(10) is not None:
             obj["freeBalanceRejects"] = int(m.group(10))
-        raw_reasons = m.group(11)
+        if m.group(11) is not None:
+            obj["bootHandoffsSeamless"] = int(m.group(11))
+        if m.group(12) is not None:
+            obj["bootHandoffsGapped"] = int(m.group(12))
+        if m.group(13) is not None:
+            obj["bootGapCanceledOrders"] = int(m.group(13))
+        raw_reasons = m.group(14)
         if raw_reasons is not None:
             try:
                 parsed = json.loads(raw_reasons)

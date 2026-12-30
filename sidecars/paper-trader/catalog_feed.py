@@ -466,6 +466,16 @@ class _BootState:
         self.last_trades: dict[Any, dict[str, Any]] = {}
 
 
+def _state_book_ready(st: _BootState, iid: Any) -> bool:
+    return iid in st.subscribed and iid in st.raw and iid in st.books and iid in st.instruments
+
+
+def _boot_change_key(c: dict[str, Any]) -> str:
+    if c.get("kind") == "root":
+        return f"root|{c['root_index']}|{c['from']}|{c['to']}"
+    return f"restart|{c['at_ns']}|{c['from']}|{c['to']}"
+
+
 class CatalogFeed:
     """A `MarketFeed` over one or more tape roots, with a simulated clock."""
 
@@ -476,7 +486,11 @@ class CatalogFeed:
         *,
         on_boot_change: Optional[Callable[[int, int, int], None]] = None,
         conditions: Optional[frozenset[str]] = None,
+        boot_mode: str = "reset",
     ) -> None:
+        if boot_mode not in ("reset", "stitched"):
+            raise ValueError(f"invalid boot_mode: {boot_mode!r} (expected 'reset' or 'stitched')")
+        self.boot_mode = boot_mode
         if conditions is not None:
             normalized = frozenset(_normalize_condition_id(c, "conditions") for c in conditions)
             if not normalized:
@@ -495,6 +509,11 @@ class CatalogFeed:
         self.instrument_updates = 0
         self.book_resets = 0
         self.boot_changes: list[dict[str, Any]] = []
+        self._wire_epoch: dict[Any, int] = defaultdict(int)
+        self._gapped_iids: set[str] = set()
+        self.boot_handoff_seamless_keys: list[str] = []
+        self.boot_handoff_gapped_keys: list[str] = []
+        self.boot_gap_canceled_orders = 0
         self._states = [_BootState() for _ in self.roots]
         self._active = 0
         self._seen_boot_start = [False] * len(self.roots)
@@ -703,6 +722,11 @@ class CatalogFeed:
         self._trade_frames.clear()
         return frames
 
+    def drain_gapped_iids(self) -> list[str]:
+        gapped = sorted(self._gapped_iids)
+        self._gapped_iids.clear()
+        return gapped
+
     def last_trade(self, iid: Any) -> Optional[dict[str, Any]]:
         trade = self._state().last_trades.get(iid)
         return dict(trade) if trade is not None else None
@@ -814,6 +838,8 @@ class CatalogFeed:
         return iid in s.subscribed and iid in s.raw and iid in s.books and iid in s.instruments
 
     def epoch(self, iid: Any) -> int:
+        if self.boot_mode == "stitched":
+            return self._wire_epoch[iid]
         return self._state().epochs[iid]
 
     def book_seq(self, iid: Any) -> int:
@@ -863,16 +889,23 @@ class CatalogFeed:
         return {"running": True, "connected": True, "down_seconds": 0.0, "subscribed": len(self._state().subscribed)}
 
     def health_details(self) -> dict[str, Any]:
+        tape_gap_keys = [f"{g['boot']}|{g['ts_ns']}|{g.get('cause') or ''}" for g in self.tape_gaps]
+        if self.boot_mode == "stitched":
+            return {
+                "boot_mode": "stitched",
+                "boot_change_keys": [
+                    _boot_change_key(c) for c in self.boot_changes if c.get("outcome") != "seamless"
+                ],
+                "boot_handoff_seamless_keys": list(self.boot_handoff_seamless_keys),
+                "boot_handoff_gapped_keys": list(self.boot_handoff_gapped_keys),
+                "boot_gap_canceled_orders": self.boot_gap_canceled_orders,
+                "tape_gap_keys": tape_gap_keys,
+                "global_read_errors": list(self.global_read_errors),
+                "shard_read_errors": len(self.shard_read_errors),
+            }
         return {
-            "boot_change_keys": [
-                (
-                    f"root|{c['root_index']}|{c['from']}|{c['to']}"
-                    if c.get("kind") == "root"
-                    else f"restart|{c['at_ns']}|{c['from']}|{c['to']}"
-                )
-                for c in self.boot_changes
-            ],
-            "tape_gap_keys": [f"{g['boot']}|{g['ts_ns']}|{g.get('cause') or ''}" for g in self.tape_gaps],
+            "boot_change_keys": [_boot_change_key(c) for c in self.boot_changes],
+            "tape_gap_keys": tape_gap_keys,
             "global_read_errors": list(self.global_read_errors),
             "shard_read_errors": len(self.shard_read_errors),
         }
@@ -951,6 +984,7 @@ class CatalogFeed:
         start_boot_changes = len(self.boot_changes)
         start_venue = self.venue
         start_gaps = len(self.tape_gaps)
+        start_gapped_iids = set(self._gapped_iids)
         start_resets = self.book_resets
         start_inst_updates = self.instrument_updates
         watch_accts: list[Any] = []
@@ -985,6 +1019,7 @@ class CatalogFeed:
                     or self._current_boot_id() != start_boot_id
                     or len(self.boot_changes) != start_boot_changes
                     or len(self.tape_gaps) != start_gaps
+                    or bool(self._gapped_iids - start_gapped_iids)
                     or self.book_resets != start_resets
                     or self.instrument_updates != start_inst_updates
                     or self.exhausted
@@ -1032,11 +1067,110 @@ class CatalogFeed:
 
     def _switch_boot(self, ts: int) -> None:
         while self._active + 1 < len(self.roots) and ts > self.roots[self._active].end_ns:
-            self._change_boot(self._active + 1, ts, kind="root")
+            if self.boot_mode == "stitched":
+                cur_end = self.roots[self._active].end_ns
+                j = self._active + 1
+                while j < len(self.roots) and self.roots[j].end_ns <= cur_end:
+                    j += 1
+                if j >= len(self.roots):
+                    return
+                self._change_boot(j, ts, kind="root")
+            else:
+                self._change_boot(self._active + 1, ts, kind="root")
 
     def _change_boot(self, new: int, ts: int, *, kind: str = "root") -> None:
-        # Flush barrier 1: drain pre-reset fills on the outgoing Venue before disposal.
+        # Flush barrier 1: drain pre-reset fills on the outgoing Venue before handoff/disposal.
         self._flush_venue()
+        if self.boot_mode == "stitched":
+            old = self._active
+            old_state = self._states[old]
+            from_boot = self.roots[old].boot_id
+            to_boot = self.roots[new].boot_id
+            if new == old:
+                self._states[new] = _BootState()
+            new_state = self._states[new]
+            self._active = new
+            boot_overlap_ok = kind == "root" and new != old and self.roots[new].start_ns <= self.roots[old].end_ns
+            snap_ts = max(self._now, ts)
+
+            open_order_iids: set[Any] = set()
+            all_engine_iids: set[Any] = set()
+            if self.venue is not None:
+                all_engine_iids.update(self.venue.token_engines.keys())
+                all_engine_iids.update(self.venue._active_token_engines.keys())
+                for acct in self.venue.accounts.values():
+                    for po in acct.open_orders():
+                        open_order_iids.add(po.iid)
+                    all_engine_iids.update(acct.epochs.keys())
+                    all_engine_iids.update(acct._book_loaded)
+                    all_engine_iids.update(acct._detached_book_state.keys())
+            old_ready_iids = {iid for iid in old_state.subscribed if _state_book_ready(old_state, iid)}
+            active_old_iids = old_ready_iids | open_order_iids
+            stale_iids = all_engine_iids - active_old_iids
+            seamless_iids = {iid for iid in active_old_iids if boot_overlap_ok and _state_book_ready(new_state, iid)}
+            gapped_iids = active_old_iids - seamless_iids
+
+            for iid in gapped_iids:
+                self._wire_epoch[iid] += 1
+                self._gapped_iids.add(self.iid_str(iid))
+
+            seamless_keys = {self.iid_str(iid) for iid in seamless_iids}
+            for store in (self._depth_frames, self._last_depth_ms, self._trade_frames):
+                for key in [k for k in store if k not in seamless_keys]:
+                    del store[key]
+            self._depth_invalidated &= seamless_keys
+
+            canceled_orders = 0
+            if self.venue is not None and hasattr(self.venue, "on_boot_stitch"):
+                canceled_orders = self.venue.on_boot_stitch(
+                    self,
+                    new_state,
+                    seamless_iids=seamless_iids,
+                    gapped_iids=gapped_iids,
+                    stale_iids=stale_iids,
+                    snap_ts=snap_ts,
+                    boot_overlap_ok=boot_overlap_ok,
+                )
+            self.boot_gap_canceled_orders += canceled_orders
+
+            is_gapped_handoff = (not boot_overlap_ok) or bool(gapped_iids)
+            outcome = "gapped" if is_gapped_handoff else "seamless"
+            entry: dict[str, Any] = {
+                "kind": kind,
+                "root_index": new,
+                "at_ns": ts,
+                "from": from_boot,
+                "to": to_boot,
+                "outcome": outcome,
+            }
+            self.boot_changes.append(entry)
+            hkey = _boot_change_key(entry)
+            if is_gapped_handoff:
+                self.boot_handoff_gapped_keys.append(hkey)
+                gap_ms = (
+                    max(0, (self.roots[new].start_ns - self.roots[old].end_ns) // 1_000_000)
+                    if (kind == "root" and new != old)
+                    else 0
+                )
+                self.tape_gaps.append(
+                    {
+                        "boot": to_boot,
+                        "ts_ns": ts,
+                        "cause": "boot_gap",
+                        "detail": {
+                            "from": from_boot,
+                            "to": to_boot,
+                            "kind": kind,
+                            "gap_ms": gap_ms,
+                            "canceled_orders": canceled_orders,
+                            "gapped_tokens": len(gapped_iids),
+                        },
+                    }
+                )
+            else:
+                self.boot_handoff_seamless_keys.append(hkey)
+            return
+
         # Clear all buffered sub-cycle depth frames & timers across boot boundaries.
         self._depth_frames.clear()
         self._depth_invalidated.clear()
@@ -1132,6 +1266,8 @@ class CatalogFeed:
             state.subscribed.add(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
+            if self.boot_mode == "stitched" and idx == self._active:
+                self._wire_epoch[iid] += 1
             state.book_seq[iid] += 1
         elif kind == "unsubscribe" and iid is not None:
             if live:
@@ -1144,6 +1280,8 @@ class CatalogFeed:
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
+            if self.boot_mode == "stitched" and idx == self._active:
+                self._wire_epoch[iid] += 1
             state.book_seq[iid] += 1
         elif kind == "raw_book" and iid is not None:
             # The live feed writes this marker only for a subscribed token, so the
@@ -1174,6 +1312,8 @@ class CatalogFeed:
                 state.last_trades.pop(iid, None)
                 state.raw.discard(iid)
                 state.epochs[iid] += 1
+                if self.boot_mode == "stitched" and idx == self._active:
+                    self._wire_epoch[iid] += 1
                 state.book_seq[iid] += 1
                 if live:
                     self.venue.on_gap([iid])

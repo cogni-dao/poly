@@ -10905,4 +10905,379 @@ describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434
 		expect(guardBuysAfterSell).toHaveLength(0);
 		expect(cdBuysAfterSell).toHaveLength(0);
 	});
+
+	it("handles stitched seamless continuity, gapped token resets, shard merge, and CLI args (story.5075 Slice 1A)", async () => {
+		const COND_B = `0x${"cd".repeat(32)}`;
+		const TOK_C = "2001";
+		const TOK_D = "2002";
+		const twoMarketMeta: CatalogReplayMeta = {
+			startMs: BASE_MS,
+			endMs: BASE_MS + 15_000,
+			markets: [
+				mkMeta().markets[0] as CatalogReplayMeta["markets"][0],
+				{
+					...(mkMeta().markets[0] as CatalogReplayMeta["markets"][0]),
+					conditionId: COND_B,
+					eventSlug: "second-event-2026-12-20",
+					marketSlug: "second-event-2026-12-20",
+					tokens: [
+						{ tokenId: TOK_C, outcome: "Yes" },
+						{ tokenId: TOK_D, outcome: "No" },
+					],
+				},
+			],
+		};
+
+		// 1) Seamless stitched run: constant paperBootId, preserved order & lots, 0 bootChanges, no "open orders were dropped" warning.
+		const seamlessClient = new FakeCatalogClient({
+			onAdvance(ms, self) {
+				if (ms >= BASE_MS + 5_000) {
+					self.bootId = "root-b";
+				}
+			},
+		});
+		seamlessClient.books[`${COND_B}-${TOK_C}.POLYMARKET`] = {
+			bid: 0.45,
+			ask: 0.47,
+			bid_size: 20,
+			ask_size: 20,
+			epoch: 1,
+		};
+		seamlessClient.books[`${COND_B}-${TOK_D}.POLYMARKET`] = {
+			bid: 0.53,
+			ask: 0.55,
+			bid_size: 20,
+			ask_size: 20,
+			epoch: 1,
+		};
+		const seamlessWithHealth: CatalogReplayClient = {
+			advance: (u) => seamlessClient.advance(u),
+			state: () => seamlessClient.state(),
+			placeMaker: (r) => seamlessClient.placeMaker(r),
+			cancel: (a, o) => seamlessClient.cancel(a, o),
+			orders: (a) => seamlessClient.orders(a),
+			history: (a, l) => seamlessClient.history(a, l),
+			balance: (a) => seamlessClient.balance(a),
+			async replayHealth() {
+				return {
+					boot_mode: "stitched",
+					boot_change_keys: [],
+					boot_handoff_seamless_keys: ["root|1|root-a|root-b"],
+					boot_handoff_gapped_keys: [],
+					boot_gap_canceled_orders: 0,
+					tape_gap_keys: [],
+					global_read_errors: [],
+					shard_read_errors: 0,
+				};
+			},
+		};
+		const singleArm = [{ spec: "R", config: CFG, hash: "h0" }];
+		const seamlessPlanner = {
+			plan: (
+				input: MarketMakerInput,
+				_cfg: MarketMakerConfig,
+			): MarketMakerPlan => {
+				if (input.nowMs === BASE_MS && input.conditionId === COND) {
+					return {
+						status: "ok",
+						cancels: [],
+						intents: [
+							{
+								tokenId: TOK_A,
+								outcome: "Bears",
+								side: "BUY",
+								level: 0,
+								limitPrice: 0.45,
+								shares: 5,
+								sizeUsdc: 2.25,
+							},
+						],
+						refusedByReason: {},
+						reason: "quote",
+						diagnostics: {
+							fairA: 0.46,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				}
+				return {
+					status: "ok",
+					cancels: [],
+					intents: [],
+					refusedByReason: {},
+					reason: "idle",
+					diagnostics: {
+						fairA: 0.46,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				} as unknown as MarketMakerPlan;
+			},
+			gameStateKey: marketMakerGameStateKey,
+		};
+		const seamlessReport = await runCatalogReplay(
+			seamlessWithHealth,
+			twoMarketMeta,
+			singleArm,
+			seamlessPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				bootMode: "stitched",
+			},
+		);
+		expect(seamlessReport.health.bootChanges).toBe(0);
+		expect(seamlessReport.health.bootHandoffsSeamless).toBe(1);
+		expect(seamlessReport.health.bootHandoffsGapped).toBe(0);
+		expect(seamlessReport.health.bootGapCanceledOrders).toBe(0);
+		expect(
+			seamlessReport.warnings.some((w) =>
+				w.includes("open orders were dropped"),
+			),
+		).toBe(false);
+		expect((await seamlessClient.orders("arm-0")).length).toBe(1);
+
+		// 2) Partial gapped stitched run: gapped_iids drops only COND_B's queued pre-gap intent & resets COND_B history while keeping COND.
+		const gappedClient = new FakeCatalogClient();
+		gappedClient.books[`${COND_B}-${TOK_C}.POLYMARKET`] = {
+			bid: 0.45,
+			ask: 0.47,
+			bid_size: 20,
+			ask_size: 20,
+			epoch: 1,
+		};
+		gappedClient.books[`${COND_B}-${TOK_D}.POLYMARKET`] = {
+			bid: 0.53,
+			ask: 0.55,
+			bid_size: 20,
+			ask_size: 20,
+			epoch: 1,
+		};
+		let gapSent = false;
+		const gappedWithBatch: CatalogReplayClient = {
+			supportsCheckpointAdvance: true,
+			async advance(untilMs) {
+				const base = await gappedClient.advance(untilMs);
+				const gapped =
+					!gapSent && untilMs > BASE_MS + 10_000
+						? [`${COND_B}-${TOK_C}.POLYMARKET`]
+						: undefined;
+				if (gapped) gapSent = true;
+				return {
+					...base,
+					subscribed: Object.keys(gappedClient.books),
+					books: { ...gappedClient.books },
+					...(gapped ? { gapped_iids: gapped } : {}),
+				};
+			},
+			state: () => gappedClient.state(),
+			placeMaker: (r) => gappedClient.placeMaker(r),
+			cancel: (a, o) => gappedClient.cancel(a, o),
+			orders: (a) => gappedClient.orders(a),
+			history: (a, l) => gappedClient.history(a, l),
+			balance: (a) => gappedClient.balance(a),
+			async replayHealth() {
+				return {
+					boot_mode: "stitched",
+					boot_change_keys: ["root|1|root-a|root-b"],
+					boot_handoff_seamless_keys: [],
+					boot_handoff_gapped_keys: ["root|1|root-a|root-b"],
+					boot_gap_canceled_orders: 1,
+					tape_gap_keys: ["root-b|1|boot_gap"],
+					global_read_errors: [],
+					shard_read_errors: 0,
+				};
+			},
+		};
+		const gapPlanner = {
+			plan: (
+				input: MarketMakerInput,
+				_cfg: MarketMakerConfig,
+			): MarketMakerPlan => {
+				if (input.nowMs === BASE_MS + 10_000) {
+					return {
+						status: "ok",
+						cancels: [],
+						intents: [
+							{
+								tokenId: input.tokens[0].tokenId,
+								outcome: input.tokens[0].outcome,
+								side: "BUY",
+								level: 0,
+								limitPrice: 0.45,
+								shares: 5,
+								sizeUsdc: 2.25,
+							},
+						],
+						refusedByReason: {},
+						reason: "quote",
+						diagnostics: {
+							fairA: 0.46,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					} as unknown as MarketMakerPlan;
+				}
+				return {
+					status: "ok",
+					cancels: [],
+					intents: [],
+					refusedByReason: {},
+					reason: "idle",
+					diagnostics: {
+						fairA: 0.46,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				} as unknown as MarketMakerPlan;
+			},
+			gameStateKey: marketMakerGameStateKey,
+		};
+		const gappedReport = await runCatalogReplay(
+			gappedWithBatch,
+			twoMarketMeta,
+			singleArm,
+			gapPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 200,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+				bootMode: "stitched",
+			},
+		);
+		expect(gappedReport.health.bootChanges).toBe(1);
+		expect(gappedReport.health.bootHandoffsGapped).toBe(1);
+		expect(gappedReport.health.bootGapCanceledOrders).toBe(1);
+		// Pre-gap intent on COND (TOK_A) still sent; pre-gap intent on gapped COND_B (TOK_C) was aborted.
+		expect(gappedClient.placed.some((p) => p.token_id === TOK_A)).toBe(true);
+		expect(gappedClient.placed.some((p) => p.token_id === TOK_C)).toBe(false);
+		expect(
+			gappedReport.warnings.some((w) => w.includes("catalog stitched replay")),
+		).toBe(true);
+		expect(
+			gappedReport.warnings.some((w) => w.includes("open orders were dropped")),
+		).toBe(false);
+
+		// 3) mergeCatalogReplayReports dedupes seamless/gapped keys (gapped wins on conflict) and sums canceled orders.
+		const mkShard = (
+			condId: string,
+			eventSlug: string,
+			seamlessKeys: string[],
+			gappedKeys: string[],
+			canceledOrders: number,
+		): CatalogReplayReport => ({
+			banner: REPLAY_CHOOSES_NEVER_JUDGES,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 10_000,
+			cycles: 2,
+			warnings: [],
+			health: {
+				bootChanges: gappedKeys.length,
+				tapeGaps: 0,
+				feedGapUnknownEvents: 0,
+				readErrors: 0,
+				instrumentUpdates: 0,
+				bookResets: 0,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 0,
+				bootHandoffsSeamless: seamlessKeys.length,
+				bootHandoffsGapped: gappedKeys.length,
+				bootGapCanceledOrders: canceledOrders,
+				placeRefusedByReason: {},
+				historyTruncated: false,
+			},
+			healthDetails: {
+				bootMode: "stitched",
+				bootChangeKeys: gappedKeys,
+				bootHandoffSeamlessKeys: seamlessKeys,
+				bootHandoffGappedKeys: gappedKeys,
+				bootGapCanceledOrders: canceledOrders,
+				tapeGapKeys: [],
+				globalReadErrors: [],
+				shardReadErrors: 0,
+			},
+			arms: [
+				{
+					accountId: "arm-0",
+					spec: "R",
+					hash: "h0",
+					result: {
+						fills: [],
+						markets: [
+							{
+								conditionId: condId,
+								eventSlug,
+								slug: eventSlug,
+								sport: null,
+								marketType: null,
+								negRisk: false,
+								volumeUsd: null,
+								liquidityUsd: null,
+								fills: 0,
+								costUsdc: 0,
+								valueUsdc: 0,
+								netUsdc: 0,
+								settled: true,
+								winnerTokenId: null,
+								feesUsdc: 0,
+								makerRebateUsdc: 0,
+								markout60sMeanCents: null,
+								markout300sMeanCents: null,
+								held: [],
+							},
+						],
+						cycles: 2,
+						refusedByReason: {},
+						postOnlyRejects: 0,
+						endMs: BASE_MS + 10_000,
+						plans: 0,
+						hedgeCapBound: 0,
+						hedgeLotsUnknown: 0,
+					},
+					feesUsdc: 0,
+					makerRebateUsdc: 0,
+					finalBalance: {
+						cash: 500,
+						free: 500,
+						locked: 0,
+						starting_balance: 500,
+					},
+					unpricedMarkets: [],
+					eventNets: [
+						{ eventSlug, net: 0, settledMarkets: 1, markets: 1, fills: 0 },
+					],
+				},
+			],
+		});
+		const merged = mergeCatalogReplayReports(
+			[
+				mkShard(COND, "ev-1", ["root|1|a|b", "root|2|b|c"], [], 0),
+				mkShard(COND_B, "ev-2", ["root|1|a|b"], ["root|2|b|c"], 3),
+			],
+			{ startingBalanceUsdc: 1_000, meta: twoMarketMeta },
+		);
+		expect(merged.health.bootChanges).toBe(1);
+		expect(merged.health.bootHandoffsSeamless).toBe(1);
+		expect(merged.health.bootHandoffsGapped).toBe(1);
+		expect(merged.health.bootGapCanceledOrders).toBe(3);
+
+		// 4) parseArgs validates --boot-mode and --skipped-over-budget-roots (rejects "stitch" and negative ints).
+		expect(parseArgs(["--boot-mode", "stitched"]).bootMode).toBe("stitched");
+		expect(parseArgs([]).bootMode).toBe("reset");
+		expect(() => parseArgs(["--boot-mode", "stitch"])).toThrow(
+			/invalid catalog boot mode/,
+		);
+		expect(
+			parseArgs(["--skipped-over-budget-roots", "3"]).skippedOverBudgetRoots,
+		).toBe(3);
+		expect(() => parseArgs(["--skipped-over-budget-roots", "-1"])).toThrow(
+			/non-negative integer/,
+		);
+	});
 });

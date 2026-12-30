@@ -33,6 +33,7 @@ import { fileURLToPath } from "node:url";
 import {
 	BACKTEST_NOTE,
 	BacktestAlgorithmIdSchema,
+	BacktestBootContinuityModeSchema,
 	BacktestChangedComponentSchema,
 	BacktestErrorCodeSchema,
 	BacktestLossTermSchema,
@@ -107,6 +108,7 @@ export interface ParsedCliArgs {
 	readonly patchFile: string | null;
 	readonly gitDiff: boolean;
 	readonly replayEngine: string;
+	readonly bootContinuityMode?: string;
 	readonly envPrefix?: string;
 	readonly bootId?: string;
 	readonly sinceHours?: number;
@@ -247,6 +249,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 	let patchFile: string | null = null;
 	let gitDiff = false;
 	let replayEngine = "catalog";
+	let bootContinuityMode: string | undefined;
 	let envPrefix: string | undefined;
 	let bootId: string | undefined;
 	let sinceHours: number | undefined;
@@ -324,6 +327,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 			case "--replay-engine":
 				replayEngine = next();
 				break;
+			case "--boot-continuity-mode": {
+				const rawMode = next();
+				const modeParsed = BacktestBootContinuityModeSchema.safeParse(rawMode);
+				if (!modeParsed.success) {
+					throw new BacktestCliError(
+						`--boot-continuity-mode must be one of ${BacktestBootContinuityModeSchema.options.join("|")}`,
+					);
+				}
+				bootContinuityMode = modeParsed.data;
+				break;
+			}
 			case "--env-prefix":
 				envPrefix = next();
 				break;
@@ -497,6 +511,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 		patchFile,
 		gitDiff,
 		replayEngine: engineParsed.data,
+		...(bootContinuityMode !== undefined ? { bootContinuityMode } : {}),
 		...(envPrefix !== undefined ? { envPrefix } : {}),
 		...(bootId !== undefined ? { bootId } : {}),
 		...(sinceHours !== undefined ? { sinceHours } : {}),
@@ -705,6 +720,9 @@ function buildValidatedStartInput(
 
 	const raw: Record<string, unknown> = {
 		replayEngine: args.replayEngine,
+		...(args.bootContinuityMode !== undefined
+			? { bootContinuityMode: args.bootContinuityMode }
+			: {}),
 		...(args.envPrefix !== undefined ? { envPrefix: args.envPrefix } : {}),
 		...(args.bootId !== undefined ? { bootId: args.bootId } : {}),
 		...(args.sinceHours !== undefined ? { sinceHours: args.sinceHours } : {}),
