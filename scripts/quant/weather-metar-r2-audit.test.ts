@@ -35,6 +35,7 @@ import {
 	parseClobMarketTelemetry,
 	priceBandFor,
 	renderMarkdownReport,
+	shortArmLabel,
 } from "./weather-metar-r2-audit";
 
 describe("weather-metar-r2-audit", () => {
@@ -270,6 +271,29 @@ describe("weather-metar-r2-audit", () => {
 		assert.equal(cmp.roiDiffLowMinusHighPct, 20);
 		assert.ok((cmp.welchTStatLowMinusHigh ?? 0) > 0);
 		assert.equal(cmp.lowRoiSurvivesPositive, true);
+
+		// Regression: multi-market events MUST be event-clustered before Welch SE (2.8284, not 4.8038)
+		const clustered = computeDailyLowVsHighComparison(
+			[
+				{ eventSlug: "hi-1", netUsd: 1, costUsd: 10, fills: 1 },
+				{ eventSlug: "hi-1", netUsd: 1.2, costUsd: 10, fills: 1 },
+				{ eventSlug: "hi-2", netUsd: 2, costUsd: 10, fills: 1 },
+				{ eventSlug: "hi-2", netUsd: 2.2, costUsd: 10, fills: 1 },
+			],
+			[
+				{ eventSlug: "lo-1", netUsd: 4, costUsd: 10, fills: 1 },
+				{ eventSlug: "lo-1", netUsd: 4.2, costUsd: 10, fills: 1 },
+				{ eventSlug: "lo-2", netUsd: 3, costUsd: 10, fills: 1 },
+				{ eventSlug: "lo-2", netUsd: 3.2, costUsd: 10, fills: 1 },
+			],
+		);
+		assert.equal(clustered.welchTStatLowMinusHigh, 2.8284);
+		assert.equal(
+			shortArmLabel(
+				"poly-maker-oscillator-cycle,minOpenPrice=0.05,maxOpenPrice=0.85,sellCycleMode=hybrid_unmatched",
+			),
+			"osc:hybrid_unmatched <85c",
+		);
 	});
 
 	it("enforces bug.5373 daily_low=0, power gap detection, E0 ecology, and fixture report", () => {

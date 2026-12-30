@@ -665,6 +665,50 @@ function sampleSd(xs: readonly number[]): number | null {
 	return Math.sqrt(Math.max(0, v));
 }
 
+function clusterEventsBySlug(events: readonly EventObservation[]): Array<{
+	slug: string;
+	netUsd: number;
+	costUsd: number;
+	fills: number;
+	sortKeyMs: number;
+}> {
+	const grouped = new Map<
+		string,
+		{
+			netUsd: number;
+			costUsd: number;
+			fills: number;
+			sortKeyMs: number | null;
+		}
+	>();
+	for (const ev of events) {
+		const slug = ev.eventSlug.trim().toLowerCase();
+		const cur = grouped.get(slug) ?? {
+			netUsd: 0,
+			costUsd: 0,
+			fills: 0,
+			sortKeyMs: null,
+		};
+		cur.netUsd += ev.netUsd;
+		cur.costUsd += ev.costUsd;
+		cur.fills += ev.fills;
+		if (
+			ev.sortKeyMs !== undefined &&
+			(cur.sortKeyMs === null || ev.sortKeyMs < cur.sortKeyMs)
+		) {
+			cur.sortKeyMs = ev.sortKeyMs;
+		}
+		grouped.set(slug, cur);
+	}
+	return [...grouped.entries()].map(([slug, v]) => ({
+		slug,
+		netUsd: v.netUsd,
+		costUsd: v.costUsd,
+		fills: v.fills,
+		sortKeyMs: v.sortKeyMs ?? 0,
+	}));
+}
+
 export function computeEventClusteredStats(
 	events: readonly EventObservation[],
 	opts: { nTrials?: number; zFloor?: number; rMinRoi?: number } = {},
@@ -674,27 +718,7 @@ export function computeEventClusteredStats(
 	const rMinRoi = opts.rMinRoi ?? 0.02;
 	const tBonf = r4(bonferroniTThreshold(nTrials, zFloor));
 
-	const grouped = new Map<
-		string,
-		{ netUsd: number; costUsd: number; fills: number; sortKeyMs: number }
-	>();
-	for (const ev of events) {
-		const slug = ev.eventSlug.trim().toLowerCase();
-		const cur = grouped.get(slug) ?? {
-			netUsd: 0,
-			costUsd: 0,
-			fills: 0,
-			sortKeyMs: ev.sortKeyMs ?? 0,
-		};
-		cur.netUsd += ev.netUsd;
-		cur.costUsd += ev.costUsd;
-		cur.fills += ev.fills;
-		if (ev.sortKeyMs !== undefined && ev.sortKeyMs < cur.sortKeyMs) {
-			cur.sortKeyMs = ev.sortKeyMs;
-		}
-		grouped.set(slug, cur);
-	}
-	const list = [...grouped.entries()].map(([slug, v]) => ({ slug, ...v }));
+	const list = clusterEventsBySlug(events);
 	const n = list.length;
 	if (n === 0) {
 		return {
@@ -803,10 +827,10 @@ export function computeDailyLowVsHighComparison(
 		dailyLow.roiPct !== null && dailyHigh.roiPct !== null
 			? r4(dailyLow.roiPct - dailyHigh.roiPct)
 			: null;
-	const hiRois = highEvents
+	const hiRois = clusterEventsBySlug(highEvents)
 		.filter((e) => e.costUsd > 0)
 		.map((e) => e.netUsd / e.costUsd);
-	const loRois = lowEvents
+	const loRois = clusterEventsBySlug(lowEvents)
 		.filter((e) => e.costUsd > 0)
 		.map((e) => e.netUsd / e.costUsd);
 	let welchTStatLowMinusHigh: number | null = null;
@@ -1035,6 +1059,8 @@ interface MutableSlice {
 	m60Vals: number[];
 	m300Vals: number[];
 	settledM60Vals: number[];
+	settledM60WeightedSum: number;
+	settledM60WeightSh: number;
 	events: EventObservation[];
 	mtmEvents: EventObservation[];
 }
@@ -1058,6 +1084,8 @@ function emptySlice(): MutableSlice {
 		m60Vals: [],
 		m300Vals: [],
 		settledM60Vals: [],
+		settledM60WeightedSum: 0,
+		settledM60WeightSh: 0,
 		events: [],
 		mtmEvents: [],
 	};
@@ -1071,7 +1099,10 @@ function finalizeSlice(
 		xs.length > 0 ? r4(xs.reduce((a, b) => a + b, 0) / xs.length) : null;
 	const m60MeanCents = mean(s.m60Vals);
 	const m300MeanCents = mean(s.m300Vals);
-	const settledM60 = mean(s.settledM60Vals);
+	const settledM60 =
+		s.settledM60WeightSh > 0
+			? r4(s.settledM60WeightedSum / s.settledM60WeightSh)
+			: mean(s.settledM60Vals);
 	const t1PlusT3Cents = settledM60 ?? m60MeanCents;
 	const t5FeesSlipCents =
 		s.settledFilledShares > 0
@@ -1147,13 +1178,17 @@ export function aggregateHostedCatalogRuns(
 	>();
 
 	for (const run of runs) {
-		const rawBoot = run.bootId ?? run.summary?.bootId ?? "";
-		if (!rawBoot) continue;
-		const bootId = assertNonLockboxBoot(rawBoot);
 		if (run.status !== "done") continue;
-		const algo = run.manifest?.algorithmId ?? "unknown";
 		const arms = run.summary?.catalogArms;
 		if (!Array.isArray(arms) || arms.length === 0) continue;
+		const rawBoot = run.bootId ?? run.summary?.bootId ?? "";
+		if (!rawBoot) {
+			throw new Error(
+				`MISSING_BOOT_ID: done run ${run.runId ?? "unknown"} missing bootId`,
+			);
+		}
+		const bootId = assertNonLockboxBoot(rawBoot);
+		const algo = run.manifest?.algorithmId ?? "unknown";
 
 		bootsSet.add(bootId);
 		runIds.push({
@@ -1261,7 +1296,12 @@ export function aggregateHostedCatalogRuns(
 						fin(f.markout60sCents)
 					) {
 						target.m60Vals.push(f.markout60sCents);
-						if (m.settled) target.settledM60Vals.push(f.markout60sCents);
+						if (m.settled) {
+							target.settledM60Vals.push(f.markout60sCents);
+							const fSh = fin(f.shares) && f.shares > 0 ? f.shares : 0;
+							target.settledM60WeightedSum += f.markout60sCents * fSh;
+							target.settledM60WeightSh += fSh;
+						}
 					}
 					if (
 						f.markout300sCents !== null &&
@@ -1377,9 +1417,23 @@ export function aggregateHostedCatalogRuns(
 				"BeefSlayer (+$98,797, 79.4% maker, 96-100c hard-banned) and 0xcd154f05 (+$14,975 position PnL, +33.11% daily_low / +21.88% daily_high, ~10-26m passive flipping) remain un-replicated on >=30d R2 FIFO; zero negative closeout claimed.",
 		},
 		catalogSchemaLimitations: [
-			"BacktestCatalogFillRow emits {t, conditionId, tokenId, price, shares, markout60sCents, markout300sCents} without mid_t or side; Nautilus R2 markouts report exact T1+T3=m60, T2=0, T4_implied, T5. Separate T1 vs T3 comes from the EU live-meta /v2/trades passive probe.",
+			"BacktestCatalogFillRow emits {t, conditionId, tokenId, price, shares, markout60sCents, markout300sCents} without mid_t or side; Nautilus R2 markouts report exact T1+T3=m60, T2=0, T4_implied, T5. Separate T1 vs T3 comes from the EU live-meta /v2/trades passive probe (anchor print midT, first print >=fill+60s variable lag in thin books).",
+			"Adjacent post-#993/#996 boots overlap by a few minutes; duplicate fills across boots are summed in MTM diagnostics (e.g. shenzhen-20c in cc8894dee037/ce0ee2a6cf56 and overlapping two-sided fills), which does not affect the UNPROVEN / BLOCK RELEASE verdict.",
 		],
 	};
+}
+
+export function shortArmLabel(spec: string): string {
+	if (spec === "DEFAULT") return "DEFAULT (maker_only, 900s)";
+	if (spec.includes("diagnostic_cross")) return "diagnostic_cross (TAKER fd)";
+	if (spec.includes("metarSelector=none")) return "metarSelector=none";
+	if (spec.includes("maxLockAgeSec=3600")) return "maxLockAgeSec=3600";
+	if (spec.startsWith("poly-maker-core")) return "poly-maker-core (BUY hold)";
+	const mode = /sellCycleMode=([a-z_]+)/.exec(spec)?.[1];
+	const hi = /maxOpenPrice=([0-9.]+)/.exec(spec)?.[1];
+	if (mode)
+		return `osc:${mode}${hi ? ` <${Math.round(Number(hi) * 100)}c` : ""}`;
+	return spec.slice(0, 48);
 }
 
 export function renderMarkdownReport(receipt: AuditReceipt): string {
@@ -1404,7 +1458,7 @@ export function renderMarkdownReport(receipt: AuditReceipt): string {
 		const fmtLo = (s: ContractSliceAggregate) =>
 			`${s.fills} / $${s.settledNetUsdc.toFixed(2)} / $${s.mtmNetUsdc.toFixed(2)} / ${s.m60MeanCents ?? "n/a"}¢`;
 		lines.push(
-			`| \`${a.algorithmId}\` | \`${a.spec.slice(0, 48)}\` | ${a.bug5373DailyLowFillsZero === null ? "n/a" : a.bug5373DailyLowFillsZero ? "PASS" : "FAIL"} | ${fmtHi(a.dailyHigh)} | ${fmtLo(a.dailyLow)} | ${a.dailyHigh.mtmDiagnosticStats.tStat ?? "n/a"} / $${a.dailyHigh.mtmDiagnosticStats.exTop3NetUsd.toFixed(2)} |`,
+			`| \`${a.algorithmId}\` | \`${shortArmLabel(a.spec)}\` | ${a.bug5373DailyLowFillsZero === null ? "n/a" : a.bug5373DailyLowFillsZero ? "PASS" : "FAIL"} | ${fmtHi(a.dailyHigh)} | ${fmtLo(a.dailyLow)} | ${a.dailyHigh.mtmDiagnosticStats.tStat ?? "n/a"} / $${a.dailyHigh.mtmDiagnosticStats.exTop3NetUsd.toFixed(2)} |`,
 		);
 	}
 	if (receipt.liveMeta) {
