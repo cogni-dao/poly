@@ -38,15 +38,285 @@ import {
 	type MetarLockOpenOrder,
 	planMetarLockOrders,
 } from "../../app/src/features/algorithms/metar-lock/planner/plan";
-import {
-	classifyTempContract,
-	type MetarObsPoint,
-	parseBracketBounds,
-	parseMetarResolutionSource,
-	parseMetarTempTenthsC,
-	roundTenthsToWhole,
-	VERIFIED_ICAO_TIMEZONES,
-} from "./analyze-0xcd154f05-weather";
+
+interface MetarObsPoint {
+	readonly obsMs: number;
+	readonly tenthsC: number;
+	readonly isSpeci: boolean;
+	readonly rawOb?: string | null;
+}
+
+const TZ_RAW =
+	"America/New_York=KATL KBOS KLGA KMCO KMIA KNYC KPHL KJFK KEWR KIAD KDCA KCLT KCLE KPIT KCMH KTPA KFLL KPBI KRSW KRDU KCHS KSAV;America/Chicago=KAUS KDAL KDFW KHOU KMEM KMSP KORD KBNA KSAT KMKE KSTL KMCI KMSY;America/Denver=KDEN KSLC KABQ;America/Phoenix=KPHX KTUS;America/Los_Angeles=KLAS KLAX KSEA KSFO KPDX KSAN KSMF;America/Detroit=KDTW;America/Indiana/Indianapolis=KIND;America/Toronto=CYYZ CYUL;America/Vancouver=CYVR;America/Edmonton=CYYC;America/Mexico_City=MMMX;America/Panama=MPMG;America/Bogota=SKBO;America/Santiago=SCEL;America/Lima=SPJC;America/Guayaquil=SEGU;America/Argentina/Buenos_Aires=SAEZ;America/Sao_Paulo=SBGR;Europe/London=EGLC EGLL;Europe/Dublin=EIDW;Europe/Lisbon=LPPT;Europe/Madrid=LEMD;Europe/Paris=LFPB LFPG;Europe/Amsterdam=EHAM;Europe/Brussels=EBBR;Europe/Berlin=EDDM EDDF;Europe/Zurich=LSZH;Europe/Vienna=LOWW;Europe/Rome=LIMC LIRF;Europe/Warsaw=EPWA;Europe/Copenhagen=EKCH;Europe/Stockholm=ESSA;Europe/Oslo=ENGM;Europe/Helsinki=EFHK;Europe/Athens=LGAV;Europe/Istanbul=LTAC LTFM;Europe/Moscow=UUWW;Africa/Johannesburg=FACT;Asia/Jerusalem=LLBG;Asia/Riyadh=OEJN;Asia/Dubai=OMDB;Asia/Karachi=OPKC;Asia/Kolkata=VILK VIDP VABB VOBL;Asia/Bangkok=VTBS;Asia/Kuala_Lumpur=WMKK;Asia/Singapore=WSSS;Asia/Jakarta=WIII;Asia/Manila=RPLL;Asia/Hong_Kong=VHHH;Asia/Taipei=RCSS;Asia/Shanghai=ZBAA ZGGG ZGSZ ZHHH ZSPD ZSQD ZUCK ZUUU;Asia/Tokyo=RJTT RJBB;Asia/Seoul=RKPK RKSI;Australia/Sydney=YSSY;Australia/Melbourne=YMML;Pacific/Auckland=NZWN";
+
+const VERIFIED_ICAO_TIMEZONES: Readonly<Record<string, string>> = (() => {
+	const out: Record<string, string> = {};
+	for (const seg of TZ_RAW.split(";")) {
+		const [tz, list] = seg.split("=");
+		if (!tz || !list) continue;
+		for (const code of list.split(" ")) out[code] = tz;
+	}
+	return out;
+})();
+
+const LOW_TEMP_RE =
+	/\b(?:lowest|minimum|min|coldest)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:low|min(?:imum)?)\s+temp(?:erature)?\b|\blow\s+temp(?:erature)?\b/i;
+const HIGH_TEMP_RE =
+	/\b(?:highest|maximum|max)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:high|max(?:imum)?)\s+temp(?:erature)?\b/i;
+const HIGH_WORD_RE = /\b(?:highest|maximum|max|high)\b/i;
+const LOW_WORD_RE = /\b(?:lowest|minimum|min|coldest|low)\b/i;
+const OTHER_WEATHER_RE =
+	/\b(?:weather|rainfall|rain|snow(?:ed|ing|fall)?|precipitation|hurricane|tornado|celsius|fahrenheit|temperature|°\s*[cf])\b/i;
+
+function classifyTempContract(text: string): WeatherContractKind {
+	const norm = (text ?? "")
+		.toLowerCase()
+		.replace(/['’]+/g, "")
+		.replace(/[-_]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!norm) return "non_weather";
+	const hasLowPhrase = LOW_TEMP_RE.test(norm);
+	const hasHighPhrase = HIGH_TEMP_RE.test(norm);
+	const mentionsTemp = /\btemp(?:erature)?\b/.test(norm);
+	const hasLow = hasLowPhrase || (mentionsTemp && LOW_WORD_RE.test(norm));
+	const hasHigh = hasHighPhrase || (mentionsTemp && HIGH_WORD_RE.test(norm));
+	if (hasLow && hasHigh) return "other_weather";
+	if (hasLow) return "daily_low";
+	if (hasHigh) return "daily_high";
+	if (OTHER_WEATHER_RE.test(norm)) return "other_weather";
+	return "non_weather";
+}
+
+const BETWEEN_RE =
+	/\bbetween\s+(-?\d+)(?:\s*°?\s*([CF]))?\s+and\s+(-?\d+)\s*°?\s*([CF])\b/i;
+const RANGE_RE =
+	/(-?\d+)(?:\s*°?\s*([CF]))?\s*(?:to|–|-)\s*(-?\d+)\s*°?\s*([CF])\b/i;
+const STRICT_BELOW_RE = /\b(?:below|under)\s+(-?\d+)\s*°?\s*([CF])\b/i;
+const INC_BELOW_RE = /(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:below|less|lower))\b/i;
+const INC_ABOVE_RE =
+	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:higher|above|more)|\+)|\bat\s+least\s+(-?\d+)\s*°?\s*([CF])\b/i;
+const STRICT_ABOVE_RE =
+	/\b(?:above|over|higher\s+than)\s+(-?\d+)\s*°?\s*([CF])\b/i;
+const EXACT_RE =
+	/^\s*(-?\d+)\s*°?\s*([CF])\s*$|(?:\bbe\s+)(-?\d+)\s*°?\s*([CF])\b/i;
+
+function parseBracketBounds(rawText: string): {
+	unit: "C" | "F";
+	minInclusive: number | null;
+	maxInclusive: number | null;
+} | null {
+	const text = (rawText ?? "").replace(/[−–—]/g, "-").trim();
+	if (!text) return null;
+	const rm = BETWEEN_RE.exec(text) ?? RANGE_RE.exec(text);
+	if (rm) {
+		const lo = Number(rm[1]);
+		const u1 = rm[2]?.toUpperCase() as "C" | "F" | undefined;
+		const hi = Number(rm[3]);
+		const u2 = rm[4]?.toUpperCase() as "C" | "F";
+		if ((u1 && u1 !== u2) || !fin(lo) || !fin(hi) || lo > hi) return null;
+		return { unit: u2, minInclusive: lo, maxInclusive: hi };
+	}
+	const sb = STRICT_BELOW_RE.exec(text);
+	if (sb && fin(Number(sb[1]))) {
+		return {
+			unit: sb[2]?.toUpperCase() as "C" | "F",
+			minInclusive: null,
+			maxInclusive: Number(sb[1]) - 1,
+		};
+	}
+	const ib = INC_BELOW_RE.exec(text);
+	if (ib && fin(Number(ib[1]))) {
+		return {
+			unit: ib[2]?.toUpperCase() as "C" | "F",
+			minInclusive: null,
+			maxInclusive: Number(ib[1]),
+		};
+	}
+	const ia = INC_ABOVE_RE.exec(text);
+	if (ia) {
+		const v = Number(ia[1] ?? ia[3]);
+		const u = (ia[2] ?? ia[4])?.toUpperCase() as "C" | "F" | undefined;
+		if (!fin(v) || !u) return null;
+		return { unit: u, minInclusive: v, maxInclusive: null };
+	}
+	const sa = STRICT_ABOVE_RE.exec(text);
+	if (sa && fin(Number(sa[1]))) {
+		return {
+			unit: sa[2]?.toUpperCase() as "C" | "F",
+			minInclusive: Number(sa[1]) + 1,
+			maxInclusive: null,
+		};
+	}
+	const ex = EXACT_RE.exec(text);
+	if (ex) {
+		const v = Number(ex[1] ?? ex[3]);
+		const u = (ex[2] ?? ex[4])?.toUpperCase() as "C" | "F" | undefined;
+		if (!fin(v) || !u) return null;
+		return { unit: u, minInclusive: v, maxInclusive: v };
+	}
+	return null;
+}
+
+const WU_RE =
+	/^\/history\/daily\/(?:[^/]+\/)*?([A-Za-z]{4})(?:\/date\/(\d{4})-(\d{2})-(\d{2}))?\/?$/i;
+
+function parseMetarResolutionSource(
+	resolutionSource?: string | null,
+	slug?: string | null,
+	endDate?: string | null,
+): {
+	icao: string;
+	dayStartUtcMs: number;
+	dayEndUtcMs: number;
+	timezoneVerified: boolean;
+} | null {
+	const raw = resolutionSource?.trim();
+	if (!raw) return null;
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		return null;
+	}
+	if (url.protocol !== "https:") return null;
+	const host = url.hostname.toLowerCase();
+	if (
+		(host === "aviationweather.gov" || host === "www.aviationweather.gov") &&
+		url.pathname === "/api/data/metar"
+	) {
+		const icao = (url.searchParams.get("ids") ?? "").trim().toUpperCase();
+		if (!/^[A-Z]{4}$/.test(icao)) return null;
+		const dateMs = Date.parse((url.searchParams.get("date") ?? "").trim());
+		if (!fin(dateMs)) return null;
+		const dayEndUtcMs = dateMs - 3 * HR_MS;
+		const tz = Object.hasOwn(VERIFIED_ICAO_TIMEZONES, icao)
+			? VERIFIED_ICAO_TIMEZONES[icao]
+			: undefined;
+		let dayStartUtcMs = dayEndUtcMs - DAY_MS;
+		if (tz) {
+			const ep = tzParts(dayEndUtcMs, tz);
+			if (ep && ep.h === 0 && ep.mi === 0 && ep.s === 0) {
+				const prev = new Date(Date.UTC(ep.y, ep.mo - 1, ep.d - 1));
+				const st = resolveLocalMidnightUtc(
+					prev.getUTCFullYear(),
+					prev.getUTCMonth() + 1,
+					prev.getUTCDate(),
+					tz,
+				);
+				if (
+					st !== null &&
+					dayEndUtcMs - st >= 22 * HR_MS &&
+					dayEndUtcMs - st <= 26 * HR_MS
+				)
+					dayStartUtcMs = st;
+			}
+		}
+		return { icao, dayStartUtcMs, dayEndUtcMs, timezoneVerified: Boolean(tz) };
+	}
+	if (host === "wunderground.com" || host === "www.wunderground.com") {
+		const m = WU_RE.exec(url.pathname);
+		if (!m?.[1]) return null;
+		const icao = m[1].toUpperCase();
+		let y = 0;
+		let mo = 0;
+		let d = 0;
+		const endIso = /^(\d{4})-(\d{2})-(\d{2})/.exec((endDate ?? "").trim());
+		if (m[2] && m[3] && m[4]) {
+			y = Number(m[2]);
+			mo = Number(m[3]);
+			d = Number(m[4]);
+		} else {
+			const sm = SLUG_DT_RE.exec(slug ?? "");
+			if (sm?.[1] && sm[2]) {
+				mo = MO_IDX[sm[1].toLowerCase()] ?? 0;
+				d = Number(sm[2]);
+				y = sm[3] ? Number(sm[3]) : endIso ? Number(endIso[1]) : 2026;
+			} else if (endIso) {
+				y = Number(endIso[1]);
+				mo = Number(endIso[2]);
+				d = Number(endIso[3]);
+			}
+		}
+		if (y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+		const tz = Object.hasOwn(VERIFIED_ICAO_TIMEZONES, icao)
+			? VERIFIED_ICAO_TIMEZONES[icao]
+			: undefined;
+		if (tz) {
+			const st = resolveLocalMidnightUtc(y, mo, d, tz);
+			const nx = new Date(Date.UTC(y, mo - 1, d + 1));
+			const en = resolveLocalMidnightUtc(
+				nx.getUTCFullYear(),
+				nx.getUTCMonth() + 1,
+				nx.getUTCDate(),
+				tz,
+			);
+			if (
+				st !== null &&
+				en !== null &&
+				en - st >= 22 * HR_MS &&
+				en - st <= 26 * HR_MS
+			) {
+				return {
+					icao,
+					dayStartUtcMs: st,
+					dayEndUtcMs: en,
+					timezoneVerified: true,
+				};
+			}
+		}
+		const st = Date.UTC(y, mo - 1, d);
+		return {
+			icao,
+			dayStartUtcMs: st,
+			dayEndUtcMs: st + DAY_MS,
+			timezoneVerified: false,
+		};
+	}
+	return null;
+}
+
+const RMK_SPLIT_RE = /\bRMK\b/i;
+const T_GROUP_RE = /\bT([01])(\d{3})\d{4}\b/;
+const BODY_TEMP_RE = /(?:^|\s)(M?\d{2})\/(?:M?\d{2}|\/\/)(?=\s|$)/;
+
+function parseMetarTempTenthsC(
+	rawOb?: string | null,
+	tempFallback?: number | null,
+): number | null {
+	if (rawOb && rawOb.trim().length > 0) {
+		const rmkIdx = rawOb.search(RMK_SPLIT_RE);
+		const body = rmkIdx >= 0 ? rawOb.slice(0, rmkIdx) : rawOb;
+		const rmk = rmkIdx >= 0 ? rawOb.slice(rmkIdx) : "";
+		if (rmk) {
+			const tm = T_GROUP_RE.exec(rmk);
+			if (tm?.[2]) {
+				const v = (tm[1] === "1" ? -1 : 1) * Number(tm[2]);
+				if (fin(v)) return v === 0 ? 0 : v;
+			}
+		}
+		const bm = BODY_TEMP_RE.exec(body);
+		if (bm?.[1]) {
+			const tok = bm[1];
+			const mag = Number(tok.startsWith("M") ? tok.slice(1) : tok);
+			if (fin(mag))
+				return mag === 0 ? 0 : (tok.startsWith("M") ? -mag : mag) * 10;
+		}
+		return null;
+	}
+	if (typeof tempFallback === "number" && fin(tempFallback)) {
+		const t = Math.round(tempFallback * 10);
+		return t === 0 ? 0 : t;
+	}
+	return null;
+}
+
+function roundTenthsToWhole(tenthsC: number, unit: "C" | "F"): number {
+	const it = Math.trunc(tenthsC);
+	return unit === "C"
+		? Math.floor((it + 5) / 10)
+		: Math.floor((it * 9 + 1600 + 25) / 50);
+}
 
 export type WeatherContractKind =
 	| "daily_high"
