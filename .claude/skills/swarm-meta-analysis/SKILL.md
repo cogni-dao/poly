@@ -7,7 +7,7 @@ description: Run Poly's daily or on-demand outer-loop meta-analysis of the dev-m
 
 This file is only the trigger. The authoritative, refinable method lives on the `node-template` and `poly` hubs.
 
-1. Read the canonical generic five-stage method on `node-template.cognidao.org` (with `COGNI_NODE_TEMPLATE_API_KEY`):
+1. Read the canonical generic method on `node-template.cognidao.org` (with `COGNI_NODE_TEMPLATE_API_KEY`):
    - `GET https://node-template.cognidao.org/api/v1/knowledge/swarm-meta-analysis`
 2. Read Poly's DRY overlay and EDO loop rules on `poly.cognidao.org` (with `COGNI_NODE_API_KEY`):
    - `GET https://poly.cognidao.org/api/v1/knowledge/poly-swarm-meta-analysis`
