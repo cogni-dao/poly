@@ -156,11 +156,17 @@ function areParamsValid(p: WeatherMetarParams): boolean {
 		p.postPeakMinLocalHour <= 23 &&
 		Number.isFinite(p.postPeakMinHoursSinceHigh) &&
 		p.postPeakMinHoursSinceHigh >= 0 &&
+		Number.isFinite(p.postPeakMinDropC) &&
 		p.postPeakMinDropC > 0 &&
+		Number.isFinite(p.postPeakMinDropF) &&
 		p.postPeakMinDropF > 0 &&
+		Number.isFinite(p.defaultRemainingSigmaC) &&
 		p.defaultRemainingSigmaC > 0 &&
+		Number.isFinite(p.defaultRemainingSigmaF) &&
 		p.defaultRemainingSigmaF > 0 &&
+		Number.isFinite(p.minRemainingSigmaC) &&
 		p.minRemainingSigmaC > 0 &&
+		Number.isFinite(p.minRemainingSigmaF) &&
 		p.minRemainingSigmaF > 0 &&
 		Number.isFinite(p.expectedMorningWarmingC) &&
 		p.expectedMorningWarmingC >= 0 &&
@@ -175,7 +181,9 @@ function areParamsValid(p: WeatherMetarParams): boolean {
 		p.rewarmTailShiftC >= 0 &&
 		Number.isFinite(p.rewarmTailShiftF) &&
 		p.rewarmTailShiftF >= 0 &&
+		Number.isFinite(p.rewarmTailSigmaC) &&
 		p.rewarmTailSigmaC > 0 &&
+		Number.isFinite(p.rewarmTailSigmaF) &&
 		p.rewarmTailSigmaF > 0
 	);
 }
@@ -311,7 +319,11 @@ export function evaluateWeatherMetarDistributionFairValue(
 		return fail("insufficient_history", "empty_metar_obs", state.asOfMs);
 	}
 	for (const obs of state.metarObs) {
-		if (!Number.isFinite(obs.obsAtMs) || !Number.isFinite(obs.tempC)) {
+		if (
+			!Number.isFinite(obs.obsAtMs) ||
+			obs.obsAtMs < 0 ||
+			!Number.isFinite(obs.tempC)
+		) {
 			return fail("invalid_state", "invalid_metar_observation", state.asOfMs);
 		}
 		if (obs.obsAtMs > state.asOfMs) {

@@ -144,7 +144,8 @@ export function computeBrierSkillScore(
 
 /** One-sided Bonferroni z-threshold `max(zFloor, Phi^-1(1 - 0.05 / N))`. */
 export function bonferroniTThreshold(trialCount: number, zFloor = 2): number {
-	const n = Math.max(1, Math.floor(trialCount));
+	const raw = Number.isFinite(trialCount) ? trialCount : 1;
+	const n = Math.max(1, Math.floor(raw));
 	const floor = Number.isFinite(zFloor) ? zFloor : 2;
 	return Math.max(floor, normInv(1 - 0.05 / n));
 }
@@ -380,11 +381,25 @@ export function evaluateFairValueCalibration(
 	observations: readonly CalibrationObservation[],
 	options: FairValueCalibrationOptions,
 ): FairValueCalibrationReport {
-	const trialCount = Math.max(1, Math.floor(options.trialCount ?? 1));
-	const minEvents = Math.max(2, Math.floor(options.minEvents ?? 100));
-	const zFloor = options.zFloor ?? 2;
-	const clipEps = Math.min(0.49, Math.max(1e-6, options.clipEps ?? 1e-6));
-	const binCount = Math.max(1, Math.floor(options.binCount ?? 10));
+	const rawTrials = Number.isFinite(options.trialCount)
+		? (options.trialCount as number)
+		: 1;
+	const trialCount = Math.max(1, Math.floor(rawTrials));
+	const rawMinEvents = Number.isFinite(options.minEvents)
+		? (options.minEvents as number)
+		: 100;
+	const minEvents = Math.max(2, Math.floor(rawMinEvents));
+	const zFloor = Number.isFinite(options.zFloor)
+		? (options.zFloor as number)
+		: 2;
+	const rawClip = Number.isFinite(options.clipEps)
+		? (options.clipEps as number)
+		: 1e-6;
+	const clipEps = Math.min(0.49, Math.max(1e-6, rawClip));
+	const rawBins = Number.isFinite(options.binCount)
+		? (options.binCount as number)
+		: 10;
+	const binCount = Math.max(1, Math.floor(rawBins));
 	const tBonf = bonferroniTThreshold(trialCount, zFloor);
 
 	const { assigned, overlapCount } = assignChronologicalEventSplits(

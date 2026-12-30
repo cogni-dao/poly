@@ -42,7 +42,7 @@ import {
 export const MAX_RESULT_BYTES = 11_800;
 
 const GAMMA_API = "https://gamma-api.polymarket.com";
-const CLOB_API = "https://clob.polymarket.com";
+const DATA_API = "https://data-api.polymarket.com";
 const BINANCE_API = "https://data-api.binance.vision";
 
 export interface EvaluateCliArgs {
@@ -310,14 +310,18 @@ export function runFixtureBenchmark(eventsPerVertical = 600): {
 	};
 }
 
+const EXCLUDED_NON_DIGITAL_ABOVE_RE =
+	/\b(?:dip|hit|reach|touch|stay|dominance|green\s+days?|red\s+days?|market\s+cap|fdv|etf|block|difficulty|halving|hashrate)\b/i;
+
 export function parseCryptoAboveTitle(title: string): {
 	readonly symbol: "BTCUSDT" | "ETHUSDT";
 	readonly strike: number;
 	readonly direction: "above" | "below";
 } | null {
+	if (EXCLUDED_NON_DIGITAL_ABOVE_RE.test(title)) return null;
 	const clean = title.replace(/,/g, "");
 	const match =
-		/\b(bitcoin|btc|ethereum|eth)\b.*\b(above|below|over|under)\s+\$?(\d+(?:\.\d+)?)\s*(k)?/i.exec(
+		/\b(bitcoin|btc|ethereum|eth)\b.*?\b(above|below|over|under)\s+\$(\d+(?:\.\d+)?)\s*(k)?\b(?!%)/i.exec(
 			clean,
 		);
 	if (!match) return null;
@@ -366,30 +370,57 @@ function realizedVolFromCloses(
 	return Number.isFinite(ann) && ann > 0 ? ann : null;
 }
 
-async function fetchJson(url: string): Promise<unknown> {
-	const res = await fetch(url, {
-		headers: { "User-Agent": "CogniPoly-FairValueEval/1.0" },
-		signal: AbortSignal.timeout(15_000),
-	});
-	if (!res.ok) return null;
-	return res.json();
+interface DataApiPricePoint {
+	readonly timestamp: number;
+	readonly price: number;
 }
 
-async function runCryptoLiveOos(maxEvents: number): Promise<{
+async function fetchJsonWithCount(
+	url: string,
+	fetchImpl: typeof fetch,
+	onError: () => void,
+): Promise<unknown> {
+	try {
+		const res = await fetchImpl(url, {
+			headers: { "User-Agent": "CogniPoly-FairValueEval/1.0" },
+			signal: AbortSignal.timeout(15_000),
+		});
+		if (!res.ok) {
+			onError();
+			return null;
+		}
+		return await res.json();
+	} catch {
+		onError();
+		return null;
+	}
+}
+
+export async function runCryptoLiveOos(
+	maxEvents: number,
+	deps: { readonly fetchImpl?: typeof fetch; readonly nowMs?: number } = {},
+): Promise<{
 	readonly mode: "crypto-live-oos";
 	readonly scannedEvents: number;
 	readonly matchedMarkets: number;
+	readonly httpErrors: number;
 	readonly summary: CompactCalibrationSummary;
 	readonly sanityNormalCheck: number;
 }> {
-	const nowSec = Math.floor(Date.now() / 1000);
+	const fetchImpl = deps.fetchImpl ?? fetch;
+	const nowMs = deps.nowMs ?? Date.now();
+	let httpErrors = 0;
+	const recordErr = () => {
+		httpErrors += 1;
+	};
+	const nowSec = Math.floor(nowMs / 1000);
 	const minEnd = new Date((nowSec - 45 * 86_400) * 1000).toISOString();
 	const maxEnd = new Date((nowSec - 3_600) * 1000).toISOString();
 	const url =
 		`${GAMMA_API}/events?closed=true&limit=${Math.min(100, Math.max(10, maxEvents * 3))}` +
 		`&end_date_min=${encodeURIComponent(minEnd)}&end_date_max=${encodeURIComponent(maxEnd)}` +
 		"&tag_slug=crypto";
-	const rawEvents = await fetchJson(url);
+	const rawEvents = await fetchJsonWithCount(url, fetchImpl, recordErr);
 	const events = Array.isArray(rawEvents) ? rawEvents : [];
 
 	const obs: CalibrationObservation[] = [];
@@ -410,7 +441,11 @@ async function runCryptoLiveOos(maxEvents: number): Promise<{
 			const spec = parseCryptoAboveTitle(question);
 			if (!spec) continue;
 			const endMs = Date.parse(String(m.endDate ?? rec.endDate ?? ""));
-			if (!Number.isFinite(endMs) || endMs > Date.now()) continue;
+			if (!Number.isFinite(endMs) || endMs > nowMs) continue;
+			const outcomes = parseJsonStringArray(m.outcomes);
+			if (outcomes.length < 2 || outcomes[0]?.trim().toLowerCase() !== "yes") {
+				continue;
+			}
 			const tokens = parseJsonStringArray(m.clobTokenIds);
 			const prices = parseJsonStringArray(m.outcomePrices).map(Number);
 			if (tokens.length < 2 || prices.length < 2) continue;
@@ -421,16 +456,30 @@ async function runCryptoLiveOos(maxEvents: number): Promise<{
 
 			const asOfMs = endMs - 12 * 3_600_000;
 			const asOfSec = Math.floor(asOfMs / 1000);
-			const histUrl =
-				`${CLOB_API}/prices-history?market=${encodeURIComponent(tokens[0] ?? "")}` +
-				`&startTs=${asOfSec - 14_400}&endTs=${asOfSec}&fidelity=60`;
-			const histRaw = (await fetchJson(histUrl)) as {
-				history?: Array<{ t: number; p: number }>;
+			const histParams = new URLSearchParams({
+				token_id: tokens[0] ?? "",
+				start: String(asOfSec - 14_400),
+				end: String(asOfSec),
+				bucket_seconds: "60",
+			});
+			const histUrl = `${DATA_API}/v2/prices-history?${histParams.toString()}`;
+			const histRaw = (await fetchJsonWithCount(
+				histUrl,
+				fetchImpl,
+				recordErr,
+			)) as {
+				data?: DataApiPricePoint[];
 			} | null;
-			const history = (histRaw?.history ?? []).filter(
-				(pt) =>
-					pt.t <= asOfSec && Number.isFinite(pt.p) && pt.p > 0 && pt.p < 1,
-			);
+			const history = (Array.isArray(histRaw?.data) ? histRaw.data : [])
+				.filter(
+					(pt) =>
+						Number.isFinite(pt.timestamp) &&
+						pt.timestamp <= asOfSec &&
+						Number.isFinite(pt.price) &&
+						pt.price > 0 &&
+						pt.price < 1,
+				)
+				.sort((a, b) => a.timestamp - b.timestamp);
 			const latestPt = history[history.length - 1];
 			if (!latestPt) continue;
 
@@ -438,7 +487,7 @@ async function runCryptoLiveOos(maxEvents: number): Promise<{
 			const klineUrl =
 				`${BINANCE_API}/api/v3/klines?symbol=${spec.symbol}&interval=1h` +
 				`&startTime=${klineStartMs}&endTime=${asOfMs}&limit=200`;
-			const klineRaw = await fetchJson(klineUrl);
+			const klineRaw = await fetchJsonWithCount(klineUrl, fetchImpl, recordErr);
 			const klines = (Array.isArray(klineRaw) ? klineRaw : []).filter((k) => {
 				const row = k as unknown[];
 				return Number(row[6]) <= asOfMs;
@@ -479,7 +528,7 @@ async function runCryptoLiveOos(maxEvents: number): Promise<{
 				marketId: String(m.conditionId ?? m.id ?? ""),
 				eventEndMs: endMs,
 				modelProb: est.pStar,
-				marketProb: latestPt.p,
+				marketProb: latestPt.price,
 				outcome,
 			});
 		}
@@ -498,6 +547,7 @@ async function runCryptoLiveOos(maxEvents: number): Promise<{
 		mode: "crypto-live-oos",
 		scannedEvents,
 		matchedMarkets: obs.length,
+		httpErrors,
 		summary: compactReport(report),
 		sanityNormalCheck: Math.round(normCdf(0) * 100) / 100,
 	};

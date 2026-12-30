@@ -25,6 +25,7 @@ import {
 	MAX_RESULT_BYTES,
 	parseArgs,
 	parseCryptoAboveTitle,
+	runCryptoLiveOos,
 	runFixtureBenchmark,
 } from "../../../../../scripts/quant/evaluate-fair-value-models";
 
@@ -228,5 +229,127 @@ describe("evaluate-fair-value-models CLI & sandbox compatibility", () => {
 			strike: 3_200,
 			direction: "below",
 		});
+		// Negative title filters: reject barriers, counts, percentages, and non-price markets.
+		expect(
+			parseCryptoAboveTitle("Will Bitcoin dip below $90,000 before Dec 31?"),
+		).toBeNull();
+		expect(
+			parseCryptoAboveTitle("Will Bitcoin have over 3 green days this week?"),
+		).toBeNull();
+		expect(
+			parseCryptoAboveTitle("Will Bitcoin dominance be above 60%?"),
+		).toBeNull();
+		expect(parseCryptoAboveTitle("Will ETH reach above $4k?")).toBeNull();
+	});
+
+	it("queries Data API v2 prices-history, enforces Yes-first outcomes, filters future points, and tracks httpErrors", async () => {
+		const endMs = 1_765_000_000_000;
+		const asOfMs = endMs - 12 * 3_600_000;
+		const asOfSec = Math.floor(asOfMs / 1000);
+		const calls: string[] = [];
+		const fakeFetch: typeof fetch = async (input) => {
+			const url = String(input);
+			calls.push(url);
+			if (url.includes("gamma-api.polymarket.com/events")) {
+				return new Response(
+					JSON.stringify([
+						{
+							id: "ev-1",
+							endDate: new Date(endMs).toISOString(),
+							markets: [
+								{
+									conditionId: "cid-yes",
+									question: "Will Bitcoin be above $95,000 on Dec 31?",
+									endDate: new Date(endMs).toISOString(),
+									outcomes: '["Yes","No"]',
+									clobTokenIds: '["tok-yes","tok-no"]',
+									outcomePrices: '["1","0"]',
+								},
+								{
+									conditionId: "cid-no-first",
+									question: "Will Bitcoin be above $90,000 on Dec 31?",
+									endDate: new Date(endMs).toISOString(),
+									outcomes: '["No","Yes"]',
+									clobTokenIds: '["tok-no-2","tok-yes-2"]',
+									outcomePrices: '["0","1"]',
+								},
+								{
+									conditionId: "cid-barrier",
+									question: "Will Bitcoin dip below $80,000 before Dec 31?",
+									endDate: new Date(endMs).toISOString(),
+									outcomes: '["Yes","No"]',
+									clobTokenIds: '["tok-b1","tok-b2"]',
+									outcomePrices: '["0","1"]',
+								},
+							],
+						},
+						{
+							id: "ev-err",
+							endDate: new Date(endMs).toISOString(),
+							markets: [
+								{
+									conditionId: "cid-err",
+									question: "Will ETH be above $3,000 on Dec 31?",
+									endDate: new Date(endMs).toISOString(),
+									outcomes: '["Yes","No"]',
+									clobTokenIds: '["tok-err","tok-err-no"]',
+									outcomePrices: '["1","0"]',
+								},
+							],
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("data-api.polymarket.com/v2/prices-history")) {
+				if (url.includes("tok-err")) {
+					return new Response("upstream error", { status: 502 });
+				}
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ timestamp: asOfSec - 120, price: 0.42 },
+							{ timestamp: asOfSec + 60, price: 0.99 },
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("data-api.binance.vision/api/v3/klines")) {
+				const rows: unknown[][] = [];
+				for (let i = 0; i < 40; i += 1) {
+					const closeMs = asOfMs - (39 - i) * 3_600_000;
+					const close = 94_000 + (i % 2 === 0 ? 150 : -100) + i * 20;
+					rows.push([
+						closeMs - 3_600_000,
+						close,
+						close,
+						close,
+						close,
+						10,
+						closeMs,
+					]);
+				}
+				rows.push([asOfMs, 99_999, 99_999, 99_999, 99_999, 10, asOfMs + 1000]);
+				return new Response(JSON.stringify(rows), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const res = await runCryptoLiveOos(10, {
+			fetchImpl: fakeFetch,
+			nowMs: endMs + 7_200_000,
+		});
+		expect(res.matchedMarkets).toBe(1);
+		expect(res.httpErrors).toBe(1);
+		expect(calls.some((u) => u.includes("clob.polymarket.com"))).toBe(false);
+		expect(
+			calls.some((u) =>
+				u.includes(
+					"data-api.polymarket.com/v2/prices-history?token_id=tok-yes",
+				),
+			),
+		).toBe(true);
+		expect(res.summary.marketBrier).toBeCloseTo((0.42 - 1) ** 2, 3);
 	});
 });
