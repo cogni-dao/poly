@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { MetarLockControlPolicySchema } from "@cogni/poly-node-contracts";
 import { describe, expect, it, vi } from "vitest";
 import { roundTenthsToWhole } from "@/adapters/server/market-data/metar-weather-parser";
 import { createMetarWeatherScannerService } from "@/bootstrap/metar-weather-scanner";
@@ -9,10 +10,12 @@ import {
 	classifyDailyLowEventSlug,
 	DAILY_LOW_REASON_CLASSES,
 	DEFAULT_METAR_DAILY_LOW_CONFIG,
+	DEFAULT_METAR_LOCK_CONFIG,
 	deriveDailyLowState,
 	floorToTick,
 	HARD_UPPER_TAIL_BAN_PRICE,
 	joinMetarDailyLowInput,
+	METAR_DAILY_LOW_CODE_VERSION,
 	METAR_DAILY_LOW_REASONS,
 	METAR_LOCK_ALL_REASON_CLASSES,
 	METAR_LOCK_REASON_CLASSES,
@@ -20,6 +23,8 @@ import {
 	MetarDailyLowConfigSchema,
 	type MetarDailyLowInput,
 	MetarDailyLowInputSchema,
+	MetarLockConfigSchema,
+	metarLockDefinition,
 	planMetarDailyLowOrders,
 	roundTenthsToWholeDailyLow,
 	roundUsdcDailyLow,
@@ -589,7 +594,7 @@ describe("metar-lock post-trough daily_low planner, helpers, and parity", () => 
 		expect(banned.reason).toBe("price_banned_upper_tail");
 	});
 
-	it("matches private plan.ts helper copies (with validBookTopDailyLow tightening bestAsk < 1 vs plan.ts <= 1) and daily-high-guard contract classification", () => {
+	it("matches private plan.ts helper copies (including exact bestAsk < 1 parity with plan.ts) and daily-high-guard contract classification", () => {
 		for (const tenthsC of [-55, -5, 0, 4, 5, 145, 226]) {
 			expect(roundTenthsToWholeDailyLow(tenthsC, "C")).toBe(
 				roundTenthsToWhole(tenthsC, "C"),
@@ -705,18 +710,279 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 		);
 	});
 
-	it("refuses metar-weather-ranker/daily-low in createMetarWeatherScannerService without reading the universe", async () => {
-		const read = vi.fn();
+	it("routes metar-weather-ranker/daily-low vs v1 strictly in createMetarWeatherScannerService and blocks MMMX/ZGSZ", async () => {
+		const baseItem = {
+			stationUtcOffsetMin: 60,
+			bracketLabel: "1°C",
+			unit: "C" as const,
+			bracketMinInclusive: 1,
+			bracketMaxInclusive: 1,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			closed: false,
+			acceptingOrders: true,
+			umaDisputed: false,
+			pendingReview: false,
+			dayStartUtcMs: BASE_NOW_MS - 10 * 3_600_000,
+			dayEndUtcMs: DAY_END_MS,
+			liquidityUsd: 1000,
+			spreadCents: 2,
+			resolutionSource:
+				"https://aviationweather.gov/api/data/metar?ids=LIMC&format=raw&date=2026-12-30&hours=30",
+		};
+		const read = vi.fn(async () => ({
+			scanComplete: true,
+			readAtMs: BASE_NOW_MS,
+			warnings: [],
+			items: [
+				{
+					...baseItem,
+					conditionId: "0xlow-limc",
+					eventId: "ev-low-limc",
+					eventSlug: "lowest-temperature-in-milan-on-december-30-2026",
+					stationIcao: "LIMC",
+					yesTokenId: "y1",
+					noTokenId: "n1",
+					question: "Will the lowest temperature in Milan be 1°C?",
+					contractKind: "daily_low" as const,
+				},
+				{
+					...baseItem,
+					conditionId: "0xlow-mmmx",
+					eventId: "ev-low-mmmx",
+					eventSlug: "lowest-temperature-in-mexico-city-on-december-30-2026",
+					stationIcao: "MMMX",
+					yesTokenId: "y2",
+					noTokenId: "n2",
+					question: "Will the lowest temperature in Mexico City be 1°C?",
+					contractKind: "daily_low" as const,
+				},
+				{
+					...baseItem,
+					conditionId: "0xlow-zgsz",
+					eventId: "ev-low-zgsz",
+					eventSlug: "lowest-temperature-in-shenzhen-on-december-30-2026",
+					stationIcao: "ZGSZ",
+					yesTokenId: "y3",
+					noTokenId: "n3",
+					question: "Will the lowest temperature in Shenzhen be 1°C?",
+					contractKind: "daily_low" as const,
+				},
+				{
+					...baseItem,
+					conditionId: "0xhigh-limc",
+					eventId: "ev-high-limc",
+					eventSlug: "highest-temperature-in-milan-on-december-30-2026",
+					stationIcao: "LIMC",
+					yesTokenId: "y4",
+					noTokenId: "n4",
+					question: "Will the highest temperature in Milan be 1°C?",
+					contractKind: "daily_high" as const,
+				},
+			],
+		}));
 		const scanner = createMetarWeatherScannerService({
 			source: { read },
+			now: () => BASE_NOW_MS,
 		});
-		const res = await scanner.getCandidates({
+		const lowRes = await scanner.getCandidates({
 			version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 			held: [],
-			liveSlots: 1,
-			limit: 5,
+			liveSlots: 4,
+			limit: 10,
 		});
-		expect(res).toEqual({ ok: false, reason: "selector_mode_mismatch" });
-		expect(read).not.toHaveBeenCalled();
+		expect(lowRes.ok).toBe(true);
+		if (lowRes.ok) {
+			expect(lowRes.snapshot.selectorVersion).toBe(
+				METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+			);
+			expect(lowRes.snapshot.candidates.map((c) => c.item.conditionId)).toEqual(
+				["0xlow-limc"],
+			);
+		}
+
+		const highRes = await scanner.getCandidates({
+			version: undefined,
+			held: [],
+			liveSlots: 4,
+			limit: 10,
+		});
+		expect(highRes.ok).toBe(true);
+		if (highRes.ok) {
+			expect(highRes.snapshot.selectorVersion).toBe(
+				METAR_WEATHER_RANKER_VERSION,
+			);
+			expect(
+				highRes.snapshot.candidates.map((c) => c.item.conditionId),
+			).toEqual(["0xhigh-limc"]);
+		}
+	});
+
+	it("validates MetarLockControlPolicySchema union, definition dispatch, split/join ABSENT_IS_OLD, and trace reason classes", () => {
+		const validDailyLowPolicy = {
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+			},
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			maxMarkets: 4,
+			risk: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 25,
+				maxEventCostUsd: 40,
+			},
+		};
+		expect(
+			MetarLockControlPolicySchema.safeParse(validDailyLowPolicy).success,
+		).toBe(true);
+		expect(
+			MetarLockControlPolicySchema.safeParse({
+				...validDailyLowPolicy,
+				config: {
+					...DEFAULT_METAR_DAILY_LOW_CONFIG,
+					executionMode: "diagnostic_cross",
+				},
+			}).success,
+		).toBe(false);
+		expect(
+			MetarLockControlPolicySchema.safeParse({
+				...validDailyLowPolicy,
+				market: {
+					...validDailyLowPolicy.market,
+					temperatureMode: "daily_low",
+				},
+			}).success,
+		).toBe(false);
+		expect(
+			MetarLockConfigSchema.safeParse(DEFAULT_METAR_LOCK_CONFIG).success,
+		).toBe(true);
+		expect(
+			MetarLockConfigSchema.safeParse(DEFAULT_METAR_DAILY_LOW_CONFIG).success,
+		).toBe(true);
+
+		const lowDec = metarLockDefinition.decide(
+			makeBaseInput(),
+			DEFAULT_METAR_DAILY_LOW_CONFIG,
+		);
+		expect(lowDec.status).toBe("ready");
+		expect(lowDec.reason).toBe("lock_quote_placed");
+
+		const highOnLow = metarLockDefinition.decide(
+			makeBaseInput({
+				contractKind: "daily_high",
+				openOrders: [
+					{
+						orderId: "ord-low-1",
+						tokenId: "yes-low-1",
+						side: "BUY",
+						price: 0.9,
+						shares: 5,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
+			DEFAULT_METAR_DAILY_LOW_CONFIG,
+		);
+		expect(highOnLow.status).toBe("blocked");
+		expect(highOnLow.reason).toBe("contract_mode_mismatch");
+		expect(highOnLow.cancellations).toEqual([
+			{
+				order_id: "ord-low-1",
+				reason: "contract_mode_mismatch",
+				condition_id:
+					"0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+				token_id: "yes-low-1",
+			},
+		]);
+
+		const lowOnHigh = metarLockDefinition.decide(
+			makeBaseInput({
+				contractKind: "daily_low",
+				openOrders: [
+					{
+						orderId: "ord-1",
+						tokenId: "yes-low-1",
+						side: "BUY",
+						price: 0.9,
+						shares: 5,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
+			DEFAULT_METAR_LOCK_CONFIG,
+		);
+		expect(lowOnHigh.status).toBe("blocked");
+		expect(lowOnHigh.reason).toBe("contract_mode_mismatch");
+		expect(lowOnHigh.cancellations).toHaveLength(1);
+
+		const legacyInput = makeBaseInput({ contractKind: undefined });
+		delete (legacyInput as { contractKind?: unknown }).contractKind;
+		const legacySplit = metarLockDefinition.splitInput(legacyInput);
+		expect(
+			"contractKind" in (legacySplit.facts as Record<string, unknown>),
+		).toBe(false);
+		expect(
+			metarLockDefinition.joinInput(legacySplit.facts, legacySplit.runFacts),
+		).toEqual(legacyInput);
+
+		const recoolTrace = metarLockDefinition.projectMarketTrace?.({
+			algorithmId: "poly.metar-lock",
+			algorithmVersionId: "v-test",
+			configHash: "h-test",
+			conditionId: "0xlow-1",
+			marketTitle: "Lowest temp Milan",
+			outcomes: ["Yes", "No"],
+			tokenIds: ["yes-low-1", "no-low-1"],
+			effectiveConfig: DEFAULT_METAR_DAILY_LOW_CONFIG as unknown as Record<
+				string,
+				unknown
+			>,
+			asOfMs: BASE_NOW_MS,
+			priceSeries: [],
+			fills: [],
+			restingOrders: [],
+			desiredQuotes: [],
+			holdings: [],
+			latestDecision: {
+				decidedAtMs: BASE_NOW_MS,
+				status: "ready",
+				outcome: "placed",
+				reason: "recool_cancel",
+				detail: "recool_cancel",
+			},
+		});
+		expect(recoolTrace?.engineVersion).toBe(METAR_DAILY_LOW_CODE_VERSION);
+		expect(recoolTrace?.summary.configAvailable).toBe(true);
+		expect(recoolTrace?.summary.activeReasonClass).toBe("acting");
+
+		const mismatchTrace = metarLockDefinition.projectMarketTrace?.({
+			algorithmId: "poly.metar-lock",
+			algorithmVersionId: "v-test",
+			configHash: "h-test",
+			conditionId: "0xlow-1",
+			marketTitle: "Lowest temp Milan",
+			outcomes: ["Yes", "No"],
+			tokenIds: ["yes-low-1", "no-low-1"],
+			effectiveConfig: DEFAULT_METAR_DAILY_LOW_CONFIG as unknown as Record<
+				string,
+				unknown
+			>,
+			asOfMs: BASE_NOW_MS,
+			priceSeries: [],
+			fills: [],
+			restingOrders: [],
+			desiredQuotes: [],
+			holdings: [],
+			latestDecision: {
+				decidedAtMs: BASE_NOW_MS,
+				status: "blocked",
+				outcome: "refused",
+				reason: "contract_mode_mismatch",
+				detail: "contract_mode_mismatch",
+			},
+		});
+		expect(mismatchTrace?.summary.activeReasonClass).toBe("failure");
 	});
 });

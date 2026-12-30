@@ -15,8 +15,9 @@
 
 import { z } from "zod";
 import {
+	classifyMetarTemperatureContract,
 	computeStationAfternoonUtcOffsetMin,
-	isDailyHighMetarContract,
+	getVerifiedIcaoUtcOffsetMin,
 	parseMetarBracketBounds,
 	parseWeatherLocalDayWindow,
 	type WeatherTempUnit,
@@ -82,6 +83,9 @@ export interface MetarWeatherUniverseItem {
 	readonly spreadCents: number | null;
 	readonly question: string;
 	readonly resolutionSource: string;
+	readonly contractKind?: "daily_high" | "daily_low" | undefined;
+	readonly eventTitle?: string | undefined;
+	readonly marketSlug?: string | undefined;
 }
 
 export interface MetarWeatherUniverseReadResult {
@@ -223,9 +227,11 @@ export function createMetarWeatherUniverseSource(args?: {
 	readonly maxPages?: number;
 	readonly maxEvents?: number;
 	readonly maxPageBytes?: number;
+	readonly contractKind?: "daily_high" | "daily_low" | "all";
 	readonly now?: () => number;
 }): MetarWeatherUniverseSource {
 	const fetchFn = args?.fetchFn ?? fetch;
+	const allowedKind = args?.contractKind ?? "daily_high";
 	const gammaBaseUrl = (args?.gammaBaseUrl ?? DEFAULT_GAMMA_BASE_URL).replace(
 		/\/+$/,
 		"",
@@ -380,20 +386,26 @@ export function createMetarWeatherUniverseSource(args?: {
 							m.resolutionSource?.trim() || ev.resolutionSource?.trim() || "";
 						const dayWindow = parseWeatherLocalDayWindow(resolutionSource);
 						if (!dayWindow) continue;
-						if (
-							!isDailyHighMetarContract({
-								eventSlug,
-								eventTitle: ev.title,
-								marketSlug: m.slug,
-								question: m.question,
-							})
-						) {
+						const contractKind = classifyMetarTemperatureContract({
+							eventSlug,
+							eventTitle: ev.title,
+							marketSlug: m.slug,
+							question: m.question,
+						});
+						if (contractKind === "unknown") continue;
+						if (allowedKind !== "all" && contractKind !== allowedKind) {
 							continue;
 						}
-						const offsetMin = computeStationAfternoonUtcOffsetMin(
-							dayWindow.icao,
-							dayWindow.dayEndUtcMs,
-						);
+						const offsetMin =
+							contractKind === "daily_low"
+								? getVerifiedIcaoUtcOffsetMin(
+										dayWindow.icao,
+										dayWindow.dayEndUtcMs - 12 * 3_600_000,
+									)
+								: computeStationAfternoonUtcOffsetMin(
+										dayWindow.icao,
+										dayWindow.dayEndUtcMs,
+									);
 						if (offsetMin === null) continue;
 						const bracketLabel =
 							m.groupItemTitle?.trim() || m.question?.trim() || "";
@@ -448,6 +460,9 @@ export function createMetarWeatherUniverseSource(args?: {
 							spreadCents,
 							question: m.question?.trim() || bracketLabel,
 							resolutionSource,
+							contractKind,
+							...(ev.title?.trim() ? { eventTitle: ev.title.trim() } : {}),
+							...(m.slug?.trim() ? { marketSlug: m.slug.trim() } : {}),
 						});
 					}
 				}

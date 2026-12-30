@@ -30,6 +30,7 @@ import type { MetarLockBookTop } from "@/features/algorithms/metar-lock";
 import {
 	createMetarLockRuntime,
 	METAR_LOCK_PLANNER_DIGEST,
+	METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
 	METAR_LOCK_RUNTIME_ALGORITHM_ID,
 	type MetarLockAssignment,
 	type MetarLockFactsFeed,
@@ -66,6 +67,7 @@ export interface MetarLockFeedInit {
 	readonly pendingReview: boolean | null;
 	readonly initialTickSize?: number | null;
 	readonly initialMinOrderShares?: number | null;
+	readonly contractKind?: "daily_high" | "daily_low" | undefined;
 }
 
 export interface MetarLockPerSideBookState {
@@ -314,6 +316,9 @@ export function createMetarLockSources(args: {
 					icao: init.stationIcao,
 					dayStartUtcMs: init.dayStartUtcMs,
 					dayEndUtcMs: init.dayEndUtcMs,
+					...(init.contractKind === "daily_low"
+						? { temperatureMode: "daily_low" as const }
+						: {}),
 				},
 				(observedAtMs) => notify(observedAtMs),
 			);
@@ -349,6 +354,9 @@ export function createMetarLockSources(args: {
 						metarObs: obsSnap?.metarObs ?? [],
 						...bookFacts,
 						metarReceiptAtMs: obsSnap?.receiptAtMs ?? null,
+						...(init.contractKind !== undefined
+							? { contractKind: init.contractKind }
+							: {}),
 					};
 				},
 				subscribe(onChange) {
@@ -405,7 +413,11 @@ export function startMetarLockQuoteJob(
 ): MetarLockQuoteJobHandle {
 	const now = deps.now ?? Date.now;
 	const { assignment } = deps;
-	const plannerDigest = deps.plannerDigest ?? METAR_LOCK_PLANNER_DIGEST;
+	const plannerDigest =
+		deps.plannerDigest ??
+		(assignment.config.temperatureMode === "daily_low"
+			? METAR_LOCK_POST_TROUGH_PLANNER_DIGEST
+			: METAR_LOCK_PLANNER_DIGEST);
 	const targetId = metarLockTargetId(assignment.conditionId);
 	const marketId = `prediction-market:polymarket:${assignment.conditionId}`;
 	const tenant = {

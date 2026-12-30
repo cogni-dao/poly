@@ -38,16 +38,16 @@ import {
 	invalidInputDecision,
 	splitValidatedInput,
 } from "../../registry";
-import { MetarLockInputSchema } from "../definition";
+import { type MetarLockAnyConfig, MetarLockInputSchema } from "../definition";
 import type {
 	MetarLockBookTop,
-	MetarLockConfig,
-	MetarLockInput,
 	MetarLockObs,
 	MetarLockOpenOrder,
 	MetarLockTempUnit,
 } from "../planner/plan";
+import type { MetarDailyLowInput } from "../post-trough";
 import { METAR_LOCK_PLANNER_DIGEST } from "./planner-digest";
+import { METAR_LOCK_POST_TROUGH_PLANNER_DIGEST } from "./post-trough-digest";
 
 const DEFINITION = ALGORITHM_DEFINITIONS["poly.metar-lock"];
 
@@ -82,6 +82,7 @@ export interface MetarLockMarketFacts {
 	readonly metarReceiptAtMs: number | null;
 	readonly yesBook: MetarLockBookTop | null;
 	readonly noBook: MetarLockBookTop | null;
+	readonly contractKind?: "daily_high" | "daily_low" | undefined;
 }
 
 export interface MetarLockFactsFeed {
@@ -97,7 +98,7 @@ export interface MetarLockAssignment {
 	readonly conditionId: string;
 	readonly yesTokenId: string;
 	readonly noTokenId: string;
-	readonly config: MetarLockConfig;
+	readonly config: MetarLockAnyConfig;
 }
 
 export interface MetarLockRuntimeDeps {
@@ -124,7 +125,7 @@ export interface MetarLockRuntime {
 }
 
 function formatParseInputFailureDetail(
-	rawInput: MetarLockInput,
+	rawInput: MetarDailyLowInput,
 	facts: MetarLockMarketFacts,
 ): string {
 	if (facts.tickSize === null || facts.minOrderShares === null) {
@@ -258,7 +259,11 @@ export function createMetarLockRuntime(
 	deps: MetarLockRuntimeDeps,
 ): MetarLockRuntime {
 	const now = deps.now ?? Date.now;
-	const plannerDigest = deps.plannerDigest ?? METAR_LOCK_PLANNER_DIGEST;
+	const plannerDigest =
+		deps.plannerDigest ??
+		(deps.assignment.config.temperatureMode === "daily_low"
+			? METAR_LOCK_POST_TROUGH_PLANNER_DIGEST
+			: METAR_LOCK_PLANNER_DIGEST);
 	const allowDiagnosticCross = deps.allowDiagnosticCross === true;
 	const ids = deriveAssignmentIds({
 		definition: DEFINITION,
@@ -331,7 +336,7 @@ export function createMetarLockRuntime(
 			placedAtMs: order.placedAtMs,
 		}));
 
-		const rawInput: MetarLockInput = {
+		const rawInput: MetarDailyLowInput = {
 			conditionId: facts.conditionId,
 			eventId: facts.eventId,
 			eventSlug: facts.eventSlug,
@@ -358,6 +363,9 @@ export function createMetarLockRuntime(
 			...(facts.noBookObservedAtMs !== undefined
 				? { noBookObservedAtMs: facts.noBookObservedAtMs }
 				: {}),
+			...(facts.contractKind !== undefined
+				? { contractKind: facts.contractKind }
+				: {}),
 			metarReceiptAtMs: facts.metarReceiptAtMs,
 			yesBook: facts.yesBook,
 			noBook: facts.noBook,
@@ -377,7 +385,7 @@ export function createMetarLockRuntime(
 			});
 		}
 
-		const parsedConfig = ids.parsedConfig.data as MetarLockConfig;
+		const parsedConfig = ids.parsedConfig.data as MetarLockAnyConfig;
 		const isDiagnosticCross = parsedConfig.executionMode === "diagnostic_cross";
 		if (isDiagnosticCross && !allowDiagnosticCross) {
 			return buildBlockedDecision({

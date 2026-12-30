@@ -270,6 +270,7 @@ export interface WeatherLocalDayWindow {
 	readonly icao: string;
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
+	readonly temperatureMode?: "daily_high" | "daily_low" | undefined;
 }
 
 export interface WeatherMarketSpec extends WeatherLocalDayWindow {
@@ -849,6 +850,44 @@ export function parseWeatherFullMarketSpec(args: {
 }
 
 /**
+ * Parses a Polymarket daily-low METAR weather market for isolated `daily_low`
+ * post-trough selection and replay (`story.5076`, `bug.5373`). Fails closed on
+ * daily-high, contradictory, or ambiguous contracts.
+ */
+export function parseWeatherDailyLowMarketSpec(args: {
+	readonly resolutionSource?: string | null | undefined;
+	readonly groupItemTitle?: string | null | undefined;
+	readonly question?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
+	readonly eventTitle?: string | null | undefined;
+	readonly marketSlug?: string | null | undefined;
+}): WeatherFullMarketSpec | null {
+	const dayWindow = parseWeatherLocalDayWindow(args.resolutionSource);
+	if (!dayWindow) return null;
+	if (
+		classifyMetarTemperatureContract({
+			eventSlug: args.eventSlug,
+			eventTitle: args.eventTitle,
+			marketSlug: args.marketSlug,
+			question: args.question,
+		}) !== "daily_low"
+	) {
+		return null;
+	}
+
+	const title = args.groupItemTitle?.trim();
+	const bracket =
+		(title ? parseWeatherBracketBounds(title) : null) ??
+		(args.question ? parseWeatherBracketBounds(args.question) : null);
+	if (!bracket) return null;
+
+	return {
+		...dayWindow,
+		...bracket,
+	};
+}
+
+/**
  * Extracts METAR temperature in integer tenths of °C (RMK `T`-group > body temp
  * > numeric `obs.temp`) without dropping `SPECI` records.
  */
@@ -1228,7 +1267,9 @@ export function extractDayMetarObservations(args: {
 	readonly dayEndUtcMs: number;
 	readonly fixedCadenceMinutes?: ReadonlySet<number> | null | undefined;
 	readonly maxCount?: number | undefined;
+	readonly temperatureMode?: "daily_high" | "daily_low" | undefined;
 }): readonly MetarRawObservation[] {
+	const isDailyLow = args.temperatureMode === "daily_low";
 	const maxCount = Math.max(
 		1,
 		Math.floor(args.maxCount ?? DEFAULT_MAX_METAR_OBS_COUNT),
@@ -1255,7 +1296,7 @@ export function extractDayMetarObservations(args: {
 		const tempC = tenthsC / 10;
 		const key = `${obsAtMs}:${isSpeci ? 1 : 0}`;
 		const prev = deduped.get(key);
-		if (!prev || tempC < prev.tempC) {
+		if (!prev || (isDailyLow ? tempC > prev.tempC : tempC < prev.tempC)) {
 			deduped.set(key, { obsAtMs, tempC: tempC === 0 ? 0 : tempC, isSpeci });
 		}
 	}
@@ -1263,7 +1304,7 @@ export function extractDayMetarObservations(args: {
 		(a, b) =>
 			a.obsAtMs - b.obsAtMs ||
 			Number(a.isSpeci) - Number(b.isSpeci) ||
-			a.tempC - b.tempC,
+			(isDailyLow ? b.tempC - a.tempC : a.tempC - b.tempC),
 	);
 	return sorted.length > maxCount
 		? sorted.slice(sorted.length - maxCount)

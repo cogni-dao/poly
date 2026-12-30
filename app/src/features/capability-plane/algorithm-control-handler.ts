@@ -62,6 +62,78 @@ function parseControlPolicyForAlgorithm(algorithmId: string, config: unknown) {
 	return MarketMakerControlPolicySchema.safeParse(config);
 }
 
+async function rejectDailyLowOutsidePaperNonProd(
+	tx: AlgorithmWriteTx,
+	accountId: string,
+	environment: string,
+): Promise<AlgorithmWriteResult | null> {
+	if (environment === "production") {
+		return {
+			status: "invalid_input",
+			code: "daily_low_blocked_on_production",
+			message:
+				"metar-lock daily_low is blocked on production pending >=30d R2 FIFO validation (story.5076)",
+		};
+	}
+	const connectionRows = (await tx.execute(
+		sql`select kind from poly_wallet_connections where billing_account_id=${accountId} and revoked_at is null limit 8`,
+	)) as unknown as Array<{ kind: string }>;
+	const kinds = connectionRows.map((row) => row.kind);
+	const isStrictlyPaperOnly =
+		kinds.length > 0 &&
+		!kinds.includes("privy_live") &&
+		kinds.every((kind) => kind === "paper");
+	if (!isStrictlyPaperOnly) {
+		return {
+			status: "invalid_input",
+			code: "daily_low_requires_paper_venue",
+			message:
+				"metar-lock daily_low requires an active paper-only wallet connection (story.5076)",
+		};
+	}
+	return null;
+}
+
+function validateMetarLockSelectorModePairing(
+	policy: z.infer<typeof MetarLockControlPolicySchema>,
+): AlgorithmWriteResult | null {
+	if (policy.market.kind !== "metar_weather_ranked_universe") {
+		return null;
+	}
+	const resolved = resolveMetarWeatherRankerVersion(policy.market.version);
+	if (!resolved) {
+		return {
+			status: "invalid_input",
+			code: "unknown_selector_version",
+			message: "Unknown METAR weather selector version",
+		};
+	}
+	const isDailyLowConfig = policy.config.temperatureMode === "daily_low";
+	if (
+		isDailyLowConfig &&
+		resolved.id !== METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+	) {
+		return {
+			status: "invalid_input",
+			code: "selector_mode_mismatch",
+			message:
+				"metar-lock daily_low requires market.version='metar-weather-ranker/daily-low'",
+		};
+	}
+	if (
+		!isDailyLowConfig &&
+		resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
+	) {
+		return {
+			status: "invalid_input",
+			code: "selector_mode_mismatch",
+			message:
+				"metar-weather-ranker/daily-low requires config.temperatureMode='daily_low'",
+		};
+	}
+	return null;
+}
+
 async function rejectDiagnosticCrossOutsidePaperNonProd(
 	tx: AlgorithmWriteTx,
 	accountId: string,
@@ -478,35 +550,27 @@ const applyAlgorithmCommand = async (
 				code: "config_invalid",
 				message: "Unknown rewards selector version",
 			};
-		if (
-			input.config.market.kind === "metar_weather_ranked_universe" &&
-			!resolveMetarWeatherRankerVersion(input.config.market.version)
-		)
-			return {
-				status: "invalid_input",
-				code: "unknown_selector_version",
-				message: "Unknown METAR weather selector version",
-			};
-		if (
-			input.config.market.kind === "metar_weather_ranked_universe" &&
-			input.config.market.version === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
-		)
-			return {
-				status: "invalid_input",
-				code: "selector_mode_mismatch",
-				message:
-					"metar-weather-ranker/daily-low cannot be configured on daily_high poly.metar-lock before daily_low runtime wiring (story.5076 Slice 2)",
-			};
-		if (
-			input.algorithm_id === METAR_LOCK_ALGORITHM_ID &&
-			input.config.config.executionMode === "diagnostic_cross"
-		) {
-			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
-				tx,
-				accountId,
-				environment,
+		if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
+			const pairingRejected = validateMetarLockSelectorModePairing(
+				input.config,
 			);
-			if (rejected) return rejected;
+			if (pairingRejected) return pairingRejected;
+			if (input.config.config.temperatureMode === "daily_low") {
+				const rejected = await rejectDailyLowOutsidePaperNonProd(
+					tx,
+					accountId,
+					environment,
+				);
+				if (rejected) return rejected;
+			}
+			if (input.config.config.executionMode === "diagnostic_cross") {
+				const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+					tx,
+					accountId,
+					environment,
+				);
+				if (rejected) return rejected;
+			}
 		}
 		if (input.expected_revision === 0) {
 			if (control)
@@ -808,28 +872,27 @@ const applyAlgorithmCommand = async (
 		};
 	if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
 		const metarPolicy = MetarLockControlPolicySchema.safeParse(control.config);
-		if (
-			metarPolicy.success &&
-			metarPolicy.data.market.kind === "metar_weather_ranked_universe" &&
-			metarPolicy.data.market.version === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
-		) {
-			return {
-				status: "invalid_input",
-				code: "selector_mode_mismatch",
-				message:
-					"metar-weather-ranker/daily-low cannot be enabled on daily_high poly.metar-lock before daily_low runtime wiring (story.5076 Slice 2)",
-			};
-		}
-		if (
-			metarPolicy.success &&
-			metarPolicy.data.config.executionMode === "diagnostic_cross"
-		) {
-			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
-				tx,
-				accountId,
-				environment,
+		if (metarPolicy.success) {
+			const pairingRejected = validateMetarLockSelectorModePairing(
+				metarPolicy.data,
 			);
-			if (rejected) return rejected;
+			if (pairingRejected) return pairingRejected;
+			if (metarPolicy.data.config.temperatureMode === "daily_low") {
+				const rejected = await rejectDailyLowOutsidePaperNonProd(
+					tx,
+					accountId,
+					environment,
+				);
+				if (rejected) return rejected;
+			}
+			if (metarPolicy.data.config.executionMode === "diagnostic_cross") {
+				const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+					tx,
+					accountId,
+					environment,
+				);
+				if (rejected) return rejected;
+			}
 		}
 	}
 	if (control.stop_status === "STOPPING" && control.observation_fresh)

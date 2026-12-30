@@ -40,10 +40,24 @@ import {
 } from "@/features/trading";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import { hashCanonical } from "../../registry";
+import { METAR_LOCK_POST_TROUGH_PLANNER_DIGEST } from "./post-trough-digest";
 import {
 	METAR_LOCK_PLANNER_DIGEST,
 	METAR_LOCK_RUNTIME_ALGORITHM_ID,
 } from "./runtime";
+
+function resolveRowPlannerDigest(
+	config: unknown,
+	fallbackDigest: string,
+): string {
+	const nested =
+		config && typeof config === "object"
+			? (config as { config?: { temperatureMode?: unknown } }).config
+			: undefined;
+	return nested?.temperatureMode === "daily_low"
+		? METAR_LOCK_POST_TROUGH_PLANNER_DIGEST
+		: fallbackDigest;
+}
 
 export const METAR_LOCK_HEARTBEAT_INTERVAL_MS = 5_000;
 const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
@@ -396,8 +410,12 @@ select exists(select 1 from target) as row_exists, exists(select 1 from upd) as 
 		readonly stopStatus: "ENABLED" | "STOPPING" | "STOPPED" | "UNCONFIRMED";
 	}): Promise<void> {
 		const observedAtIso = new Date(now()).toISOString();
+		const rowPlannerDigest = resolveRowPlannerDigest(
+			latestControls.get(args.billingAccountId)?.config,
+			plannerDigest,
+		);
 		await deps.db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, planner_digest, stop_status, observed_at)
-select billing_account_id, environment, algorithm_id, revision, ${deps.leaderEpoch}, ${deps.buildSha}, ${plannerDigest}, ${args.stopStatus}, ${observedAtIso}::timestamptz
+select billing_account_id, environment, algorithm_id, revision, ${deps.leaderEpoch}, ${deps.buildSha}, ${rowPlannerDigest}, ${args.stopStatus}, ${observedAtIso}::timestamptz
 from poly_algorithm_controls
 where billing_account_id = ${args.billingAccountId}
   and environment = ${deps.environment}
@@ -431,7 +449,7 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 					algorithm_id: METAR_LOCK_RUNTIME_ALGORITHM_ID,
 					revision: args.observedRevision,
 					stop_status: args.stopStatus,
-					planner_digest: plannerDigest,
+					planner_digest: rowPlannerDigest,
 				},
 				"metar-lock control state updated",
 			);

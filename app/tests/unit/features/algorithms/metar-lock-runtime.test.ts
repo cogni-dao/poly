@@ -24,18 +24,24 @@ import {
 } from "@/adapters/server/market-data/metar-weather-parser";
 import { deriveMetarLockBookFacts } from "@/bootstrap/jobs/metar-lock-quote.job";
 import {
+	DEFAULT_METAR_DAILY_LOW_CONFIG,
 	DEFAULT_METAR_LOCK_CONFIG,
 	type MetarLockConfig,
 } from "@/features/algorithms/metar-lock";
 import {
 	createMetarLockRuntime,
 	METAR_LOCK_PLANNER_DIGEST,
+	METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
 	type MetarLockFactsFeed,
 	type MetarLockMarketFacts,
 	type MetarLockSlotCandidate,
+	startMetarLockControlRuntime,
 	startMetarLockLane,
 } from "@/features/algorithms/metar-lock/runtime";
-import { METAR_WEATHER_RANKER_DAILY_LOW_VERSION } from "@/features/algorithms/selectors";
+import {
+	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+	METAR_WEATHER_RANKER_VERSION,
+} from "@/features/algorithms/selectors";
 import {
 	createAssignmentRiskGuard,
 	measureAssignmentRisk,
@@ -1453,43 +1459,100 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 		});
 	});
 
-	it("rejects metar-weather-ranker/daily-low on configure and enable while keeping omitted version accepted", async () => {
-		const dailyLowPolicy = makePolicy({
+	it("enforces bidirectional daily_low/daily_high selector pairing and paper/non-prod gating on configure and enable", async () => {
+		const dailyLowPolicy = {
 			market: {
-				kind: "metar_weather_ranked_universe",
+				kind: "metar_weather_ranked_universe" as const,
 				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
 			},
-		});
+			maxMarkets: 4,
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			risk: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 25,
+				maxEventCostUsd: 40,
+			},
+		};
 		const previewHandler = createAlgorithmApplyHandler("preview");
+		const prodHandler = createAlgorithmApplyHandler("production");
 
-		// (a) Configure with daily-low selector -> selector_mode_mismatch.
-		const cfgTx = makeFakeTx({ connectionKinds: ["paper"] });
+		// (a) Mismatched pairings -> selector_mode_mismatch.
+		const mismatches = [
+			makePolicy({
+				market: {
+					kind: "metar_weather_ranked_universe",
+					version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+				},
+			}),
+			{
+				...dailyLowPolicy,
+				market: {
+					kind: "metar_weather_ranked_universe" as const,
+					version: METAR_WEATHER_RANKER_VERSION,
+				},
+			},
+			{
+				...dailyLowPolicy,
+				market: { kind: "metar_weather_ranked_universe" as const },
+			},
+		];
+		for (const [i, cfg] of mismatches.entries()) {
+			const cfgTx = makeFakeTx({ connectionKinds: ["paper"] });
+			expect(
+				await previewHandler(
+					cfgTx.tx as never,
+					{
+						billing_account_id: "acct-1",
+						algorithm_id: METAR_LOCK_ALGORITHM_ID,
+						action: "configure",
+						expected_revision: 0,
+						idempotency_key: `k-mismatch-cfg-${i}`,
+						config: cfg,
+					},
+					ctx,
+				),
+			).toMatchObject({
+				status: "invalid_input",
+				code: "selector_mode_mismatch",
+			});
+		}
+
+		// Unknown daily-low-v1 version -> unknown_selector_version.
+		const unknownVerTx = makeFakeTx({ connectionKinds: ["paper"] });
 		expect(
 			await previewHandler(
-				cfgTx.tx as never,
+				unknownVerTx.tx as never,
 				{
 					billing_account_id: "acct-1",
 					algorithm_id: METAR_LOCK_ALGORITHM_ID,
 					action: "configure",
 					expected_revision: 0,
-					idempotency_key: "k-dl-cfg",
-					config: dailyLowPolicy,
+					idempotency_key: "k-dl-v1",
+					config: {
+						...dailyLowPolicy,
+						market: {
+							kind: "metar_weather_ranked_universe",
+							version: "metar-weather-ranker/daily-low-v1",
+						},
+					},
 				},
 				ctx,
 			),
 		).toMatchObject({
 			status: "invalid_input",
-			code: "selector_mode_mismatch",
+			code: "unknown_selector_version",
 		});
 
-		// (b) Enable seeded DB row tagged with daily-low selector -> selector_mode_mismatch without updating row.
-		const enableTx = makeFakeTx({
+		// Enable seeded DB row with daily_high config + daily-low selector -> selector_mode_mismatch without updating row.
+		const mismatchedEnableTx = makeFakeTx({
 			connectionKinds: ["paper"],
 			controlRow: {
 				environment: "preview",
 				revision: 1,
 				desired_enabled: 0,
-				config: dailyLowPolicy,
+				config: mismatches[0],
 				risk_start: new Date(BASE_NOW_MS).toISOString(),
 				observed_revision: 1,
 				stop_status: "STOPPED",
@@ -1499,13 +1562,13 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 		});
 		expect(
 			await previewHandler(
-				enableTx.tx as never,
+				mismatchedEnableTx.tx as never,
 				{
 					billing_account_id: "acct-1",
 					algorithm_id: METAR_LOCK_ALGORITHM_ID,
 					action: "enable",
 					expected_revision: 1,
-					idempotency_key: "k-dl-en",
+					idempotency_key: "k-mismatch-en",
 				},
 				ctx,
 			),
@@ -1514,12 +1577,145 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			code: "selector_mode_mismatch",
 		});
 		expect(
-			enableTx.queries.some((q) =>
+			mismatchedEnableTx.queries.some((q) =>
 				q.includes("update poly_algorithm_controls"),
 			),
 		).toBe(false);
 
-		// (c) Configure with version omitted (ABSENT_IS_OLD) still succeeds.
+		// (b) Production & non-paper wallet gates -> hard reject on configure and enable.
+		const prodCfgTx = makeFakeTx({ connectionKinds: ["paper"] });
+		expect(
+			await prodHandler(
+				prodCfgTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "configure",
+					expected_revision: 0,
+					idempotency_key: "k-dl-prod-cfg",
+					config: dailyLowPolicy,
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "daily_low_blocked_on_production",
+		});
+
+		const liveCfgTx = makeFakeTx({ connectionKinds: ["privy_live"] });
+		expect(
+			await previewHandler(
+				liveCfgTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "configure",
+					expected_revision: 0,
+					idempotency_key: "k-dl-live-cfg",
+					config: dailyLowPolicy,
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "daily_low_requires_paper_venue",
+		});
+
+		const storedDailyLow = {
+			environment: "production",
+			revision: 1,
+			desired_enabled: 0,
+			config: dailyLowPolicy,
+			risk_start: new Date(BASE_NOW_MS).toISOString(),
+			observed_revision: 1,
+			stop_status: "STOPPED",
+			observation_fresh: true,
+			has_wallet_connection: true,
+		};
+		const prodEnTx = makeFakeTx({
+			connectionKinds: ["paper"],
+			controlRow: storedDailyLow,
+		});
+		expect(
+			await prodHandler(
+				prodEnTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "enable",
+					expected_revision: 1,
+					idempotency_key: "k-dl-prod-en",
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "daily_low_blocked_on_production",
+		});
+
+		const liveEnTx = makeFakeTx({
+			connectionKinds: ["privy_live"],
+			controlRow: { ...storedDailyLow, environment: "preview" },
+		});
+		expect(
+			await previewHandler(
+				liveEnTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "enable",
+					expected_revision: 1,
+					idempotency_key: "k-dl-live-en",
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "invalid_input",
+			code: "daily_low_requires_paper_venue",
+		});
+
+		// (c) Preview + paper-only daily_low configure and enable succeed.
+		const paperCfgTx = makeFakeTx({ connectionKinds: ["paper"] });
+		expect(
+			await previewHandler(
+				paperCfgTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "configure",
+					expected_revision: 0,
+					idempotency_key: "k-dl-paper-cfg",
+					config: dailyLowPolicy,
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "ok",
+			data: { revision: 1, status: "accepted" },
+		});
+
+		const paperEnTx = makeFakeTx({
+			connectionKinds: ["paper"],
+			controlRow: { ...storedDailyLow, environment: "preview" },
+		});
+		expect(
+			await previewHandler(
+				paperEnTx.tx as never,
+				{
+					billing_account_id: "acct-1",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					action: "enable",
+					expected_revision: 1,
+					idempotency_key: "k-dl-paper-en",
+				},
+				ctx,
+			),
+		).toMatchObject({
+			status: "ok",
+			data: { revision: 2, status: "accepted" },
+		});
+
+		// (d) daily_high configure with version omitted (ABSENT_IS_OLD) still succeeds.
 		const absentVerTx = makeFakeTx({ connectionKinds: ["paper"] });
 		expect(
 			await previewHandler(
@@ -1540,6 +1736,94 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			status: "ok",
 			data: { revision: 1, status: "accepted" },
 		});
+	});
+
+	it("runs daily_low assignments through ALGORITHM_DEFINITIONS with post-trough digest and blocks daily_high facts", async () => {
+		const morningNowMs = Date.UTC(2026, 11, 24, 10, 0, 0); // 11:00 CET
+		const lowFacts = makeFacts({
+			eventSlug: "lowest-temperature-in-milan-on-december-24-2026",
+			bracketLabel: "1°C",
+			unit: "C",
+			bracketMinInclusive: 1,
+			bracketMaxInclusive: 1,
+			stationIcao: "LIMC",
+			stationUtcOffsetMin: 60,
+			dayEndUtcMs: Date.UTC(2026, 11, 24, 23, 0, 0),
+			metarObs: [
+				{
+					obsAtMs: morningNowMs - 2 * 3_600_000,
+					tempC: 1,
+					isSpeci: false,
+				},
+				{
+					obsAtMs: morningNowMs - 60_000,
+					tempC: 2.2,
+					isSpeci: false,
+				},
+			],
+			bookObservedAtMs: morningNowMs - 1_000,
+			yesBookObservedAtMs: morningNowMs - 1_000,
+			noBookObservedAtMs: morningNowMs - 1_000,
+			metarReceiptAtMs: morningNowMs - 2_000,
+			yesBook: { bestBid: 0.9, bestAsk: 0.94, bidQueueAheadSh: 5 },
+			noBook: { bestBid: 0.05, bestAsk: 0.1 },
+			contractKind: "daily_low",
+		});
+		const runtime = createMetarLockRuntime({
+			assignment: {
+				assignmentId: "metar-lock:preview",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: COND_A,
+				yesTokenId: "yes-token-a",
+				noTokenId: "no-token-a",
+				config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			},
+			targetId: metarLockTargetId(COND_A),
+			implementationRevision: IMPL_REV,
+			facts: makeFactsFeed(lowFacts).feed,
+			readMarketExposure: async () => [],
+			now: () => morningNowMs,
+		});
+		await runtime.refreshAccount();
+		const dec = await runtime.decide({
+			nowMs: morningNowMs,
+			correlationId: "corr-dl-ok",
+			trigger: { reason: "book_change", observedAtMs: morningNowMs },
+			ownOrders: [],
+		});
+		expect(dec.status).toBe("ready");
+		expect(dec.reason).toBe("lock_quote_placed");
+		expect(dec.plannerDigest).toBe(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST);
+		expect(dec.orders).toHaveLength(1);
+		expect(dec.orders[0]?.positionBranch).toBe("metar_lock_maker");
+		expect(dec.takes).toBeUndefined();
+
+		const badRuntime = createMetarLockRuntime({
+			assignment: {
+				assignmentId: "metar-lock:preview",
+				billingAccountId: "acct-1",
+				createdByUserId: "user-1",
+				conditionId: COND_A,
+				yesTokenId: "yes-token-a",
+				noTokenId: "no-token-a",
+				config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			},
+			targetId: metarLockTargetId(COND_A),
+			implementationRevision: IMPL_REV,
+			facts: makeFactsFeed({ ...lowFacts, contractKind: "daily_high" }).feed,
+			readMarketExposure: async () => [],
+			now: () => morningNowMs,
+		});
+		await badRuntime.refreshAccount();
+		const badDec = await badRuntime.decide({
+			nowMs: morningNowMs,
+			correlationId: "corr-dl-mismatch",
+			trigger: { reason: "book_change", observedAtMs: morningNowMs },
+			ownOrders: [],
+		});
+		expect(badDec.status).toBe("blocked");
+		expect(badDec.reason).toBe("contract_mode_mismatch");
 	});
 
 	it("hard-rejects diagnostic_cross on production and on live/non-paper wallets for both configure and enable", async () => {
@@ -1661,5 +1945,143 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			status: "invalid_input",
 			code: "diagnostic_cross_requires_paper_venue",
 		});
+	});
+
+	it("writes METAR_LOCK_POST_TROUGH_PLANNER_DIGEST for daily_low and METAR_LOCK_PLANNER_DIGEST for daily_high in control-runtime observations (story.5076 B2b)", async () => {
+		const dailyLowPolicy = {
+			market: {
+				kind: "metar_weather_ranked_universe" as const,
+				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+			},
+			maxMarkets: 4,
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			risk: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 25,
+				maxEventCostUsd: 40,
+			},
+		};
+		const dailyHighPolicy = makePolicy({
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_VERSION,
+			},
+		});
+		const sqlWrites: string[] = [];
+		const emitted: Array<Record<string, unknown>> = [];
+		const nowIso = new Date(BASE_NOW_MS).toISOString();
+		const rows = [
+			{
+				billing_account_id: "acct-low",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 3,
+				enabled_revision: 3,
+				config: dailyLowPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+			{
+				billing_account_id: "acct-high",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 7,
+				enabled_revision: 7,
+				config: dailyHighPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+		];
+		const control = startMetarLockControlRuntime({
+			db: {
+				execute: vi.fn(async (q: unknown) => {
+					sqlWrites.push(JSON.stringify(q));
+					return [];
+				}),
+			} as never,
+			readDb: {
+				$client: vi.fn(async () => rows),
+			} as never,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: IMPL_REV,
+			current: () => true,
+			ledger: {} as never,
+			recoveryModes: async () => ["paper"],
+			inferRealizedFillSource: () => "paper_order_receipt",
+			supportsTradeLookup: () => false,
+			supportsSimulatorLost: () => true,
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({
+					status: "cancelled" as const,
+				}),
+				getOrder: async () => ({ status: "not_found" as const }),
+			}),
+			bootLane: async () => ({ stop: async () => {} }),
+			emit: (fields) => {
+				emitted.push(fields);
+			},
+			intervalMs: 60_000,
+			orphanSweepIntervalMs: 60_000,
+			now: () => BASE_NOW_MS,
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(
+					emitted.some(
+						(e) =>
+							e.billing_account_id === "acct-low" &&
+							e.stop_status === "ENABLED",
+					),
+				).toBe(true);
+				expect(
+					emitted.some(
+						(e) =>
+							e.billing_account_id === "acct-high" &&
+							e.stop_status === "ENABLED",
+					),
+				).toBe(true);
+			});
+
+			const lowEmit = emitted.find(
+				(e) =>
+					e.billing_account_id === "acct-low" && e.stop_status === "ENABLED",
+			);
+			const highEmit = emitted.find(
+				(e) =>
+					e.billing_account_id === "acct-high" && e.stop_status === "ENABLED",
+			);
+			expect(lowEmit?.planner_digest).toBe(
+				METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
+			);
+			expect(lowEmit?.planner_digest).toBe(
+				"sha256:b0f4341582908d550ba1775b59a57b98f22a9b45944b632277976cf50f82694e",
+			);
+			expect(highEmit?.planner_digest).toBe(METAR_LOCK_PLANNER_DIGEST);
+			expect(highEmit?.planner_digest).toBe(
+				"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
+			);
+
+			expect(
+				sqlWrites.some(
+					(s) =>
+						s.includes("acct-low") &&
+						s.includes(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST),
+				),
+			).toBe(true);
+			expect(
+				sqlWrites.some(
+					(s) =>
+						s.includes("acct-high") && s.includes(METAR_LOCK_PLANNER_DIGEST),
+				),
+			).toBe(true);
+		} finally {
+			await control.stop();
+		}
 	});
 });

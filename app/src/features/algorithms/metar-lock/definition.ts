@@ -26,13 +26,7 @@ import {
 import type { AlgorithmMarketTraceInput } from "../market-trace-types";
 import { METAR_LOCK_CONTROL } from "./control";
 import { projectMetarLockTrace } from "./market-trace";
-import {
-	joinMetarLockInput,
-	METAR_LOCK_INPUT_CONTRACT,
-	type MetarLockRunFacts,
-	type MetarLockSplitFacts,
-	splitMetarLockInput,
-} from "./planner/input-split";
+import { METAR_LOCK_INPUT_CONTRACT } from "./planner/input-split";
 import {
 	HARD_UPPER_TAIL_BAN_PRICE,
 	MAX_METAR_OBS_COUNT,
@@ -40,16 +34,28 @@ import {
 	METAR_LOCK_CODE_VERSION,
 	METAR_LOCK_CONFIG_CONTRACT,
 	type MetarLockConfig,
-	type MetarLockInput,
 	planMetarLockOrders,
 } from "./planner/plan";
-import { METAR_LOCK_REASON_CLASSES } from "./reason-classes";
+import {
+	type MetarDailyLowConfig,
+	type MetarDailyLowInput,
+	planMetarDailyLowOrders,
+} from "./post-trough";
+import {
+	joinMetarDailyLowInput,
+	MetarDailyLowConfigSchema,
+	type MetarDailyLowRunFacts,
+	type MetarDailyLowSplitFacts,
+	splitMetarDailyLowInput,
+} from "./post-trough-schema";
+import { METAR_LOCK_ALL_REASON_CLASSES } from "./reason-classes";
 
 const finiteNumber = z.number().finite();
 const nullableFinite = finiteNumber.nullable();
 
-export const MetarLockConfigSchema = z
+export const MetarLockDailyHighConfigSchema = z
 	.object({
+		temperatureMode: z.literal("daily_high").optional(),
 		executionMode: z.enum(["maker_only", "diagnostic_cross"]),
 		enableEliminatedNo: z.boolean(),
 		enablePostPeakAboveNo: z.boolean(),
@@ -76,6 +82,17 @@ export const MetarLockConfigSchema = z
 			});
 		}
 	});
+
+export const MetarLockConfigSchema = z.union([
+	MetarLockDailyHighConfigSchema,
+	MetarDailyLowConfigSchema,
+]);
+
+export type MetarLockDailyHighConfig = MetarLockConfig & {
+	readonly temperatureMode?: "daily_high" | undefined;
+};
+
+export type MetarLockAnyConfig = MetarLockDailyHighConfig | MetarDailyLowConfig;
 
 const MetarLockObsSchema = z
 	.object({
@@ -128,6 +145,7 @@ export const MetarLockInputSchema = z
 		bookObservedAtMs: nullableFinite,
 		yesBookObservedAtMs: nullableFinite.optional(),
 		noBookObservedAtMs: nullableFinite.optional(),
+		contractKind: z.enum(["daily_high", "daily_low"]).optional(),
 		metarReceiptAtMs: nullableFinite,
 		yesBook: MetarLockBookTopSchema.nullable(),
 		noBook: MetarLockBookTopSchema.nullable(),
@@ -135,10 +153,75 @@ export const MetarLockInputSchema = z
 	})
 	.strict();
 
+function compareOrderIds(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function metarLockDecision(
-	input: MetarLockInput,
-	config: MetarLockConfig,
+	input: MetarDailyLowInput,
+	config: MetarLockAnyConfig,
 ): CanonicalAlgorithmDecision {
+	if (config.temperatureMode === "daily_low") {
+		const plan = planMetarDailyLowOrders({ input, config });
+		const orders: CanonicalAlgorithmOrder[] = plan.orders.map((order) => ({
+			market_id: `prediction-market:polymarket:${input.conditionId}`,
+			condition_id: input.conditionId,
+			token_id: order.tokenId,
+			outcome: order.outcome,
+			side: order.side,
+			size_usdc: order.sizeUsdc,
+			shares: order.shares,
+			limit_price: order.limitPrice,
+			position_branch: order.positionBranch,
+		}));
+		const cancellations =
+			plan.status === "blocked" &&
+			plan.reason === "contract_mode_mismatch" &&
+			plan.cancellations.length === 0 &&
+			input.openOrders.length > 0
+				? [...input.openOrders]
+						.sort((a, b) => compareOrderIds(a.orderId, b.orderId))
+						.map((order) => ({
+							order_id: order.orderId,
+							reason: "contract_mode_mismatch",
+							condition_id: input.conditionId,
+							token_id: order.tokenId,
+						}))
+				: plan.cancellations.map((c) => ({
+						order_id: c.orderId,
+						reason: c.reason,
+						condition_id: input.conditionId,
+						token_id: c.tokenId,
+					}));
+		return {
+			status: plan.status,
+			reason: plan.reason,
+			orders,
+			cancellations,
+			diagnostics: plan.diagnostics,
+		};
+	}
+	if (input.contractKind === "daily_low") {
+		const sorted = [...input.openOrders].sort((a, b) =>
+			compareOrderIds(a.orderId, b.orderId),
+		);
+		return {
+			status: "blocked",
+			reason: "contract_mode_mismatch",
+			orders: [],
+			cancellations: sorted.map((order) => ({
+				order_id: order.orderId,
+				reason: "contract_mode_mismatch",
+				condition_id: input.conditionId,
+				token_id: order.tokenId,
+			})),
+			diagnostics: {
+				detail: "daily_low_contract_in_daily_high_mode",
+				contractKind: input.contractKind,
+				temperatureMode: "daily_high",
+			},
+		};
+	}
 	const plan = planMetarLockOrders({ input, config });
 	const orders: CanonicalAlgorithmOrder[] = plan.orders.map((order) => ({
 		market_id: `prediction-market:polymarket:${input.conditionId}`,
@@ -166,32 +249,34 @@ function metarLockDecision(
 }
 
 export const metarLockDefinition: AlgorithmDefinition<
-	MetarLockInput,
-	MetarLockConfig
+	MetarDailyLowInput,
+	MetarLockAnyConfig
 > = Object.freeze({
 	algorithmId: METAR_LOCK_ALGORITHM_ID,
 	codeVersion: METAR_LOCK_CODE_VERSION,
 	inputContractVersion: METAR_LOCK_INPUT_CONTRACT,
 	configSchemaVersion: METAR_LOCK_CONFIG_CONTRACT,
 	nativeTrigger: "book_change",
-	parseInput: schemaParser(MetarLockInputSchema as z.ZodType<MetarLockInput>),
+	parseInput: schemaParser(
+		MetarLockInputSchema as z.ZodType<MetarDailyLowInput>,
+	),
 	parseConfig: schemaParser(
-		MetarLockConfigSchema as z.ZodType<MetarLockConfig>,
+		MetarLockConfigSchema as z.ZodType<MetarLockAnyConfig>,
 	),
 	decide: metarLockDecision,
 	projectMarketTrace: (input: AlgorithmMarketTraceInput) =>
 		projectMetarLockTrace(input, (raw) => {
 			const parsed = MetarLockConfigSchema.safeParse(raw);
-			return parsed.success ? (parsed.data as MetarLockConfig) : null;
+			return parsed.success ? (parsed.data as MetarLockAnyConfig) : null;
 		}),
-	splitInput: splitMetarLockInput,
+	splitInput: splitMetarDailyLowInput,
 	joinInput(facts: unknown, runFacts: unknown) {
-		return joinMetarLockInput(
-			facts as MetarLockSplitFacts,
-			runFacts as MetarLockRunFacts,
+		return joinMetarDailyLowInput(
+			facts as MetarDailyLowSplitFacts,
+			runFacts as MetarDailyLowRunFacts,
 		);
 	},
-	reasonClasses: METAR_LOCK_REASON_CLASSES,
+	reasonClasses: METAR_LOCK_ALL_REASON_CLASSES,
 });
 
 export const metarLockPlugin: AlgorithmPlugin = Object.freeze({

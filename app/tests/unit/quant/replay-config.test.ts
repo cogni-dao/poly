@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import { describe, expect, it } from "vitest";
+import { parseWeatherDailyLowMarketSpec } from "../../../../app/src/adapters/server/market-data/metar-weather-parser";
 import { hashCanonical } from "../../../../app/src/features/algorithms/contract";
 import {
 	normalizeAndResolveMetarSelectorVersion,
@@ -208,5 +209,46 @@ describe("scripts/quant/replay-config (task.1791071368)", () => {
 		expect(() =>
 			resolveMetarLockReplayConfig("DEFAULT,metarSelector=daily-low"),
 		).toThrow();
+	});
+
+	it("parses isolated daily_low market specs and rejects daily_high, contradictory, and ambiguous contracts", () => {
+		const resolutionSource =
+			"https://aviationweather.gov/api/data/metar?ids=LIMC&format=raw&date=2026-12-30&hours=30";
+		expect(
+			parseWeatherDailyLowMarketSpec({
+				resolutionSource,
+				eventSlug: "lowest-temperature-in-milan-on-december-30-2026",
+				marketSlug: "lowest-temperature-in-milan-on-december-30-2026-1c",
+				question: "Will the lowest temperature in Milan be 1°C?",
+				groupItemTitle: "1°C",
+			}),
+		).toMatchObject({
+			icao: "LIMC",
+			unit: "C",
+			bracketMinInclusive: 1,
+			bracketMaxInclusive: 1,
+		});
+		for (const bad of [
+			{
+				eventSlug: "highest-temperature-in-milan-on-december-30-2026",
+				question: "Will the highest temperature in Milan be 6°C?",
+				groupItemTitle: "6°C",
+			},
+			{
+				eventSlug: "lowest-temperature-in-milan-on-december-30-2026",
+				eventTitle: "Highest temperature in Milan?",
+				question: "Will the lowest temperature in Milan be 1°C?",
+				groupItemTitle: "1°C",
+			},
+			{
+				eventSlug: "temperature-in-milan-on-december-30-2026",
+				question: "Will Milan be 2°C?",
+				groupItemTitle: "2°C",
+			},
+		]) {
+			expect(
+				parseWeatherDailyLowMarketSpec({ resolutionSource, ...bad }),
+			).toBeNull();
+		}
 	});
 });
