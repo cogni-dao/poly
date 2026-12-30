@@ -1102,6 +1102,12 @@ function MakerPolicyEditor({
 				nightLossStopUsd: Number.parseFloat(nightLossStopUsd),
 				lossBudgetUsd: Number.parseFloat(lossBudgetUsd),
 				maxOpenCostUsd: Number.parseFloat(maxOpenCostUsd),
+				...(riskUnset || policy.risk.maxMarketCostUsd === undefined
+					? {}
+					: { maxMarketCostUsd: policy.risk.maxMarketCostUsd }),
+				...(riskUnset || policy.risk.maxEventCostUsd === undefined
+					? {}
+					: { maxEventCostUsd: policy.risk.maxEventCostUsd }),
 				...(riskUnset || policy.risk.eProcess === undefined
 					? {}
 					: { eProcess: policy.risk.eProcess }),

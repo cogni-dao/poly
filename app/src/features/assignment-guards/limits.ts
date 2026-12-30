@@ -46,6 +46,10 @@ export interface AssignmentGuardLimits {
 	readonly lossBudgetUsd: number;
 	/** Halt while the cost held in unresolved markets is at or above this, USD. */
 	readonly maxOpenCostUsd: number;
+	/** Optional per-market open-cost cap (`risk.maxMarketCostUsd`, `ABSENT_IS_OLD`, `story.5073`). */
+	readonly maxMarketCostUsd?: number | undefined;
+	/** Optional correlated event-level open-cost cap (`risk.maxEventCostUsd`, `ABSENT_IS_OLD`, `story.5073`). */
+	readonly maxEventCostUsd?: number | undefined;
 	/** The assignment's risk start (control `risk_start`); the total budget counts fills from here. */
 	readonly startMs: number;
 	/** Optional opt-in P5 anytime-valid sequential e-process kill switch (`ABSENT_IS_OLD`). */
@@ -91,6 +95,14 @@ export interface AssignmentRiskReading {
 	readonly openCostUsd: number;
 	/** Shares held with no usable price (marked at 0). */
 	readonly unmarkedShares: number;
+	/** Optional open cost grouped by lowercase `conditionId`; populated only when scoped caps are configured. */
+	readonly openCostByConditionUsd?:
+		| Readonly<Record<string, number>>
+		| undefined;
+	/** Optional open cost grouped by normalized explicit Gamma `eventId`/`eventSlug`. */
+	readonly openCostByEventUsd?: Readonly<Record<string, number>> | undefined;
+	/** Optional open cost from rows lacking explicit `eventId`/`eventSlug` (counted fail-closed against `maxEventCostUsd`). */
+	readonly unmappedEventOpenCostUsd?: number | undefined;
 	/** Optional sequential e-process evaluation; omitted when `risk.eProcess` is unset. */
 	readonly eProcess?: AssignmentEProcessReading | undefined;
 }
@@ -114,6 +126,48 @@ export function guardNightStartMs(nowMs: number): number {
 /** The ledger's `market_id` is `prediction-market:polymarket:<conditionId>`. */
 export function conditionIdOfMarketId(marketId: string): string {
 	return marketId.replace(/^prediction-market:polymarket:/, "");
+}
+
+/** Pure: normalized correlated-event key (`eventId` -> `eventSlug` -> `conditionId`). */
+export function eventKeyOfMark(
+	conditionId: string,
+	mark: AssignmentMarketMark | undefined,
+): string {
+	const explicit =
+		mark?.eventId?.trim().toLowerCase() ||
+		mark?.eventSlug?.trim().toLowerCase();
+	return explicit || conditionId.trim().toLowerCase();
+}
+
+function explicitEventKeyOfMark(
+	mark: AssignmentMarketMark | undefined,
+): string | null {
+	const explicit =
+		mark?.eventId?.trim().toLowerCase() ||
+		mark?.eventSlug?.trim().toLowerCase();
+	return explicit && explicit.length > 0 ? explicit : null;
+}
+
+function sortedRecordFromMap(
+	map: ReadonlyMap<string, number>,
+): Readonly<Record<string, number>> {
+	const keys = [...map.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	const out: Record<string, number> = {};
+	for (const key of keys) {
+		out[key] = map.get(key) ?? 0;
+	}
+	return out;
+}
+
+function readRecordUsd(
+	record: Readonly<Record<string, number>> | undefined,
+	key: string,
+): number {
+	if (!record || !Object.hasOwn(record, key)) return 0;
+	const value = record[key];
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? value
+		: 0;
 }
 
 function priceOf(
@@ -150,6 +204,8 @@ export function measureAssignmentRisk(input: {
 	readonly eProcess?: AssignmentEProcessConfig | undefined;
 	/** Optional pre-merge own-fill rows strictly scoped to `algorithm_id` and `>= risk_start`. */
 	readonly eProcessRows?: readonly AlgorithmExposureRow[] | undefined;
+	/** Optional opt-in per-market / correlated-event open-cost tracking (`ABSENT_IS_OLD`, `story.5073`). */
+	readonly trackScopedOpenCost?: boolean | undefined;
 }): AssignmentRiskReading {
 	const marks = new Map(
 		input.marks.map((mark) => [mark.conditionId.toLowerCase(), mark]),
@@ -187,9 +243,33 @@ export function measureAssignmentRisk(input: {
 		loss(input.total, true) + totalMergedLossUsd - totalRewardsUsd;
 	const nightLossUsd =
 		loss(input.night, false) + nightMergedLossUsd - nightRewardsUsd;
+	const condOpenMap = input.trackScopedOpenCost
+		? new Map<string, number>()
+		: null;
+	const eventOpenMap = input.trackScopedOpenCost
+		? new Map<string, number>()
+		: null;
+	let unmappedEventOpenCostUsd = 0;
 	const openCostUsd = input.total.reduce((sum, row) => {
-		const mark = marks.get(conditionIdOfMarketId(row.market_id).toLowerCase());
-		return mark?.closed === true ? sum : sum + row.executed_usdc;
+		const condKey = conditionIdOfMarketId(row.market_id).toLowerCase();
+		const mark = marks.get(condKey);
+		if (mark?.closed === true) return sum;
+		if (condOpenMap && eventOpenMap) {
+			condOpenMap.set(
+				condKey,
+				(condOpenMap.get(condKey) ?? 0) + row.executed_usdc,
+			);
+			const eventKey = explicitEventKeyOfMark(mark);
+			if (eventKey !== null) {
+				eventOpenMap.set(
+					eventKey,
+					(eventOpenMap.get(eventKey) ?? 0) + row.executed_usdc,
+				);
+			} else {
+				unmappedEventOpenCostUsd += row.executed_usdc;
+			}
+		}
+		return sum + row.executed_usdc;
 	}, 0);
 	const eProcessReading = input.eProcess
 		? evaluateSequentialEProcess(
@@ -206,6 +286,13 @@ export function measureAssignmentRisk(input: {
 		totalLossUsd,
 		openCostUsd,
 		unmarkedShares,
+		...(condOpenMap !== null && eventOpenMap !== null
+			? {
+					openCostByConditionUsd: sortedRecordFromMap(condOpenMap),
+					openCostByEventUsd: sortedRecordFromMap(eventOpenMap),
+					unmappedEventOpenCostUsd,
+				}
+			: {}),
 		...(eProcessReading !== undefined ? { eProcess: eProcessReading } : {}),
 	};
 }
@@ -250,4 +337,205 @@ export function slotCapacityUsd(input: {
 	);
 	const slots = Math.max(1, Math.floor(input.targetLiveSlots));
 	return Math.min(input.configuredMarketCapUsd, remainingUsd / slots);
+}
+
+export type AssignmentScopedCapReason =
+	| "reading_unavailable"
+	| "open_cost_cap"
+	| "market_cost_cap"
+	| "event_cost_cap"
+	| "event_id_missing";
+
+export interface AssignmentScopedCapacityTarget {
+	readonly conditionId: string;
+	readonly eventId?: string | null | undefined;
+	readonly eventSlug?: string | null | undefined;
+	readonly configuredMarketCapUsd?: number | undefined;
+	readonly targetLiveSlots?: number | undefined;
+}
+
+export interface AssignmentScopedCapacity {
+	readonly allowed: boolean;
+	readonly remainingUsd: number;
+	readonly reason: AssignmentScopedCapReason | null;
+	readonly marketOpenCostUsd: number;
+	readonly eventOpenCostUsd: number;
+	readonly assignmentRemainingUsd: number;
+}
+
+/**
+ * Pure: evaluate remaining USD admission capacity for one candidate market
+ * under assignment-wide `maxOpenCostUsd` plus optional `maxMarketCostUsd` and
+ * correlated city-day `maxEventCostUsd` (`story.5073` Slice 1b, `BOUNDED_LOSS_FIRST`).
+ * Fails closed when no reading exists, `conditionId` is blank, or `maxEventCostUsd`
+ * is configured without an explicit `eventId`/`eventSlug`.
+ */
+export function scopedExposureCapacityUsd(
+	input: AssignmentScopedCapacityTarget & {
+		readonly reading: AssignmentRiskReading | null;
+		readonly limits: AssignmentGuardLimits;
+	},
+): AssignmentScopedCapacity {
+	if (input.reading === null) {
+		return {
+			allowed: false,
+			remainingUsd: 0,
+			reason: "reading_unavailable",
+			marketOpenCostUsd: 0,
+			eventOpenCostUsd: 0,
+			assignmentRemainingUsd: 0,
+		};
+	}
+	const condKey = conditionIdOfMarketId(input.conditionId).trim().toLowerCase();
+	if (condKey.length === 0) {
+		return {
+			allowed: false,
+			remainingUsd: 0,
+			reason: "market_cost_cap",
+			marketOpenCostUsd: 0,
+			eventOpenCostUsd: 0,
+			assignmentRemainingUsd: 0,
+		};
+	}
+	const { limits, reading } = input;
+	const assignmentRemainingUsd =
+		Number.isFinite(limits.maxOpenCostUsd) &&
+		limits.maxOpenCostUsd > 0 &&
+		Number.isFinite(reading.openCostUsd)
+			? Math.max(0, limits.maxOpenCostUsd - Math.max(0, reading.openCostUsd))
+			: 0;
+	const marketOpenCostUsd = readRecordUsd(
+		reading.openCostByConditionUsd,
+		condKey,
+	);
+	const eventKey =
+		input.eventId?.trim().toLowerCase() ||
+		input.eventSlug?.trim().toLowerCase() ||
+		"";
+	const unmapped =
+		typeof reading.unmappedEventOpenCostUsd === "number" &&
+		Number.isFinite(reading.unmappedEventOpenCostUsd) &&
+		reading.unmappedEventOpenCostUsd > 0
+			? reading.unmappedEventOpenCostUsd
+			: 0;
+	const eventOpenCostUsd =
+		(eventKey.length > 0
+			? readRecordUsd(reading.openCostByEventUsd, eventKey)
+			: 0) + unmapped;
+
+	if (assignmentRemainingUsd <= 0) {
+		return {
+			allowed: false,
+			remainingUsd: 0,
+			reason: "open_cost_cap",
+			marketOpenCostUsd,
+			eventOpenCostUsd,
+			assignmentRemainingUsd,
+		};
+	}
+
+	let marketRemainingUsd: number | null = null;
+	if (limits.maxMarketCostUsd !== undefined) {
+		if (
+			!Number.isFinite(limits.maxMarketCostUsd) ||
+			limits.maxMarketCostUsd <= 0
+		) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "market_cost_cap",
+				marketOpenCostUsd,
+				eventOpenCostUsd,
+				assignmentRemainingUsd,
+			};
+		}
+		marketRemainingUsd = Math.max(
+			0,
+			limits.maxMarketCostUsd - marketOpenCostUsd,
+		);
+		if (marketRemainingUsd <= 0) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "market_cost_cap",
+				marketOpenCostUsd,
+				eventOpenCostUsd,
+				assignmentRemainingUsd,
+			};
+		}
+	}
+
+	let eventRemainingUsd: number | null = null;
+	if (limits.maxEventCostUsd !== undefined) {
+		if (eventKey.length === 0) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "event_id_missing",
+				marketOpenCostUsd,
+				eventOpenCostUsd,
+				assignmentRemainingUsd,
+			};
+		}
+		if (
+			!Number.isFinite(limits.maxEventCostUsd) ||
+			limits.maxEventCostUsd <= 0
+		) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "event_cost_cap",
+				marketOpenCostUsd,
+				eventOpenCostUsd,
+				assignmentRemainingUsd,
+			};
+		}
+		eventRemainingUsd = Math.max(0, limits.maxEventCostUsd - eventOpenCostUsd);
+		if (eventRemainingUsd <= 0) {
+			return {
+				allowed: false,
+				remainingUsd: 0,
+				reason: "event_cost_cap",
+				marketOpenCostUsd,
+				eventOpenCostUsd,
+				assignmentRemainingUsd,
+			};
+		}
+	}
+
+	let remainingUsd: number;
+	if (
+		input.configuredMarketCapUsd !== undefined &&
+		input.targetLiveSlots !== undefined
+	) {
+		remainingUsd = slotCapacityUsd({
+			configuredMarketCapUsd: input.configuredMarketCapUsd,
+			maxOpenCostUsd: limits.maxOpenCostUsd,
+			openCostUsd: reading.openCostUsd,
+			targetLiveSlots: input.targetLiveSlots,
+		});
+	} else if (input.configuredMarketCapUsd !== undefined) {
+		remainingUsd =
+			Number.isFinite(input.configuredMarketCapUsd) &&
+			input.configuredMarketCapUsd > 0
+				? Math.min(input.configuredMarketCapUsd, assignmentRemainingUsd)
+				: 0;
+	} else {
+		remainingUsd = assignmentRemainingUsd;
+	}
+	if (marketRemainingUsd !== null) {
+		remainingUsd = Math.min(remainingUsd, marketRemainingUsd);
+	}
+	if (eventRemainingUsd !== null) {
+		remainingUsd = Math.min(remainingUsd, eventRemainingUsd);
+	}
+	remainingUsd = Math.max(0, remainingUsd);
+	return {
+		allowed: remainingUsd > 0,
+		remainingUsd,
+		reason: remainingUsd > 0 ? null : "open_cost_cap",
+		marketOpenCostUsd,
+		eventOpenCostUsd,
+		assignmentRemainingUsd,
+	};
 }
