@@ -185,11 +185,17 @@ class ReplayAdvanceRequest(BaseModel):
     until_ns: Optional[StrictInt] = Field(None, ge=0)
     until_ms: Optional[StrictInt] = Field(None, ge=0)
     include_state: StrictBool = False
+    include_bid_depth_2c: StrictBool = True
     depth_sample_ms: Optional[StrictInt] = Field(None, ge=100, le=5000)
     max_depth_samples_per_token: StrictInt = Field(16, ge=1, le=64)
     open_orders_accounts: Optional[list[str]] = Field(None, max_length=64)
     fill_cursors: Optional[dict[str, StrictInt]] = None
     include_l2_band_cents: Optional[float] = Field(None, gt=0, le=25.0, allow_inf_nan=False)
+    watch_all_subscribed: StrictBool = False
+    watch_top_iids: Optional[list[str]] = Field(None, max_length=1024)
+    checkpoint_start_ns: Optional[StrictInt] = Field(None, ge=0)
+    checkpoint_step_ns: Optional[StrictInt] = Field(None, ge=1_000_000, le=60_000_000_000)
+    watch_fill_accounts: Optional[list[str]] = Field(None, max_length=64)
 
     @field_validator("include_l2_band_cents", mode="before")
     @classmethod
@@ -536,9 +542,12 @@ from catalog_feed import bid_depth_within_2c as _bid_depth_within_2c
 
 
 def _snapshot_books(
-    the_feed: Any, include_l2_band_cents: Optional[float] = None
+    the_feed: Any,
+    include_l2_band_cents: Optional[float] = None,
+    include_bid_depth_2c: bool = True,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
-    subscribed = sorted(the_feed._state().subscribed, key=str)
+    has_iid_str = hasattr(the_feed, "iid_str")
+    subscribed = sorted(the_feed._state().subscribed, key=(the_feed.iid_str if has_iid_str else str))
     books: dict[str, dict[str, Any]] = {}
     include_l2 = include_l2_band_cents is not None
     if include_l2:
@@ -559,15 +568,15 @@ def _snapshot_books(
             "ask": ask_px.as_double() if ask_px is not None else None,
             "bid_size": bid_sz.as_double() if bid_sz is not None else None,
             "ask_size": ask_sz.as_double() if ask_sz is not None else None,
-            "bid_depth_2c": _bid_depth_within_2c(book, bid_val),
+            "bid_depth_2c": _bid_depth_within_2c(book, bid_val) if include_bid_depth_2c else None,
             "epoch": the_feed.epoch(iid),
         }
         if include_l2:
             l2_bids, l2_asks = book_levels_within_band(book, float(include_l2_band_cents))
             entry["l2_bids"] = l2_bids
             entry["l2_asks"] = l2_asks
-        books[str(iid)] = entry
-    return [str(iid) for iid in subscribed], books
+        books[the_feed.iid_str(iid) if has_iid_str else str(iid)] = entry
+    return [the_feed.iid_str(iid) if has_iid_str else str(iid) for iid in subscribed], books
 
 
 def create_app(
@@ -756,6 +765,14 @@ def create_app(
     app.state.external_signals = None
     app.state.feed_mode = None
     app.state.replay_lock = None
+    app.state.replay_prof = {
+        "advance_calls": 0,
+        "advance_s": 0.0,
+        "snapshot_s": 0.0,
+        "open_orders_s": 0.0,
+        "commands_calls": 0,
+        "commands_s": 0.0,
+    }
 
     def _replay_guard() -> Any:
         lock = app.state.replay_lock
@@ -851,15 +868,51 @@ def create_app(
         if req.fill_cursors is not None:
             if len(req.fill_cursors) > 64 or any(v < 0 for v in req.fill_cursors.values()):
                 raise HTTPException(status_code=422, detail="invalid_fill_cursors")
+        cp_requested = (
+            req.watch_all_subscribed
+            or req.checkpoint_start_ns is not None
+            or req.checkpoint_step_ns is not None
+            or req.watch_top_iids is not None
+        )
+        if cp_requested:
+            if (
+                req.checkpoint_start_ns is None
+                or req.checkpoint_step_ns is None
+                or (not req.watch_all_subscribed and not req.watch_top_iids)
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="checkpoint_requires_start_step_and_watch_target",
+                )
         target_ns = req.until_ns if req.until_ns is not None else req.until_ms * 1_000_000
         async with _replay_guard():
+            adv_t0 = time.perf_counter()
+            app.state.replay_prof["advance_calls"] += 1
             venue = venue_of()
             the_feed = venue.feed
             if target_ns < the_feed.now_ns():
                 raise HTTPException(status_code=400, detail="replay_clock_cannot_move_backwards")
+            if cp_requested and req.checkpoint_start_ns < the_feed.now_ns():
+                raise HTTPException(status_code=400, detail="checkpoint_start_cannot_precede_clock")
             if hasattr(the_feed, "configure_depth_sampling"):
                 the_feed.configure_depth_sampling(req.depth_sample_ms, req.max_depth_samples_per_token)
-            the_feed.play_until(target_ns)
+            cp_result: Optional[tuple[int, list[str], bool, list[int]]] = None
+            if cp_requested and hasattr(the_feed, "play_until_checkpoint"):
+                watch_objs: Optional[list[Any]] = None
+                if not req.watch_all_subscribed and req.watch_top_iids:
+                    from nautilus_trader.model.identifiers import InstrumentId
+
+                    watch_objs = [InstrumentId.from_str(s) for s in req.watch_top_iids]
+                cp_result = the_feed.play_until_checkpoint(
+                    target_ns,
+                    checkpoint_start_ns=req.checkpoint_start_ns,
+                    checkpoint_step_ns=req.checkpoint_step_ns,
+                    watch_iids=watch_objs,
+                    watch_all_subscribed=bool(req.watch_all_subscribed),
+                    watch_fill_accounts=req.watch_fill_accounts,
+                )
+            else:
+                the_feed.play_until(target_ns)
             venue = venue_of()
             the_feed = venue.feed
             out: dict[str, Any] = {
@@ -871,8 +924,24 @@ def create_app(
                 "tape_gap_count": len(the_feed.tape_gaps),
                 "read_error_count": len(the_feed.read_errors),
             }
+            if cp_result is not None:
+                _, changed_iids, stopped_early, skipped_ms = cp_result
+                out["checkpoint_scanned"] = True
+                out["checkpoint_stopped"] = stopped_early
+                out["changed_iids"] = changed_iids
+                out["skipped_checkpoint_ms"] = skipped_ms
+            if hasattr(the_feed, "next_boot_start_ns"):
+                next_boot_ns = the_feed.next_boot_start_ns()
+                if next_boot_ns is not None:
+                    out["next_boot_start_ns"] = next_boot_ns
             if req.include_state:
-                subscribed, books = _snapshot_books(the_feed, include_l2_band_cents=req.include_l2_band_cents)
+                snap_t0 = time.perf_counter()
+                subscribed, books = _snapshot_books(
+                    the_feed,
+                    include_l2_band_cents=req.include_l2_band_cents,
+                    include_bid_depth_2c=req.include_bid_depth_2c,
+                )
+                app.state.replay_prof["snapshot_s"] += time.perf_counter() - snap_t0
                 out["subscribed"] = subscribed
                 out["books"] = books
             if req.depth_sample_ms is not None and hasattr(the_feed, "drain_depth_frames"):
@@ -880,6 +949,7 @@ def create_app(
                 out["depth_frames"] = depth_frames
                 out["depth_invalidated"] = depth_invalidated
             if req.open_orders_accounts is not None:
+                oo_t0 = time.perf_counter()
                 active_boot = _active_boot_id()
                 oo_map: dict[str, dict[str, Any]] = {}
                 for aid in req.open_orders_accounts:
@@ -899,6 +969,7 @@ def create_app(
                         "status": 200,
                         "orders": [_receipt(po, boot_id=active_boot) for po in open_orders],
                     }
+                app.state.replay_prof["open_orders_s"] += time.perf_counter() - oo_t0
                 out["open_orders"] = oo_map
             if req.fill_cursors is not None:
                 fills_map: dict[str, dict[str, Any]] = {}
@@ -914,6 +985,7 @@ def create_app(
                     cursor_out, events = acct.fill_events_since(sent_cursor)
                     fills_map[aid] = {"status": 200, "cursor": cursor_out, "events": events}
                 out["fills"] = fills_map
+            app.state.replay_prof["advance_s"] += time.perf_counter() - adv_t0
             return out
 
     @app.get("/replay/state-v1")
@@ -938,14 +1010,44 @@ def create_app(
             }
 
     @app.get("/replay/health")
-    async def replay_health() -> dict[str, Any]:
+    async def replay_health(include_profile: bool = Query(False)) -> dict[str, Any]:
         if app.state.feed_mode != "catalog":
             raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
         async with _replay_guard():
-            the_feed = venue_of().feed
+            venue = venue_of()
+            the_feed = venue.feed
             if not hasattr(the_feed, "health_details"):
                 raise HTTPException(status_code=404, detail=ERROR_NOT_FOUND)
-            return the_feed.health_details()
+            details = the_feed.health_details()
+            if not include_profile:
+                return details
+            feed_prof = the_feed.profile_stats() if hasattr(the_feed, "profile_stats") else {}
+            eng_run_s = 0.0
+            eng_run_calls = 0
+            ensure_snaps = 0
+            ensure_skips = 0
+            for acct in venue.accounts.values():
+                eng_run_s += getattr(acct, "_prof_run_s", 0.0)
+                eng_run_calls += getattr(acct, "_prof_run_calls", 0)
+                ensure_snaps += getattr(acct, "_prof_ensure_snaps", 0)
+                ensure_skips += getattr(acct, "_prof_ensure_skips", 0)
+            srv_prof = app.state.replay_prof
+            return {
+                **details,
+                "profile": {
+                    **feed_prof,
+                    "engine_run_s": round(eng_run_s, 6),
+                    "engine_run_calls": eng_run_calls,
+                    "ensure_snaps": ensure_snaps,
+                    "ensure_skips": ensure_skips,
+                    "advance_calls": srv_prof["advance_calls"],
+                    "advance_s": round(srv_prof["advance_s"], 6),
+                    "snapshot_s": round(srv_prof["snapshot_s"], 6),
+                    "open_orders_s": round(srv_prof["open_orders_s"], 6),
+                    "commands_calls": srv_prof["commands_calls"],
+                    "commands_s": round(srv_prof["commands_s"], 6),
+                },
+            }
 
     def _taker_refusal(exc: VenueError) -> str:
         """#603 taker contract: identity and price refusals are
@@ -1213,94 +1315,99 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
         async with _replay_guard():
+            cmd_t0 = time.perf_counter()
+            app.state.replay_prof["commands_calls"] += 1
             results: list[dict[str, Any]] = []
-            for idx, cmd in enumerate(req.commands):
-                if isinstance(cmd, ReplayCancelCommand):
-                    try:
-                        await _cancel_unlocked(
-                            cmd.order_id,
-                            cmd.account_id,
-                            cmd.starting_balance_usdc,
-                            cmd.action_deadline_at_ms,
-                        )
-                        results.append({"index": idx, "op": "cancel", "status": 204, "boot_id": _active_boot_id()})
-                    except HTTPException as exc:
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "cancel",
-                                "status": exc.status_code,
-                                "boot_id": _active_boot_id(),
-                                "detail": exc.detail,
-                            }
-                        )
-                elif isinstance(cmd, ReplayPlaceMakerCommand):
-                    if cmd.request.maker_post_only is not True:
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_maker",
-                                "status": 422,
-                                "boot_id": _active_boot_id(),
-                                "detail": "paper_maker_required",
-                            }
-                        )
-                        continue
-                    try:
-                        receipt = await _place_unlocked(cmd.request, MAKER)
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_maker",
-                                "status": 200,
-                                "boot_id": _active_boot_id(),
-                                "body": receipt,
-                            }
-                        )
-                    except HTTPException as exc:
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_maker",
-                                "status": exc.status_code,
-                                "boot_id": _active_boot_id(),
-                                "detail": exc.detail,
-                            }
-                        )
-                elif isinstance(cmd, ReplayPlaceTakerFokCommand):
-                    if cmd.request.side != "BUY" or not cmd.request.token_id or cmd.request.maker_post_only:
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_taker_fok",
-                                "status": 422,
-                                "boot_id": _active_boot_id(),
-                                "detail": ERROR_TAKER_REFUSED,
-                            }
-                        )
-                        continue
-                    try:
-                        receipt = await _place_unlocked(cmd.request, TAKER)
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_taker_fok",
-                                "status": 200,
-                                "boot_id": _active_boot_id(),
-                                "body": receipt,
-                            }
-                        )
-                    except HTTPException as exc:
-                        results.append(
-                            {
-                                "index": idx,
-                                "op": "place_taker_fok",
-                                "status": exc.status_code,
-                                "boot_id": _active_boot_id(),
-                                "detail": exc.detail,
-                            }
-                        )
-            return {"boot_id": _active_boot_id(), "results": results}
+            try:
+                for idx, cmd in enumerate(req.commands):
+                    if isinstance(cmd, ReplayCancelCommand):
+                        try:
+                            await _cancel_unlocked(
+                                cmd.order_id,
+                                cmd.account_id,
+                                cmd.starting_balance_usdc,
+                                cmd.action_deadline_at_ms,
+                            )
+                            results.append({"index": idx, "op": "cancel", "status": 204, "boot_id": _active_boot_id()})
+                        except HTTPException as exc:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "cancel",
+                                    "status": exc.status_code,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": exc.detail,
+                                }
+                            )
+                    elif isinstance(cmd, ReplayPlaceMakerCommand):
+                        if cmd.request.maker_post_only is not True:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_maker",
+                                    "status": 422,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": "paper_maker_required",
+                                }
+                            )
+                            continue
+                        try:
+                            receipt = await _place_unlocked(cmd.request, MAKER)
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_maker",
+                                    "status": 200,
+                                    "boot_id": _active_boot_id(),
+                                    "body": receipt,
+                                }
+                            )
+                        except HTTPException as exc:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_maker",
+                                    "status": exc.status_code,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": exc.detail,
+                                }
+                            )
+                    elif isinstance(cmd, ReplayPlaceTakerFokCommand):
+                        if cmd.request.side != "BUY" or not cmd.request.token_id or cmd.request.maker_post_only:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_taker_fok",
+                                    "status": 422,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": ERROR_TAKER_REFUSED,
+                                }
+                            )
+                            continue
+                        try:
+                            receipt = await _place_unlocked(cmd.request, TAKER)
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_taker_fok",
+                                    "status": 200,
+                                    "boot_id": _active_boot_id(),
+                                    "body": receipt,
+                                }
+                            )
+                        except HTTPException as exc:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "place_taker_fok",
+                                    "status": exc.status_code,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": exc.detail,
+                                }
+                            )
+                return {"boot_id": _active_boot_id(), "results": results}
+            finally:
+                app.state.replay_prof["commands_s"] += time.perf_counter() - cmd_t0
 
     @app.post("/orders/{order_id}/cancel")
     async def cancel_order(

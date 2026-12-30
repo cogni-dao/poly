@@ -52,7 +52,9 @@ import {
 	type CatalogArmResult,
 	type CatalogArmRewardsSelectorSummary,
 	type CatalogExecutionModel,
+	type CatalogReplayClient,
 	type CatalogReplayMeta,
+	type CatalogReplayProfile,
 	type CatalogReplayReport,
 	computeShardStartingBalanceUsdc,
 	createHttpCatalogReplayClient,
@@ -1071,6 +1073,17 @@ async function main(): Promise<void> {
 			}),
 		);
 		const totalStartingBalanceUsdc = shardBalances.reduce((a, b) => a + b, 0);
+		const needsDepthCollapse =
+			!isRewardsMaker &&
+			arms.some(
+				(a) =>
+					((a.config as MarketMakerConfig).depthCollapsePauseMs ?? 0) > 0 ||
+					(a.config as { cycleMode?: unknown }).cycleMode ===
+						"logit_oscillator",
+			);
+		const wallStartMs = Date.now();
+		const shardProfiles: CatalogReplayProfile[] = [];
+		const shardSidecarProfiles: Record<string, number>[] = [];
 		const shardReportsRaw = await Promise.all(
 			shardSpecs.map(async (s, idx) => {
 				const shardBal = shardBalances[idx] as number;
@@ -1080,7 +1093,7 @@ async function main(): Promise<void> {
 				const client = createHttpCatalogReplayClient(s.url, {
 					startingBalanceUsdc: shardBal,
 				});
-				return await runCatalogReplay(
+				const shardRep = await runCatalogReplay(
 					client,
 					s.meta,
 					arms,
@@ -1092,8 +1105,11 @@ async function main(): Promise<void> {
 						frameCheckMs: args.frameCheckMs,
 						startingBalanceUsdc: shardBal,
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
-						depthSampleMs: isRewardsMaker || allRewardsBand ? null : 500,
+						depthSampleMs: needsDepthCollapse ? 500 : null,
 						algorithmId: args.algorithmId,
+						onProfile: (p) => {
+							shardProfiles.push(p);
+						},
 						...(args.simMerge
 							? {
 									mergeSim: {
@@ -1106,7 +1122,24 @@ async function main(): Promise<void> {
 							: {}),
 					},
 				);
+				try {
+					const sp = await (client as CatalogReplayClient).replayProfile?.();
+					if (sp) shardSidecarProfiles.push(sp);
+				} catch {
+					// Profiling is strictly best-effort diagnostics.
+				}
+				return shardRep;
 			}),
+		);
+		const sumTs = (k: keyof CatalogReplayProfile) =>
+			Math.round(shardProfiles.reduce((acc, p) => acc + (p[k] ?? 0), 0));
+		const sumPy = (k: string) =>
+			shardSidecarProfiles.reduce(
+				(acc, p) => acc + (typeof p[k] === "number" ? (p[k] as number) : 0),
+				0,
+			);
+		console.error(
+			`[catalog-profile] wallMs=${Date.now() - wallStartMs} shards=${shardSpecs.length} depthSample=${needsDepthCollapse ? 500 : "off"} advCalls=${sumTs("advanceCalls")} advHttpMs=${sumTs("advanceHttpMs")} cmdCalls=${sumTs("commandsCalls")} cmdHttpMs=${sumTs("commandsHttpMs")} jsPlanMs=${sumTs("jsPlanMs")} jsFrameMs=${sumTs("jsFrameCheckMs")} jsBooksMs=${sumTs("jsRecordBooksMs")} interBootSkips=${sumTs("interBootSkips")} pyQueryMs=${Math.round(sumPy("query_s") * 1000)} pyApplyMs=${Math.round(sumPy("apply_deltas_s") * 1000)} pyEngMs=${Math.round(sumPy("engine_run_s") * 1000)} pyEngRuns=${sumPy("engine_run_calls")} pySnaps=${sumPy("ensure_snaps")} pySkips=${sumPy("ensure_skips")} pySnapMs=${Math.round(sumPy("snapshot_s") * 1000)} pyOoMs=${Math.round(sumPy("open_orders_s") * 1000)} pyCpSkips=${sumPy("checkpoint_skips")} pyCpStops=${sumPy("checkpoint_stops")}`,
 		);
 		const activeReports = shardReportsRaw.filter(
 			(r): r is CatalogReplayReport => r !== null,

@@ -428,6 +428,12 @@ class AccountEngine:
         self._book_loaded: set[InstrumentId] = set()
         self._cached_prec: dict[InstrumentId, int] = {}
         self.epochs: dict[InstrumentId, int] = {}
+        self._synced_book_seq: dict[InstrumentId, int] = {}
+        self._detached_book_state: dict[InstrumentId, tuple[int, int]] = {}
+        self._prof_run_s = 0.0
+        self._prof_run_calls = 0
+        self._prof_ensure_snaps = 0
+        self._prof_ensure_skips = 0
         self.orders: dict[str, PaperOrder] = {}
         self._open_orders: dict[str, PaperOrder] = {}
         self._open_count_by_iid: dict[InstrumentId, int] = {}
@@ -518,11 +524,14 @@ class AccountEngine:
             return
 
         def step() -> None:
+            rt0 = time.perf_counter()
             try:
                 self.engine.add_data(aligned, validate=False)
                 self.engine.run(streaming=True)
             finally:
                 self.engine.clear_data()
+                self._prof_run_s += time.perf_counter() - rt0
+                self._prof_run_calls += 1
 
         self._guard(step)
 
@@ -531,22 +540,21 @@ class AccountEngine:
             return
 
         def step() -> None:
+            rt0 = time.perf_counter()
             aligned = [self._align_item(item) for item in data]
             try:
                 self.engine.add_data(aligned, validate=False)
                 self.engine.run(streaming=True)
             finally:
                 self.engine.clear_data()
+                self._prof_run_s += time.perf_counter() - rt0
+                self._prof_run_calls += 1
 
         self._guard(step)
 
     # ── book start ──────────────────────────────────────────────────────────
 
-    def ensure_token(self, feed: MarketFeed, iid: InstrumentId) -> None:
-        """ENGINE_STARTS_FROM_SNAPSHOT: add the instrument once (or update it if
-        the feed changed tick size/fees while this account was detached, e.g.
-        after `drop_book`), then load the shared book as one snapshot whenever
-        this engine is behind the feed's epoch for the token."""
+    def _ensure_instrument(self, feed: MarketFeed, iid: InstrumentId) -> None:
         instrument = feed.instrument(iid)
         if instrument is None:
             raise VenueError(422, "paper_book_unavailable", "instrument_missing")
@@ -567,19 +575,89 @@ class AccountEngine:
                 or instrument.maker_fee != cached.maker_fee
                 or instrument.taker_fee != cached.taker_fee
             ):
+                if instrument.price_increment.raw != cached.price_increment.raw:
+                    self._detached_book_state.pop(iid, None)
                 self.run([instrument])
             else:
                 self._cached_prec[iid] = cached.price_precision
+
+    def ensure_token(self, feed: MarketFeed, iid: InstrumentId) -> None:
+        """ENGINE_STARTS_FROM_SNAPSHOT: add the instrument once (or update it if
+        the feed changed tick size/fees while this account was detached, e.g.
+        after `drop_book`), then load the shared book as one snapshot whenever
+        this engine is behind the feed's epoch/book_seq for the token."""
+        self._ensure_instrument(feed, iid)
         epoch = feed.epoch(iid)
+        feed_seq = feed.book_seq(iid) if hasattr(feed, "book_seq") else None
         if self.epochs.get(iid) == epoch:
+            if feed_seq is not None:
+                self._synced_book_seq[iid] = feed_seq
+            return
+        if (
+            feed_seq is not None
+            and iid in self._book_loaded
+            and self._detached_book_state.get(iid) == (epoch, feed_seq)
+        ):
+            self._detached_book_state.pop(iid, None)
+            self.epochs[iid] = epoch
+            self._synced_book_seq[iid] = feed_seq
+            self._prof_ensure_skips += 1
             return
         book = feed.book(iid)
         if book is None:
             raise VenueError(422, "paper_book_unavailable", "book_missing")
         ts = feed.now_ns()
         self.run([book.to_deltas_c(ts, ts)])
-        self.epochs[iid] = epoch
-        self._book_loaded.add(iid)
+        if self.faulted is None:
+            self.epochs[iid] = epoch
+            self._book_loaded.add(iid)
+            self._detached_book_state.pop(iid, None)
+            if feed_seq is not None:
+                self._synced_book_seq[iid] = feed_seq
+            self._prof_ensure_snaps += 1
+
+    def ensure_tokens_batch(self, feed: MarketFeed, iids: Any) -> None:
+        """Ensure multiple tokens for one account with at most one `self.run()` for
+        all book snapshots (preserving detached `(epoch, book_seq)` fast path)."""
+        seen: set[InstrumentId] = set()
+        pending: list[tuple[InstrumentId, int, Optional[int], Any]] = []
+        ts = feed.now_ns()
+        for iid in iids:
+            if iid in seen:
+                continue
+            seen.add(iid)
+            self._ensure_instrument(feed, iid)
+            epoch = feed.epoch(iid)
+            feed_seq = feed.book_seq(iid) if hasattr(feed, "book_seq") else None
+            if self.epochs.get(iid) == epoch:
+                if feed_seq is not None:
+                    self._synced_book_seq[iid] = feed_seq
+                continue
+            if (
+                feed_seq is not None
+                and iid in self._book_loaded
+                and self._detached_book_state.get(iid) == (epoch, feed_seq)
+            ):
+                self._detached_book_state.pop(iid, None)
+                self.epochs[iid] = epoch
+                self._synced_book_seq[iid] = feed_seq
+                self._prof_ensure_skips += 1
+                continue
+            book = feed.book(iid)
+            if book is None:
+                raise VenueError(422, "paper_book_unavailable", "book_missing")
+            pending.append((iid, epoch, feed_seq, book.to_deltas_c(ts, ts)))
+        if not pending:
+            return
+        self.run([snap for _, _, _, snap in pending])
+        if self.faulted is None:
+            for iid, epoch, feed_seq, _ in pending:
+                self.epochs[iid] = epoch
+                self._book_loaded.add(iid)
+                self._detached_book_state.pop(iid, None)
+                if feed_seq is not None:
+                    self._synced_book_seq[iid] = feed_seq
+            self._prof_ensure_snaps += len(pending)
 
     def drop_book(self, iid: InstrumentId, ts: int) -> None:
         """Free the engine's levels for a token that left the shared stream."""
@@ -596,6 +674,8 @@ class AccountEngine:
         )
         self.run([OrderBookDeltas(iid, [clear])])
         self.epochs.pop(iid, None)
+        self._synced_book_seq.pop(iid, None)
+        self._detached_book_state.pop(iid, None)
         self._book_loaded.discard(iid)
 
     def _sync_open_index(self, po: PaperOrder) -> None:
@@ -891,6 +971,7 @@ class Venue:
         self._catalog_lazy_dispatch = catalog_lazy_dispatch
         self._batching = False
         self._batch_queues: dict[AccountEngine, list[Any]] = {}
+        self._pending_book_seq: dict[AccountEngine, dict[InstrumentId, int]] = {}
         self._active_token_engines: dict[InstrumentId, set[AccountEngine]] = {}
         self.accounts: dict[str, AccountEngine] = {}
         self.token_engines: dict[InstrumentId, set[AccountEngine]] = {}
@@ -1021,8 +1102,8 @@ class Venue:
             self.flush_replay_batch()
         if not all(self.feed.book_ready(i) for i in market.iids):
             raise VenueError(422, "paper_book_unavailable", "book_not_ready")
+        account.ensure_tokens_batch(self.feed, market.iids)
         for iid in market.iids:
-            account.ensure_token(self.feed, iid)
             self.token_engines.setdefault(iid, set()).add(account)
             if self._batching and self._catalog_lazy_dispatch:
                 self._active_token_engines.setdefault(iid, set()).add(account)
@@ -1044,20 +1125,34 @@ class Venue:
                     active.add(account)
                 else:
                     holders.discard(account)
-                    account.epochs.pop(iid, None)
+                    prev_epoch = account.epochs.pop(iid, None)
+                    synced_seq = account._synced_book_seq.get(iid)
+                    if prev_epoch is not None and synced_seq is not None and iid in account._book_loaded:
+                        account._detached_book_state[iid] = (prev_epoch, synced_seq)
+                    else:
+                        account._detached_book_state.pop(iid, None)
             if active:
                 self._active_token_engines[iid] = active
             if not holders:
                 self.token_engines.pop(iid, None)
 
+    def _flush_single_account(self, account: AccountEngine, queue: list[Any]) -> None:
+        pending_seqs = self._pending_book_seq.pop(account, None)
+        if queue and account.faulted is None:
+            account.run_aligned(queue)
+        if pending_seqs and account.faulted is None:
+            for iid, seq in pending_seqs.items():
+                account._synced_book_seq[iid] = seq
+
     def flush_replay_batch(self) -> None:
         if not self._batch_queues:
+            self._pending_book_seq.clear()
             return
         pending = list(self._batch_queues.items())
         self._batch_queues.clear()
         for account, queue in pending:
-            if queue and account.faulted is None:
-                account.run_aligned(queue)
+            self._flush_single_account(account, queue)
+        self._pending_book_seq.clear()
 
     def end_replay_batch(self) -> None:
         try:
@@ -1117,15 +1212,24 @@ class Venue:
         if not raw_holders:
             return
         holders = list(raw_holders)
+        feed_seq = self.feed.book_seq(deltas.instrument_id) if hasattr(self.feed, "book_seq") else None
         if not self._batching:
             for account in holders:
                 account.run([deltas])
+                if feed_seq is not None and account.faulted is None:
+                    account._synced_book_seq[deltas.instrument_id] = feed_seq
             return
         shared = self._align_shared_if_uniform(deltas.instrument_id, deltas, holders)
         for account in holders:
             if account.faulted is not None:
                 continue
             self._enqueue_aligned(account, shared if shared is not None else account._align_item(deltas))
+            if feed_seq is not None:
+                acct_seqs = self._pending_book_seq.get(account)
+                if acct_seqs is None:
+                    acct_seqs = {}
+                    self._pending_book_seq[account] = acct_seqs
+                acct_seqs[deltas.instrument_id] = feed_seq
 
     def on_instrument(self, instrument: Any) -> None:
         self.recorder.instrument(instrument)
@@ -1212,6 +1316,8 @@ class Venue:
             self.recorder.marker("gap", iid=iid, epoch=self.feed.epoch(iid), cause="feed")
         tainted = 0
         for iid in iids:
+            for account in self.accounts.values():
+                account._detached_book_state.pop(iid, None)
             for account in self.token_engines.get(iid, ()):
                 tainted += account.taint_open(iid)
         log.warning(

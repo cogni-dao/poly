@@ -44,6 +44,7 @@ import math
 import os
 import re
 import stat
+import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -277,8 +278,9 @@ class TapeRoot:
         starts = [m["ts_ns"] for m in self.markers if m["kind"] == "boot_start"]
         ends = [m["ts_ns"] for m in self.markers if m["kind"] == "boot_end"]
         seen = [m["ts_ns"] for m in self.markers]
-        for f in self.fs.glob(f"{self.path}/data/*/*/*.parquet"):
-            seen.append(_name_end_ns(os.path.basename(f)))
+        if not starts or not ends:
+            for f in self.fs.glob(f"{self.path}/data/*/*/*.parquet"):
+                seen.append(_name_end_ns(os.path.basename(f)))
         self.start_ns = min(starts) if starts else (min(seen) if seen else 0)
         # boot_end names the end; without it (a crash) the last recorded time does.
         self.end_ns = max(ends) if ends else (max(seen) if seen else 0)
@@ -384,6 +386,7 @@ class _BootState:
         self.subscribed: set[Any] = set()
         self.raw: set[Any] = set()
         self.epochs: dict[Any, int] = defaultdict(int)
+        self.book_seq: dict[Any, int] = defaultdict(int)
 
 
 class CatalogFeed:
@@ -429,6 +432,13 @@ class CatalogFeed:
         self._now = self.start_ns
         # token and market identity, from the subscribe markers of every boot
         self._iid_of_token: dict[str, InstrumentId] = {}
+        self._iid_str_cache: dict[Any, str] = {}
+        self._prof_query_s = 0.0
+        self._prof_query_calls = 0
+        self._prof_apply_deltas_s = 0.0
+        self._prof_play_until_s = 0.0
+        self._prof_checkpoint_skips = 0
+        self._prof_checkpoint_stops = 0
         self._markets: dict[str, list[tuple[str, InstrumentId]]] = defaultdict(list)
         self._allowed_iids_str: set[str] = set()
         self._first_raw: dict[str, int] = {}
@@ -504,10 +514,26 @@ class CatalogFeed:
         out: list[Iterator[tuple]] = []
         for idx, root in enumerate(self.roots):
             out.append(self._marker_stream(idx, root))
+            protocol, _ = split_root(root.uri)
             for cls_dir, cls, kind, prio in _DATA_CLASSES:
                 by_ident: dict[str, list[str]] = defaultdict(list)
-                for f in root.fs.glob(f"{root.path}/data/{cls_dir}/*/*.parquet"):
-                    by_ident[os.path.basename(os.path.dirname(f))].append(f)
+                if protocol == "file":
+                    cls_path = os.path.join(root.path, "data", cls_dir)
+                    if os.path.isdir(cls_path):
+                        with os.scandir(cls_path) as it:
+                            for entry in it:
+                                if not entry.is_dir():
+                                    continue
+                                ident = entry.name
+                                if not self._ident_allowed(ident):
+                                    continue
+                                with os.scandir(entry.path) as files_it:
+                                    pfiles = [fe.path for fe in files_it if fe.name.endswith(".parquet") and fe.is_file()]
+                                if pfiles:
+                                    by_ident[ident].extend(pfiles)
+                else:
+                    for f in root.fs.glob(f"{root.path}/data/{cls_dir}/*/*.parquet"):
+                        by_ident[os.path.basename(os.path.dirname(f))].append(f)
                 for ident, files in sorted(by_ident.items()):
                     if not self._ident_allowed(ident):
                         continue
@@ -528,7 +554,10 @@ class CatalogFeed:
             # one file per stream (avoiding +810 MB RSS on 92m / OOM risk on 310m)
             # and prevents mixed price_precision metadata merges (bug.5333).
             try:
+                qt0 = time.perf_counter()
                 items = root.catalog.query(cls, identifiers=[ident], files=[f])
+                self._prof_query_s += time.perf_counter() - qt0
+                self._prof_query_calls += 1
             except Exception as exc:  # noqa: BLE001 - one bad file must not stop the replay
                 msg = f"{root.boot_id}:{os.path.basename(f)}:{type(exc).__name__}: {exc}"[:240]
                 self.shard_read_errors.append(msg)
@@ -667,6 +696,40 @@ class CatalogFeed:
     def epoch(self, iid: Any) -> int:
         return self._state().epochs[iid]
 
+    def book_seq(self, iid: Any) -> int:
+        return self._state().book_seq[iid]
+
+    def iid_str(self, iid: Any) -> str:
+        cached = self._iid_str_cache.get(iid)
+        if cached is None:
+            cached = str(iid)
+            self._iid_str_cache[iid] = cached
+        return cached
+
+    def next_boot_start_ns(self) -> Optional[int]:
+        """Return next boot start_ns strictly inside an empty inter-boot dead zone."""
+        if self._active >= len(self.roots):
+            return None
+        cur_start = self.roots[self._active].start_ns
+        if (
+            self._now < cur_start
+            and (self._active == 0 or self._now > self.roots[self._active - 1].end_ns)
+            and not self._states[self._active].subscribed
+            and (self._head is None or self._head[0] >= cur_start)
+        ):
+            return cur_start
+        return None
+
+    def profile_stats(self) -> dict[str, Any]:
+        return {
+            "query_s": round(self._prof_query_s, 6),
+            "query_calls": self._prof_query_calls,
+            "apply_deltas_s": round(self._prof_apply_deltas_s, 6),
+            "play_until_s": round(self._prof_play_until_s, 6),
+            "checkpoint_skips": self._prof_checkpoint_skips,
+            "checkpoint_stops": self._prof_checkpoint_stops,
+        }
+
     def pending(self) -> int:
         return 0
 
@@ -703,6 +766,7 @@ class CatalogFeed:
     def play_until(self, ns: int) -> int:
         """Deliver every recorded event at or before `ns` and set the clock to
         `ns`. Returns the number of events consumed."""
+        pt0 = time.perf_counter()
         n = 0
         use_batch = self.venue is not None and hasattr(self.venue, "begin_replay_batch")
         if use_batch:
@@ -722,7 +786,126 @@ class CatalogFeed:
         finally:
             if use_batch:
                 self.venue.end_replay_batch()
+            self._prof_play_until_s += time.perf_counter() - pt0
         return n
+
+    def play_until_checkpoint(
+        self,
+        target_ns: int,
+        *,
+        checkpoint_start_ns: int,
+        checkpoint_step_ns: int,
+        watch_iids: Optional[list[Any]] = None,
+        watch_all_subscribed: bool = False,
+        watch_fill_accounts: Optional[list[str]] = None,
+    ) -> tuple[int, list[str], bool, list[int]]:
+        """Advance across checkpoints in ONE replay batch, stopping early only on
+        any watched top-of-book change, fill/fault on a watched account, boot
+        transition (incl. same-root restart), subscription change, gap, book
+        reset, instrument update, or exhaustion. Returns
+        `(events_consumed, changed_iids, stopped_early, skipped_checkpoint_ms)`."""
+        pt0 = time.perf_counter()
+        n = 0
+        use_batch = self.venue is not None and hasattr(self.venue, "begin_replay_batch")
+        start_state = self._state()
+        start_subscribed = set(start_state.subscribed)
+        watched: list[Any] = list(start_subscribed) if watch_all_subscribed else list(watch_iids or ())
+
+        def _top_sig(iid: Any) -> tuple[bool, int, float | None, float | None]:
+            if not self.book_ready(iid):
+                return (False, self.epoch(iid), None, None)
+            book = self.book(iid)
+            if book is None:
+                return (False, self.epoch(iid), None, None)
+            bpx = book.best_bid_price()
+            apx = book.best_ask_price()
+            return (
+                True,
+                self.epoch(iid),
+                bpx.as_double() if bpx is not None else None,
+                apx.as_double() if apx is not None else None,
+            )
+
+        baseline = {iid: _top_sig(iid) for iid in watched}
+        start_boot_id = self._current_boot_id()
+        start_boot_changes = len(self.boot_changes)
+        start_venue = self.venue
+        start_gaps = len(self.tape_gaps)
+        start_resets = self.book_resets
+        start_inst_updates = self.instrument_updates
+        watch_accts: list[Any] = []
+        start_fill_seq: dict[Any, int] = {}
+        if watch_fill_accounts and self.venue is not None:
+            for aid in watch_fill_accounts:
+                acct = self.venue.accounts.get(aid)
+                if acct is not None and acct.faulted is None:
+                    watch_accts.append(acct)
+                    start_fill_seq[acct] = acct._fill_seq
+
+        skipped_ms: list[int] = []
+        if use_batch:
+            self.venue.begin_replay_batch()
+        try:
+            cp_ns = checkpoint_start_ns
+            while cp_ns < target_ns:
+                while self._head is not None and self._head[0] <= cp_ns:
+                    ev = self._head
+                    self._head = next(self._merged, None)
+                    if ev[0] > self.roots[ev[3]].end_ns:
+                        continue
+                    self._switch_boot(ev[0])
+                    self._now = max(self._now, ev[0])
+                    self._apply(ev)
+                    n += 1
+                self._switch_boot(cp_ns)
+                self._now = max(self._now, cp_ns)
+
+                meta_changed = (
+                    self.venue is not start_venue
+                    or self._current_boot_id() != start_boot_id
+                    or len(self.boot_changes) != start_boot_changes
+                    or len(self.tape_gaps) != start_gaps
+                    or self.book_resets != start_resets
+                    or self.instrument_updates != start_inst_updates
+                    or self.exhausted
+                    or self._state().subscribed != start_subscribed
+                )
+                changed = [self.iid_str(iid) for iid, prev in baseline.items() if _top_sig(iid) != prev]
+                acct_triggered = False
+                if watch_accts and not meta_changed and not changed and self.venue is not None:
+                    for acct in watch_accts:
+                        if acct.faulted is not None:
+                            acct_triggered = True
+                            break
+                        q = self.venue._batch_queues.pop(acct, None)
+                        if q:
+                            self.venue._flush_single_account(acct, q)
+                        if acct.faulted is not None or acct._fill_seq != start_fill_seq[acct]:
+                            acct_triggered = True
+                            break
+                if meta_changed or changed or acct_triggered:
+                    self._prof_checkpoint_stops += 1
+                    return n, sorted(changed), True, skipped_ms
+                skipped_ms.append(cp_ns // 1_000_000)
+                self._prof_checkpoint_skips += 1
+                cp_ns += checkpoint_step_ns
+
+            while self._head is not None and self._head[0] <= target_ns:
+                ev = self._head
+                self._head = next(self._merged, None)
+                if ev[0] > self.roots[ev[3]].end_ns:
+                    continue
+                self._switch_boot(ev[0])
+                self._now = max(self._now, ev[0])
+                self._apply(ev)
+                n += 1
+            self._switch_boot(target_ns)
+            self._now = max(self._now, target_ns)
+            return n, [], False, skipped_ms
+        finally:
+            if use_batch and self.venue is not None:
+                self.venue.end_replay_batch()
+            self._prof_play_until_s += time.perf_counter() - pt0
 
     def drain(self) -> int:
         return self.play_until(max(self.end_ns, self._head[0] if self._head else 0))
@@ -778,12 +961,15 @@ class CatalogFeed:
             if book is None:
                 book = state.books[iid] = OrderBook(iid, book_type=BookType.L2_MBP)
             try:
+                dt0 = time.perf_counter()
                 book.apply_deltas(obj)
+                self._prof_apply_deltas_s += time.perf_counter() - dt0
             except Exception as exc:  # noqa: BLE001 - a bad delta must not stop the replay
                 msg = f"apply_deltas:{iid}:{type(exc).__name__}: {exc}"[:240]
                 self.shard_read_errors.append(msg)
                 self.read_errors.append(msg)
                 return
+            state.book_seq[iid] += 1
             if live:
                 self._maybe_sample_depth(iid, book, ts_ns)
                 self.venue.on_deltas(obj)
@@ -811,6 +997,7 @@ class CatalogFeed:
             state.subscribed.add(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
+            state.book_seq[iid] += 1
         elif kind == "unsubscribe" and iid is not None:
             if live:
                 self._flush_venue()
@@ -820,6 +1007,7 @@ class CatalogFeed:
             state.subscribed.discard(iid)
             state.raw.discard(iid)
             state.epochs[iid] += 1
+            state.book_seq[iid] += 1
         elif kind == "raw_book" and iid is not None:
             # The live feed writes this marker only for a subscribed token, so the
             # marker itself proves the subscription.
@@ -834,6 +1022,7 @@ class CatalogFeed:
             # next raw snapshot starts it afresh, at the new price precision.
             state.raw.discard(iid)
             state.books[iid] = OrderBook(iid, book_type=BookType.L2_MBP)
+            state.book_seq[iid] += 1
             self.book_resets += 1
         elif kind == "gap":
             cause = detail.get("cause")
@@ -844,6 +1033,7 @@ class CatalogFeed:
                     self._invalidate_depth(iid, m["ts_ns"])
                 state.raw.discard(iid)
                 state.epochs[iid] += 1
+                state.book_seq[iid] += 1
                 if live:
                     self.venue.on_gap([iid])
             elif cause != "record_resumed":

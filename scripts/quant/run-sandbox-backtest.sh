@@ -814,6 +814,7 @@ else:
         fail("invalid_request", f"bootId {boot_id} conflicts with manifest roots[]")
 ev_split = {}
 filtered = []
+used_boots = set()
 for row in data.get("conditions") or []:
     if not isinstance(row, dict):
         fail("invalid_request", "manifest condition entry must be an object")
@@ -832,6 +833,9 @@ for row in data.get("conditions") or []:
         fail("invalid_request", "missing_start_time row outside dev")
     if split == "all" or sp == split:
         filtered.append(cid)
+        for bid in row.get("bootIds") or []:
+            if isinstance(bid, str) and bid:
+                used_boots.add(bid)
 filtered = sorted(set(filtered))
 if not filtered:
     fail("invalid_request", f"dataset {dataset_id} split {split} is empty")
@@ -839,6 +843,11 @@ with open(out_cond, "w", encoding="utf-8") as fh:
     json.dump({"schemaVersion": 1, "datasetId": dataset_id, "split": split, "manifestSha256": claimed, "conditions": filtered}, fh, indent=2)
     fh.write("\n")
 os.chmod(out_cond, 0o644)
+if used_boots:
+    pruned_roots = [r for r in norm_roots if r["bootId"] in used_boots]
+    if not pruned_roots:
+        fail("invalid_request", f"dataset {dataset_id} split {split} references zero declared roots")
+    norm_roots = pruned_roots
 norm_roots.sort(key=lambda x: (x["envPrefix"], x["bootId"]))
 with open(out_roots, "w", encoding="utf-8") as fh:
     json.dump(norm_roots, fh)
@@ -1259,6 +1268,7 @@ if [ "$REPLAY_ENGINE" = "catalog" ]; then
     fail_with "no_tape_roots" "no synced tape roots available for catalog replay" 1
   fi
 
+  echo "[backtest] phase=sync elapsed=$(( $(date +%s) - STARTED_EPOCH ))s"
   write_status "running" "catalog_meta"
   CATALOG_META_JSON="${WORK_DIR}/catalog-meta.json"
   CATALOG_META_ERR="${WORK_DIR}/catalog-meta.err"
@@ -1304,6 +1314,7 @@ PY
     chmod 0644 "$CATALOG_META_JSON"
   fi
 
+  echo "[backtest] phase=catalog_meta elapsed=$(( $(date +%s) - STARTED_EPOCH ))s"
   write_status "running" "catalog_replay"
   if [ -n "$CATALOG_WORKERS_ENV" ]; then
     [[ "$CATALOG_WORKERS_ENV" =~ ^[0-9]+$ ]] && [ "$CATALOG_WORKERS_ENV" -ge 1 ] && [ "$CATALOG_WORKERS_ENV" -le 16 ] || fail_with "invalid_request" "BACKTEST_CATALOG_WORKERS must be 1..16" 1
@@ -1628,6 +1639,7 @@ except Exception:
     fi
   done
 
+  echo "[backtest] phase=sidecar_ready elapsed=$(( $(date +%s) - STARTED_EPOCH ))s workers=${SHARD_COUNT}"
   : > "$PLANNER_OUT"
   rss_file="${WORK_DIR}/replay-rss-catalog.txt"
   REPLAY_RSS_FILES+=("$rss_file")
@@ -1831,6 +1843,9 @@ PY
         fail_with "replay_failed" "catalog-replay.ts timed out on candidate after ${CANDIDATE_CATALOG_TIMEOUT_S}s (rc=124; markets=${SHARD_TOTAL_MARKETS}, arms=${CATALOG_ARM_COUNT})${cat_tail:+: $cat_tail}" 1
       fi
       fail_with "replay_failed" "catalog-replay.ts failed on candidate (rc=${cat_rc})${cat_tail:+: $cat_tail}" 1
+    fi
+    if [ -f "$CATALOG_ERR" ]; then
+      grep '^\[catalog-profile\]' "$CATALOG_ERR" | tail -n 1 || true
     fi
     cat "$CATALOG_OUT" > "$PLANNER_OUT"
   else
