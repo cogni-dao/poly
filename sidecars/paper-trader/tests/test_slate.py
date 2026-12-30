@@ -774,3 +774,283 @@ def test_weather_config_rule5_slim_and_choose(tmp_path):
     rp = [m for m in table_rows(recorder._root, rec.TABLE_MARKERS) if m["kind"] == "rewards_params"]
     assert len(rp) == 3  # 2 initial weather holds + 1 promotion to rewards
 
+
+def _crypto_market(
+    idx: int,
+    *,
+    question: str = "Will Bitcoin be above $50,000 on December 31, 2026?",
+    slug: str = "bitcoin-above-50k-dec-31",
+    end_date: str = "2026-12-31T12:00:00Z",
+    neg_risk: bool = False,
+    best_bid: float = 0.96,
+    best_ask: float = 0.98,
+    clob_rewards: Any = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "conditionId": f"0x{idx:064x}",
+        "slug": slug,
+        "question": question,
+        "groupItemTitle": "$50,000",
+        "outcomes": '["Yes", "No"]',
+        "clobTokenIds": f'["{idx * 10 + 1}", "{idx * 10 + 2}"]',
+        "closed": False,
+        "active": True,
+        "acceptingOrders": True,
+        "enableOrderBook": True,
+        "endDate": end_date,
+        "bestBid": best_bid,
+        "bestAsk": best_ask,
+        "outcomePrices": '["0.97", "0.03"]',
+        "negRisk": neg_risk,
+        "clobRewards": clob_rewards,
+        "volumeNum": 5000.0,
+    }
+    base.update(overrides)
+    return base
+
+
+def _negrisk_event(
+    ev_slug: str,
+    markets: list[dict[str, Any]],
+    *,
+    title: str = "Fed decision in January?",
+    description: str = "FOMC target rate outcome.",
+    tags: list[dict[str, str]] | None = None,
+    end_date: str = "2027-01-28T12:00:00Z",
+    neg_risk: bool = True,
+    augmented: bool = False,
+    volume_24hr: float = 100000.0,
+) -> dict[str, Any]:
+    return {
+        "slug": ev_slug,
+        "title": title,
+        "description": description,
+        "endDate": end_date,
+        "negRisk": neg_risk,
+        "negRiskAugmented": augmented,
+        "tags": tags or [{"slug": "economy"}, {"slug": "fed"}],
+        "volume24hr": volume_24hr,
+        "markets": markets,
+    }
+
+
+def _nr_market(idx: int, ev_slug: str, *, best_bid: float = 0.40, best_ask: float = 0.44, **overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "conditionId": f"0x{idx:064x}",
+        "slug": f"{ev_slug}-leg-{idx}",
+        "question": f"Outcome {idx} for {ev_slug}?",
+        "outcomes": '["Yes", "No"]',
+        "clobTokenIds": f'["{idx * 10 + 1}", "{idx * 10 + 2}"]',
+        "closed": False,
+        "active": True,
+        "acceptingOrders": True,
+        "enableOrderBook": True,
+        "endDate": "2027-01-28T12:00:00Z",
+        "bestBid": best_bid,
+        "bestAsk": best_ask,
+        "negRisk": True,
+        "clobRewards": [],
+        "volumeNum": 1000.0,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_crypto_and_negrisk_config_filters_and_orphan_prevention():
+    cfg, reason = sl.config_from_environ({}, env="preview")
+    assert cfg is not None and reason == ""
+    assert cfg.crypto_max_markets == 12 and cfg.negrisk_max_markets == 12
+    assert cfg.cgroup_backoff_ratio == 0.72
+    cfg_zero, _ = sl.config_from_environ(
+        {"PAPER_RECORD_CRYPTO_SLATE_MAX": "0", "PAPER_RECORD_NEGRISK_SLATE_MAX": "0"}, env="preview"
+    )
+    assert cfg_zero is not None and cfg_zero.crypto_max_markets == 0 and cfg_zero.negrisk_max_markets == 0
+    assert sl.config_from_environ({"PAPER_RECORD_CRYPTO_SLATE_MAX": "-1"}, env="preview") == (
+        None,
+        "crypto_slate_max_invalid",
+    )
+    assert sl.config_from_environ({"PAPER_RECORD_NEGRISK_SLATE_MAX": "bad"}, env="preview") == (
+        None,
+        "negrisk_slate_max_invalid",
+    )
+
+    now_s = sl.parse_ts("2026-12-30T02:00:00Z")
+    assert now_s is not None
+    crypto_events = [
+        {
+            "slug": "bitcoin-above-on-december-31-2026",
+            "title": "Bitcoin above on Dec 31",
+            "negRisk": False,
+            "volume24hr": 10000.0,
+            "markets": [
+                _crypto_market(401, best_bid=0.96, best_ask=0.98),  # carry tail OK
+                _crypto_market(402, best_bid=0.50, best_ask=0.52),  # core OK
+                _crypto_market(403, best_bid=0.996, best_ask=0.999),  # >0.995 dust rejected
+                _crypto_market(404, best_bid=0.55, best_ask=0.50),  # crossed rejected
+                _crypto_market(405, question="Will Bitcoin be above $50,000 at 2pm ET?", slug="btc-2pm-et"),  # hourly rejected
+                _crypto_market(406, question="Bitcoin Up or Down 15m", slug="btc-updown-15m"),  # 15m rejected
+                _crypto_market(407, neg_risk=True),  # negRisk rejected
+                _crypto_market(408, end_date="2027-02-01T12:00:00Z"),  # >7d daily_above rejected
+                _crypto_market(409, question="Will Dogecoin be above $1?", slug="doge-above"),  # unsupported rejected
+            ],
+        },
+        {
+            "slug": "what-price-will-ethereum-hit-in-january-2027",
+            "title": "What price will Ethereum hit?",
+            "negRisk": False,
+            "volume24hr": 20000.0,
+            "markets": [
+                _crypto_market(
+                    410,
+                    question="Will Ethereum hit $2,000 in January 2027?",
+                    slug="eth-hit-2k",
+                    end_date="2027-01-31T12:00:00Z",
+                    best_bid=0.30,
+                    best_ask=0.34,
+                ),
+            ],
+        },
+    ]
+    slim_crypto = sl._slim_crypto_events_page(json.dumps(crypto_events).encode())
+    cands_c, syms_c = sl.crypto_candidates_and_symbols_from_events(slim_crypto, now_s)
+    assert syms_c == {"BTCUSDT", "ETHUSDT"}
+    assert {c.condition_id for c in cands_c} == {f"0x{401:064x}", f"0x{402:064x}", f"0x{410:064x}"}
+    picked_c, _ = sl.choose_crypto(cands_c, set(), set(), {}, 3)
+    # Interleaves daily_above and barrier deterministically.
+    assert [c.kind for c in picked_c] == ["daily_above", "barrier", "daily_above"]
+
+    # Non-tweet NegRisk filters: reject tweets, sports, ethics, weather, <2 legs.
+    nr_events = [
+        _negrisk_event("elon-musk-of-tweets-dec-30", [_nr_market(501, "t"), _nr_market(502, "t")], tags=[{"slug": "tweets-markets"}]),
+        _negrisk_event("nba-2027-champion", [_nr_market(503, "nba"), _nr_market(504, "nba")], tags=[{"slug": "sports"}]),
+        _negrisk_event("ceasefire-deal", [_nr_market(505, "cf"), _nr_market(506, "cf")], title="Peace deal", description="Military strike ceasefire terms."),
+        _negrisk_event("weather-nr", [_nr_market(507, "w", resolutionSource="https://aviationweather.gov/api/data/metar?ids=KLGA"), _nr_market(508, "w")]),
+        _negrisk_event("far-2028-election", [_nr_market(509, "e28", endDate="2028-11-08T12:00:00Z"), _nr_market(510, "e28", endDate="2028-11-08T12:00:00Z")], end_date="2028-11-08T12:00:00Z", augmented=True, volume_24hr=999999.0),
+        _negrisk_event("fed-jan-2027", [_nr_market(511, "fed-jan-2027"), _nr_market(512, "fed-jan-2027")], augmented=False, volume_24hr=1000.0),
+        _negrisk_event("ai-model-jan-2027", [_nr_market(513, "ai-model-jan-2027"), _nr_market(514, "ai-model-jan-2027")], augmented=False, volume_24hr=500.0),
+    ]
+    slim_nr, raw_len = sl._slim_negrisk_events_page(json.dumps(nr_events).encode())
+    assert raw_len == 7
+    cands_nr = sl.negrisk_candidates_from_events(slim_nr)
+    assert {c.event_slug for c in cands_nr} == {"fed-jan-2027", "ai-model-jan-2027", "far-2028-election"}
+    # Near-term complete partition precedes far 2028 augmented event; cap=3 skips 1-leg orphan!
+    picked_nr, capped_nr = sl.choose_negrisk(cands_nr, set(), set(), {}, 3, now_s)
+    assert {c.event_slug for c in picked_nr} == {"fed-jan-2027"} and len(picked_nr) == 2 and capped_nr == 4
+    # If 1 leg of a 2-leg event is already held in rewards_markets, event is skipped (no orphan).
+    picked_no_orphan, _ = sl.choose_negrisk(cands_nr, set(), {f"0x{511:064x}"}, {}, 2, now_s)
+    assert {c.event_slug for c in picked_no_orphan} == {"ai-model-jan-2027"}
+
+
+def test_crypto_negrisk_lifecycle_cgroup_backoff_and_5pool_exclusivity(tmp_path, monkeypatch):
+    import httpx
+
+    seen_urls: list[str] = []
+
+    class Resp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def aiter_bytes(self):
+            yield self._payload
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def stream(self, method: str, url: str):
+            seen_urls.append(url)
+            return Resp(b"[]")
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    scfg = sl.SlateConfig(max_markets=4, rewards_max_markets=4, weather_max_markets=4, crypto_max_markets=4, negrisk_max_markets=4)
+    # Normal fetch includes exclude_tag_id=1 on NegRisk; cgroup >= 0.72 returns ([], meta) without raising.
+    out_ok, meta_ok = asyncio.run(sl.gamma_negrisk_fetcher(scfg, memory_probe=lambda: (400.0, 768.0))(START))
+    assert out_ok == [] and meta_ok["cgroup_backoff"] is False
+    assert any("exclude_tag_id=1" in u for u in seen_urls)
+    seen_urls.clear()
+    out_bo, meta_bo = asyncio.run(sl.gamma_negrisk_fetcher(scfg, memory_probe=lambda: (560.0, 768.0))(START))
+    assert out_bo == [] and meta_bo["cgroup_backoff"] is True and seen_urls == []
+
+    # Full Slate lifecycle: cgroup backoff, 5-pool exclusivity, add_rewards promotion, 60s hold_expired cooldown.
+    now_s = sl.parse_ts("2026-12-30T02:00:00Z")
+    assert now_s is not None
+    recorder = make_recorder(tmp_path)
+    _feed, venue = make_venue(recorder)
+    clock = SimpleNamespace(now=now_s)
+    mem_state = {"used": 560.0, "limit": 768.0}
+
+    c_ev = [{"slug": "btc-dec31", "title": "BTC above", "negRisk": False, "markets": [_crypto_market(601, clob_rewards=[])]}]
+    n_ev = [_negrisk_event("fed-jan", [_nr_market(602, "fed-jan"), _nr_market(603, "fed-jan", clobRewards=None)])]
+
+    async def cfetch(_now: float):
+        return c_ev, {"pages": 1, "errors": 0, "bytes": 10}
+
+    async def nfetch(_now: float):
+        return n_ev, {"pages": 1, "errors": 0, "bytes": 10}
+
+    slate = sl.Slate(
+        venue,
+        scfg,
+        crypto_fetch=cfetch,
+        negrisk_fetch=nfetch,
+        memory_probe=lambda: (mem_state["used"], mem_state["limit"]),
+        wall=lambda: clock.now,
+    )
+    venue.slate = slate
+
+    async def scenario():
+        await recorder.start()
+        # High cgroup (>= 0.72 * 768 = 552.96) skips fetch/add without incrementing failures.
+        bo_c = await slate.refresh_crypto()
+        bo_n = await slate.refresh_negrisk()
+        assert bo_c["cgroup_backoff"] is True and bo_c["added"] == 0
+        assert bo_n["cgroup_backoff"] is True and bo_n["added"] == 0
+        assert slate.failures == 0
+
+        # Healthy cgroup admits crypto + NegRisk, exposes crypto_symbols(), enforces Rule 5.
+        mem_state["used"] = 450.0
+        res_c = await slate.refresh_crypto()
+        res_n = await slate.refresh_negrisk()
+        assert res_c["added"] == 1 and res_n["added"] == 2
+        assert slate.crypto_symbols() == ["BTCUSDT"]
+        assert slate.add_negrisk(sl.Candidate(f"0x{601:064x}", ("6011", "6012"), ("Yes", "No"), now_s, "negrisk", 1.0, "x")) is False
+        assert slate.add_weather(sl.Candidate(f"0x{602:064x}", ("6021", "6022"), ("Yes", "No"), now_s, "weather", 1.0, "x")) is False
+        assert slate.add_crypto(sl.Candidate(f"0x{602:064x}", ("6021", "6022"), ("Yes", "No"), now_s, "crypto", 1.0, "x")) is False
+
+        # Promote NegRisk leg into rewards cleanly (no double-count).
+        nr_cand = sl.negrisk_candidates_from_events(n_ev)[0]
+        assert slate.add_rewards(nr_cand) is True
+        assert nr_cand.condition_id not in slate.negrisk_markets
+        assert nr_cand.condition_id in slate.rewards_markets
+
+        # hold_expired on crypto gets 60s cooldown.
+        cid_c = f"0x{601:064x}"
+        slate.on_release(cid_c, "hold_expired")
+        assert abs(slate.released[cid_c] - (clock.now + scfg.rewards_hold_expired_cooldown_seconds)) < 1e-6
+        assert cid_c not in slate.crypto_markets
+        await recorder.stop()
+
+    asyncio.run(scenario())
+    rp = [m for m in table_rows(recorder._root, rec.TABLE_MARKERS) if m["kind"] == "rewards_params"]
+    assert len(rp) == 4  # 1 crypto + 2 negrisk + 1 promotion to rewards
+    details = [json.loads(m["detail"]) for m in rp]
+    by_pool = {(m["condition_id"], d.get("pool")): d for m, d in zip(rp, details)}
+    assert by_pool[(f"0x{601:064x}", "crypto")]["daily_rate_usd"] == 0.0
+    assert by_pool[(f"0x{603:064x}", "negrisk")]["daily_rate_usd"] is None
+

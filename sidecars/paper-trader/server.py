@@ -693,8 +693,35 @@ def create_app(
                 venue.slate = the_slate
                 the_slate.start()
                 if external_signals_mod.external_signals_enabled(os.environ):
+                    poll_sources: list[external_signals_mod.ExternalSignalSource] = [
+                        external_signals_mod.AwcMetarSignalSource()
+                    ]
+                    binance_src, binance_reason = external_signals_mod.BinanceSpotSignalSource.from_environ(os.environ)
+                    if binance_src is not None:
+                        poll_sources.append(binance_src)
+                    else:
+                        log.info(
+                            "binance spot signal disabled",
+                            extra={
+                                "event": external_signals_mod.EVENT_EXTERNAL_SIGNAL_DISABLED,
+                                "provider": "binance_spot",
+                                "reason": binance_reason,
+                            },
+                        )
+                    deribit_src, deribit_reason = external_signals_mod.DeribitOptionsSignalSource.from_environ(os.environ)
+                    if deribit_src is not None:
+                        poll_sources.append(deribit_src)
+                    else:
+                        log.info(
+                            "deribit options signal disabled",
+                            extra={
+                                "event": external_signals_mod.EVENT_EXTERNAL_SIGNAL_DISABLED,
+                                "provider": "deribit_options",
+                                "reason": deribit_reason,
+                            },
+                        )
                     the_ext_signals = external_signals_mod.ExternalSignalManager(
-                        sources=[external_signals_mod.AwcMetarSignalSource()],
+                        sources=poll_sources,
                         stream_sources=[kalshi_orderbook_mod.KalshiOrderbookSignalSource.from_environ(os.environ)],
                         slate=the_slate,
                         recorder=the_recorder,

@@ -515,3 +515,204 @@ def test_awc_union_priority_canonical_dedupe_and_tgftp_outage_round_robin() -> N
     assert res2["warmed_keys"] == 0
     second_pair = {u.rsplit("/", 1)[-1] for u in tgftp_hits}
     assert "LTFM.TXT" in second_pair
+
+
+class _CryptoSlate:
+    def __init__(self, symbols: list[str]) -> None:
+        self._symbols = symbols
+
+    def crypto_symbols(self) -> list[str]:
+        return list(self._symbols)
+
+
+def test_binance_spot_source_validation_dedupe_and_control_row_pressure() -> None:
+    src, reason = ext.BinanceSpotSignalSource.from_environ({})
+    assert src is not None and reason == ""
+    assert ext.BinanceSpotSignalSource.from_environ({"PAPER_RECORD_BINANCE_SIGNALS": "off"}) == (
+        None,
+        "disabled_by_env",
+    )
+    for bad_url in (
+        "http://data-api.binance.vision",
+        "https://user:pass@data-api.binance.vision",
+        "https://data-api.binance.vision?foo=1",
+        "https://data-api.binance.vision#frag",
+        "https://[invalid",
+        "https://:443",
+    ):
+        assert ext.BinanceSpotSignalSource.from_environ({"BINANCE_MARKET_DATA_URL": bad_url}) == (
+            None,
+            "invalid_config",
+        )
+
+    bsrc = ext.BinanceSpotSignalSource(wall_ms=lambda: 1798597920000)
+    assert bsrc.active_keys(_CryptoSlate([])) == []
+    assert bsrc.active_keys(_CryptoSlate(["btcusdt", "DOGEUSDT", "ETHUSDT"])) == ["BTCUSDT", "ETHUSDT"]
+
+    raw_rows = [
+        {
+            "symbol": "BTCUSDT",
+            "bidPrice": "48395.39",
+            "askPrice": "48395.40",
+            "lastPrice": "48395.39",
+            "bidQty": "7.21",
+            "askQty": "6.33",
+            "highPrice": "49299.99",
+            "lowPrice": "47735.60",
+            "quoteVolume": "856079027.55",
+            "closeTime": 1798597915006,
+        },
+        # Crossed quote must be rejected.
+        {
+            "symbol": "ETHUSDT",
+            "bidPrice": "1550.00",
+            "askPrice": "1549.00",
+            "lastPrice": "1549.50",
+            "closeTime": 1798597915006,
+        },
+        # Same closeTime with updated bid must emit a distinct dedupe_key.
+        {
+            "symbol": "BTCUSDT",
+            "bidPrice": "48396.00",
+            "askPrice": "48396.01",
+            "lastPrice": "48395.39",
+            "closeTime": 1798597915006,
+        },
+    ]
+    recs = ext._parse_binance_ticker_records(
+        json.dumps(raw_rows).encode(),
+        allowed_symbols={"BTCUSDT", "ETHUSDT"},
+        receipt_time_ms=1798597920000,
+    )
+    assert len(recs) == 2
+    assert recs[0].entity_key == "BTCUSDT"
+    assert recs[0].condition_id == ""
+    assert recs[0].obs_time_ms == 1798597915006
+    assert recs[0].dedupe_key != recs[1].dedupe_key
+    assert _row_nbytes(TABLE_MARKERS, {"detail": recs[0].to_marker_detail()}) <= 600
+
+    # Control-row 50% pressure skips poll_once() pre-fetch and post-fetch without warming/deduping.
+    class _PressuredRecorder(_FakeRecorder):
+        def __init__(self, row_bytes: int) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"max_row_events": 20_000, "max_row_bytes": 8_000_000})()
+            self._row_bytes = row_bytes
+
+        def _row_load(self) -> tuple[int, int]:
+            return 100, self._row_bytes
+
+    p_rec = _PressuredRecorder(4_100_000)
+    called_urls: list[str] = []
+
+    def responder(url: str) -> _FakeResponse:
+        called_urls.append(url)
+        return _FakeResponse(json.dumps(raw_rows[:1]).encode(), status_code=200)
+
+    mgr = ext.ExternalSignalManager(
+        sources=[bsrc],
+        slate=_CryptoSlate(["BTCUSDT"]),
+        recorder=p_rec,
+        client_factory=lambda: _FakeClient(responder),
+    )
+    pre = asyncio.run(mgr.poll_once(bsrc))
+    assert pre.get("skipped_pressure") is True and pre["emitted"] == 0 and called_urls == []
+    assert mgr.status()["sources"]["binance_spot:spot_ticker"]["skipped_pressure"] == 1
+
+    # Post-fetch pressure spike: fetch happens, emission skipped, key stays cold & undeduped.
+    p_rec._row_bytes = 0
+    mgr._last_row_check_mono = None
+
+    def spike_responder(url: str) -> _FakeResponse:
+        called_urls.append(url)
+        p_rec._row_bytes = 4_500_000
+        mgr._last_row_check_mono = None
+        return _FakeResponse(json.dumps(raw_rows[:1]).encode(), status_code=200)
+
+    mgr._client_factory = lambda: _FakeClient(spike_responder)
+    post = asyncio.run(mgr.poll_once(bsrc))
+    assert post.get("skipped_pressure") is True and post["emitted"] == 0
+    assert len(called_urls) == 1
+    assert mgr._states["binance_spot:spot_ticker"].warm_keys == set()
+    assert len(mgr._states["binance_spot:spot_ticker"].dedupe) == 0
+
+
+def test_deribit_options_source_single_digit_expiry_otm_strikes_and_isolation() -> None:
+    dsrc, reason = ext.DeribitOptionsSignalSource.from_environ({})
+    assert dsrc is not None and reason == ""
+    assert ext.DeribitOptionsSignalSource.from_environ({"PAPER_RECORD_DERIBIT_SIGNALS": "0"}) == (
+        None,
+        "disabled_by_env",
+    )
+    assert ext.DeribitOptionsSignalSource.from_environ({"DERIBIT_API_URL": "http://www.deribit.com"}) == (
+        None,
+        "invalid_config",
+    )
+    # Only BTC/ETH map; SOLUSDT ignored.
+    assert dsrc.active_keys(_CryptoSlate(["BTCUSDT", "ETHUSDT", "SOLUSDT"])) == ["BTC", "ETH"]
+
+    # 1-digit day parses cleanly; invalid calendar date rejected.
+    exp_1jan = ext._parse_deribit_expiry_ms("1JAN27")
+    exp_31feb = ext._parse_deribit_expiry_ms("31FEB27")
+    exp_0jan = ext._parse_deribit_expiry_ms("0JAN27")
+    assert exp_1jan is not None and exp_1jan == int(ext.datetime(2027, 1, 1, 8, 0, tzinfo=ext.timezone.utc).timestamp()) * 1000
+    assert exp_31feb is None and exp_0jan is None
+
+    # 07:45Z leaves 30DEC26 (08:00Z) only 15 min out (< 30 min lead -> rejected).
+    now_ms = int(ext.datetime(2026, 12, 30, 7, 45, tzinfo=ext.timezone.utc).timestamp()) * 1000
+    btc_chain = [
+        # Valid 1JAN27 OTM put (< 50000) and call (>= 50000) + ITM counterparts + null bid/ask/oi.
+        {"instrument_name": "BTC-1JAN27-48000-P", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 65.0, "bid_price": None, "ask_price": 0.01, "mark_price": 0.009, "open_interest": None, "creation_timestamp": now_ms - 1000},
+        {"instrument_name": "BTC-1JAN27-48000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 66.0, "bid_price": 0.05, "ask_price": 0.06, "mark_price": 0.055, "open_interest": 10.0, "creation_timestamp": now_ms - 500},
+        {"instrument_name": "BTC-1JAN27-50000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 60.0, "bid_price": 0.02, "ask_price": 0.022, "mark_price": 0.021, "open_interest": 50.0, "creation_timestamp": now_ms - 200},
+        # Crossed strike must be rejected.
+        {"instrument_name": "BTC-1JAN27-52000-C", "underlying_price": 50000.0, "underlying_index": "BTC-1JAN27", "mark_iv": 62.0, "bid_price": 0.03, "ask_price": 0.02, "mark_price": 0.025, "open_interest": 5.0, "creation_timestamp": now_ms - 100},
+        # Invalid date + too-soon expiry rejected.
+        {"instrument_name": "BTC-31FEB27-50000-C", "underlying_price": 50000.0, "mark_iv": 60.0, "creation_timestamp": now_ms},
+        {"instrument_name": "BTC-30DEC26-50000-C", "underlying_price": 50000.0, "mark_iv": 60.0, "creation_timestamp": now_ms},
+        # Add 3 more valid future expiries to prove max_expiries=3 cap.
+        {"instrument_name": "BTC-2JAN27-50000-C", "underlying_price": 50000.0, "mark_iv": 61.0, "bid_price": 0.02, "ask_price": 0.03, "mark_price": 0.025, "open_interest": 1.0, "creation_timestamp": now_ms - 300},
+        {"instrument_name": "BTC-8JAN27-50000-C", "underlying_price": 50000.0, "mark_iv": 62.0, "bid_price": 0.03, "ask_price": 0.04, "mark_price": 0.035, "open_interest": 2.0, "creation_timestamp": now_ms - 300},
+        {"instrument_name": "BTC-15JAN27-50000-C", "underlying_price": 50000.0, "mark_iv": 63.0, "bid_price": 0.04, "ask_price": 0.05, "mark_price": 0.045, "open_interest": 3.0, "creation_timestamp": now_ms - 300},
+    ]
+    # Add 28 extra strikes on 1JAN27 to confirm max_strikes=25 cap.
+    for i in range(28):
+        k = 40000 + i * 1000
+        if k == 52000:
+            continue
+        btc_chain.append(
+            {"instrument_name": f"BTC-1JAN27-{k}-C", "underlying_price": 50000.0, "mark_iv": 64.0, "bid_price": 0.01, "ask_price": 0.02, "mark_price": 0.015, "open_interest": 1.0, "creation_timestamp": now_ms - 400}
+        )
+
+    recs = ext._parse_deribit_option_surface_records(
+        json.dumps({"result": btc_chain}).encode(),
+        currency="BTC",
+        receipt_time_ms=now_ms,
+    )
+    assert [r.entity_key for r in recs] == ["BTC:1JAN27", "BTC:2JAN27", "BTC:8JAN27"]
+    r0 = recs[0]
+    assert r0.condition_id == ""
+    assert r0.payload["underlying_price"] == 50000.0
+    assert r0.payload["expiry"] == "1JAN27"
+    assert r0.payload["expiry_ms"] == exp_1jan
+    assert len(r0.payload["strikes"]) == 25
+    strikes_list = [row[0] for row in r0.payload["strikes"]]
+    assert strikes_list == sorted(strikes_list)
+    assert 52000.0 not in strikes_list  # crossed rejected
+    row_48k = next(row for row in r0.payload["strikes"] if row[0] == 48000.0)
+    assert row_48k[1] == "P" and row_48k[3] is None and row_48k[6] is None
+    assert _row_nbytes(TABLE_MARKERS, {"detail": r0.to_marker_detail()}) <= 2500
+
+    # Per-currency error isolation: ETH 503 does not drop BTC.
+    def iso_responder(url: str) -> _FakeResponse:
+        if "currency=ETH" in url:
+            return _FakeResponse(b"err", status_code=503)
+        return _FakeResponse(json.dumps({"result": btc_chain[:3]}).encode(), status_code=200)
+
+    dsrc2 = ext.DeribitOptionsSignalSource(wall_ms=lambda: now_ms)
+
+    async def run_iso() -> tuple[list[ext.ExternalSignalRecord], set[str]]:
+        async with _FakeClient(iso_responder) as client:
+            return await dsrc2.fetch(["BTC", "ETH"], client, cold_keys=set(), max_bytes=2 * 1024 * 1024)
+
+    iso_recs, iso_ok = asyncio.run(run_iso())
+    assert len(iso_recs) == 1 and iso_ok == {"BTC"}
