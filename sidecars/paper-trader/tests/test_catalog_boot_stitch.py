@@ -12,6 +12,7 @@ single-boot bit-identity, `"reset"` parity, and invalid mode fail-closed.
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,13 @@ from test_replay_tape import SHIFT_NS, Session
 
 ACCOUNT = {"account_id": "stitch-acct", "starting_balance_usdc": 200.0}
 IDLE_ACCOUNT = {"account_id": "idle-acct", "starting_balance_usdc": 200.0}
+
+
+@pytest.fixture(autouse=True)
+def _release_arrow_pool():
+    yield
+    gc.collect()
+    pa.default_memory_pool().release_unused()
 
 _MARKER_SCHEMA = pa.schema(
     [
@@ -341,10 +349,10 @@ def test_stitched_seamless_handoff_preserves_resting_gtc_and_positions(
         bears_ask = st0["books"][bears_key]["ask"]
         assert bears_bid is not None and bears_ask is not None
 
-        # Acquire 10 LONG shares of Bears and rest a post-only SELL above the bid.
+        # Acquire 10 LONG shares of Bears and rest a deep post-only SELL that stays open across handoff.
         buy_bears = client.post("/place-taker-fok-v1", json=_taker_body(cond, tokens[0], "0", round(bears_ask + 0.01, 4), "long-bears"))
         assert buy_bears.status_code == 200, buy_bears.text
-        sell_px = max(bears_ask, round(bears_bid + 0.01, 4))
+        sell_px = 0.90
         sell_bears = client.post("/place-maker-order-v1", json=_maker_body(cond, tokens[0], "0", sell_px, "rest-sell", side="SELL"))
         assert sell_bears.status_code == 200, sell_bears.text
         sell_oid = sell_bears.json()["order_id"]
@@ -394,8 +402,8 @@ def test_stitched_seamless_handoff_preserves_resting_gtc_and_positions(
         assert acct.faulted is None
         assert idle_acct.faulted is None
         assert bills_iid not in idle_acct.epochs
-        assert client.get(f"/orders/{buy_oid}", params=ACCOUNT).status_code == 200
-        assert client.get(f"/orders/{sell_oid}", params=ACCOUNT).status_code == 200
+        assert client.get(f"/orders/{buy_oid}", params=ACCOUNT).json()["status"] == "open"
+        assert client.get(f"/orders/{sell_oid}", params=ACCOUNT).json()["status"] == "open"
         assert acct.open_position_shares(bears_iid) == pytest.approx(10.0)
 
         hd = client.get("/replay/health").json()
