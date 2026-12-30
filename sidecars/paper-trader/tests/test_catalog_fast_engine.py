@@ -1066,3 +1066,137 @@ def test_live_mode_keeps_lazy_dispatch_off_and_boot_change_enables_it(tmp_path: 
         assert v1 is not v0
         assert v1._catalog_lazy_dispatch is True
 
+
+def test_detached_book_seq_skip_invalidation_and_prepare_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Detached (epoch, book_seq) skips re-snapshot iff unchanged; delta/tick/gap invalidates; prepare batches both tokens."""
+    root, cond, tokens, outcomes, t0, _t_end = _record_tape(tmp_path)
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+    app = server.create_app()
+    with TestClient(app) as client:
+        venue = app.state.venue
+        feed = venue.feed
+        adv = client.post("/replay/advance-v1", json={"until_ns": t0 + 15 * 1_000_000_000, "include_state": True})
+        assert adv.status_code == 200
+        iid0_str = f"{cond}-{tokens[0]}.POLYMARKET"
+        bid = adv.json()["books"][iid0_str]["bid"]
+
+        r0 = client.post("/place-maker-order-v1", json=_maker_req(ACCT0, cond, tokens[0], outcomes[0], round(max(0.01, bid - 0.02), 2), "s-0"))
+        assert r0.status_code == 200
+        a0 = venue.get(ACCT0)
+        market = venue.markets[cond.lower()]
+        iid0, iid1 = market.iids
+        assert a0.cancel(a0.orders[r0.json()["order_id"]]) is True
+
+        # Detach with no deltas -> re-attach hits (epoch, book_seq) skip without snapshot run().
+        venue.begin_replay_batch()
+        try:
+            assert iid0 not in a0.epochs
+            assert a0._detached_book_state.get(iid0) == (feed.epoch(iid0), feed.book_seq(iid0))
+            skips_before = a0._prof_ensure_skips
+            runs_before = a0._prof_run_calls
+            venue.prepare(a0, market)
+            assert a0._prof_ensure_skips >= skips_before + 2
+            assert a0._prof_run_calls == runs_before
+        finally:
+            venue.end_replay_batch()
+
+        # Detach + bump book_seq on iid0 -> triggers re-snapshot; fresh account batches both tokens in 1 run().
+        venue.begin_replay_batch()
+        try:
+            feed._state().book_seq[iid0] += 1
+            snaps_before = a0._prof_ensure_snaps
+            venue.prepare(a0, market)
+            assert a0._prof_ensure_snaps == snaps_before + 1
+        finally:
+            venue.end_replay_batch()
+
+        # Direct venue.on_gap clears detached book cache even without feed epoch bump.
+        venue.begin_replay_batch()
+        try:
+            assert iid0 in a0._detached_book_state
+            venue.on_gap([iid0])
+            assert iid0 not in a0._detached_book_state
+        finally:
+            venue.end_replay_batch()
+
+        # Fresh account batches [iid0, iid1] snapshots into a single AccountEngine.run().
+        a1 = venue.get_or_create(ACCT1, BAL)
+        runs_before_a1 = a1._prof_run_calls
+        venue.prepare(a1, market)
+        assert a1._prof_run_calls == runs_before_a1 + 1
+
+
+def test_advance_checkpoint_parity_include_bid_depth_false_and_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """advance-v1 checkpoint fast-forward matches 500ms stepping; include_bid_depth_2c=False keeps key as None; profile gated."""
+    root, cond, tokens, _outcomes, t0, t_end = _record_tape(tmp_path)
+    monkeypatch.setenv("PAPER_FEED", "catalog")
+    monkeypatch.setenv("PAPER_CATALOG_ROOTS", str(root))
+    monkeypatch.delenv("PAPER_CATALOG_STORAGE_OPTIONS", raising=False)
+
+    start_ns = t0 + 15 * 1_000_000_000
+    step_ns = 500_000_000
+    horizon_ns = min(t_end, start_ns + 5_000_000_000)
+
+    stepped_books: dict[str, Any] = {}
+    app_step = server.create_app()
+    with TestClient(app_step) as client:
+        client.post("/replay/advance-v1", json={"until_ns": start_ns, "include_state": True})
+        cp = start_ns + step_ns
+        while cp < horizon_ns:
+            r = client.post("/replay/advance-v1", json={"until_ns": cp, "include_state": True, "include_bid_depth_2c": False})
+            assert r.status_code == 200
+            for _k, v in r.json()["books"].items():
+                assert "bid_depth_2c" in v and v["bid_depth_2c"] is None
+            cp += step_ns
+        final = client.post("/replay/advance-v1", json={"until_ns": horizon_ns, "include_state": True, "include_bid_depth_2c": False})
+        assert final.status_code == 200
+        stepped_books = final.json()["books"]
+        assert "profile" not in client.get("/replay/health").json()
+        prof_resp = client.get("/replay/health?include_profile=1")
+        assert prof_resp.status_code == 200
+        assert "profile" in prof_resp.json()
+        assert prof_resp.json()["profile"]["advance_calls"] >= 1
+
+    app_cp = server.create_app()
+    with TestClient(app_cp) as client:
+        init = client.post("/replay/advance-v1", json={"until_ns": start_ns, "include_state": True, "include_bid_depth_2c": False})
+        assert init.status_code == 200
+        cur_ns = start_ns + step_ns
+        final_books: dict[str, Any] = {}
+        while cur_ns <= horizon_ns:
+            r = client.post(
+                "/replay/advance-v1",
+                json={
+                    "until_ns": horizon_ns,
+                    "include_state": True,
+                    "include_bid_depth_2c": False,
+                    "watch_all_subscribed": True,
+                    "checkpoint_start_ns": cur_ns,
+                    "checkpoint_step_ns": step_ns,
+                },
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["checkpoint_scanned"] is True
+            for _k, v in body["books"].items():
+                assert "bid_depth_2c" in v and v["bid_depth_2c"] is None
+            if not body["checkpoint_stopped"] or body["now_ns"] >= horizon_ns:
+                final_books = body["books"]
+                break
+            cur_ns = body["now_ns"] + step_ns
+        assert final_books == stepped_books
+        bad = client.post(
+            "/replay/advance-v1",
+            json={
+                "until_ns": horizon_ns,
+                "watch_all_subscribed": True,
+                "checkpoint_start_ns": start_ns,
+                "checkpoint_step_ns": step_ns,
+            },
+        )
+        assert bad.status_code == 400
+        assert bad.json()["detail"] == "checkpoint_start_cannot_precede_clock"
+
+

@@ -8255,3 +8255,659 @@ describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
 		expect(openClient.placedMaker).toHaveLength(1);
 	});
 });
+
+describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434)", () => {
+	const realPlanner = {
+		gameStateKey: marketMakerGameStateKey,
+		plan: planTwoSidedQuotes,
+	};
+
+	function makeScenarioClient(opts: {
+		supportsCheckpoint: boolean;
+		endOffsetMs: number;
+		bookAt: (ms: number) => {
+			a: { bid: number; ask: number };
+			b: { bid: number; ask: number };
+		} | null;
+		fillAtMs?: number;
+		nextBootStartMsAt?: (ms: number) => number | null;
+	}) {
+		let curMs = BASE_MS;
+		let orderSeq = 0;
+		let fillSeq = 0;
+		const open = new Map<
+			string,
+			{
+				order_id: string;
+				client_order_id: string;
+				token_id: string;
+				price: number;
+				shares: number;
+			}
+		>();
+		const fills: {
+			seq: number;
+			order_id: string;
+			client_order_id: string;
+			token_id: string;
+			side: string;
+			qty: number;
+			notional: number;
+			avg_price: number;
+			fee_usdc: number;
+			maker_rebate_usdc: number;
+			liquidity: string;
+			ts_event_ns: number;
+			status: string;
+		}[] = [];
+		const advanceCalls: {
+			untilMs: number;
+			checkpointStartNsStr?: string;
+			checkpointStepMs?: number;
+			watchFillAccounts?: readonly string[];
+			includeBidDepth2c?: boolean;
+		}[] = [];
+		let filledTriggered = false;
+
+		const snapBooks = (ms: number) => {
+			const b = opts.bookAt(ms);
+			if (!b) return {};
+			return {
+				[`${COND}-${TOK_A}.POLYMARKET`]: {
+					bid: b.a.bid,
+					ask: b.a.ask,
+					bid_size: 20,
+					ask_size: 20,
+					bid_depth_2c: null,
+					epoch: 1,
+				},
+				[`${COND}-${TOK_B}.POLYMARKET`]: {
+					bid: b.b.bid,
+					ask: b.b.ask,
+					bid_size: 20,
+					ask_size: 20,
+					bid_depth_2c: null,
+					epoch: 1,
+				},
+			};
+		};
+
+		const maybeTriggerFill = (ms: number): boolean => {
+			if (
+				!filledTriggered &&
+				opts.fillAtMs !== undefined &&
+				ms >= opts.fillAtMs &&
+				open.size > 0
+			) {
+				const first = [...open.values()][0];
+				if (first) {
+					filledTriggered = true;
+					open.delete(first.order_id);
+					fillSeq += 1;
+					fills.push({
+						seq: fillSeq,
+						order_id: first.order_id,
+						client_order_id: first.client_order_id,
+						token_id: first.token_id,
+						side: "BUY",
+						qty: first.shares,
+						notional: first.shares * first.price,
+						avg_price: first.price,
+						fee_usdc: 0,
+						maker_rebate_usdc: 0,
+						liquidity: "MAKER",
+						ts_event_ns: ms * 1_000_000,
+						status: "FILLED",
+					});
+					return true;
+				}
+			}
+			return false;
+		};
+
+		const topSig = (ms: number) => JSON.stringify(opts.bookAt(ms));
+
+		const client: CatalogReplayClient = {
+			supportsCheckpointAdvance: opts.supportsCheckpoint,
+			async state() {
+				const books = snapBooks(curMs);
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: (BigInt(curMs) * 1_000_000n).toString(),
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: false,
+					subscribed: Object.keys(books),
+					books,
+				};
+			},
+			async advance(untilMs, advOpts) {
+				advanceCalls.push({
+					untilMs,
+					...(advOpts?.checkpointStartNsStr
+						? { checkpointStartNsStr: advOpts.checkpointStartNsStr }
+						: {}),
+					...(advOpts?.checkpointStepMs !== undefined
+						? { checkpointStepMs: advOpts.checkpointStepMs }
+						: {}),
+					...(advOpts?.watchFillAccounts
+						? { watchFillAccounts: advOpts.watchFillAccounts }
+						: {}),
+					...(advOpts?.includeBidDepth2c !== undefined
+						? { includeBidDepth2c: advOpts.includeBidDepth2c }
+						: {}),
+				});
+				const endMs = BASE_MS + opts.endOffsetMs;
+				const cappedUntil = Math.min(untilMs, endMs);
+				let checkpointScanned = false;
+				let checkpointStopped = false;
+				const skippedMs: number[] = [];
+				if (
+					opts.supportsCheckpoint &&
+					advOpts?.watchAllSubscribed &&
+					advOpts.checkpointStartNsStr &&
+					advOpts.checkpointStepMs
+				) {
+					checkpointScanned = true;
+					const baseSig = topSig(curMs);
+					let cpMs = Number(BigInt(advOpts.checkpointStartNsStr) / 1_000_000n);
+					while (cpMs < cappedUntil) {
+						curMs = cpMs;
+						const sigChanged = topSig(cpMs) !== baseSig;
+						const fillChanged =
+							(advOpts.watchFillAccounts?.length ?? 0) > 0 &&
+							maybeTriggerFill(cpMs);
+						if (sigChanged || fillChanged) {
+							checkpointStopped = true;
+							break;
+						}
+						skippedMs.push(cpMs);
+						cpMs += advOpts.checkpointStepMs;
+					}
+					if (!checkpointStopped) {
+						curMs = cappedUntil;
+						maybeTriggerFill(curMs);
+					}
+				} else {
+					curMs = cappedUntil;
+					maybeTriggerFill(curMs);
+				}
+				const books = snapBooks(curMs);
+				const nextBootMs = opts.nextBootStartMsAt?.(curMs) ?? null;
+				const sentCursor = advOpts?.fillCursors?.["arm-0"] ?? 0;
+				const res: CatalogAdvanceResponse = {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: (BigInt(curMs) * 1_000_000n).toString(),
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					exhausted: curMs >= endMs,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: Object.keys(books),
+					books,
+					...(checkpointScanned
+						? {
+								checkpoint_scanned: true,
+								checkpoint_stopped: checkpointStopped,
+								skipped_checkpoint_ms: skippedMs,
+							}
+						: {}),
+					...(nextBootMs !== null
+						? {
+								next_boot_start_ns: nextBootMs * 1_000_000,
+								next_boot_start_ns_str: (
+									BigInt(nextBootMs) * 1_000_000n
+								).toString(),
+							}
+						: {}),
+					open_orders: {
+						"arm-0": {
+							status: 200,
+							orders: [...open.values()].map((o) => ({
+								order_id: o.order_id,
+								client_order_id: o.client_order_id,
+								status: "open",
+								filled_size_usdc: 0,
+								submitted_at: new Date(curMs).toISOString(),
+								bootId: "boot-1",
+								attributes: {
+									tokenId: o.token_id,
+									price: o.price,
+									originalSize: o.shares,
+									sizeMatched: 0,
+									side: "BUY",
+								},
+							})),
+						},
+					},
+					fills: {
+						"arm-0": {
+							status: 200,
+							cursor: fillSeq,
+							events: fills.filter((e) => e.seq > sentCursor),
+						},
+					},
+				};
+				return res;
+			},
+			async commandsBatch(cmds) {
+				return {
+					boot_id: "root-a",
+					paperBootId: "boot-1",
+					results: cmds.map((cmd, index) => {
+						if (cmd.op === "cancel") {
+							const existed = open.delete(cmd.order_id);
+							return {
+								index,
+								op: "cancel" as const,
+								status: existed ? 204 : 404,
+								boot_id: "root-a",
+							};
+						}
+						if (cmd.op === "place_maker") {
+							orderSeq += 1;
+							const oid = `ord-${orderSeq}`;
+							const shares = cmd.request.size_usdc / cmd.request.limit_price;
+							open.set(oid, {
+								order_id: oid,
+								client_order_id: cmd.request.client_order_id,
+								token_id: cmd.request.token_id,
+								price: cmd.request.limit_price,
+								shares,
+							});
+							return {
+								index,
+								op: "place_maker" as const,
+								status: 200,
+								boot_id: "root-a",
+								body: {
+									order_id: oid,
+									client_order_id: cmd.request.client_order_id,
+									status: "open",
+									filled_size_usdc: 0,
+									submitted_at: new Date(curMs).toISOString(),
+									bootId: "boot-1",
+									attributes: {
+										tokenId: cmd.request.token_id,
+										price: cmd.request.limit_price,
+										originalSize: shares,
+										sizeMatched: 0,
+										side: "BUY",
+									},
+								},
+							};
+						}
+						return {
+							index,
+							op: cmd.op,
+							status: 409,
+							boot_id: "root-a",
+							detail: "unused",
+						};
+					}),
+				};
+			},
+			async placeMaker() {
+				throw new Error("unused");
+			},
+			async cancel() {
+				throw new Error("unused");
+			},
+			async orders() {
+				return [];
+			},
+			async history() {
+				return [];
+			},
+			async balance() {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
+		return { client, advanceCalls };
+	}
+
+	it("matches bit-identically on quiet 5s cycle with exhausted prefetchedStep and cuts advance calls", async () => {
+		const bookAt = () => ({
+			a: { bid: 0.48, ask: 0.5 },
+			b: { bid: 0.5, ask: 0.52 },
+		});
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 5_000,
+		};
+		const opts = {
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000],
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 500,
+			depthSampleMs: null,
+		};
+		const arms = [
+			{
+				spec: "RN1_V2",
+				hash: "h0",
+				config: {
+					...RN1_V2_REFERENCE_CONFIG,
+					sizeShares: 5,
+				} as MarketMakerConfig,
+			},
+		];
+		const base = makeScenarioClient({
+			supportsCheckpoint: false,
+			endOffsetMs: 5_000,
+			bookAt,
+		});
+		const fast = makeScenarioClient({
+			supportsCheckpoint: true,
+			endOffsetMs: 5_000,
+			bookAt,
+		});
+		const repBase = await runCatalogReplay(
+			base.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		const repFast = await runCatalogReplay(
+			fast.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		expect(repFast).toEqual(repBase);
+		expect(repFast.cycles).toBe(2);
+		expect(base.advanceCalls.length).toBe(13);
+		expect(fast.advanceCalls.length).toBeLessThanOrEqual(4);
+		expect(
+			fast.advanceCalls
+				.slice(0, -1)
+				.every((c) => c.includeBidDepth2c === false),
+		).toBe(true);
+	});
+
+	it("stops early on mid-cycle price drop (frameCancel at T+1500+40) and synthesizes pre-drop frames", async () => {
+		const bookAt = (ms: number) =>
+			ms >= BASE_MS + 1_500
+				? { a: { bid: 0.4, ask: 0.42 }, b: { bid: 0.58, ask: 0.6 } }
+				: { a: { bid: 0.48, ask: 0.5 }, b: { bid: 0.5, ask: 0.52 } };
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 5_000,
+		};
+		const opts = {
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000],
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 500,
+			depthSampleMs: null,
+		};
+		const arms = [
+			{
+				spec: "RN1_V2",
+				hash: "h0",
+				config: {
+					...RN1_V2_REFERENCE_CONFIG,
+					sizeShares: 5,
+				} as MarketMakerConfig,
+			},
+		];
+		const base = makeScenarioClient({
+			supportsCheckpoint: false,
+			endOffsetMs: 5_000,
+			bookAt,
+		});
+		const fast = makeScenarioClient({
+			supportsCheckpoint: true,
+			endOffsetMs: 5_000,
+			bookAt,
+		});
+		const repBase = await runCatalogReplay(
+			base.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		const repFast = await runCatalogReplay(
+			fast.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		expect(repFast).toEqual(repBase);
+		expect(repFast.arms[0]?.frameCancelsSent).toBeGreaterThanOrEqual(1);
+		expect(fast.advanceCalls.some((c) => c.untilMs === BASE_MS + 1_540)).toBe(
+			true,
+		);
+	});
+
+	it("stops early on mid-cycle fill on watched account with unchanged top-of-book", async () => {
+		const bookAt = () => ({
+			a: { bid: 0.48, ask: 0.5 },
+			b: { bid: 0.5, ask: 0.52 },
+		});
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 5_000,
+		};
+		const opts = {
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000],
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 500,
+			depthSampleMs: null,
+		};
+		const arms = [
+			{
+				spec: "RN1_V2",
+				hash: "h0",
+				config: {
+					...RN1_V2_REFERENCE_CONFIG,
+					sizeShares: 5,
+				} as MarketMakerConfig,
+			},
+		];
+		const base = makeScenarioClient({
+			supportsCheckpoint: false,
+			endOffsetMs: 5_000,
+			bookAt,
+			fillAtMs: BASE_MS + 1_500,
+		});
+		const fast = makeScenarioClient({
+			supportsCheckpoint: true,
+			endOffsetMs: 5_000,
+			bookAt,
+			fillAtMs: BASE_MS + 1_500,
+		});
+		const repBase = await runCatalogReplay(
+			base.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		const repFast = await runCatalogReplay(
+			fast.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		expect(repFast).toEqual(repBase);
+		expect(repFast.arms[0]?.result.fills.length).toBe(1);
+		expect(
+			fast.advanceCalls.some((c) => c.watchFillAccounts?.includes("arm-0")),
+		).toBe(true);
+	});
+
+	it("refuses checkpoint skip for v1 arm with non-constant bookHistory until steady state", async () => {
+		const bookAt = (ms: number) =>
+			ms < BASE_MS + 5_000
+				? { a: { bid: 0.48, ask: 0.5 }, b: { bid: 0.5, ask: 0.52 } }
+				: { a: { bid: 0.46, ask: 0.48 }, b: { bid: 0.52, ask: 0.54 } };
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + 15_000,
+		};
+		const opts = {
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+			markoutsMs: [60_000],
+			placeLatencyMs: 170,
+			cancelLatencyMs: 40,
+			frameCheckMs: 500,
+			depthSampleMs: null,
+		};
+		const arms = [
+			{
+				spec: "V1",
+				hash: "h0",
+				config: {
+					...CFG,
+					engineVersion: "v1",
+					sizeShares: 5,
+				} as MarketMakerConfig,
+			},
+		];
+		const base = makeScenarioClient({
+			supportsCheckpoint: false,
+			endOffsetMs: 15_000,
+			bookAt,
+		});
+		const fast = makeScenarioClient({
+			supportsCheckpoint: true,
+			endOffsetMs: 15_000,
+			bookAt,
+		});
+		const repBase = await runCatalogReplay(
+			base.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		const repFast = await runCatalogReplay(
+			fast.client,
+			meta,
+			arms,
+			realPlanner,
+			opts,
+		);
+		expect(repFast).toEqual(repBase);
+		// Cycle at T=5000..10000 sees non-constant history (0.48 vs 0.46), so no skip during 5000..10000.
+		const cpCallsDuring5to10 = fast.advanceCalls.filter(
+			(c) =>
+				c.checkpointStartNsStr !== undefined && c.untilMs === BASE_MS + 10_000,
+		);
+		expect(cpCallsDuring5to10.length).toBe(0);
+		// Cycle at T=10000..15000 has steady 0.46 history for >5s, so checkpoint skip engages.
+		const cpCallsDuring10to15 = fast.advanceCalls.filter(
+			(c) =>
+				c.checkpointStartNsStr !== undefined && c.untilMs === BASE_MS + 15_000,
+		);
+		expect(cpCallsDuring10to15.length).toBe(1);
+	});
+
+	it("skips a 24h inter-boot dead zone in 2 cycles via next_boot_start_ns", async () => {
+		const DAY_MS = 86_400_000;
+		const bookAt = (ms: number) =>
+			ms < BASE_MS + DAY_MS
+				? null
+				: { a: { bid: 0.48, ask: 0.5 }, b: { bid: 0.5, ask: 0.52 } };
+		const meta: CatalogReplayMeta = {
+			...mkMeta(),
+			endMs: BASE_MS + DAY_MS,
+		};
+		const fast = makeScenarioClient({
+			supportsCheckpoint: true,
+			endOffsetMs: DAY_MS,
+			bookAt,
+			nextBootStartMsAt: (ms) =>
+				ms < BASE_MS + DAY_MS ? BASE_MS + DAY_MS : null,
+		});
+		let capturedSkips = -1;
+		const rep = await runCatalogReplay(
+			fast.client,
+			meta,
+			[
+				{
+					spec: "RN1_V2",
+					hash: "h0",
+					config: {
+						...RN1_V2_REFERENCE_CONFIG,
+						sizeShares: 5,
+					} as MarketMakerConfig,
+				},
+			],
+			realPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				placeLatencyMs: 170,
+				cancelLatencyMs: 40,
+				frameCheckMs: 500,
+				depthSampleMs: null,
+				onProfile: (p) => {
+					capturedSkips = p.interBootSkips;
+				},
+			},
+		);
+		expect(rep.cycles).toBe(2);
+		expect(capturedSkips).toBe(17_279);
+	});
+
+	it("injects exact decimal checkpoint_start_ns and omits include_bid_depth_2c unless false", async () => {
+		const seenBodies: string[] = [];
+		const exactStartNs = "1766200000500000123";
+		const exactUntilNs = "1766200005000000456";
+		const fakeFetch: typeof fetch = async (url, init) => {
+			if (String(url).endsWith("/replay/advance-v1")) {
+				seenBodies.push(String(init?.body ?? ""));
+				return new Response(
+					`{"now_ns":${exactUntilNs},"next_boot_start_ns":1766286400000000789,"boot_id":"r","exhausted":false,"instrument_updates":0,"book_resets":0,"tape_gap_count":0,"read_error_count":0}`,
+					{ status: 200, headers: { "x-paper-boot-id": "111111111111" } },
+				);
+			}
+			return new Response(
+				'{"boot_change_keys":[],"tape_gap_keys":[],"global_read_errors":[],"shard_read_errors":0,"profile":{"query_s":0.1}}',
+				{ status: 200 },
+			);
+		};
+		const client = createHttpCatalogReplayClient("http://127.0.0.1:9", {
+			startingBalanceUsdc: 1_000,
+			fetchFn: fakeFetch,
+		});
+		const adv = await client.advance(BASE_MS + 5_000, {
+			untilNsStr: exactUntilNs,
+			includeState: true,
+			includeBidDepth2c: false,
+			watchAllSubscribed: true,
+			checkpointStartNsStr: exactStartNs,
+			checkpointStepMs: 500,
+			watchFillAccounts: ["arm-0"],
+		});
+		expect(seenBodies[0]).toBe(
+			`{"until_ns":${exactUntilNs},"checkpoint_start_ns":${exactStartNs},"include_state":true,"include_bid_depth_2c":false,"watch_all_subscribed":true,"checkpoint_step_ns":500000000,"watch_fill_accounts":["arm-0"]}`,
+		);
+		expect(adv.next_boot_start_ns_str).toBe("1766286400000000789");
+		const prof = await client.replayProfile?.();
+		expect(prof).toEqual({ query_s: 0.1 });
+	});
+});

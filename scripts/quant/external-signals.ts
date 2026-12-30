@@ -53,6 +53,8 @@ export interface ExternalSignalCursor<TPayload> {
 	/** Advance monotonically and return only newly visible events since the previous call. */
 	drainUntil(nowMs: number): readonly ExternalSignalEvent<TPayload>[];
 	latestObservedAtMs(): number | null;
+	/** Read-only peek of the next future event timestamp (`atMs > nowMs`), or null. */
+	nextEventAtMs(): number | null;
 }
 
 /**
@@ -87,6 +89,10 @@ export function createExternalSignalCursor<TPayload>(
 		},
 		latestObservedAtMs(): number | null {
 			return lastAtMs;
+		},
+		nextEventAtMs(): number | null {
+			const next = events[cursor];
+			return next ? next.atMs : null;
 		},
 	};
 }
@@ -134,6 +140,8 @@ function toRawMetarRecord(
 export interface MetarWeatherTimeline
 	extends ExternalSignalAdapter<WeatherMarketSpec, WeatherFloorState | null> {
 	readonly hasEvents: boolean;
+	/** Read-only peek of next unseen METAR event timestamp for this station, or null. */
+	nextEventAtMs(spec: WeatherMarketSpec): number | null;
 }
 
 /**
@@ -205,6 +213,10 @@ export function createMetarWeatherTimeline(
 				observedHigh: cached.monotonicHigh,
 				observedAtMs: cached.observedAtMs,
 			};
+		},
+		nextEventAtMs(spec: WeatherMarketSpec): number | null {
+			const state = byIcao.get(spec.icao);
+			return state ? state.cursor.nextEventAtMs() : null;
 		},
 	};
 }
@@ -476,6 +488,10 @@ export interface KalshiExternalFairSample {
 export interface KalshiOrderbookTimeline
 	extends ExternalSignalAdapter<string, KalshiExternalFairSample | null> {
 	readonly hasEvents: boolean;
+	/** Read-only peek of next unseen event timestamp for this conditionId, or null. */
+	nextEventAtMs(conditionId: string): number | null;
+	/** Read-only peek of the last valid sample's `observedAtMs` without advancing cursor. */
+	peekObservedAtMs(conditionId: string): number | null;
 }
 
 interface KalshiEntityTimelineState {
@@ -633,6 +649,16 @@ export function createKalshiOrderbookTimeline(
 				}
 			}
 			return state.lastValid;
+		},
+		nextEventAtMs(conditionId: string): number | null {
+			if (typeof conditionId !== "string") return null;
+			const state = byCondition.get(conditionId.trim().toLowerCase());
+			return state ? state.cursor.nextEventAtMs() : null;
+		},
+		peekObservedAtMs(conditionId: string): number | null {
+			if (typeof conditionId !== "string") return null;
+			const state = byCondition.get(conditionId.trim().toLowerCase());
+			return state?.lastValid?.observedAtMs ?? null;
 		},
 	};
 }
