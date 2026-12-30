@@ -508,6 +508,153 @@ describe("startMetarLockLane scoped event/market caps and halt handling", () => 
 		await lane.stop();
 	});
 
+	it("keeps filled active slots as zero-cost transitive eventId/eventSlug bridges without double-counting", async () => {
+		const policy = makePolicy(
+			{
+				maxMarkets: 4,
+				risk: {
+					nightLossStopUsd: 30,
+					lossBudgetUsd: 100,
+					maxOpenCostUsd: 200,
+					maxMarketCostUsd: 25,
+					maxEventCostUsd: 40,
+				},
+			},
+			{ sizeShares: 20, maxEntryPrice: 0.95 }, // requiredEntryCostUsd = 19.00
+		);
+		let reading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [],
+			marks: [],
+			trackScopedOpenCost: true,
+		});
+		const guard = createAssignmentRiskGuard({
+			limits: { ...policy.risk, startMs: BASE_NOW_MS - 86_400_000 },
+			read: async () => reading,
+		});
+		const started: string[] = [];
+		const lane = startMetarLockLane({
+			billingAccountId: "acct-1",
+			assignmentId: "metar-lock:preview",
+			policy,
+			guard,
+			logger: makeLogger(),
+			pollMs: 60_000,
+			now: () => BASE_NOW_MS,
+			getCandidates: async () => ({
+				selectorVersion: "metar-weather-ranker/v1",
+				scanComplete: true,
+				candidates: [
+					candidate(COND_A, "98765", "highest-temp-milan", 1),
+					candidate(COND_B, "", "highest-temp-milan", 2),
+					candidate(COND_C, "98765", "", 3),
+				],
+			}),
+			startSlot: async ({ candidate: c }) => {
+				started.push(c.conditionId);
+				return { stop: async () => {} };
+			},
+		});
+		// Poll 1 (empty reading): COND_A + COND_B fit (19+19=38 <= 40); COND_C waits.
+		await lane.pollNow();
+		expect(started).toEqual([COND_A, COND_B]);
+
+		// Poll 2: COND_A fills $19 with partial mark metadata (eventId only, no eventSlug).
+		// Without COND_A's bridge edge, COND_C would miss COND_B's $19 unfilled reservation.
+		reading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [
+				{
+					market_id: `prediction-market:polymarket:${COND_A}`,
+					token_id: `${COND_A}-yes`,
+					executed_usdc: 19,
+					executed_shares: 20,
+				},
+			],
+			marks: [
+				{
+					conditionId: COND_A,
+					closed: false,
+					tokens: [{ tokenId: `${COND_A}-yes` }],
+					outcomePrices: [0.95],
+					eventId: "98765",
+				},
+			],
+			trackScopedOpenCost: true,
+		});
+		await lane.pollNow();
+		expect(started).toEqual([COND_A, COND_B]);
+		await lane.stop();
+
+		// Non-double-counting check: when maxEventCostUsd = 40 and COND_A fills $19
+		// on a complete mark, COND_B still fits (40 - 19 - 0 = 21 >= 19).
+		const cap40Started: string[] = [];
+		let cap40Reading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [],
+			marks: [],
+			trackScopedOpenCost: true,
+		});
+		const cap40Guard = createAssignmentRiskGuard({
+			limits: { ...policy.risk, startMs: BASE_NOW_MS - 86_400_000 },
+			read: async () => cap40Reading,
+		});
+		let list = [candidate(COND_A, "98765", "highest-temp-milan", 1)];
+		const cap40Lane = startMetarLockLane({
+			billingAccountId: "acct-1",
+			assignmentId: "metar-lock:preview",
+			policy,
+			guard: cap40Guard,
+			logger: makeLogger(),
+			pollMs: 60_000,
+			now: () => BASE_NOW_MS,
+			getCandidates: async () => ({
+				selectorVersion: "metar-weather-ranker/v1",
+				scanComplete: true,
+				candidates: list,
+			}),
+			startSlot: async ({ candidate: c }) => {
+				cap40Started.push(c.conditionId);
+				return { stop: async () => {} };
+			},
+		});
+		await cap40Lane.pollNow();
+		expect(cap40Started).toEqual([COND_A]);
+		cap40Reading = measureAssignmentRisk({
+			nightStartMs: BASE_NOW_MS - 3_600_000,
+			night: [],
+			total: [
+				{
+					market_id: `prediction-market:polymarket:${COND_A}`,
+					token_id: `${COND_A}-yes`,
+					executed_usdc: 19,
+					executed_shares: 20,
+				},
+			],
+			marks: [
+				{
+					conditionId: COND_A,
+					closed: false,
+					tokens: [{ tokenId: `${COND_A}-yes` }],
+					outcomePrices: [0.95],
+					eventId: "98765",
+					eventSlug: "highest-temp-milan",
+				},
+			],
+			trackScopedOpenCost: true,
+		});
+		list = [
+			candidate(COND_A, "98765", "highest-temp-milan", 1),
+			candidate(COND_B, "98765", "highest-temp-milan", 2),
+		];
+		await cap40Lane.pollNow();
+		expect(cap40Started).toEqual([COND_A, COND_B]);
+		await cap40Lane.stop();
+	});
+
 	it("accepts default extractDayMetarObservations output count (256) through runtime.decide", async () => {
 		const startMs = Date.parse("2026-12-24T00:00:00.000Z");
 		const endMs = Date.parse("2026-12-25T00:00:00.000Z");

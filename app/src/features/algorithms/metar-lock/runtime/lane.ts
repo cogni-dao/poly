@@ -172,8 +172,11 @@ function canonicalEventKeys(
 		out.add(key);
 		if (groupMap !== undefined && Object.hasOwn(groupMap, key)) {
 			const group = groupMap[key];
-			if (typeof group === "string" && group.length > 0) {
-				out.add(group);
+			if (typeof group === "string") {
+				const normGroup = group.trim().toLowerCase();
+				if (normGroup.length > 0) {
+					out.add(normGroup);
+				}
 			}
 		}
 	}
@@ -387,15 +390,16 @@ export function startMetarLockLane(
 					0,
 					entry.reservedUsd - (entryScoped?.marketOpenCostUsd ?? 0),
 				);
+				// Keep filled active slots (unfilledUsd === 0) as zero-cost transitive eventId<->eventSlug bridges.
+				reservations.push({
+					keys: canonicalEventKeys(
+						entry.candidate.eventId,
+						entry.candidate.eventSlug,
+						groupMap,
+					),
+					unfilledUsd,
+				});
 				if (unfilledUsd > 0) {
-					reservations.push({
-						keys: canonicalEventKeys(
-							entry.candidate.eventId,
-							entry.candidate.eventSlug,
-							groupMap,
-						),
-						unfilledUsd,
-					});
 					reservedTotalUsd += unfilledUsd;
 				}
 			}
