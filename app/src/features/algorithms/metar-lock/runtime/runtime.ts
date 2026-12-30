@@ -38,6 +38,7 @@ import {
 	invalidInputDecision,
 	splitValidatedInput,
 } from "../../registry";
+import { MetarLockInputSchema } from "../definition";
 import type {
 	MetarLockBookTop,
 	MetarLockConfig,
@@ -73,6 +74,7 @@ export interface MetarLockMarketFacts {
 	readonly stationUtcOffsetMin: number;
 	readonly metarObs: readonly MetarLockObs[];
 	readonly bookObservedAtMs: number | null;
+	readonly bookUnavailableReason?: string | null | undefined;
 	readonly metarReceiptAtMs: number | null;
 	readonly yesBook: MetarLockBookTop | null;
 	readonly noBook: MetarLockBookTop | null;
@@ -115,6 +117,55 @@ export interface MetarLockRuntime {
 	refreshAccount(): Promise<void>;
 	decide(input: QuoteDecisionInput): Promise<QuoteDecision>;
 	frameCancels(input: QuoteFrameInput): QuoteDecision | null;
+}
+
+function formatParseInputFailureDetail(
+	rawInput: MetarLockInput,
+	facts: MetarLockMarketFacts,
+): string {
+	if (facts.tickSize === null || facts.minOrderShares === null) {
+		return "metadata_unavailable";
+	}
+	if (facts.acceptingOrders === null) {
+		return "accepting_orders_unavailable";
+	}
+	const res = MetarLockInputSchema.safeParse(rawInput);
+	const issue = !res.success ? res.error.issues[0] : undefined;
+	if (issue) {
+		const path = issue.path.map(String).join(".") || "root";
+		return `input_validation_failed:${path}:${issue.code}`;
+	}
+	return "input_validation_failed";
+}
+
+function formatDecisionDetail(
+	decision: {
+		readonly reason: string;
+		readonly diagnostics?: Readonly<Record<string, unknown>>;
+	},
+	facts: MetarLockMarketFacts,
+): string {
+	const rawDetail =
+		typeof decision.diagnostics?.detail === "string" &&
+		decision.diagnostics.detail.trim().length > 0
+			? decision.diagnostics.detail.trim()
+			: null;
+	if (
+		decision.reason === "invalid_input" &&
+		rawDetail === "missing_book_timestamp" &&
+		typeof facts.bookUnavailableReason === "string" &&
+		facts.bookUnavailableReason.trim().length > 0
+	) {
+		return `missing_book_timestamp:${facts.bookUnavailableReason.trim()}`;
+	}
+	if (
+		decision.reason === "invalid_input" &&
+		rawDetail === "invalid_metar_obs" &&
+		facts.metarObs.length === 0
+	) {
+		return "invalid_metar_obs:empty_metar_obs";
+	}
+	return rawDetail ?? decision.reason;
 }
 
 function buildBlockedDecision(args: {
@@ -326,12 +377,7 @@ export function createMetarLockRuntime(
 				assignmentId: deps.assignment.assignmentId,
 				correlationId: input.correlationId,
 				reason: invalid.reason,
-				detail:
-					facts.tickSize === null || facts.minOrderShares === null
-						? "metadata_unavailable"
-						: facts.acceptingOrders === null
-							? "accepting_orders_unavailable"
-							: "input_validation_failed",
+				detail: formatParseInputFailureDetail(rawInput, facts),
 				ownOrders: input.ownOrders,
 				plannerDigest,
 				rawInput,
@@ -345,6 +391,7 @@ export function createMetarLockRuntime(
 			split,
 			config: ids.parsedConfig.data,
 		});
+		const decisionDetail = formatDecisionDetail(decision, facts);
 		if (emitReason && deps.onDecisionReason) {
 			try {
 				deps.onDecisionReason(decision.reason, decision.diagnostics);
@@ -394,6 +441,7 @@ export function createMetarLockRuntime(
 			version: ids.algorithmVersionId,
 			status: decision.status,
 			reason: decision.reason,
+			...(decision.status === "blocked" ? { detail: decisionDetail } : {}),
 			orders: orders.map(({ tokenId, limitPrice, shares }) => ({
 				tokenId,
 				limitPrice,
@@ -428,11 +476,12 @@ export function createMetarLockRuntime(
 			...(takes.length > 0 ? { takes } : {}),
 			cancellations,
 			spreadCents,
-			detail: decision.reason,
+			detail: decisionDetail,
 			plannerDigest,
 			record: {
 				status: decision.status,
 				reason: decision.reason,
+				detail: decisionDetail,
 				planner_digest: plannerDigest,
 				diagnostics: decision.diagnostics,
 				orders: decision.orders,

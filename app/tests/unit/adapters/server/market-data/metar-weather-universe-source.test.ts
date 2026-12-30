@@ -883,4 +883,122 @@ describe("createMetarWeatherUniverseSource /events/keyset pagination (story.5073
 			]);
 		}
 	});
+
+	it("excludes one-sided, pegged-at-1, locked, crossed, and zero-bid weather books without dropping valid siblings or stalling pagination (story.5073)", async () => {
+		const resUrl = `https://aviationweather.gov/api/data/metar?ids=RJTT&format=raw&date=${RESOLUTION_DATE}`;
+		const baseMarket = (
+			conditionId: string,
+			bracketLabel: string,
+			overrides: Record<string, unknown>,
+		) => ({
+			conditionId,
+			question: `Will the highest temperature in Tokyo be ${bracketLabel} on December 30?`,
+			groupItemTitle: bracketLabel,
+			resolutionSource: resUrl,
+			clobTokenIds: JSON.stringify([`${conditionId}-yes`, `${conditionId}-no`]),
+			orderPriceMinTickSize: 0.001,
+			orderMinSize: 5,
+			closed: false,
+			acceptingOrders: true,
+			liquidityNum: 15_000,
+			...overrides,
+		});
+
+		const pages = [
+			{
+				// Page 0 contains only one-sided / pegged weather markets — must NOT stall pagination.
+				events: [
+					{
+						id: "301",
+						slug: "highest-temperature-in-shanghai-on-december-30-2026",
+						title: "Highest temperature in Shanghai on December 30?",
+						resolutionSource: `https://aviationweather.gov/api/data/metar?ids=ZSPD&format=raw&date=${RESOLUTION_DATE}`,
+						markets: [
+							// Eliminated NO-pegged bracket: omitted bestBid, bestAsk: 0.001.
+							baseMarket("0xshanghai-9c", "9°C", { bestAsk: 0.001 }),
+							// Winning YES-pegged bracket: bestBid: 0.999, bestAsk: 1 (previously got fake spreadCents: 0.1).
+							baseMarket("0xwellington-24c", "24°C", {
+								bestBid: 0.999,
+								bestAsk: 1,
+							}),
+						],
+					},
+				],
+				nextCursor: "c-page-2",
+			},
+			{
+				events: [
+					{
+						id: "302",
+						slug: "highest-temperature-in-tokyo-on-december-30-2026",
+						title: "Highest temperature in Tokyo on December 30?",
+						resolutionSource: resUrl,
+						markets: [
+							// Explicit JSON null bestBid on one bracket must NOT drop sibling two-sided markets.
+							baseMarket("0xtokyo-6c-null", "6°C", {
+								bestBid: null,
+								bestAsk: 0.001,
+							}),
+							// Locked, crossed, and zero-bid books must be excluded.
+							baseMarket("0xlocked", "7°C", {
+								bestBid: 0.5,
+								bestAsk: 0.5,
+							}),
+							baseMarket("0xcrossed", "8°C", {
+								bestBid: 0.52,
+								bestAsk: 0.5,
+							}),
+							baseMarket("0xzero-bid", "9°C", {
+								bestBid: 0,
+								bestAsk: 0.05,
+							}),
+							// Valid 0.001-tick two-sided brackets (Seoul 5°C & Tokyo 11°C shapes).
+							baseMarket("0xseoul-5c", "5°C", {
+								bestBid: 0.946,
+								bestAsk: 0.997,
+								liquidityNum: 1_129.36,
+							}),
+							baseMarket("0xtokyo-11c", "11°C", {
+								bestBid: 0.001,
+								bestAsk: 0.005,
+								liquidityNum: 1_982.84,
+							}),
+							// Valid 0.01-tick two-sided bracket.
+							baseMarket("0xcent-tick", "10°C", {
+								orderPriceMinTickSize: 0.01,
+								bestBid: "0.08",
+								bestAsk: "0.12",
+								liquidityNum: 900,
+							}),
+						],
+					},
+				],
+				nextCursor: null,
+			},
+		];
+
+		let pageIdx = 0;
+		const source = createMetarWeatherUniverseSource({
+			gammaBaseUrl: "https://gamma.test",
+			pageSize: 10,
+			maxPages: 5,
+			now: () => NOW_MS,
+			fetchFn: async () => {
+				const p = pages[pageIdx++];
+				return keysetResponse(p?.events ?? [], p?.nextCursor);
+			},
+		});
+
+		const read = await source.read();
+		expect(read.scanComplete).toBe(true);
+		expect(read.warnings).toEqual([]);
+		expect(read.pagesFetched).toBe(2);
+		expect(read.eventsScanned).toBe(2);
+		expect(read.items.map((i) => i.conditionId)).toEqual([
+			"0xseoul-5c",
+			"0xtokyo-11c",
+			"0xcent-tick",
+		]);
+		expect(read.items.map((i) => i.spreadCents)).toEqual([5.1, 0.4, 4]);
+	});
 });

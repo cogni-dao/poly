@@ -328,13 +328,18 @@ export function buildLineage(args: {
 }
 
 /** The decision of an invalid config, revision or input, or of a `decide` that threw. */
-export function invalidInputDecision(): CanonicalAlgorithmDecision {
+export function invalidInputDecision(
+	detail?: string,
+): CanonicalAlgorithmDecision {
 	return {
 		status: "blocked",
 		reason: "invalid_input",
 		orders: [],
 		cancellations: [],
-		diagnostics: {},
+		diagnostics:
+			typeof detail === "string" && detail.trim().length > 0
+				? { detail: detail.trim() }
+				: {},
 	};
 }
 
@@ -358,7 +363,11 @@ export function decideValidated(args: {
 			args.config,
 		);
 		if (decision.status === "blocked" && decision.reason === "invalid_input") {
-			return invalidInputDecision();
+			const detail =
+				typeof decision.diagnostics?.detail === "string"
+					? decision.diagnostics.detail
+					: undefined;
+			return invalidInputDecision(detail);
 		}
 		return decision;
 	} catch {
