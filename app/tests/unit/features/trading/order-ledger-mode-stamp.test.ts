@@ -22,6 +22,8 @@
 
 import type { OwnOrderTrade } from "@cogni/poly-market-provider";
 import { fakeSelectDb } from "@tests/_fakes/drizzle-query-chain";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
@@ -1924,5 +1926,766 @@ describe("order-ledger mode-agnostic SELL FIFO retirement (task.1791071408 Slice
 			with_lots: true,
 		});
 		expect(directPlain).toEqual([]);
+	});
+});
+
+function countingSequentialSelectDb(responses: unknown[][]) {
+	let idx = 0;
+	let selectCalls = 0;
+	const whereArgs: unknown[] = [];
+	const makeChain = () => {
+		const chain: unknown = new Proxy(() => {}, {
+			get: (_target, key) => {
+				if (key === "then") {
+					return (
+						ok: (value: unknown) => unknown,
+						bad: (error: unknown) => unknown,
+					) => Promise.resolve(responses[idx++] ?? []).then(ok, bad);
+				}
+				if (key === "where") {
+					return (arg: unknown) => {
+						whereArgs.push(arg);
+						return chain;
+					};
+				}
+				return () => chain;
+			},
+			apply: () => chain,
+		});
+		return chain;
+	};
+	const db = {
+		select: () => {
+			selectCalls += 1;
+			return makeChain();
+		},
+		execute: async () => [],
+	} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+	return {
+		db,
+		getSelectCalls: () => selectCalls,
+		whereArgs,
+	};
+}
+
+describe("bug.5379 account_batch poly_merge_jobs live-row gating", () => {
+	const makeBatchLedger = (
+		readDb: PostgresJsDatabase<Record<string, unknown>>,
+	) =>
+		createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "paper",
+		});
+
+	const makeDirectLedger = (
+		directDb: PostgresJsDatabase<Record<string, unknown>>,
+	) => {
+		const appDb = {
+			transaction: async <T>(fn: (tx: typeof directDb) => Promise<T>) =>
+				fn(directDb),
+		} as unknown as PostgresJsDatabase<Record<string, unknown>>;
+		return createOrderLedger({
+			db: {} as PostgresJsDatabase<Record<string, unknown>>,
+			hotDb: {} as PostgresJsDatabase<Record<string, unknown>>,
+			readDb: directDb,
+			appDb,
+			makerReadConcurrency: 1,
+			logger: silentLogger(),
+			resolveExecutionMode: async () => "live",
+		}).forTenant({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "00000000-0000-4000-8000-000000000001",
+		});
+	};
+
+	it("skips poly_merge_jobs on paper-only account_batch (lv='0')", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xpaperonly",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "8",
+					a3: "4.0",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "0",
+				},
+			],
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: PAPER_ACCOUNT,
+			created_by_user_id: "user-paper",
+			market_id: "prediction-market:polymarket:0xpaperonly",
+		});
+		expect(mocked.getSelectCalls()).toBe(1);
+		expect(rows).toEqual([
+			{
+				target_id: "tgt-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: "101",
+				executed_shares: 8,
+				executed_usdc: 4,
+				open_orders: 0,
+				last_fill_increase_ms: 1000,
+			},
+		]);
+	});
+
+	it("skips poly_merge_jobs on unfilled live market (lv='0', open_orders>0)", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xunfilled",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "0",
+					a3: "0",
+					a4: "2",
+					a5: null,
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "0",
+				},
+			],
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			market_id: "prediction-market:polymarket:0xunfilled",
+		});
+		expect(mocked.getSelectCalls()).toBe(1);
+		expect(rows).toEqual([
+			{
+				target_id: "tgt-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: "101",
+				executed_shares: 0,
+				executed_usdc: 0,
+				open_orders: 2,
+			},
+		]);
+	});
+
+	it("runs poly_merge_jobs on live-only account_batch (lv='1') and retires confirmed merges", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xliveonly",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: JSON.stringify([{ s: "5", u: "2.5", a: "100", c: "c-live-y" }]),
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "1",
+				},
+			],
+			[
+				{
+					id: "merge-live-1",
+					conditionId: "0xliveonly",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "2000000",
+					expectedUsdcAtomic: "2000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xliveonly",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-y",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xliveonly",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-n",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "150",
+					createdAt: new Date(150),
+				},
+			],
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			market_id: "prediction-market:polymarket:0xliveonly",
+			with_lots: true,
+		});
+		expect(mocked.getSelectCalls()).toBe(3);
+		expect(rows).toEqual([
+			{
+				target_id: "tgt-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: "101",
+				executed_shares: 3,
+				executed_usdc: 1.5,
+				open_orders: 0,
+				last_fill_increase_ms: 1000,
+				lots: [
+					{ shares: 3, costUsdc: 1.5, atMs: 100, clientOrderId: "c-live-y" },
+				],
+			},
+		]);
+	});
+
+	it("runs poly_merge_jobs on mixed live+paper row (lv='1'), retires live shares only, and fail-closes lots", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xmixedrow",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "10",
+					a3: "5.0",
+					a4: "0",
+					a5: "1000",
+					a6: JSON.stringify([
+						{ s: "5", u: "2.5", a: "100", c: "c-live-b" },
+						{ s: "5", u: "2.5", a: "200", c: "c-paper-b" },
+					]),
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "1",
+				},
+			],
+			[
+				{
+					id: "merge-mix-1",
+					conditionId: "0xmixedrow",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "2000000",
+					expectedUsdcAtomic: "2000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xmixedrow",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-b",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xmixedrow",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-n",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "150",
+					createdAt: new Date(150),
+				},
+			],
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			market_id: "prediction-market:polymarket:0xmixedrow",
+			with_lots: true,
+		});
+		expect(mocked.getSelectCalls()).toBe(3);
+		expect(rows).toEqual([
+			{
+				target_id: "tgt-1",
+				algorithm_id: "poly.market-maker.two-sided",
+				token_id: "101",
+				executed_shares: 8,
+				executed_usdc: 4,
+				open_orders: 0,
+				last_fill_increase_ms: 1000,
+			},
+		]);
+		expect(rows?.[0]?.lots).toBeUndefined();
+	});
+
+	it("passes only lv='1' conditions in a mixed account batch and skips lv='0' markets", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xconda",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "1",
+				},
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xcondb",
+					tg: "tgt-1",
+					tk: "303",
+					a1: "poly.market-maker.two-sided",
+					a2: "7",
+					a3: "3.5",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "0",
+				},
+			],
+			[
+				{
+					id: "merge-a",
+					conditionId: "0xconda",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "1000000",
+					expectedUsdcAtomic: "1000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xconda",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-y",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xconda",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-a-n",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "150",
+					createdAt: new Date(150),
+				},
+			],
+		]);
+		const ledger = makeBatchLedger(mocked.db);
+		let releaseBlocker!: () => void;
+		const blocker = new Promise<unknown[]>((resolve) => {
+			releaseBlocker = () => resolve([]);
+		});
+		const origSelect = mocked.db.select;
+		let firstCall = true;
+		(mocked.db as unknown as { select: typeof mocked.db.select }).select =
+			() => {
+				if (firstCall) {
+					firstCall = false;
+					const held: unknown = new Proxy(() => {}, {
+						get: (_target, key) =>
+							key === "then"
+								? (
+										ok: (value: unknown) => unknown,
+										bad: (error: unknown) => unknown,
+									) => blocker.then(ok, bad)
+								: () => held,
+						apply: () => held,
+					});
+					return held as ReturnType<typeof origSelect>;
+				}
+				return origSelect();
+			};
+		const hold = ledger.readMakerMarketExposure?.({
+			billing_account_id: "acct-hold",
+			created_by_user_id: "user-hold",
+			market_id: "prediction-market:polymarket:0xhold",
+		});
+		const both = Promise.all([
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: "prediction-market:polymarket:0xconda",
+			}),
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: "prediction-market:polymarket:0xcondb",
+			}),
+		]);
+		releaseBlocker();
+		await hold;
+		const [rowsA, rowsB] = await both;
+		expect(mocked.getSelectCalls()).toBe(3);
+		const mergeQueryParams = new PgDialect().sqlToQuery(
+			mocked.whereArgs[1] as SQL,
+		).params;
+		expect(mergeQueryParams).toContain("0xconda");
+		expect(mergeQueryParams).not.toContain("0xcondb");
+		expect(rowsA?.[0]).toMatchObject({ executed_shares: 4, executed_usdc: 2 });
+		expect(rowsB?.[0]).toMatchObject({
+			executed_shares: 7,
+			executed_usdc: 3.5,
+		});
+	});
+
+	it("keeps mixed-prefix market_id rows consistent: retires only lv='1' row and leaves lv='0' paper row untouched (Note 5)", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "0xcondmix",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "0",
+				},
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xcondmix",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "1",
+				},
+			],
+			[
+				{
+					id: "merge-prefix",
+					conditionId: "0xcondmix",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "2000000",
+					expectedUsdcAtomic: "2000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			[
+				{
+					marketId: "prediction-market:polymarket:0xcondmix",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "101",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-y",
+					shares: "5",
+					lotUsdc: "2.5",
+					lotAt: "100",
+					createdAt: new Date(100),
+				},
+				{
+					marketId: "prediction-market:polymarket:0xcondmix",
+					targetId: "tgt-1",
+					algorithmId: "poly.market-maker.two-sided",
+					tokenId: "202",
+					mode: "live",
+					side: "BUY",
+					clientOrderId: "c-live-n",
+					shares: "5",
+					lotUsdc: "2.0",
+					lotAt: "150",
+					createdAt: new Date(150),
+				},
+			],
+		]);
+		const ledger = makeBatchLedger(mocked.db);
+		let releaseBlocker!: () => void;
+		const blocker = new Promise<unknown[]>((resolve) => {
+			releaseBlocker = () => resolve([]);
+		});
+		const origSelect = mocked.db.select;
+		let firstCall = true;
+		(mocked.db as unknown as { select: typeof mocked.db.select }).select =
+			() => {
+				if (firstCall) {
+					firstCall = false;
+					const held: unknown = new Proxy(() => {}, {
+						get: (_target, key) =>
+							key === "then"
+								? (
+										ok: (value: unknown) => unknown,
+										bad: (error: unknown) => unknown,
+									) => blocker.then(ok, bad)
+								: () => held,
+						apply: () => held,
+					});
+					return held as ReturnType<typeof origSelect>;
+				}
+				return origSelect();
+			};
+		const hold = ledger.readMakerMarketExposure?.({
+			billing_account_id: "acct-hold",
+			created_by_user_id: "user-hold",
+			market_id: "prediction-market:polymarket:0xhold",
+		});
+		const both = Promise.all([
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: "0xcondmix",
+			}),
+			ledger.readMakerMarketExposure?.({
+				billing_account_id: LIVE_ACCOUNT,
+				created_by_user_id: "user-live",
+				market_id: "prediction-market:polymarket:0xcondmix",
+			}),
+		]);
+		releaseBlocker();
+		await hold;
+		const [paperUnprefixed, livePrefixed] = await both;
+		expect(paperUnprefixed?.[0]).toMatchObject({
+			executed_shares: 5,
+			executed_usdc: 2.5,
+		});
+		expect(livePrefixed?.[0]).toMatchObject({
+			executed_shares: 3,
+			executed_usdc: 1.5,
+		});
+	});
+
+	it("preserves lv='1' across sell retirement so confirmed merges still retire remaining live lots", async () => {
+		const liveRows = [
+			{
+				marketId: "prediction-market:polymarket:0xsellmerge",
+				targetId: "tgt-1",
+				algorithmId: "poly.market-maker.two-sided",
+				tokenId: "101",
+				mode: "live",
+				side: "BUY",
+				clientOrderId: "c-live-y",
+				shares: "5",
+				lotUsdc: "2.5",
+				lotAt: "100",
+				createdAt: new Date(100),
+			},
+			{
+				marketId: "prediction-market:polymarket:0xsellmerge",
+				targetId: "tgt-1",
+				algorithmId: "poly.market-maker.two-sided",
+				tokenId: "101",
+				mode: "live",
+				side: "SELL",
+				clientOrderId: "c-live-s",
+				shares: "2",
+				lotUsdc: "1.2",
+				lotAt: "200",
+				createdAt: new Date(200),
+			},
+			{
+				marketId: "prediction-market:polymarket:0xsellmerge",
+				targetId: "tgt-1",
+				algorithmId: "poly.market-maker.two-sided",
+				tokenId: "202",
+				mode: "live",
+				side: "BUY",
+				clientOrderId: "c-live-n",
+				shares: "5",
+				lotUsdc: "2.0",
+				lotAt: "150",
+				createdAt: new Date(150),
+			},
+		];
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xsellmerge",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: JSON.stringify([{ s: "5", u: "2.5", a: "100", c: "c-live-y" }]),
+					a7: "2",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+					lv: "1",
+				},
+			],
+			liveRows,
+			[
+				{
+					id: "merge-sm-1",
+					conditionId: "0xsellmerge",
+					yesPositionId: "101",
+					noPositionId: "202",
+					mergeAmountAtomic: "1000000",
+					expectedUsdcAtomic: "1000000",
+					confirmedAt: new Date(500),
+				},
+			],
+			liveRows,
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			market_id: "prediction-market:polymarket:0xsellmerge",
+			with_lots: true,
+		});
+		expect(mocked.getSelectCalls()).toBe(4);
+		expect(rows?.[0]).toMatchObject({
+			executed_shares: 2,
+			executed_usdc: 1,
+		});
+	});
+
+	it("fails closed on legacy mock omitting lv (undefined) and still runs poly_merge_jobs", async () => {
+		const mocked = countingSequentialSelectDb([
+			[
+				{
+					k: "e",
+					mk: "prediction-market:polymarket:0xlegacy",
+					tg: "tgt-1",
+					tk: "101",
+					a1: "poly.market-maker.two-sided",
+					a2: "5",
+					a3: "2.5",
+					a4: "0",
+					a5: "1000",
+					a6: null,
+					a7: "0",
+					a8: null,
+					a9: null,
+					a10: null,
+					a11: null,
+				},
+			],
+			[],
+		]);
+		const rows = await makeBatchLedger(mocked.db).readMakerMarketExposure?.({
+			billing_account_id: LIVE_ACCOUNT,
+			created_by_user_id: "user-live",
+			market_id: "prediction-market:polymarket:0xlegacy",
+		});
+		expect(mocked.getSelectCalls()).toBe(2);
+		expect(rows?.[0]).toMatchObject({ executed_shares: 5, executed_usdc: 2.5 });
+	});
+
+	it("gates poly_merge_jobs in marketExposureImpl on hasLiveExposure (false/'f' skip; true/undefined run)", async () => {
+		const baseRow = {
+			targetId: "tgt-1",
+			algorithmId: "poly.market-maker.two-sided",
+			tokenId: "101",
+			executedShares: "5",
+			executedUsdc: "2.5",
+			sellShares: "0",
+			openOrders: "0",
+			lastIncrease: "1000",
+		};
+		for (const flag of [false, "f"] as const) {
+			const mocked = countingSequentialSelectDb([
+				[{ ...baseRow, hasLiveExposure: flag }],
+			]);
+			const rows = await makeDirectLedger(mocked.db).marketExposure(
+				"prediction-market:polymarket:0xpaperdirect",
+			);
+			expect(mocked.getSelectCalls()).toBe(1);
+			expect(rows[0]).toMatchObject({ executed_shares: 5, executed_usdc: 2.5 });
+		}
+		for (const flag of [true, undefined] as const) {
+			const mocked = countingSequentialSelectDb([
+				[
+					flag === undefined
+						? { ...baseRow }
+						: { ...baseRow, hasLiveExposure: flag },
+				],
+				[],
+			]);
+			const rows = await makeDirectLedger(mocked.db).marketExposure(
+				"prediction-market:polymarket:0xlivedirect",
+			);
+			expect(mocked.getSelectCalls()).toBe(2);
+			expect(rows[0]).toMatchObject({ executed_shares: 5, executed_usdc: 2.5 });
+		}
 	});
 });

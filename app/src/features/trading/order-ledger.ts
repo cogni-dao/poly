@@ -417,6 +417,9 @@ function materializeIntentAggregates(
 /** Each maker ledger read's whole deadline: queue wait plus execution (bug.5179, bug.5200). */
 export const MAKER_READ_DEADLINE_MS = 2_500;
 
+/** bug.5379 — max distinct markets per `account_batch` slot on width-1 `service_read` so queued `guard` reads preempt cleanly. */
+export const MAX_ACCOUNT_BATCH_MARKETS = 16;
+
 /** bug.5281 — the fills table's own column names: the only condition labels a plan line may carry. */
 const FILL_PLAN_COLUMNS: ReadonlySet<string> = new Set(
 	Object.values(getTableColumns(polyCopyTradeFills)).map(
@@ -513,6 +516,7 @@ function exposureExpressions() {
 		a: string;
 		c: string;
 	}> | null>`jsonb_agg(jsonb_build_object('s', ${polyCopyTradeFills.shares}::text, 'u', ${lotUsdc}::text, 'a', ${lotAt}::text, 'c', ${polyCopyTradeFills.clientOrderId}) ORDER BY ${lotAt}, ${polyCopyTradeFills.clientOrderId}) FILTER (WHERE ${notPositionTerminal} AND ${isBuySideSql} AND ${polyCopyTradeFills.shares} > 0)`;
+	const hasLiveExposure = sql<boolean>`COALESCE(BOOL_OR(${polyCopyTradeFills.mode} = 'live' AND ${notPositionTerminal} AND ${isBuySideSql} AND ${polyCopyTradeFills.shares} > 0), false)`;
 	return {
 		executedUsdc,
 		executedShares,
@@ -521,6 +525,7 @@ function exposureExpressions() {
 		lastIncrease,
 		tokenId,
 		lots,
+		hasLiveExposure,
 	};
 }
 
@@ -534,6 +539,7 @@ type ExposureGroupRow = {
 	openOrders: string;
 	lastIncrease: string | null;
 	lots?: Array<{ s: string; u: string; a: string; c: string }> | null;
+	hasLiveExposure?: boolean | string | null;
 	appliedSellClientOrderIds?: readonly string[] | null;
 	retiredSellShares?: string | null;
 	retiredSellCostUsdc?: string | null;
@@ -635,7 +641,9 @@ function openOrderRowOf(r: OpenRowRaw): OpenOrderRow {
  * statement. Every branch selects the same text columns, so the exposure
  * groups and the open rows of any number of markets share one result set:
  * `k` is 'e' (exposure group) or 'o' (open row), `mk` market, `tg` target,
- * `tk` token; `a1..a11` carry the rest of each shape, NULL where it has none.
+ * `tk` token; `a1..a11` carry the rest of each shape, NULL where it has none;
+ * `lv` is `'1'` if an exposure group has any live non-terminal BUY fill with
+ * `shares > 0`, `'0'` if none, and NULL on open rows (bug.5379).
  */
 interface AccountReadRow {
 	k: string | null;
@@ -643,6 +651,7 @@ interface AccountReadRow {
 	tg: string | null;
 	tk: string | null;
 	a: Array<string | null>;
+	lv?: string | null;
 }
 
 type AccountReadWant =
@@ -659,6 +668,27 @@ type AccountReadWant =
 			marketId: string;
 			tokenIds: readonly string[];
 	  };
+
+function takeAccountReadChunk<T extends { readonly want: AccountReadWant }>(
+	queued: readonly T[],
+	maxMarkets: number,
+): { batch: T[]; remainder: T[] } {
+	const selectedMarkets = new Set<string>();
+	const batch: T[] = [];
+	const remainder: T[] = [];
+	for (const member of queued) {
+		const mk = member.want.marketId;
+		if (selectedMarkets.has(mk)) {
+			batch.push(member);
+		} else if (selectedMarkets.size < maxMarkets) {
+			selectedMarkets.add(mk);
+			batch.push(member);
+		} else {
+			remainder.push(member);
+		}
+	}
+	return { batch, remainder };
+}
 
 const MERGE_LOT_DUST_EPS = 1e-9;
 
@@ -921,6 +951,9 @@ function accountReadStatement(
 				a9: nullText,
 				a10: nullText,
 				a11: nullText,
+				lv: sql<
+					string | null
+				>`CASE WHEN ${e.hasLiveExposure} THEN '1' ELSE '0' END`,
 			})
 			.from(f)
 			.where(
@@ -955,6 +988,7 @@ function accountReadStatement(
 				a9: sql<string | null>`(${f.attributes}->'placement_meta')::text`,
 				a10: sql<string | null>`${f.attributes}->>'limit_price'`,
 				a11: sql<string | null>`${f.attributes}->>'side'`,
+				lv: nullText,
 			})
 			.from(f)
 			.where(
@@ -988,6 +1022,7 @@ function accountReadStatement(
 			tg: r.tg,
 			tk: r.tk,
 			a: [r.a1, r.a2, r.a3, r.a4, r.a5, r.a6, r.a7, r.a8, r.a9, r.a10, r.a11],
+			...(r.lv !== undefined ? { lv: r.lv } : {}),
 		})),
 	);
 }
@@ -1155,6 +1190,92 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		fail(err: unknown): void;
 	}
 	const queuedAccountReads = new Map<string, AccountReadMember[]>();
+	const scheduleAccountBatch = (billingAccountId: string): void => {
+		let batch: AccountReadMember[] = [];
+		gate
+			.run(
+				"session",
+				{
+					op: "account_batch",
+					scope: billingAccountId,
+					units: () => batch.length,
+					memberEnqueuedAt: () => batch.map((m) => m.enqueuedAt),
+				},
+				async (admission) => {
+					const queued = queuedAccountReads.get(billingAccountId);
+					if (!queued || queued.length === 0) {
+						queuedAccountReads.delete(billingAccountId);
+						admission.skip();
+						return;
+					}
+					const split = takeAccountReadChunk(queued, MAX_ACCOUNT_BATCH_MARKETS);
+					batch = split.batch;
+					if (split.remainder.length > 0) {
+						queuedAccountReads.set(billingAccountId, split.remainder);
+						scheduleAccountBatch(billingAccountId);
+					} else {
+						queuedAccountReads.delete(billingAccountId);
+					}
+					for (const m of batch) m.marks.held();
+					let rows: AccountReadRow[];
+					try {
+						rows = await accountReadStatement(
+							deps.readDb,
+							billingAccountId,
+							batch.map((m) => m.want),
+						);
+						if (batch.some((m) => m.want.kind === "exposure")) {
+							const withLots = batch.some(
+								(m) => m.want.kind === "exposure" && m.want.withLots,
+							);
+							const withSellRetirements = batch.some(
+								(m) =>
+									m.want.kind === "exposure" &&
+									m.want.withSellRetirements === true,
+							);
+							rows = await applySellRetirementsToAccountReadRows(
+								deps.readDb,
+								billingAccountId,
+								rows,
+								withLots,
+								withSellRetirements,
+							);
+							rows = await applyConfirmedMergesToAccountReadRows(
+								deps.readDb,
+								billingAccountId,
+								rows,
+								withLots,
+								withSellRetirements,
+							);
+						}
+					} catch (err) {
+						// Reject first: a throwing logger must never leave a member waiting.
+						for (const m of batch) m.fail(err);
+						log.warn(
+							{
+								event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
+								errorCode: "account_read_batch_fail_closed",
+								billing_account_id: billingAccountId,
+								members: batch.length,
+								...safeErrorDimensions(err),
+							},
+							"order-ledger account read failed; every joined request fails and asks again",
+						);
+						throw err;
+					}
+					for (const m of batch) {
+						try {
+							m.deliver(rows);
+						} catch (err) {
+							m.fail(err);
+						}
+					}
+				},
+			)
+			.catch(() => {
+				// Every member in `batch` already failed inside the task.
+			});
+	};
 	const joinAccountRead = <T>(
 		billingAccountId: string,
 		want: AccountReadWant,
@@ -1177,78 +1298,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						joined.push(member);
 						return;
 					}
-					const members = [member];
-					queuedAccountReads.set(key, members);
-					gate
-						.run(
-							"session",
-							{
-								op: "account_batch",
-								scope: billingAccountId,
-								units: () => members.length,
-								memberEnqueuedAt: () => members.map((m) => m.enqueuedAt),
-							},
-							async () => {
-								queuedAccountReads.delete(key);
-								for (const m of members) m.marks.held();
-								let rows: AccountReadRow[];
-								try {
-									rows = await accountReadStatement(
-										deps.readDb,
-										billingAccountId,
-										members.map((m) => m.want),
-									);
-									if (members.some((m) => m.want.kind === "exposure")) {
-										const withLots = members.some(
-											(m) => m.want.kind === "exposure" && m.want.withLots,
-										);
-										const withSellRetirements = members.some(
-											(m) =>
-												m.want.kind === "exposure" &&
-												m.want.withSellRetirements === true,
-										);
-										rows = await applySellRetirementsToAccountReadRows(
-											deps.readDb,
-											billingAccountId,
-											rows,
-											withLots,
-											withSellRetirements,
-										);
-										rows = await applyConfirmedMergesToAccountReadRows(
-											deps.readDb,
-											billingAccountId,
-											rows,
-											withLots,
-											withSellRetirements,
-										);
-									}
-								} catch (err) {
-									// Reject first: a throwing logger must never leave a member waiting.
-									for (const m of members) m.fail(err);
-									log.warn(
-										{
-											event: EVENT_NAMES.ADAPTER_ORDER_LEDGER_SNAPSHOT_ERROR,
-											errorCode: "account_read_batch_fail_closed",
-											billing_account_id: billingAccountId,
-											members: members.length,
-											...safeErrorDimensions(err),
-										},
-										"order-ledger account read failed; every joined request fails and asks again",
-									);
-									throw err;
-								}
-								for (const m of members) {
-									try {
-										m.deliver(rows);
-									} catch (err) {
-										m.fail(err);
-									}
-								}
-							},
-						)
-						.catch(() => {
-							// Every member already failed inside the task.
-						});
+					queuedAccountReads.set(key, [member]);
+					scheduleAccountBatch(key);
 				}),
 		);
 
@@ -2408,7 +2459,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		withSellRetirements = false,
 	): Promise<AccountReadRow[]> {
 		const conditionIds = rows
-			.filter((r) => r.k === "e" && r.mk !== null)
+			.filter((r) => r.k === "e" && r.mk !== null && r.lv !== "0")
 			.map((r) => normalizeConditionIdFromMarketId(r.mk as string));
 		if (conditionIds.length === 0) return rows;
 		const adjustments = await computeMarketMergeAdjustments(
@@ -2420,7 +2471,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 
 		const out: AccountReadRow[] = [];
 		for (const row of rows) {
-			if (row.k !== "e" || !row.mk || !row.tk) {
+			if (row.k !== "e" || !row.mk || !row.tk || row.lv === "0") {
 				out.push(row);
 				continue;
 			}
@@ -2509,6 +2560,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			lastIncrease,
 			tokenId,
 			lots,
+			hasLiveExposure,
 		} = exposureExpressions();
 		const rows: ExposureGroupRow[] = await db
 			.select({
@@ -2520,6 +2572,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				sellShares,
 				openOrders,
 				lastIncrease,
+				hasLiveExposure,
 				// bug.5273: the lots aggregate joins the select only when asked for, so
 				// the query text and the read count are today's while the key is absent.
 				...(withLots ? { lots } : {}),
@@ -2605,6 +2658,13 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				mapped = postSell;
 				if (mapped.length === 0) return mapped;
 			}
+		}
+		if (
+			rows.every(
+				(r) => r.hasLiveExposure === false || r.hasLiveExposure === "f",
+			)
+		) {
+			return mapped;
 		}
 		const adjustments = await computeMarketMergeAdjustments(
 			db,
