@@ -1265,13 +1265,20 @@ async function fetchGammaMarketMeta(
 	readonly endMs: number;
 } | null> {
 	let raw = await fetchJsonSimpleRetry(
-		`${GAMMA_API}/markets?condition_ids=${encodeURIComponent(cid)}`,
+		`${GAMMA_API}/markets?condition_ids=${encodeURIComponent(cid)}&closed=true`,
 		onErr,
 	);
 	let arr = Array.isArray(raw) ? raw : [];
 	if (arr.length === 0) {
 		raw = await fetchJsonSimpleRetry(
-			`${GAMMA_API}/markets?condition_id=${encodeURIComponent(cid)}`,
+			`${GAMMA_API}/markets?condition_ids=${encodeURIComponent(cid)}`,
+			onErr,
+		);
+		arr = Array.isArray(raw) ? raw : [];
+	}
+	if (arr.length === 0) {
+		raw = await fetchJsonSimpleRetry(
+			`${GAMMA_API}/markets?condition_id=${encodeURIComponent(cid)}&closed=true`,
 			onErr,
 		);
 		arr = Array.isArray(raw) ? raw : [];
@@ -1377,7 +1384,7 @@ async function findFirstTouch1mMs(
 	let cur = Math.floor(meta.windowStartMs / HOUR_MS) * HOUR_MS;
 	let firstHourOpen: number | null = null;
 	let guard = 0;
-	while (cur < endScanMs && guard < 6) {
+	while (cur < endScanMs && guard < 10) {
 		guard += 1;
 		const segEnd = Math.min(endScanMs, cur + 1000 * HOUR_MS - 1);
 		const url = `${BINANCE_API}/api/v3/klines?symbol=${meta.spec.symbol}&interval=1h&startTime=${cur}&endTime=${segEnd}&limit=1000`;
