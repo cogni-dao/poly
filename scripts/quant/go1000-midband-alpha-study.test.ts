@@ -9,6 +9,7 @@ import {
 	type ArmStats,
 	accumulateRestingCounterparties,
 	aggregateForensicsFills,
+	aggregatePeerPerConditionTrap13,
 	analyzeGo1000MidbandFill,
 	type BacktestMarket,
 	CUMULATIVE_TRIALS,
@@ -300,6 +301,25 @@ describe("go1000-midband-alpha-study", () => {
 			}),
 			"REBATE_DEPENDENT",
 		);
+
+		// Real 0x6916cc00 structure: fees_refunded is NOT in wallet_income
+		const peer6916 = computeUserPnlSummary([
+			{
+				timestamp: 1700086400,
+				position_pnl: 532906.96,
+				economic_pnl: 595497.87,
+				wallet_income: 62590.91,
+				maker_rebate: 51037.04,
+				taker_rebate: 4474.76,
+				reward_income: 5566.07,
+				yield_income: 1513.03,
+				fees_refunded: 65563.42,
+			},
+		]);
+		assert.equal(peer6916.totalRebatesUsd, 62590.91);
+		assert.equal(peer6916.rebateShareOfPnlPct, 10.51);
+		assert.equal(peer6916.rebateShareOfPosPnlPct, 11.75);
+		assert.equal(peer6916.rebatesOnlyShareOfPnlPct, 9.32);
 	});
 
 	it("parses family, cadence, daily_above, and DST-aware updown_1h windows", () => {
@@ -678,6 +698,71 @@ describe("go1000-midband-alpha-study", () => {
 		assert.equal(r451, null);
 		assert.equal(errCalls, 2);
 		assert.equal(getHttpStatsSnapshot().err, 2);
+
+		// Addendum: per-condition peer Trap #13 skips truncated conditions & fails closed
+		const mkTrade = (tx: string, px = 0.5, sz = 10, cid = "0xc1") => ({
+			transaction_hash: tx,
+			proxy_wallet: "0xpeer",
+			condition_id: cid,
+			token_id: "t1",
+			side: "BUY",
+			price: px,
+			size: sz,
+			timestamp: 1700000000,
+		});
+		const mixedPeer = aggregatePeerPerConditionTrap13([
+			{
+				conditionId: "0xc1",
+				allPages: [[mkTrade("0x1"), mkTrade("0x2"), mkTrade("0x3")]],
+				allTruncated: false,
+				takerPages: [[mkTrade("0x3")]],
+				takerTruncated: false,
+			},
+			{
+				conditionId: "0xc2",
+				allPages: [
+					[
+						mkTrade("0x4", 0.5, 10, "0xc2"),
+						mkTrade("0x5", 0.5, 10, "0xc2"),
+						mkTrade("0x6", 0.5, 10, "0xc2"),
+					],
+				],
+				allTruncated: false,
+				takerPages: [],
+				takerTruncated: true,
+			},
+		]);
+		assert.equal(mixedPeer.verifiedConds, 1);
+		assert.equal(mixedPeer.truncatedConds, 1);
+		assert.equal(mixedPeer.tradesTruncated, true);
+		assert.equal(mixedPeer.makerRoleVerified, true);
+		assert.equal(mixedPeer.makerRoleScope, "per_condition_untruncated");
+		assert.equal(mixedPeer.trap13.makerCountPct, 66.67);
+
+		const allTruncPeer = aggregatePeerPerConditionTrap13([
+			{
+				conditionId: "0xc2",
+				allPages: [[mkTrade("0x4", 0.5, 10, "0xc2")]],
+				allTruncated: false,
+				takerPages: [],
+				takerTruncated: true,
+			},
+		]);
+		assert.equal(allTruncPeer.verifiedConds, 0);
+		assert.equal(allTruncPeer.makerRoleVerified, false);
+		assert.equal(allTruncPeer.makerRoleScope, "unverified");
+		assert.equal(allTruncPeer.trap13.makerNotionalPct, null);
+		assert.equal(
+			classifyPeerWallet({
+				wallet: "0xpeer",
+				pnlUsd: 50_000,
+				makerNotionalPct: allTruncPeer.trap13.makerNotionalPct,
+				midbandSharePct: 60,
+				rebateShareOfPnlPct: 10,
+				makerRoleVerified: allTruncPeer.makerRoleVerified,
+			}),
+			"UNPROVEN_PEER",
+		);
 	});
 
 	it("enforces causality, complement parity, $0 fee, and queue200 in maker reprice simulator", () => {

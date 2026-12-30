@@ -878,6 +878,8 @@ export interface UserPnlPoint {
 	readonly maker_rebate?: number;
 	readonly taker_rebate?: number;
 	readonly reward_income?: number;
+	readonly yield_income?: number;
+	readonly referral_income?: number;
 	readonly fees_refunded?: number;
 }
 export interface PositionRowV2 {
@@ -1433,9 +1435,14 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 			makerRebateUsd: null as number | null,
 			takerRebateUsd: null as number | null,
 			rewardIncomeUsd: null as number | null,
+			yieldIncomeUsd: null as number | null,
+			referralIncomeUsd: null as number | null,
 			feesRefundedUsd: null as number | null,
 			totalRebatesUsd: null as number | null,
+			rebatesOnlyUsd: null as number | null,
 			rebateShareOfPnlPct: null as number | null,
+			rebateShareOfPosPnlPct: null as number | null,
+			rebatesOnlyShareOfPnlPct: null as number | null,
 			startPnlUsd: null as number | null,
 			endPnlUsd: null as number | null,
 			days: 0,
@@ -1461,12 +1468,19 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 	const makerRebate = num(last.raw.maker_rebate);
 	const takerRebate = num(last.raw.taker_rebate);
 	const rewardIncome = num(last.raw.reward_income);
+	const yieldIncome = num(last.raw.yield_income);
+	const referralIncome = num(last.raw.referral_income);
 	const feesRefunded = num(last.raw.fees_refunded);
+	const rebatesOnly = makerRebate + takerRebate;
 	const totalRebates = Math.max(
 		walletIncome,
-		makerRebate + takerRebate + rewardIncome + feesRefunded,
+		makerRebate + takerRebate + rewardIncome + yieldIncome + referralIncome,
 	);
-	const economicPnl = last.p + walletIncome;
+	const economicPnl =
+		last.raw.economic_pnl !== undefined &&
+		Number.isFinite(Number(last.raw.economic_pnl))
+			? num(last.raw.economic_pnl)
+			: last.p + walletIncome;
 	return {
 		totalPnlUsd: r2(last.p),
 		economicPnlUsd: r2(economicPnl),
@@ -1476,10 +1490,17 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 		makerRebateUsd: r2(makerRebate),
 		takerRebateUsd: r2(takerRebate),
 		rewardIncomeUsd: r2(rewardIncome),
+		yieldIncomeUsd: r2(yieldIncome),
+		referralIncomeUsd: r2(referralIncome),
 		feesRefundedUsd: r2(feesRefunded),
 		totalRebatesUsd: r2(totalRebates),
+		rebatesOnlyUsd: r2(rebatesOnly),
 		rebateShareOfPnlPct:
 			economicPnl > 0 ? r2((totalRebates / economicPnl) * 100) : null,
+		rebateShareOfPosPnlPct:
+			last.p > 0 ? r2((totalRebates / last.p) * 100) : null,
+		rebatesOnlyShareOfPnlPct:
+			economicPnl > 0 ? r2((rebatesOnly / economicPnl) * 100) : null,
 		startPnlUsd: r2(first.p),
 		endPnlUsd: r2(last.p),
 		days: r2((last.t - first.t) / 86_400),
@@ -1517,6 +1538,80 @@ export function shouldAcceptTier2Backfill(
 	ct: { readonly truncated: boolean },
 ): boolean {
 	return !ca.truncated && !ct.truncated && ca.rows.length > 0;
+}
+
+export function aggregatePeerPerConditionTrap13(
+	conds: readonly {
+		readonly conditionId: string;
+		readonly allPages: readonly (readonly TradeRowV2[])[];
+		readonly allTruncated: boolean;
+		readonly takerPages: readonly (readonly TradeRowV2[])[];
+		readonly takerTruncated: boolean;
+	}[],
+) {
+	const acc = emptyTrap13();
+	let verifiedConds = 0;
+	let attemptedConds = 0;
+	let truncatedConds = 0;
+	let verifiedTradesCount = 0;
+	let midbandNotionalUsd = 0;
+	let totalNotionalUsd = 0;
+	for (const c of conds) {
+		attemptedConds += 1;
+		if (c.allTruncated || c.takerTruncated) {
+			truncatedConds += 1;
+			continue;
+		}
+		const allRows = dedupeTradePages(c.allPages);
+		if (allRows.length === 0) continue;
+		const takRows = dedupeTradePages(c.takerPages);
+		const tMap = new Map<string, number>();
+		for (const t of takRows) {
+			const k = tradeMatchKey(t);
+			tMap.set(k, (tMap.get(k) ?? 0) + 1);
+		}
+		let condCount = 0;
+		for (const t of allRows) {
+			const px = num(t.price);
+			const sz = num(t.size);
+			if (px <= 0 || sz <= 0) continue;
+			const n = px * sz;
+			totalNotionalUsd += n;
+			if (px >= 0.2 && px <= 0.95) midbandNotionalUsd += n;
+			const k = tradeMatchKey(t);
+			const rem = tMap.get(k) ?? 0;
+			if (rem > 0) {
+				tMap.set(k, rem - 1);
+				acc.takerCount += 1;
+				acc.takerShares += sz;
+				acc.takerNotional += n;
+			} else {
+				acc.makerCount += 1;
+				acc.makerShares += sz;
+				acc.makerNotional += n;
+			}
+			condCount += 1;
+		}
+		if (condCount > 0) {
+			verifiedConds += 1;
+			verifiedTradesCount += condCount;
+		}
+	}
+	return {
+		trap13: finalizeTrap13(acc),
+		verifiedConds,
+		attemptedConds,
+		truncatedConds,
+		verifiedTradesCount,
+		makerRoleVerified: verifiedConds > 0,
+		tradesTruncated: truncatedConds > 0 || verifiedConds === 0,
+		makerRoleScope:
+			verifiedConds > 0
+				? ("per_condition_untruncated" as const)
+				: ("unverified" as const),
+		midbandNotionalUsd,
+		totalNotionalUsd,
+	};
 }
 
 export function resolveWalletFillRoleAndFee(inp: {
@@ -4277,25 +4372,11 @@ async function runForensicsMode(
 		[...peerSet],
 		3,
 		async (pw) => {
-			const [pnlPeer, trAllP, trTakP, posP] = await Promise.all([
+			const [pnlPeer, posP] = await Promise.all([
 				fetchJson<{ data?: { points?: UserPnlPoint[] } }>(
 					`${DATA_API}/v2/user-pnl?user=${pw}&interval=all&fidelity=1d`,
 					rec("peers"),
 					{ minGapMs: 80, maxConc: 3, maxRetries: 1 },
-				),
-				fetchPaginatedWallet<TradeRowV2>(
-					`${DATA_API}/v2/trades`,
-					{ user: pw, taker_only: "false" },
-					2,
-					rec("peers"),
-					{ minRemainMs: 15_000 },
-				),
-				fetchPaginatedWallet<TradeRowV2>(
-					`${DATA_API}/v2/trades`,
-					{ user: pw, taker_only: "true" },
-					4,
-					rec("peers"),
-					{ minRemainMs: 15_000 },
 				),
 				fetchPaginatedWallet<PositionRowV2>(
 					`${DATA_API}/v2/positions`,
@@ -4311,69 +4392,97 @@ async function runForensicsMode(
 				),
 			]);
 			const pCurve = computeUserPnlSummary(pnlPeer?.data?.points ?? []);
-			const allP = dedupeTradePages(trAllP.pages);
-			const takP = dedupeTradePages(trTakP.pages);
-			const tradesTruncated = trAllP.truncated || trTakP.truncated;
-			const makerRoleVerified = !trTakP.truncated && allP.length > 0;
-			const tMap = new Map<string, number>();
-			if (makerRoleVerified) {
-				for (const t of takP) {
-					const k = tradeMatchKey(t);
-					tMap.set(k, (tMap.get(k) ?? 0) + 1);
-				}
-			}
-			const acc = emptyTrap13();
-			let midNot = 0;
-			let totNot = 0;
-			for (const t of allP) {
-				const px = num(t.price);
-				const sz = num(t.size);
-				if (px <= 0 || sz <= 0) continue;
-				const n = px * sz;
-				totNot += n;
-				if (px >= 0.2 && px <= 0.95) midNot += n;
-				if (!makerRoleVerified) continue;
-				const k = tradeMatchKey(t);
-				const rem = tMap.get(k) ?? 0;
-				if (rem > 0) {
-					tMap.set(k, rem - 1);
-					acc.takerCount += 1;
-					acc.takerShares += sz;
-					acc.takerNotional += n;
-				} else {
-					acc.makerCount += 1;
-					acc.makerShares += sz;
-					acc.makerNotional += n;
-				}
-			}
-			const tr13 = finalizeTrap13(acc);
 			let posMidNot = 0;
 			let posTotNot = 0;
 			let posMidPnl = 0;
 			const famSet = new Map<string, number>();
+			const condNotional = new Map<string, number>();
 			for (const r of posP.rows) {
 				const cp = classifyGo1000Position(r);
 				if (!cp) continue;
 				posTotNot += cp.notionalUsd;
 				famSet.set(cp.family, (famSet.get(cp.family) ?? 0) + cp.notionalUsd);
+				condNotional.set(
+					cp.conditionId,
+					(condNotional.get(cp.conditionId) ?? 0) + cp.notionalUsd,
+				);
 				if (MIDBAND_SET.has(cp.priceBand)) {
 					posMidNot += cp.notionalUsd;
 					posMidPnl += cp.economicPnlUsd;
 				}
 			}
+			let candConds = [...condNotional.entries()]
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, 8)
+				.map(([cid]) => cid);
+			if (candConds.length === 0) {
+				const disc = await fetchPaginatedWallet<TradeRowV2>(
+					`${DATA_API}/v2/trades`,
+					{ user: pw, taker_only: "false" },
+					1,
+					rec("peers"),
+					{ minRemainMs: 15_000 },
+				);
+				const seen = new Set<string>();
+				for (const t of disc.rows) {
+					const cid = String(t.condition_id ?? "").toLowerCase();
+					if (!cid || seen.has(cid)) continue;
+					seen.add(cid);
+					if (seen.size >= 5) break;
+				}
+				candConds = [...seen];
+			}
+			const condResults: Array<{
+				readonly conditionId: string;
+				readonly allPages: readonly (readonly TradeRowV2[])[];
+				readonly allTruncated: boolean;
+				readonly takerPages: readonly (readonly TradeRowV2[])[];
+				readonly takerTruncated: boolean;
+			}> = [];
+			let verifiedSoFar = 0;
+			for (const cid of candConds) {
+				if (verifiedSoFar >= 5 || timeLeft() <= 15_000) break;
+				const [ca, ct] = await Promise.all([
+					fetchPaginatedWallet<TradeRowV2>(
+						`${DATA_API}/v2/trades`,
+						{ user: pw, condition: cid, taker_only: "false" },
+						5,
+						rec("peers"),
+						{ minRemainMs: 15_000 },
+					),
+					fetchPaginatedWallet<TradeRowV2>(
+						`${DATA_API}/v2/trades`,
+						{ user: pw, condition: cid, taker_only: "true" },
+						5,
+						rec("peers"),
+						{ minRemainMs: 15_000 },
+					),
+				]);
+				condResults.push({
+					conditionId: cid,
+					allPages: ca.pages,
+					allTruncated: ca.truncated,
+					takerPages: ct.pages,
+					takerTruncated: ct.truncated,
+				});
+				if (!ca.truncated && !ct.truncated && ca.rows.length > 0) {
+					verifiedSoFar += 1;
+				}
+			}
+			const peerTrap = aggregatePeerPerConditionTrap13(condResults);
 			const midShare = pct(
-				posMidNot > 0 ? posMidNot : midNot,
-				posTotNot > 0 ? posTotNot : totNot,
+				posMidNot > 0 ? posMidNot : peerTrap.midbandNotionalUsd,
+				posTotNot > 0 ? posTotNot : peerTrap.totalNotionalUsd,
 			);
 			const topFam =
 				[...famSet.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown";
 			const peerClass = classifyPeerWallet({
 				wallet: pw,
 				pnlUsd: pCurve.economicPnlUsd,
-				makerNotionalPct: tr13.makerNotionalPct,
+				makerNotionalPct: peerTrap.trap13.makerNotionalPct,
 				midbandSharePct: midShare,
 				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
-				makerRoleVerified,
+				makerRoleVerified: peerTrap.makerRoleVerified,
 			});
 			e0Peers.push({
 				wallet: pw,
@@ -4382,14 +4491,19 @@ async function runForensicsMode(
 				positionPnlUsd: pCurve.totalPnlUsd,
 				walletIncomeUsd: pCurve.walletIncomeUsd,
 				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
+				rebateShareOfPosPnlPct: pCurve.rebateShareOfPosPnlPct,
+				rebatesOnlyShareOfPnlPct: pCurve.rebatesOnlyShareOfPnlPct,
 				days: pCurve.days,
-				tradesTruncated,
-				tradesAllTruncated: trAllP.truncated,
-				tradesTakerTruncated: trTakP.truncated,
-				makerRoleVerified,
-				makerCountPct: tr13.makerCountPct,
-				makerSharePct: tr13.makerSharePct,
-				makerNotionalPct: tr13.makerNotionalPct,
+				makerRoleScope: peerTrap.makerRoleScope,
+				verifiedConds: peerTrap.verifiedConds,
+				attemptedConds: peerTrap.attemptedConds,
+				truncatedConds: peerTrap.truncatedConds,
+				verifiedTradesCount: peerTrap.verifiedTradesCount,
+				tradesTruncated: peerTrap.tradesTruncated,
+				makerRoleVerified: peerTrap.makerRoleVerified,
+				makerCountPct: peerTrap.trap13.makerCountPct,
+				makerSharePct: peerTrap.trap13.makerSharePct,
+				makerNotionalPct: peerTrap.trap13.makerNotionalPct,
 				midbandSharePct: midShare,
 				sampledClosedMidbandPnlUsd: r2(posMidPnl),
 				topFamily: topFam,
