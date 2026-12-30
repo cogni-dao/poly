@@ -730,27 +730,30 @@ export function planMetarLockOrders(args: {
 				: null,
 		});
 	}
-	// IDLE -> ARMED_LOCK gates run before book freshness so idle/ended/SPECI
-	// markets never block on one-sided books.
-	if (derived.latestObsIsSpeci) {
-		return skipPlan("skipped", "no_lock_signal", "none", {
-			detail: "speci_ignored",
-		});
-	}
-	if (derived.latestRoutineObsAtMs === null) {
-		return skipPlan("skipped", "no_lock_signal", "none", {
-			detail: "no_routine_metar_obs",
-		});
-	}
-	if (!input.acceptingOrders) {
-		return skipPlan("skipped", "no_lock_signal", "none", {
-			detail: "not_accepting_orders",
-		});
-	}
-	if (input.nowMs >= input.dayEndUtcMs) {
-		return skipPlan("skipped", "no_lock_signal", "none", {
-			detail: "market_ended",
-		});
+	// IDLE -> ARMED_LOCK gates run before book freshness only when no resting
+	// orders are open, so idle/ended/SPECI markets never block on one-sided books
+	// while resting orders still hit target-side freshness/validity for fail-safe cancel.
+	if (openSorted.length === 0) {
+		if (derived.latestObsIsSpeci) {
+			return skipPlan("skipped", "no_lock_signal", "none", {
+				detail: "speci_ignored",
+			});
+		}
+		if (derived.latestRoutineObsAtMs === null) {
+			return skipPlan("skipped", "no_lock_signal", "none", {
+				detail: "no_routine_metar_obs",
+			});
+		}
+		if (!input.acceptingOrders) {
+			return skipPlan("skipped", "no_lock_signal", "none", {
+				detail: "not_accepting_orders",
+			});
+		}
+		if (input.nowMs >= input.dayEndUtcMs) {
+			return skipPlan("skipped", "no_lock_signal", "none", {
+				detail: "market_ended",
+			});
+		}
 	}
 	if (
 		derived.signalKind === "none" ||
@@ -827,6 +830,23 @@ export function planMetarLockOrders(args: {
 		return skipPlan("blocked", "invalid_input", derived.signalKind, {
 			detail: "invalid_target_book",
 			targetSide: derived.targetSide,
+		});
+	}
+
+	// Post-book non-entry gates for resting orders with a fresh, valid target book.
+	if (derived.latestObsIsSpeci) {
+		return skipPlan("skipped", "no_lock_signal", "none", {
+			detail: "speci_ignored",
+		});
+	}
+	if (!input.acceptingOrders) {
+		return skipPlan("skipped", "no_lock_signal", "none", {
+			detail: "not_accepting_orders",
+		});
+	}
+	if (input.nowMs >= input.dayEndUtcMs) {
+		return skipPlan("skipped", "no_lock_signal", "none", {
+			detail: "market_ended",
 		});
 	}
 

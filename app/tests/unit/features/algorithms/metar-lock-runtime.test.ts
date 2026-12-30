@@ -463,7 +463,7 @@ describe("createMetarLockRuntime", () => {
 		expect(speci.record.detail).toBe("speci_ignored");
 
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:d8105349c9475c4984e9ecc7bf83f44eb6dc7541946bc4a29818195964709bf4",
+			"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
 		);
 	});
 
@@ -757,6 +757,84 @@ describe("createMetarLockRuntime", () => {
 			status: "blocked",
 			reason: "stale_book_fact",
 		});
+
+		// B1 fail-safe: SPECI + resting order + bad target book still triggers frameCancels blocked cancel.
+		const speciObs = [
+			{ obsAtMs: BASE_NOW_MS - 3 * 3_600_000, tempC: 7, isSpeci: false },
+			{ obsAtMs: BASE_NOW_MS - 120_000, tempC: 4, isSpeci: false },
+			{ obsAtMs: BASE_NOW_MS - 60_000, tempC: 4, isSpeci: true },
+		];
+		set(makeFacts({ metarObs: speciObs, ...noFreshYesOneSided }));
+		expect(
+			runtime.frameCancels({
+				nowMs: BASE_NOW_MS,
+				correlationId: "corr-fc-speci-1s",
+				trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+				ownOrders: restingYes,
+			}),
+		).toMatchObject({
+			status: "blocked",
+			reason: "invalid_input",
+			detail: "missing_book_timestamp:one_sided",
+		});
+
+		set(
+			makeFacts({
+				metarObs: speciObs,
+				...deriveMetarLockBookFacts({
+					yesBook: { bestBid: 0.9, bestAsk: 0.92 },
+					noBook: { bestBid: 0.08, bestAsk: 0.1 },
+					yesBookAtMs: BASE_NOW_MS - 31_000,
+					noBookAtMs: BASE_NOW_MS - 1_000,
+					yesBookUnavailableReason: null,
+					noBookUnavailableReason: null,
+				}),
+			}),
+		);
+		expect(
+			runtime.frameCancels({
+				nowMs: BASE_NOW_MS,
+				correlationId: "corr-fc-speci-stale",
+				trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+				ownOrders: restingYes,
+			}),
+		).toMatchObject({
+			status: "blocked",
+			reason: "stale_book_fact",
+		});
+
+		set(makeFacts({ metarObs: speciObs, ...yesFreshNoOneSided }));
+		expect(
+			runtime.frameCancels({
+				nowMs: BASE_NOW_MS,
+				correlationId: "corr-fc-speci-keep",
+				trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+				ownOrders: restingYes,
+			}),
+		).toBeNull();
+
+		// Explicit null target reason must not fall back to bookUnavailableReason.
+		set(
+			makeFacts({
+				bookObservedAtMs: null,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: null,
+				yesBook: null,
+				noBook: null,
+				bookUnavailableReason: "one_sided",
+				yesBookUnavailableReason: null,
+				noBookUnavailableReason: "one_sided",
+			}),
+		);
+		const explicitNullTarget = await runtime.decide({
+			nowMs: BASE_NOW_MS,
+			correlationId: "corr-explicit-null-reason",
+			trigger: { reason: "book_change", observedAtMs: BASE_NOW_MS },
+			ownOrders: [],
+		});
+		expect(explicitNullTarget.status).toBe("blocked");
+		expect(explicitNullTarget.reason).toBe("invalid_input");
+		expect(explicitNullTarget.detail).toBe("missing_book_timestamp:yes");
 	});
 });
 

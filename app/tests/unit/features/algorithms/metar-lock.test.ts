@@ -959,6 +959,78 @@ describe("metar-lock per-side book freshness and split/join parity (story.5073)"
 		expect(restingTargetStale.status).toBe("blocked");
 		expect(restingTargetStale.reason).toBe("stale_book_fact");
 
+		// B1 fail-safe: resting order + SPECI (or !acceptingOrders) still blocks when target book is stale/missing.
+		const speciObs = [
+			...makePostPeakObs({}),
+			{ obsAtMs: BASE_NOW_MS - 60_000, tempC: 4, isSpeci: true },
+		];
+		const restingSpeciStaleTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciStaleTarget.status).toBe("blocked");
+		expect(restingSpeciStaleTarget.reason).toBe("stale_book_fact");
+
+		const restingSpeciMissingTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: null,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				yesBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciMissingTarget.status).toBe("blocked");
+		expect(restingSpeciMissingTarget.reason).toBe("invalid_input");
+		expect(restingSpeciMissingTarget.diagnostics.detail).toBe(
+			"missing_book_timestamp:yes",
+		);
+
+		const restingNotAcceptingStaleTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				acceptingOrders: false,
+				yesBookObservedAtMs: BASE_NOW_MS - (MAX_BOOK_AGE_SEC + 1) * 1_000,
+				noBookObservedAtMs: BASE_NOW_MS - 1_000,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingNotAcceptingStaleTarget.status).toBe("blocked");
+		expect(restingNotAcceptingStaleTarget.reason).toBe("stale_book_fact");
+
+		const restingSpeciHealthyTarget = planMetarLockOrders({
+			input: makeBaseInput({
+				bracketLabel: "5°C",
+				bracketMinInclusive: 5,
+				bracketMaxInclusive: 5,
+				metarObs: speciObs,
+				yesBookObservedAtMs: BASE_NOW_MS - 1_000,
+				noBookObservedAtMs: null,
+				yesBook: { bestBid: 0.9, bestAsk: 0.92 },
+				noBook: null,
+				openOrders: [restingOrder],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(restingSpeciHealthyTarget.status).toBe("skipped");
+		expect(restingSpeciHealthyTarget.reason).toBe("no_lock_signal");
+		expect(restingSpeciHealthyTarget.diagnostics.detail).toBe("speci_ignored");
+
 		// Idle market and expired lock window with no open orders skip cleanly even with null books.
 		const idleNoBooks = planMetarLockOrders({
 			input: makeBaseInput({

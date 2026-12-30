@@ -162,9 +162,13 @@ function formatDecisionDetail(
 	) {
 		const sideReason =
 			rawDetail === "missing_book_timestamp:yes"
-				? (facts.yesBookUnavailableReason ?? facts.bookUnavailableReason)
+				? facts.yesBookUnavailableReason !== undefined
+					? facts.yesBookUnavailableReason
+					: facts.bookUnavailableReason
 				: rawDetail === "missing_book_timestamp:no"
-					? (facts.noBookUnavailableReason ?? facts.bookUnavailableReason)
+					? facts.noBookUnavailableReason !== undefined
+						? facts.noBookUnavailableReason
+						: facts.bookUnavailableReason
 					: facts.bookUnavailableReason;
 		if (typeof sideReason === "string" && sideReason.trim().length > 0) {
 			return `missing_book_timestamp:${sideReason.trim()}`;
