@@ -672,7 +672,13 @@ class AccountEngine:
         cached = self.engine.cache.instrument(iid)
         if cached is None:
             raise VenueError(422, "paper_book_unavailable", "instrument_missing")
-        qty = cached.make_qty(shares)
+        try:
+            qty = cached.make_qty(shares)
+        except ValueError as exc:
+            if "rounded to zero" not in str(exc):
+                raise
+            self._reconciled_iids.add(iid)
+            return False, self.open_position_shares(iid)
         if qty.as_double() <= 0:
             self._reconciled_iids.add(iid)
             return False, self.open_position_shares(iid)

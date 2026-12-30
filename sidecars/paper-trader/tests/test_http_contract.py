@@ -629,7 +629,9 @@ def test_reconcile_position_validation_flat_and_boot_mismatch(client):
     }
     mismatch = client.post("/reconcile-position-v1", json={**base, "expected_boot_id": "aaaaaaaaaaaa"})
     assert mismatch.status_code == 409 and mismatch.json()["detail"] == "boot_id_mismatch"
-    assert client.get("/portfolio", params={"account_id": "acct-1"}).json() == []
+    portfolio_after_mismatch = client.get("/portfolio", params={"account_id": "acct-1"})
+    assert portfolio_after_mismatch.status_code == 404
+    assert portfolio_after_mismatch.json()["detail"] == "account_not_found"
 
     for bad in (
         {**base, "expected_boot_id": "not-hex"},
