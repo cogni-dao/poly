@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
 	type ArmStats,
+	accumulateRestingCounterparties,
 	aggregateForensicsFills,
 	analyzeGo1000MidbandFill,
 	type BacktestMarket,
@@ -18,12 +19,15 @@ import {
 	classifyPeerWallet,
 	computeArmStats,
 	computeCscvPbo,
+	computeDevStrictCutoffMs,
 	computeFiveTermMarkout,
 	computeUserPnlSummary,
 	dedupeTradePages,
 	deflatedSharpeRatio,
+	fetchJson,
 	fetchPaginatedWallet,
 	fitLogitCalOnDev,
+	getHttpStatsSnapshot,
 	IN_RUN_TRIALS,
 	type Kline,
 	LIVE_CRYPTO_5M15M_FD,
@@ -41,6 +45,8 @@ import {
 	parseUpdown1hTitleWindow,
 	priceLogitCalibrated,
 	resetHttpStateForTests,
+	resolveOpeningStrikeFrom1mBars,
+	resolveWalletFillRoleAndFee,
 	runFixtureMode,
 	selectBestArmOnSplit,
 	serializeBounded,
@@ -214,12 +220,13 @@ describe("go1000-midband-alpha-study", () => {
 		assert.ok(Math.abs((mPrints[0]?.price ?? 0) - 0.7) < 1e-9);
 	});
 
-	it("handles CLOB fd null=>0, Gamma 50/50 void, and CLOSED ratio cost", () => {
+	it("handles CLOB fd null=>0, missing fd=>null, Gamma 50/50 void, and CLOSED ratio cost", () => {
 		assert.deepEqual(parseClobFeeResponse({ fd: null }), {
 			fd: { rate: 0, exponent: 1, takerOnly: true },
 			basis: "live_clob_fd_null_zero",
 		});
 		assert.equal(parseClobFeeResponse(null), null);
+		assert.equal(parseClobFeeResponse({}), null);
 		assert.deepEqual(
 			parseGammaOutcomeSettlePrices({
 				closed: true,
@@ -260,12 +267,39 @@ describe("go1000-midband-alpha-study", () => {
 				unrealized_pnl: 100,
 				maker_rebate: 250,
 				reward_income: 50,
+				wallet_income: 300,
 			},
 		]);
 		assert.equal(pnl.totalPnlUsd, 2500);
+		assert.equal(pnl.economicPnlUsd, 2800);
+		assert.equal(pnl.totalRebatesUsd, 300);
 		assert.equal(pnl.realizedPnlUsd, 2400);
 		assert.equal(pnl.makerRebateUsd, 250);
-		assert.equal(pnl.rebateShareOfPnlPct, 12);
+		assert.equal(pnl.rebateShareOfPnlPct, 10.71);
+
+		const rebatePosPeer = computeUserPnlSummary([
+			{
+				timestamp: 1700086400,
+				position_pnl: -200,
+				realized_pnl: -200,
+				unrealized_pnl: 0,
+				maker_rebate: 500,
+				wallet_income: 500,
+			},
+		]);
+		assert.equal(rebatePosPeer.economicPnlUsd, 300);
+		assert.equal(rebatePosPeer.rebateShareOfPnlPct, 166.67);
+		assert.equal(
+			classifyPeerWallet({
+				wallet: "0xreb",
+				pnlUsd: rebatePosPeer.economicPnlUsd,
+				makerNotionalPct: 90,
+				midbandSharePct: 50,
+				rebateShareOfPnlPct: rebatePosPeer.rebateShareOfPnlPct,
+				makerRoleVerified: true,
+			}),
+			"REBATE_DEPENDENT",
+		);
 	});
 
 	it("parses family, cadence, daily_above, and DST-aware updown_1h windows", () => {
@@ -480,6 +514,170 @@ describe("go1000-midband-alpha-study", () => {
 			}),
 			"LOSING_COUNTERPARTY",
 		);
+		assert.equal(
+			classifyPeerWallet({
+				wallet: "0x6",
+				pnlUsd: 50_000,
+				makerNotionalPct: 95,
+				midbandSharePct: 60,
+				rebateShareOfPnlPct: 5,
+				makerRoleVerified: false,
+			}),
+			"UNPROVEN_PEER",
+		);
+		assert.equal(
+			classifyPeerWallet({
+				wallet: "0x7",
+				pnlUsd: 50_000,
+				makerNotionalPct: null,
+				midbandSharePct: 60,
+				rebateShareOfPnlPct: 5,
+			}),
+			"UNPROVEN_PEER",
+		);
+	});
+
+	it("fails closed on truncated taker pagination, resolves exact opening strike, guards devStrictCutoffMs, and counts 403/451 errors", async () => {
+		// Blocker 2: resolveWalletFillRoleAndFee
+		const unv = resolveWalletFillRoleAndFee({
+			inTakerSet: false,
+			takerTruncated: true,
+			price: 0.5,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.deepEqual(unv, { role: "unverified", feePerShare: null });
+		const tkr = resolveWalletFillRoleAndFee({
+			inTakerSet: true,
+			takerTruncated: true,
+			price: 0.5,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.equal(tkr.role, "taker");
+		assert.ok(tkr.feePerShare !== null && tkr.feePerShare > 0);
+		const mkr = resolveWalletFillRoleAndFee({
+			inTakerSet: false,
+			takerTruncated: false,
+			price: 0.5,
+			fd: LIVE_CRYPTO_FD,
+		});
+		assert.deepEqual(mkr, { role: "maker", feePerShare: 0 });
+
+		// Blocker 2: accumulateRestingCounterparties
+		const cpMap = new Map<string, { notional: number; count: number }>();
+		const takerP = makePrint(1000, 0.5, 100);
+		const makerP: MarketTradePrint = {
+			...makePrint(1000, 0.5, 100),
+			wallet: "0xmaker",
+		};
+		const excludedP: MarketTradePrint = {
+			...makePrint(1000, 0.5, 100),
+			wallet: "0xgo1000",
+		};
+		assert.equal(
+			accumulateRestingCounterparties({
+				takerPrints: [takerP],
+				allPrints: [takerP, makerP, excludedP],
+				takerComplete: false,
+				excludeWallet: "0xgo1000",
+				target: cpMap,
+			}),
+			false,
+		);
+		assert.equal(cpMap.size, 0);
+		assert.equal(
+			accumulateRestingCounterparties({
+				takerPrints: [takerP],
+				allPrints: [takerP, makerP, excludedP],
+				takerComplete: true,
+				excludeWallet: "0xgo1000",
+				target: cpMap,
+			}),
+			true,
+		);
+		assert.equal(cpMap.size, 1);
+		assert.deepEqual(cpMap.get("0xmaker"), { notional: 50, count: 1 });
+
+		// Blocker 3: resolveOpeningStrikeFrom1mBars skips 13:59 open when 14:00 bar exists
+		const t14 = Date.UTC(2026, 11, 15, 14, 0, 0);
+		const barsContig = [
+			makeBar(t14 - MIN_MS, t14 - 1, 100, 105),
+			makeBar(t14, t14 + MIN_MS - 1, 105, 107),
+			makeBar(t14 + MIN_MS, t14 + 2 * MIN_MS - 1, 107, 108),
+		];
+		assert.equal(resolveOpeningStrikeFrom1mBars(barsContig, t14), 105);
+		// Missing 14:00 falls back to 13:59 close (105), not 13:59 open (100)
+		assert.equal(
+			resolveOpeningStrikeFrom1mBars(
+				[barsContig[0] as Kline, barsContig[2] as Kline],
+				t14,
+			),
+			105,
+		);
+		// Gap > 1m returns null
+		assert.equal(
+			resolveOpeningStrikeFrom1mBars(
+				[
+					makeBar(t14 - 3 * MIN_MS, t14 - 2 * MIN_MS - 1, 99, 100),
+					makeBar(t14 + 2 * MIN_MS, t14 + 3 * MIN_MS - 1, 110, 111),
+				],
+				t14,
+			),
+			null,
+		);
+
+		// Non-blocking: devStrictCutoffMs uses min(VAL/HOLDOUT decisionStartMs)
+		const splitMap = new Map<string, "DEV" | "VAL" | "HOLDOUT">([
+			["dev", "DEV"],
+			["val", "VAL"],
+			["hold", "HOLDOUT"],
+		]);
+		const cutoff = computeDevStrictCutoffMs(
+			[
+				{ clusterId: "dev", decisionStartMs: t14, endMs: t14 + 5 * HOUR_MS },
+				{
+					clusterId: "val",
+					decisionStartMs: t14 + 2 * HOUR_MS,
+					endMs: t14 + 4 * HOUR_MS,
+				},
+				{
+					clusterId: "hold",
+					decisionStartMs: t14 + 4 * HOUR_MS,
+					endMs: t14 + 6 * HOUR_MS,
+				},
+			],
+			splitMap,
+		);
+		assert.equal(cutoff, t14 + 2 * HOUR_MS);
+
+		// Non-blocking: fetchJson increments httpStats.err on 403 and 451
+		resetHttpStateForTests();
+		let errCalls = 0;
+		const r403 = await fetchJson(
+			"https://example.test/a",
+			() => {
+				errCalls += 1;
+			},
+			{
+				minGapMs: 0,
+				fetchImpl: async () => new Response("forbidden", { status: 403 }),
+				sleepFn: async () => {},
+			},
+		);
+		const r451 = await fetchJson(
+			"https://example.test/b",
+			() => {
+				errCalls += 1;
+			},
+			{
+				minGapMs: 0,
+				fetchImpl: async () => new Response("legal", { status: 451 }),
+				sleepFn: async () => {},
+			},
+		);
+		assert.equal(r403, null);
+		assert.equal(r451, null);
+		assert.equal(errCalls, 2);
+		assert.equal(getHttpStatsSnapshot().err, 2);
 	});
 
 	it("enforces causality, complement parity, $0 fee, and queue200 in maker reprice simulator", () => {

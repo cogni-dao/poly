@@ -344,7 +344,11 @@ export async function fetchJson<T>(
 					httpStats.notFound += 1;
 					return null;
 				}
-				if (res.status === 451 || res.status === 403) return null;
+				if (res.status === 451 || res.status === 403) {
+					httpStats.err += 1;
+					onErr();
+					return null;
+				}
 				if ((res.status === 429 || res.status >= 500) && att < maxRetries) {
 					httpStats.retries += 1;
 					await sleepFn(400 * 2 ** att + Math.floor(Math.random() * 150));
@@ -869,6 +873,7 @@ export interface UserPnlPoint {
 	readonly position_pnl?: number;
 	readonly realized_pnl?: number;
 	readonly unrealized_pnl?: number;
+	readonly economic_pnl?: number;
 	readonly wallet_income?: number;
 	readonly maker_rebate?: number;
 	readonly taker_rebate?: number;
@@ -1204,7 +1209,14 @@ export function parseClobFeeResponse(
 	readonly basis: "live_clob_fd" | "live_clob_fd_null_zero";
 } | null {
 	if (info === null) return null;
+	if (!("fd" in info)) return null;
 	const fd = info.fd;
+	if (fd === null) {
+		return {
+			fd: { rate: 0, exponent: 1, takerOnly: true },
+			basis: "live_clob_fd_null_zero",
+		};
+	}
 	if (fd && typeof fd.r === "number" && Number.isFinite(fd.r)) {
 		return {
 			fd: {
@@ -1215,10 +1227,7 @@ export function parseClobFeeResponse(
 			basis: "live_clob_fd",
 		};
 	}
-	return {
-		fd: { rate: 0, exponent: 1, takerOnly: true },
-		basis: "live_clob_fd_null_zero",
-	};
+	return null;
 }
 
 function decodeJsonStrArray(v: unknown): unknown[] | null {
@@ -1417,6 +1426,7 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 	if (pts.length === 0) {
 		return {
 			totalPnlUsd: null as number | null,
+			economicPnlUsd: null as number | null,
 			realizedPnlUsd: null as number | null,
 			unrealizedPnlUsd: null as number | null,
 			walletIncomeUsd: null as number | null,
@@ -1424,6 +1434,7 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 			takerRebateUsd: null as number | null,
 			rewardIncomeUsd: null as number | null,
 			feesRefundedUsd: null as number | null,
+			totalRebatesUsd: null as number | null,
 			rebateShareOfPnlPct: null as number | null,
 			startPnlUsd: null as number | null,
 			endPnlUsd: null as number | null,
@@ -1451,9 +1462,14 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 	const takerRebate = num(last.raw.taker_rebate);
 	const rewardIncome = num(last.raw.reward_income);
 	const feesRefunded = num(last.raw.fees_refunded);
-	const totalRebates = makerRebate + takerRebate + rewardIncome + walletIncome;
+	const totalRebates = Math.max(
+		walletIncome,
+		makerRebate + takerRebate + rewardIncome + feesRefunded,
+	);
+	const economicPnl = last.p + walletIncome;
 	return {
 		totalPnlUsd: r2(last.p),
+		economicPnlUsd: r2(economicPnl),
 		realizedPnlUsd: r2(realized),
 		unrealizedPnlUsd: r2(unrealized),
 		walletIncomeUsd: r2(walletIncome),
@@ -1461,7 +1477,9 @@ export function computeUserPnlSummary(points: readonly UserPnlPoint[]) {
 		takerRebateUsd: r2(takerRebate),
 		rewardIncomeUsd: r2(rewardIncome),
 		feesRefundedUsd: r2(feesRefunded),
-		rebateShareOfPnlPct: last.p > 0 ? r2((totalRebates / last.p) * 100) : null,
+		totalRebatesUsd: r2(totalRebates),
+		rebateShareOfPnlPct:
+			economicPnl > 0 ? r2((totalRebates / economicPnl) * 100) : null,
 		startPnlUsd: r2(first.p),
 		endPnlUsd: r2(last.p),
 		days: r2((last.t - first.t) / 86_400),
@@ -1499,6 +1517,118 @@ export function shouldAcceptTier2Backfill(
 	ct: { readonly truncated: boolean },
 ): boolean {
 	return !ca.truncated && !ct.truncated && ca.rows.length > 0;
+}
+
+export function resolveWalletFillRoleAndFee(inp: {
+	readonly inTakerSet: boolean;
+	readonly takerTruncated: boolean;
+	readonly price: number;
+	readonly fd: VenueFeeDescriptor;
+}): {
+	readonly role: "taker" | "maker" | "unverified";
+	readonly feePerShare: number | null;
+} {
+	if (inp.inTakerSet) {
+		return {
+			role: "taker",
+			feePerShare: computePolymarketPerShareFee(inp.price, inp.fd, "taker"),
+		};
+	}
+	if (inp.takerTruncated) {
+		return { role: "unverified", feePerShare: null };
+	}
+	return { role: "maker", feePerShare: 0 };
+}
+
+export function accumulateRestingCounterparties(inp: {
+	readonly takerPrints: readonly MarketTradePrint[];
+	readonly allPrints: readonly MarketTradePrint[];
+	readonly takerComplete: boolean;
+	readonly excludeWallet: string;
+	readonly target: Map<string, { notional: number; count: number }>;
+}): boolean {
+	if (!inp.takerComplete) return false;
+	const tCount = new Map<string, number>();
+	for (const p of inp.takerPrints) {
+		const k = `${p.txHash}:${p.wallet}:${p.tokenId}:${p.side}:${r4(p.rawPrice)}:${r4(p.rawSize)}`;
+		tCount.set(k, (tCount.get(k) ?? 0) + 1);
+	}
+	for (const p of inp.allPrints) {
+		const k = `${p.txHash}:${p.wallet}:${p.tokenId}:${p.side}:${r4(p.rawPrice)}:${r4(p.rawSize)}`;
+		const rem = tCount.get(k) ?? 0;
+		if (rem > 0) {
+			tCount.set(k, rem - 1);
+			continue;
+		}
+		if (!p.wallet || p.wallet === inp.excludeWallet) continue;
+		if (p.rawPrice < 0.2 || p.rawPrice > 0.95) continue;
+		const prev = inp.target.get(p.wallet) ?? {
+			notional: 0,
+			count: 0,
+		};
+		prev.notional += p.rawPrice * p.rawSize;
+		prev.count += 1;
+		inp.target.set(p.wallet, prev);
+	}
+	return true;
+}
+
+export function resolveOpeningStrikeFrom1mBars(
+	m1: readonly Kline[],
+	decisionStartMs: number,
+): number | null {
+	const idx = firstAtOrAfterIdx(m1, decisionStartMs, (b) => b.openMs);
+	const atOrAfter = m1[idx];
+	if (
+		atOrAfter &&
+		atOrAfter.openMs === decisionStartMs &&
+		Number.isFinite(atOrAfter.open) &&
+		atOrAfter.open > 0
+	) {
+		return atOrAfter.open;
+	}
+	const prev = idx > 0 ? m1[idx - 1] : undefined;
+	if (
+		prev &&
+		prev.openMs === decisionStartMs - MIN_MS &&
+		Number.isFinite(prev.close) &&
+		prev.close > 0
+	) {
+		return prev.close;
+	}
+	if (
+		atOrAfter &&
+		Math.abs(atOrAfter.openMs - decisionStartMs) <= MIN_MS &&
+		Number.isFinite(atOrAfter.open) &&
+		atOrAfter.open > 0
+	) {
+		return atOrAfter.open;
+	}
+	return null;
+}
+
+export function computeDevStrictCutoffMs(
+	markets: readonly Pick<
+		BacktestMarket,
+		"clusterId" | "decisionStartMs" | "endMs"
+	>[],
+	splitOfCluster: ReadonlyMap<string, "DEV" | "VAL" | "HOLDOUT">,
+): number {
+	const oosStarts = markets
+		.filter((m) => {
+			const sp = splitOfCluster.get(m.clusterId);
+			return sp === "VAL" || sp === "HOLDOUT";
+		})
+		.map((m) => m.decisionStartMs);
+	if (oosStarts.length > 0) {
+		return Math.min(...oosStarts);
+	}
+	return Math.max(
+		0,
+		...markets
+			.filter((m) => splitOfCluster.get(m.clusterId) === "DEV")
+			.map((m) => m.endMs),
+	);
 }
 
 export async function fetchPaginatedWallet<T>(
@@ -2186,7 +2316,7 @@ export function analyzeGo1000MidbandFill(inp: {
 	readonly fillPriceYes: number;
 	readonly shares: number;
 	readonly notionalUsd: number;
-	readonly feePerShare: number;
+	readonly feePerShare: number | null;
 	readonly settleYes: number | null;
 	readonly expiryAtMs: number;
 	readonly contract: ParsedForensicsContract | null;
@@ -2395,12 +2525,12 @@ export function analyzeGo1000MidbandFill(inp: {
 	const m60sFv = fvAtP60;
 	const m300sFv = fvAtP300;
 	const mSettle =
-		inp.settleYes !== null
+		inp.settleYes !== null && inp.feePerShare !== null
 			? r4(inp.sideYes * (inp.settleYes - inp.fillPriceYes) - inp.feePerShare)
 			: null;
 
 	let fiveTerm: FiveTermMarkout | null = null;
-	if (inp.settleYes !== null) {
+	if (inp.settleYes !== null && inp.feePerShare !== null) {
 		const midDec =
 			findTapePriceNear(inp.tapePrints, t0 - 1, 180_000, "before") ??
 			inp.fillPriceYes;
@@ -2614,13 +2744,17 @@ export function classifyPeerWallet(inp: {
 	readonly makerNotionalPct: number | null;
 	readonly midbandSharePct: number | null;
 	readonly rebateShareOfPnlPct: number | null;
+	readonly makerRoleVerified?: boolean;
 }): PeerClass {
 	if (inp.pnlUsd === null) return "UNPROVEN_PEER";
 	if (inp.pnlUsd <= 0) return "LOSING_COUNTERPARTY";
 	if (inp.rebateShareOfPnlPct !== null && inp.rebateShareOfPnlPct >= 50) {
 		return "REBATE_DEPENDENT";
 	}
-	if (inp.makerNotionalPct === null || inp.makerNotionalPct < 70) {
+	if (inp.makerRoleVerified === false || inp.makerNotionalPct === null) {
+		return "UNPROVEN_PEER";
+	}
+	if (inp.makerNotionalPct < 70) {
 		return "NET_TAKER_DISGUISED";
 	}
 	if (inp.midbandSharePct !== null && inp.midbandSharePct >= 40) {
@@ -3543,6 +3677,7 @@ async function runForensicsMode(
 		{ reg: FeeDateRegime; isMaker: boolean; size: number; notional: number }[]
 	>();
 
+	const trap13Verified = !trTakerRes.truncated;
 	for (const [cid, list] of tradesByCond) {
 		const tCounts = new Map(takerCountsByCond.get(cid) ?? []);
 		for (const t of list) {
@@ -3552,6 +3687,12 @@ async function runForensicsMode(
 			const px = num(t.price);
 			if (!tok || sz <= 0 || px <= 0) continue;
 			const ts = toTsSec(t.timestamp);
+			const pk = `${tok}:${cid}`;
+			if (side === "BUY" && ts > 0) {
+				const prev = posFirstBuyTs.get(pk);
+				if (prev === undefined || ts < prev) posFirstBuyTs.set(pk, ts);
+			}
+			if (!trap13Verified) continue;
 			const reg = classifyFeeDateRegime(ts);
 			const mk = tradeMatchKey(t);
 			const rem = tCounts.get(mk) ?? 0;
@@ -3559,11 +3700,6 @@ async function runForensicsMode(
 			if (rem > 0) {
 				isMaker = false;
 				tCounts.set(mk, rem - 1);
-			}
-			const pk = `${tok}:${cid}`;
-			if (side === "BUY" && ts > 0) {
-				const prev = posFirstBuyTs.get(pk);
-				if (prev === undefined || ts < prev) posFirstBuyTs.set(pk, ts);
 			}
 			const arr = posFillTrap13.get(pk);
 			const entry = { reg, isMaker, size: sz, notional: sz * px };
@@ -3730,6 +3866,7 @@ async function runForensicsMode(
 	>();
 	let gammaMissing = 0;
 	let sampleMissingCid: string | null = null;
+	let counterpartyDiffSkippedTruncated = 0;
 
 	const findExactGamma = (
 		raw: unknown,
@@ -3802,6 +3939,7 @@ async function runForensicsMode(
 
 			// Up to 4 pages taker_only=true + 1 page taker_only=false for resting makers
 			const takerPages: Array<Record<string, unknown>[]> = [];
+			let takerPagesComplete = false;
 			let cursor: string | null = null;
 			for (let pg = 0; pg < 4; pg += 1) {
 				if (timeLeft() <= 45_000) break;
@@ -3816,10 +3954,14 @@ async function runForensicsMode(
 					rec("trades"),
 					{ minGapMs: 75, maxConc: 4, maxRetries: 2 },
 				);
-				const rows = Array.isArray(page?.data) ? page.data : [];
+				if (page === null) break;
+				const rows = Array.isArray(page.data) ? page.data : [];
 				if (rows.length > 0) takerPages.push(rows);
 				const next = extractNextCursor(page);
-				if (!next || rows.length === 0) break;
+				if (!next || rows.length === 0) {
+					takerPagesComplete = true;
+					break;
+				}
 				cursor = next;
 			}
 			const allPage = await fetchJson<PaginatedV2<Record<string, unknown>>>(
@@ -3839,28 +3981,14 @@ async function runForensicsMode(
 			allCondTapeByCond.set(s.cid, allPrints);
 
 			// Multiset diff including wallet: all \ taker = resting maker counterparties
-			const tCount = new Map<string, number>();
-			for (const p of takerPrints) {
-				const k = `${p.txHash}:${p.wallet}:${p.tokenId}:${p.side}:${r4(p.rawPrice)}:${r4(p.rawSize)}`;
-				tCount.set(k, (tCount.get(k) ?? 0) + 1);
-			}
-			for (const p of allPrints) {
-				const k = `${p.txHash}:${p.wallet}:${p.tokenId}:${p.side}:${r4(p.rawPrice)}:${r4(p.rawSize)}`;
-				const rem = tCount.get(k) ?? 0;
-				if (rem > 0) {
-					tCount.set(k, rem - 1);
-					continue;
-				}
-				if (!p.wallet || p.wallet === opts.wallet) continue;
-				if (p.rawPrice < 0.2 || p.rawPrice > 0.95) continue;
-				const prev = counterpartyNotional.get(p.wallet) ?? {
-					notional: 0,
-					count: 0,
-				};
-				prev.notional += p.rawPrice * p.rawSize;
-				prev.count += 1;
-				counterpartyNotional.set(p.wallet, prev);
-			}
+			const diffed = accumulateRestingCounterparties({
+				takerPrints,
+				allPrints,
+				takerComplete: takerPagesComplete && allPage !== null,
+				excludeWallet: opts.wallet,
+				target: counterpartyNotional,
+			});
+			if (!diffed) counterpartyDiffSkippedTruncated += 1;
 		},
 		45_000,
 	);
@@ -4040,6 +4168,7 @@ async function runForensicsMode(
 	}
 
 	const analyzed: AnalyzedMidbandFill[] = [];
+	let unverifiedMakerFeeFills = 0;
 	for (const s of sampled) {
 		const meta = metaByCond.get(s.cid);
 		if (!meta) continue;
@@ -4066,15 +4195,7 @@ async function runForensicsMode(
 			strikeResolved === null &&
 			parsed.windowStartMs
 		) {
-			const idx = firstAtOrAfterIdx(
-				m1,
-				parsed.windowStartMs - 60_000,
-				(b) => b.openMs,
-			);
-			const bStart = m1[idx];
-			if (bStart && Math.abs(bStart.openMs - parsed.windowStartMs) <= 120_000) {
-				strikeResolved = bStart.open;
-			}
+			strikeResolved = resolveOpeningStrikeFrom1mBars(m1, parsed.windowStartMs);
 		}
 		const settleYes =
 			meta.settlePrices && meta.yesTokenId
@@ -4097,12 +4218,15 @@ async function runForensicsMode(
 			const fillPriceYes = isYesTok ? px : 1 - px;
 			const mk = tradeMatchKey(t);
 			const rem = tCounts.get(mk) ?? 0;
-			let isMaker = true;
-			if (rem > 0) {
-				isMaker = false;
-				tCounts.set(mk, rem - 1);
-			}
-			const feePs = isMaker ? 0 : computePolymarketPerShareFee(px, fd, "taker");
+			if (rem > 0) tCounts.set(mk, rem - 1);
+			const roleFee = resolveWalletFillRoleAndFee({
+				inTakerSet: rem > 0,
+				takerTruncated: trTakerRes.truncated,
+				price: px,
+				fd,
+			});
+			if (roleFee.role === "unverified") unverifiedMakerFeeFills += 1;
+			const feePs = roleFee.feePerShare;
 			const rv = computeCausalRvAt(rvBars, tsMs - 60_000);
 			const prof = buildDiurnalProfileCausal(rvBars, tsMs);
 			const diurnalMult =
@@ -4169,7 +4293,7 @@ async function runForensicsMode(
 				fetchPaginatedWallet<TradeRowV2>(
 					`${DATA_API}/v2/trades`,
 					{ user: pw, taker_only: "true" },
-					2,
+					4,
 					rec("peers"),
 					{ minRemainMs: 15_000 },
 				),
@@ -4189,10 +4313,14 @@ async function runForensicsMode(
 			const pCurve = computeUserPnlSummary(pnlPeer?.data?.points ?? []);
 			const allP = dedupeTradePages(trAllP.pages);
 			const takP = dedupeTradePages(trTakP.pages);
+			const tradesTruncated = trAllP.truncated || trTakP.truncated;
+			const makerRoleVerified = !trTakP.truncated && allP.length > 0;
 			const tMap = new Map<string, number>();
-			for (const t of takP) {
-				const k = tradeMatchKey(t);
-				tMap.set(k, (tMap.get(k) ?? 0) + 1);
+			if (makerRoleVerified) {
+				for (const t of takP) {
+					const k = tradeMatchKey(t);
+					tMap.set(k, (tMap.get(k) ?? 0) + 1);
+				}
 			}
 			const acc = emptyTrap13();
 			let midNot = 0;
@@ -4204,6 +4332,7 @@ async function runForensicsMode(
 				const n = px * sz;
 				totNot += n;
 				if (px >= 0.2 && px <= 0.95) midNot += n;
+				if (!makerRoleVerified) continue;
 				const k = tradeMatchKey(t);
 				const rem = tMap.get(k) ?? 0;
 				if (rem > 0) {
@@ -4240,16 +4369,24 @@ async function runForensicsMode(
 				[...famSet.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown";
 			const peerClass = classifyPeerWallet({
 				wallet: pw,
-				pnlUsd: pCurve.totalPnlUsd,
+				pnlUsd: pCurve.economicPnlUsd,
 				makerNotionalPct: tr13.makerNotionalPct,
 				midbandSharePct: midShare,
 				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
+				makerRoleVerified,
 			});
 			e0Peers.push({
 				wallet: pw,
-				pnlUsd: pCurve.totalPnlUsd,
+				pnlUsd: pCurve.economicPnlUsd,
+				economicPnlUsd: pCurve.economicPnlUsd,
+				positionPnlUsd: pCurve.totalPnlUsd,
+				walletIncomeUsd: pCurve.walletIncomeUsd,
 				rebateShareOfPnlPct: pCurve.rebateShareOfPnlPct,
 				days: pCurve.days,
+				tradesTruncated,
+				tradesAllTruncated: trAllP.truncated,
+				tradesTakerTruncated: trTakP.truncated,
+				makerRoleVerified,
 				makerCountPct: tr13.makerCountPct,
 				makerSharePct: tr13.makerSharePct,
 				makerNotionalPct: tr13.makerNotionalPct,
@@ -4352,6 +4489,7 @@ async function runForensicsMode(
 			tradesAll: trAllRes.truncated,
 			tradesTaker: trTakerRes.truncated,
 		},
+		trap13Verified,
 		counts: {
 			positionsTotal: positions.length,
 			midbandPositions: midbandPositions.length,
@@ -4364,6 +4502,8 @@ async function runForensicsMode(
 			sampleMissingCid,
 			condsWithTape: tapeByCond.size,
 			counterpartiesFound: counterpartyNotional.size,
+			counterpartyDiffSkippedTruncated,
+			unverifiedMakerFeeFills,
 			s1BarsBtc: s1BySym.get("BTCUSDT")?.length ?? 0,
 			s1BarsEth: s1BySym.get("ETHUSDT")?.length ?? 0,
 			m1BarsBtc: m1BySym.get("BTCUSDT")?.length ?? 0,
@@ -4842,17 +4982,11 @@ async function runBacktestMode(
 			let strike = pm.strike;
 			if (strike === null) {
 				const m1 = m1BySym.get(pm.symbol) ?? [];
-				const idx = firstAtOrAfterIdx(
-					m1,
-					pm.decisionStartMs - MIN_MS,
-					(b) => b.openMs,
-				);
-				const bar = m1[idx];
-				if (!bar || Math.abs(bar.openMs - pm.decisionStartMs) > 2 * MIN_MS) {
+				strike = resolveOpeningStrikeFrom1mBars(m1, pm.decisionStartMs);
+				if (strike === null) {
 					excludedMissingStrike += 1;
 					return;
 				}
-				strike = bar.open;
 				if (pm.descStrikeHint !== null && pm.descStrikeHint > 0) {
 					strikeParityChecked += 1;
 					if (
@@ -4947,12 +5081,7 @@ async function runBacktestMode(
 		if (arr) arr.push(m);
 		else marketsByCluster.set(m.clusterId, [m]);
 	}
-	const devStrictCutoffMs = Math.max(
-		0,
-		...markets
-			.filter((m) => splitOfCluster.get(m.clusterId) === "DEV")
-			.map((m) => m.endMs),
-	);
+	const devStrictCutoffMs = computeDevStrictCutoffMs(markets, splitOfCluster);
 
 	// Helper: causal pricing function parametrized by volScale + optional Platt logit cal
 	const makePricer = (
