@@ -237,6 +237,14 @@ async function main() {
 		"algorithms",
 		"rewards-maker",
 	);
+	const metarLockReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"metar-lock",
+	);
 	const rewardsRankerReal = path.join(
 		repoReal,
 		"app",
@@ -254,6 +262,15 @@ async function main() {
 		"algorithms",
 		"selectors",
 		"market-classifier",
+	);
+	const metarWeatherRankerReal = path.join(
+		repoReal,
+		"app",
+		"src",
+		"features",
+		"algorithms",
+		"selectors",
+		"metar-weather-ranker",
 	);
 	const contractReal = path.join(
 		repoReal,
@@ -320,11 +337,15 @@ async function main() {
 				const fromRewardsMaker = impReal.startsWith(
 					rewardsMakerReal + path.sep,
 				);
+				const fromMetarLock = impReal.startsWith(metarLockReal + path.sep);
 				const fromRewardsRanker = impReal.startsWith(
 					rewardsRankerReal + path.sep,
 				);
 				const fromMarketClassifier = impReal.startsWith(
 					marketClassifierReal + path.sep,
+				);
+				const fromMetarWeatherRanker = impReal.startsWith(
+					metarWeatherRankerReal + path.sep,
 				);
 				const fromZod = impReal.startsWith(zodReal + path.sep);
 
@@ -338,6 +359,11 @@ async function main() {
 					if (fromMarketClassifier) {
 						return policyError(
 							`market-classifier disallowed zod import: ${spec}`,
+						);
+					}
+					if (fromMetarWeatherRanker) {
+						return policyError(
+							`metar-weather-ranker disallowed zod import: ${spec}`,
 						);
 					}
 					const resolvedZod = await build.resolve(spec, {
@@ -379,6 +405,9 @@ async function main() {
 							`rewards-maker disallowed builtin import: ${spec}`,
 						);
 					}
+					if (fromMetarLock) {
+						return policyError(`metar-lock disallowed builtin import: ${spec}`);
+					}
 					if (fromRewardsRanker) {
 						return policyError(
 							`rewards-ranker disallowed builtin import: ${spec}`,
@@ -387,6 +416,11 @@ async function main() {
 					if (fromMarketClassifier) {
 						return policyError(
 							`market-classifier disallowed builtin import: ${spec}`,
+						);
+					}
+					if (fromMetarWeatherRanker) {
+						return policyError(
+							`metar-weather-ranker disallowed builtin import: ${spec}`,
 						);
 					}
 					return {
@@ -439,6 +473,14 @@ async function main() {
 							`rewards-maker import escapes allowlist: ${spec}`,
 						);
 					}
+				} else if (fromMetarLock) {
+					if (
+						!targetReal.startsWith(metarLockReal + path.sep) &&
+						targetReal !== contractReal &&
+						targetReal !== marketTracePositionReal
+					) {
+						return policyError(`metar-lock import escapes allowlist: ${spec}`);
+					}
 				} else if (fromRewardsRanker) {
 					if (
 						!targetReal.startsWith(rewardsRankerReal + path.sep) &&
@@ -452,6 +494,12 @@ async function main() {
 					if (!targetReal.startsWith(marketClassifierReal + path.sep)) {
 						return policyError(
 							`market-classifier import escapes allowlist: ${spec}`,
+						);
+					}
+				} else if (fromMetarWeatherRanker) {
+					if (!targetReal.startsWith(metarWeatherRankerReal + path.sep)) {
+						return policyError(
+							`metar-weather-ranker import escapes allowlist: ${spec}`,
 						);
 					}
 				} else if (fromZod) {

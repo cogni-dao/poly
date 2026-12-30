@@ -33,11 +33,13 @@ CANDIDATE_PATCH_PREFIX = "app/src/features/algorithms/market-maker/"
 CANDIDATE_PATCH_PREFIXES = (
     "app/src/features/algorithms/market-maker/",
     "app/src/features/algorithms/rewards-maker/",
+    "app/src/features/algorithms/metar-lock/",
     "app/src/features/algorithms/selectors/rewards-ranker/",
+    "app/src/features/algorithms/selectors/metar-weather-ranker/",
 )
 CANDIDATE_PATCH_ALLOWED_DESC = ", ".join(CANDIDATE_PATCH_PREFIXES)
 CANDIDATE_PATCH_PATH_RE = re.compile(
-    r"^app/src/features/algorithms/(?:market-maker|rewards-maker|selectors/rewards-ranker)/[A-Za-z0-9._/-]+$"
+    r"^app/src/features/algorithms/(?:market-maker|rewards-maker|metar-lock|selectors/rewards-ranker|selectors/metar-weather-ranker)/[A-Za-z0-9._/-]+$"
 )
 DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
 HUNK_HEADER_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")

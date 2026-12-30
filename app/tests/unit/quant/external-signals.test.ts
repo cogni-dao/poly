@@ -12,6 +12,7 @@ import {
 	AWC_METAR_STREAM_KEY,
 	createExternalSignalCursor,
 	createKalshiOrderbookTimeline,
+	createMetarObsTimeline,
 	createMetarWeatherTimeline,
 	KALSHI_ORDERBOOK_STREAM_KEY,
 } from "../../../../scripts/quant/external-signals";
@@ -571,5 +572,213 @@ describe("external-signals Kalshi orderbook timeline", () => {
 		expect(s3?.observedAtMs).toBe(3_000);
 		expect(s3?.receivedAtMs).toBe(3_000);
 		expect(s3?.sigmaModel).toBeNull();
+	});
+});
+
+describe("external-signals raw PIT METAR obs timeline (task.1791071430)", () => {
+	const dayStart = Date.parse("2026-12-26T05:00:00Z");
+	const dayEnd = Date.parse("2026-12-27T05:00:00Z");
+
+	it("enforces atMs/obsAtMs <= nowMs, preserves SPECI, dedupes routine to lowest temp, and drops null obsTimeMs", () => {
+		const obs1 = Date.parse("2026-12-26T16:51:00Z");
+		const obs2 = Date.parse("2026-12-26T17:51:00Z");
+		const speciObs = Date.parse("2026-12-26T17:55:00Z");
+		const timeline = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: {
+				klga: [
+					{
+						atMs: obs1 + 30_000,
+						obsTimeMs: null,
+						payload: {
+							icao_id: "KLGA",
+							temp_c: 9.0,
+							raw_ob: "KLGA 261651Z 09/00",
+						},
+					},
+					{
+						atMs: obs1 + 60_000,
+						obsTimeMs: dayStart - 60_000,
+						payload: {
+							icao_id: "KLGA",
+							temp_c: 15.0,
+							raw_ob: "KLGA 260459Z 15/00 RMK T01500000",
+						},
+					},
+					{
+						atMs: obs1 + 60_000,
+						obsTimeMs: obs1,
+						payload: {
+							icao_id: "KLGA",
+							temp_c: 6.0,
+							raw_ob: "KLGA 261651Z 06/00 RMK T00600000",
+						},
+					},
+					{
+						atMs: obs1 + 120_000,
+						obsTimeMs: obs1,
+						payload: {
+							icao_id: "KLGA",
+							temp_c: 5.5,
+							raw_ob: "KLGA 261651Z 05/00 RMK T00550000",
+						},
+					},
+					{
+						atMs: obs2 + 30_000,
+						obsTimeMs: obs2,
+						payload: {
+							icao_id: "KLGA",
+							temp_c: 7.0,
+							raw_ob: "KLGA 261751Z 07/00 RMK T00700000",
+						},
+					},
+					{
+						atMs: speciObs + 10_000,
+						obsTimeMs: speciObs,
+						payload: {
+							icao_id: "KLGA",
+							metar_type: "SPECI",
+							temp_c: 12.0,
+							raw_ob: "SPECI KLGA 261755Z 12/00 RMK T01200000",
+						},
+					},
+				],
+			},
+		});
+
+		expect(timeline.hasEvents).toBe(true);
+		expect(
+			timeline.snapshotAt("KLGA", dayStart, dayEnd, obs1 + 59_999),
+		).toEqual({
+			metarObs: [],
+			metarReceiptAtMs: null,
+		});
+		expect(
+			timeline.snapshotAt("KLGA", dayStart, dayEnd, obs1 + 60_000),
+		).toEqual({
+			metarObs: [{ obsAtMs: obs1, tempC: 6, isSpeci: false }],
+			metarReceiptAtMs: obs1 + 60_000,
+		});
+		const afterSpeci = timeline.snapshotAt(
+			"KLGA",
+			dayStart,
+			dayEnd,
+			speciObs + 10_000,
+		);
+		expect(afterSpeci.metarReceiptAtMs).toBe(speciObs + 10_000);
+		expect(afterSpeci.metarObs).toEqual([
+			{ obsAtMs: obs1, tempC: 5.5, isSpeci: false },
+			{ obsAtMs: obs2, tempC: 7, isSpeci: false },
+			{ obsAtMs: speciObs, tempC: 12, isSpeci: true },
+		]);
+		expect(
+			timeline.snapshotAt("ZZZZ", dayStart, dayEnd, speciObs + 10_000),
+		).toEqual({
+			metarObs: [],
+			metarReceiptAtMs: null,
+		});
+	});
+
+	it("tags untagged off-cadence records as SPECI on fixed-cadence stations while preserving MMMX jitter", () => {
+		const fixedEvents = [];
+		for (let h = 0; h < 6; h += 1) {
+			const t20 = dayStart + h * 3_600_000 + 20 * 60_000;
+			const t50 = dayStart + h * 3_600_000 + 50 * 60_000;
+			fixedEvents.push(
+				{
+					atMs: t20 + 5_000,
+					obsTimeMs: t20,
+					payload: {
+						icao_id: "LTFM",
+						metar_type: "METAR",
+						raw_ob: "LTFM 260020Z 10/05",
+					},
+				},
+				{
+					atMs: t50 + 5_000,
+					obsTimeMs: t50,
+					payload: {
+						icao_id: "LTFM",
+						metar_type: "METAR",
+						raw_ob: "LTFM 260050Z 11/05",
+					},
+				},
+			);
+		}
+		const offCad = dayStart + 2 * 3_600_000 + 37 * 60_000;
+		fixedEvents.push({
+			atMs: offCad + 5_000,
+			obsTimeMs: offCad,
+			payload: {
+				icao_id: "LTFM",
+				metar_type: "METAR",
+				raw_ob: "LTFM 260237Z 19/05",
+			},
+		});
+
+		const mmmxMins = [45, 40, 42, 43, 41, 44, 50, 48, 46, 47, 49, 51];
+		const mmmxEvents = mmmxMins.map((m, i) => {
+			const t = dayStart + i * 3_600_000 + m * 60_000;
+			return {
+				atMs: t + 5_000,
+				obsTimeMs: t,
+				payload: {
+					icao_id: "MMMX",
+					metar_type: "METAR",
+					raw_ob: `MMMX 2600${m}Z ${m === 48 ? 24 : 20}/05`,
+				},
+			};
+		});
+
+		const tl = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: { LTFM: fixedEvents, MMMX: mmmxEvents },
+		});
+		const ltfm = tl.snapshotAt("LTFM", dayStart, dayEnd, dayEnd);
+		const offItem = ltfm.metarObs.find((o) => o.obsAtMs === offCad);
+		expect(offItem?.isSpeci).toBe(true);
+		expect(ltfm.metarObs.filter((o) => !o.isSpeci)).toHaveLength(12);
+
+		const mmmx = tl.snapshotAt("MMMX", dayStart, dayEnd, dayEnd);
+		expect(mmmx.metarObs).toHaveLength(12);
+		expect(mmmx.metarObs.every((o) => !o.isSpeci)).toBe(true);
+	});
+
+	it("bounds >96 observations while retaining observedHigh, confirmation obs, tail, and latest SPECI", () => {
+		const events = [];
+		const base = dayStart;
+		for (let i = 0; i < 110; i += 1) {
+			const t = base + i * 60_000;
+			const temp = i === 10 ? 22 : i === 11 ? 21 : 10;
+			events.push({
+				atMs: t + 1_000,
+				obsTimeMs: t,
+				payload: { icao_id: "KLGA", metar_type: "METAR", temp_c: temp },
+			});
+		}
+		const latestSpeciMs = base + 111 * 60_000;
+		events.push({
+			atMs: latestSpeciMs + 1_000,
+			obsTimeMs: latestSpeciMs,
+			payload: { icao_id: "KLGA", metar_type: "SPECI", temp_c: 11 },
+		});
+		const tl = createMetarObsTimeline({
+			[AWC_METAR_STREAM_KEY]: { KLGA: events },
+		});
+		const snap = tl.snapshotAt("KLGA", dayStart, dayEnd, latestSpeciMs + 1_000);
+		expect(snap.metarObs).toHaveLength(96);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === base + 10 * 60_000 && o.tempC === 22,
+			),
+		).toBe(true);
+		expect(
+			snap.metarObs.some(
+				(o) => o.obsAtMs === base + 11 * 60_000 && o.tempC === 21,
+			),
+		).toBe(true);
+		expect(snap.metarObs[snap.metarObs.length - 1]).toEqual({
+			obsAtMs: latestSpeciMs,
+			tempC: 11,
+			isSpeci: true,
+		});
 	});
 });

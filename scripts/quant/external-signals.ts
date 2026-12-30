@@ -15,6 +15,8 @@
 
 import {
 	computeRoutineMetarHigh,
+	detectFixedCadenceMinutes,
+	parseMetarTempTenthsC,
 	type RawMetarRecord,
 	type WeatherFloorState,
 	type WeatherMarketSpec,
@@ -202,6 +204,227 @@ export function createMetarWeatherTimeline(
 				bracketMaxInclusive: spec.bracketMaxInclusive,
 				observedHigh: cached.monotonicHigh,
 				observedAtMs: cached.observedAtMs,
+			};
+		},
+	};
+}
+
+const MAX_METAR_OBS_COUNT_BOUND = 96;
+const SPECI_PREFIX_RE = /^\s*SPECI\b/i;
+
+export interface MetarObsEntryLike {
+	readonly obsAtMs: number;
+	readonly tempC: number;
+	readonly isSpeci: boolean;
+}
+
+export interface MetarObsSnapshot {
+	readonly metarObs: readonly MetarObsEntryLike[];
+	readonly metarReceiptAtMs: number | null;
+}
+
+export interface MetarObsTimeline {
+	readonly streamKey: typeof AWC_METAR_STREAM_KEY;
+	readonly hasEvents: boolean;
+	snapshotAt(
+		icao: string,
+		dayStartUtcMs: number,
+		dayEndUtcMs: number,
+		nowMs: number,
+	): MetarObsSnapshot;
+}
+
+interface RawMetarObsEntry {
+	readonly atMs: number;
+	readonly obsAtMs: number;
+	readonly tempC: number;
+	readonly explicitSpeci: boolean;
+	readonly rawRecord: RawMetarRecord;
+}
+
+interface MetarObsStationState {
+	readonly cursor: ExternalSignalCursor<MetarPayload>;
+	readonly entries: RawMetarObsEntry[];
+}
+
+function isExplicitSpeciRecord(rec: RawMetarRecord): boolean {
+	if (rec.metarType?.trim().toUpperCase() === "SPECI") return true;
+	const rawOb = rec.rawOb ?? "";
+	return rawOb.length > 0 && SPECI_PREFIX_RE.test(rawOb);
+}
+
+function boundMetarObs(
+	routineSorted: readonly MetarObsEntryLike[],
+	speciSorted: readonly MetarObsEntryLike[],
+): MetarObsEntryLike[] {
+	const total = routineSorted.length + speciSorted.length;
+	if (total <= MAX_METAR_OBS_COUNT_BOUND) {
+		return [...routineSorted, ...speciSorted].sort(
+			(a, b) => a.obsAtMs - b.obsAtMs || Number(a.isSpeci) - Number(b.isSpeci),
+		);
+	}
+
+	const keepSpeci: MetarObsEntryLike[] = [];
+	const keepRoutine: MetarObsEntryLike[] = [];
+
+	if (routineSorted.length <= MAX_METAR_OBS_COUNT_BOUND) {
+		keepRoutine.push(...routineSorted);
+		const room = MAX_METAR_OBS_COUNT_BOUND - keepRoutine.length;
+		if (room > 0 && speciSorted.length > 0) {
+			keepSpeci.push(...speciSorted.slice(-room));
+		}
+	} else {
+		// Reserve latest SPECI only if it is at least as new as the latest routine obs so latestObsIsSpeci stays honest.
+		const latestRoutine = routineSorted[routineSorted.length - 1];
+		const latestSpeci = speciSorted[speciSorted.length - 1];
+		if (
+			latestSpeci &&
+			(!latestRoutine || latestSpeci.obsAtMs >= latestRoutine.obsAtMs)
+		) {
+			keepSpeci.push(latestSpeci);
+		}
+		const maxRoutine = MAX_METAR_OBS_COUNT_BOUND - keepSpeci.length;
+
+		// Preserve observedHigh and its next confirmation obs (so >5.0C glitch filter in plan.ts keeps confirmed jumps).
+		let peakIdx = 0;
+		for (let i = 1; i < routineSorted.length; i += 1) {
+			const cur = routineSorted[i] as MetarObsEntryLike;
+			const best = routineSorted[peakIdx] as MetarObsEntryLike;
+			if (cur.tempC > best.tempC) peakIdx = i;
+		}
+		const selected = new Set<number>([peakIdx]);
+		if (peakIdx + 1 < routineSorted.length) {
+			selected.add(peakIdx + 1);
+		}
+		for (
+			let i = routineSorted.length - 1;
+			i >= 0 && selected.size < maxRoutine;
+			i -= 1
+		) {
+			selected.add(i);
+		}
+		for (const idx of [...selected].sort((a, b) => a - b)) {
+			keepRoutine.push(routineSorted[idx] as MetarObsEntryLike);
+		}
+	}
+
+	return [...keepRoutine, ...keepSpeci].sort(
+		(a, b) => a.obsAtMs - b.obsAtMs || Number(a.isSpeci) - Number(b.isSpeci),
+	);
+}
+
+/**
+ * Adapts raw `awc_metar:metar_obs` markers into strictly causal, bounded
+ * `metarObs[]` snapshots (`<= 96`) for `poly.metar-lock`. Preserves explicit
+ * `SPECI` records and tags off-cadence reports on fixed-cadence stations.
+ */
+export function createMetarObsTimeline(
+	externalSignals: ExternalSignalMap | undefined | null,
+): MetarObsTimeline {
+	const stream = externalSignals?.[AWC_METAR_STREAM_KEY] as
+		| Readonly<Record<string, readonly ExternalSignalEvent<MetarPayload>[]>>
+		| undefined;
+	const byIcao = new Map<string, MetarObsStationState>();
+
+	if (stream) {
+		for (const [rawIcao, events] of Object.entries(stream)) {
+			if (!Array.isArray(events) || events.length === 0) continue;
+			const icao = rawIcao.trim().toUpperCase();
+			if (!icao) continue;
+			const sorted = [...events].sort((a, b) => a.atMs - b.atMs);
+			byIcao.set(icao, {
+				cursor: createExternalSignalCursor(sorted),
+				entries: [],
+			});
+		}
+	}
+
+	return {
+		streamKey: AWC_METAR_STREAM_KEY,
+		hasEvents: byIcao.size > 0,
+		snapshotAt(
+			icao: string,
+			dayStartUtcMs: number,
+			dayEndUtcMs: number,
+			nowMs: number,
+		): MetarObsSnapshot {
+			const state = byIcao.get(icao.trim().toUpperCase());
+			if (!state) return { metarObs: [], metarReceiptAtMs: null };
+
+			const fresh = state.cursor.drainUntil(nowMs);
+			for (const ev of fresh) {
+				if (
+					!Number.isFinite(ev.atMs) ||
+					typeof ev.obsTimeMs !== "number" ||
+					!Number.isFinite(ev.obsTimeMs) ||
+					ev.obsTimeMs <= 0
+				) {
+					continue;
+				}
+				const rawRecord = toRawMetarRecord(ev);
+				const tenthsC = parseMetarTempTenthsC(rawRecord);
+				if (tenthsC === null) continue;
+				state.entries.push({
+					atMs: ev.atMs,
+					obsAtMs: ev.obsTimeMs,
+					tempC: tenthsC / 10,
+					explicitSpeci: isExplicitSpeciRecord(rawRecord),
+					rawRecord,
+				});
+			}
+
+			if (state.entries.length === 0) {
+				return { metarObs: [], metarReceiptAtMs: null };
+			}
+
+			// Run cadence detection over ALL causal records seen up to nowMs (incl. cold backfill), using epoch seconds.
+			const cadenceMinutes = detectFixedCadenceMinutes(
+				state.entries.map((e) => e.rawRecord),
+			);
+
+			const routineByObs = new Map<number, number>();
+			const speciByObs = new Map<number, number>();
+			let maxReceiptAtMs: number | null = null;
+
+			for (const e of state.entries) {
+				if (
+					e.obsAtMs < dayStartUtcMs ||
+					e.obsAtMs >= dayEndUtcMs ||
+					e.obsAtMs > nowMs
+				) {
+					continue;
+				}
+				if (maxReceiptAtMs === null || e.atMs > maxReceiptAtMs) {
+					maxReceiptAtMs = e.atMs;
+				}
+				const utcMin = ((Math.floor(e.obsAtMs / 60_000) % 60) + 60) % 60;
+				const isSpeci =
+					e.explicitSpeci ||
+					(cadenceMinutes !== null && !cadenceMinutes.has(utcMin));
+				if (isSpeci) {
+					speciByObs.set(e.obsAtMs, e.tempC);
+				} else {
+					const prev = routineByObs.get(e.obsAtMs);
+					if (prev === undefined || e.tempC < prev) {
+						routineByObs.set(e.obsAtMs, e.tempC);
+					}
+				}
+			}
+
+			if (routineByObs.size === 0 && speciByObs.size === 0) {
+				return { metarObs: [], metarReceiptAtMs: null };
+			}
+
+			const routineSorted: MetarObsEntryLike[] = [...routineByObs.entries()]
+				.sort(([a], [b]) => a - b)
+				.map(([obsAtMs, tempC]) => ({ obsAtMs, tempC, isSpeci: false }));
+			const speciSorted: MetarObsEntryLike[] = [...speciByObs.entries()]
+				.sort(([a], [b]) => a - b)
+				.map(([obsAtMs, tempC]) => ({ obsAtMs, tempC, isSpeci: true }));
+
+			return {
+				metarObs: boundMetarObs(routineSorted, speciSorted),
+				metarReceiptAtMs: maxReceiptAtMs,
 			};
 		},
 	};

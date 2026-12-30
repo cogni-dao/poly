@@ -16,7 +16,10 @@
  */
 
 import {
+	getVerifiedIcaoUtcOffsetMin,
+	parseWeatherFullMarketSpec,
 	parseWeatherMarketSpec,
+	type WeatherFullMarketSpec,
 	type WeatherMarketSpec,
 } from "../../app/src/adapters/server/market-data/metar-weather-parser";
 import type {
@@ -43,12 +46,21 @@ import {
 	staleOwnedV3Bids,
 } from "../../app/src/features/algorithms/market-maker/v3-intelligent";
 import {
+	type MetarLockBookTop,
+	type MetarLockConfig,
+	type MetarLockOpenOrder,
+	planMetarLockOrders,
+} from "../../app/src/features/algorithms/metar-lock/planner/plan";
+import {
 	planRewardsMakerQuotes,
 	type RewardsMakerConfig,
 	type RewardsMakerOpenOrder,
 } from "../../app/src/features/algorithms/rewards-maker/planner/plan";
 import {
 	classifyMarket,
+	type MetarWeatherCandidateInput,
+	type MetarWeatherHeldMarket,
+	type MetarWeatherRankerVersion,
 	type RewardsBookLevel,
 	type RewardsCandidateCategory,
 	type RewardsCandidateInput,
@@ -56,7 +68,9 @@ import {
 	type RewardsPricePoint,
 	type RewardsRankerVersion,
 	type RewardsRankResult,
+	rankMetarWeatherAtVersion,
 	rankRewardsAtVersion,
+	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
 	selectRewardsSeedsAtVersion,
 } from "../../app/src/features/algorithms/selectors";
@@ -75,6 +89,7 @@ import {
 } from "../../app/src/features/trading/merge-lot-reduction";
 import {
 	createKalshiOrderbookTimeline,
+	createMetarObsTimeline,
 	createMetarWeatherTimeline,
 	type ExternalSignalMap,
 	type KalshiExternalFairSample,
@@ -90,7 +105,10 @@ import {
 	type ReplayResult,
 	replayWarnings,
 } from "./planner-replay-lib";
-import type { RewardsSelectorReplayConfig } from "./replay-config";
+import type {
+	MetarSelectorReplayConfig,
+	RewardsSelectorReplayConfig,
+} from "./replay-config";
 import {
 	finalizeDailyRewards,
 	mergeDailyGrossRewards,
@@ -164,7 +182,7 @@ export function createCatalogStreamingFeatureTracker(
 
 /** True when a resolved config opts into converged `market-maker` `rewardsBand`. */
 export function armHasRewardsBand(
-	config: MarketMakerConfig | RewardsMakerConfig,
+	config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig,
 ): boolean {
 	return (
 		typeof config === "object" &&
@@ -822,15 +840,26 @@ export function createHttpCatalogReplayClient(
 
 export type CatalogAlgorithmId =
 	| "poly.market-maker.two-sided"
-	| "poly.rewards-maker";
+	| "poly.rewards-maker"
+	| "poly.metar-lock";
 
 export interface CatalogArmSpec {
 	readonly spec: string;
-	readonly config: MarketMakerConfig | RewardsMakerConfig;
+	readonly config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig;
 	readonly hash: string;
 	readonly overrides?: Readonly<Record<string, unknown>>;
 	readonly accountId?: string;
 	readonly rewardsSelector?: RewardsSelectorReplayConfig;
+	readonly metarSelector?: MetarSelectorReplayConfig | null;
+}
+
+export interface CatalogArmMetarSelectorSummary {
+	readonly version: string;
+	readonly maxMarkets: number | null;
+	readonly evaluations: number;
+	readonly uniqueAdmittedMarkets: number;
+	readonly totalAdmittedMarketMinutes: number;
+	readonly excludedByReason: Readonly<Record<string, number>>;
 }
 
 export interface CatalogArmRewardsSelectorSummary {
@@ -886,6 +915,10 @@ export interface CatalogReplayOptions {
 	readonly resolveRewardsSelector?: (
 		version: string | undefined,
 	) => RewardsRankerVersion | null;
+	/** Optional metar-weather selector version resolver (defaults to `resolveMetarWeatherRankerVersion`). */
+	readonly resolveMetarSelector?: (
+		version: string | undefined,
+	) => MetarWeatherRankerVersion | null;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -941,6 +974,8 @@ export interface CatalogArmResult {
 	readonly dailyGrossRewardsByUtcDay?: Readonly<Record<string, number>>;
 	/** Optional per-arm rewards-ranker selector replay telemetry (CLI `--json-out`; omitted when unused). */
 	readonly rewardsSelector?: CatalogArmRewardsSelectorSummary;
+	/** Optional per-arm metar-weather-ranker selector replay telemetry (omitted when unused). */
+	readonly metarSelector?: CatalogArmMetarSelectorSummary;
 	/** Optional post-only SELL and taker FOK telemetry (omitted when zero/unused). */
 	readonly sellProceedsUsdc?: number;
 	readonly realizedSellPnlUsdc?: number;
@@ -1561,6 +1596,41 @@ export function mergeCatalogReplayReports(
 			};
 		}
 
+		const metarSelectorShards = armShards
+			.map((a) => a.metarSelector)
+			.filter((s): s is CatalogArmMetarSelectorSummary => s !== undefined);
+		let metarSelectorFields: Partial<Pick<CatalogArmResult, "metarSelector">> =
+			{};
+		if (metarSelectorShards.length > 0) {
+			const firstMetarSel =
+				metarSelectorShards[0] as CatalogArmMetarSelectorSummary;
+			if (firstMetarSel.maxMarkets !== null && shards.length > 1) {
+				pushWarn(
+					`arm ${ref.spec} (${ref.accountId}) applied metarSelectorMaxMarkets=${firstMetarSel.maxMarkets} per shard across ${shards.length} shards (global top-K is not pooled across shards)`,
+				);
+			}
+			metarSelectorFields = {
+				metarSelector: {
+					version: firstMetarSel.version,
+					maxMarkets: firstMetarSel.maxMarkets,
+					evaluations: Math.max(
+						...metarSelectorShards.map((s) => s.evaluations),
+					),
+					uniqueAdmittedMarkets: metarSelectorShards.reduce(
+						(acc, s) => acc + s.uniqueAdmittedMarkets,
+						0,
+					),
+					totalAdmittedMarketMinutes: metarSelectorShards.reduce(
+						(acc, s) => acc + s.totalAdmittedMarketMinutes,
+						0,
+					),
+					excludedByReason: sumNumberMaps(
+						metarSelectorShards.map((s) => s.excludedByReason),
+					),
+				},
+			};
+		}
+
 		const sellProceedsUsdc = armShards.reduce(
 			(acc, a) => acc + (a.sellProceedsUsdc ?? 0),
 			0,
@@ -1674,6 +1744,7 @@ export function mergeCatalogReplayReports(
 			...rewardsFields,
 			...simMergeFields,
 			...rewardsSelectorFields,
+			...metarSelectorFields,
 			...sellTakeFields,
 		});
 	}
@@ -1843,11 +1914,21 @@ interface ArmRewardsSelectorState {
 	excludedByReason: Map<string, number>;
 }
 
+interface ArmMetarSelectorState {
+	readonly resolved: MetarWeatherRankerVersion;
+	readonly maxMarkets: number | null;
+	admittedIds: Set<string>;
+	evaluations: number;
+	uniqueAdmitted: Set<string>;
+	totalAdmittedMarketMinutes: number;
+	excludedByReason: Map<string, number>;
+}
+
 interface ArmState {
 	readonly accountId: string;
 	readonly spec: string;
 	readonly hash: string;
-	readonly config: MarketMakerConfig | RewardsMakerConfig;
+	readonly config: MarketMakerConfig | RewardsMakerConfig | MetarLockConfig;
 	hasInteracted: boolean;
 	faulted: boolean;
 	gapUnknown: boolean;
@@ -1872,6 +1953,8 @@ interface ArmState {
 	scoringMinutes: number;
 	quotedMinutes: number;
 	selectorState: ArmRewardsSelectorState | null;
+	metarSelectorState: ArmMetarSelectorState | null;
+	metarEnteredMarkets: Set<string>;
 	sellFillsCount: number;
 	sellsRefusedInsufficientInventory: number;
 	sellOverfillAnomalies: number;
@@ -2435,11 +2518,15 @@ export async function runCatalogReplay(
 	}
 
 	const isRewardsMaker = options.algorithmId === "poly.rewards-maker";
+	const isMetarLock = options.algorithmId === "poly.metar-lock";
 	const resolveSelectorFn =
 		options.resolveRewardsSelector ?? resolveRewardsRankerVersion;
+	const resolveMetarSelectorFn =
+		options.resolveMetarSelector ?? resolveMetarWeatherRankerVersion;
 
 	const arms: ArmState[] = armsInput.map((a, i) => {
-		const armIsRewards = isRewardsMaker || armHasRewardsBand(a.config);
+		const armIsRewards =
+			!isMetarLock && (isRewardsMaker || armHasRewardsBand(a.config));
 		let selectorState: ArmRewardsSelectorState | null = null;
 		if (a.rewardsSelector !== undefined) {
 			if (!armIsRewards) {
@@ -2464,6 +2551,29 @@ export async function runCatalogReplay(
 				uniqueAdmitted: new Set<string>(),
 				totalAdmittedMarketMinutes: 0,
 				preselectFiltered: 0,
+				excludedByReason: new Map<string, number>(),
+			};
+		}
+		let metarSelectorState: ArmMetarSelectorState | null = null;
+		if (a.metarSelector !== undefined && a.metarSelector !== null) {
+			if (!isMetarLock) {
+				throw new Error(
+					`arm "${a.spec}" sets metarSelector without algorithmId poly.metar-lock`,
+				);
+			}
+			const resolved = resolveMetarSelectorFn(a.metarSelector.versionId);
+			if (!resolved) {
+				throw new Error(
+					`unknown metar-weather-ranker selector version "${a.metarSelector.versionId}"`,
+				);
+			}
+			metarSelectorState = {
+				resolved,
+				maxMarkets: a.metarSelector.maxMarkets ?? null,
+				admittedIds: new Set<string>(),
+				evaluations: 0,
+				uniqueAdmitted: new Set<string>(),
+				totalAdmittedMarketMinutes: 0,
 				excludedByReason: new Map<string, number>(),
 			};
 		}
@@ -2496,6 +2606,8 @@ export async function runCatalogReplay(
 			scoringMinutes: 0,
 			quotedMinutes: 0,
 			selectorState,
+			metarSelectorState,
+			metarEnteredMarkets: new Set(),
 			sellFillsCount: 0,
 			sellsRefusedInsufficientInventory: 0,
 			sellOverfillAnomalies: 0,
@@ -2686,6 +2798,9 @@ export async function runCatalogReplay(
 			if (addShares > EPS) {
 				h.lots.push({ shares: addShares, costUsdc: addAmount });
 				arm.lastFillAt.set(tokenId, tMs);
+				if (isMetarLock) {
+					arm.metarEnteredMarkets.add(info.market.conditionId);
+				}
 				if (orderIsTaker) {
 					arm.takerFillsCount += 1;
 				}
@@ -3168,17 +3283,24 @@ export async function runCatalogReplay(
 	};
 
 	const armRewardsFlags = armsInput.map(
-		(a) => !isRewardsMaker && armHasRewardsBand(a.config),
+		(a) => !isRewardsMaker && !isMetarLock && armHasRewardsBand(a.config),
 	);
 	const anyRewardsBand = armRewardsFlags.some(Boolean);
 	const anyRewardsSelector = arms.some((a) => a.selectorState !== null);
-	const enableRewardsSubstrate = isRewardsMaker || anyRewardsBand;
-	const anyV3Arm = !isRewardsMaker && arms.some((a) => isV3Arm(a.config));
+	const anyMetarSelector =
+		isMetarLock && arms.some((a) => a.metarSelectorState !== null);
+	const enableRewardsSubstrate =
+		!isMetarLock && (isRewardsMaker || anyRewardsBand);
+	const anyV3Arm =
+		!isRewardsMaker && !isMetarLock && arms.some((a) => isV3Arm(a.config));
 	const kalshiTimeline = anyV3Arm
 		? createKalshiOrderbookTimeline(meta.externalSignals)
 		: null;
 	const metarTimeline = enableRewardsSubstrate
 		? createMetarWeatherTimeline(meta.externalSignals)
+		: null;
+	const metarObsTimeline = isMetarLock
+		? createMetarObsTimeline(meta.externalSignals)
 		: null;
 	const weatherSpecs = new Map<string, WeatherMarketSpec>();
 	if (enableRewardsSubstrate && metarTimeline?.hasEvents) {
@@ -3191,6 +3313,173 @@ export async function runCatalogReplay(
 			if (spec) weatherSpecs.set(m.conditionId, spec);
 		}
 	}
+	const metarWeatherSpecByCond = new Map<
+		string,
+		WeatherFullMarketSpec | null
+	>();
+	const metarTokensByCond = new Map<
+		string,
+		{
+			readonly yesTokenId: string;
+			readonly noTokenId: string;
+			readonly yesOutcome: string;
+			readonly noOutcome: string;
+		} | null
+	>();
+	if (isMetarLock) {
+		for (const m of markets) {
+			metarWeatherSpecByCond.set(
+				m.conditionId,
+				parseWeatherFullMarketSpec({
+					resolutionSource: m.resolutionSource,
+					groupItemTitle: m.groupItemTitle,
+					question: m.question,
+				}),
+			);
+			const t0Label = (m.tokens[0].tapeOutcome ?? m.tokens[0].outcome)
+				.trim()
+				.toLowerCase();
+			const t1Label = (m.tokens[1].tapeOutcome ?? m.tokens[1].outcome)
+				.trim()
+				.toLowerCase();
+			if (t0Label === "yes" && t1Label === "no") {
+				metarTokensByCond.set(m.conditionId, {
+					yesTokenId: m.tokens[0].tokenId,
+					noTokenId: m.tokens[1].tokenId,
+					yesOutcome: m.tokens[0].tapeOutcome ?? m.tokens[0].outcome,
+					noOutcome: m.tokens[1].tapeOutcome ?? m.tokens[1].outcome,
+				});
+			} else if (t0Label === "no" && t1Label === "yes") {
+				metarTokensByCond.set(m.conditionId, {
+					yesTokenId: m.tokens[1].tokenId,
+					noTokenId: m.tokens[0].tokenId,
+					yesOutcome: m.tokens[1].tapeOutcome ?? m.tokens[1].outcome,
+					noOutcome: m.tokens[0].tapeOutcome ?? m.tokens[0].outcome,
+				});
+			} else {
+				metarTokensByCond.set(m.conditionId, null);
+			}
+		}
+	}
+	const resolveMetarMarketPitFlags = (
+		m: CatalogReplayMarketMeta,
+		nowMs: number,
+	): { readonly closed: boolean | null; readonly acceptingOrders: boolean } => {
+		const pit = rewardsParamsAt(m, nowMs);
+		const isEndedByClock =
+			m.closed === true && m.endedAtMs != null && nowMs >= m.endedAtMs;
+		if (isEndedByClock) {
+			return { closed: true, acceptingOrders: false };
+		}
+		if (pit.source !== "unavailable") {
+			return {
+				closed: pit.closed,
+				acceptingOrders: pit.acceptingOrders === true && pit.closed !== true,
+			};
+		}
+		return {
+			closed: m.closed === true,
+			acceptingOrders: m.acceptingOrders === true,
+		};
+	};
+	const evaluateMetarSelectorForArm = (
+		arm: ArmState,
+		snap: CatalogStateResponse,
+		booksLower: Map<string, CatalogBookSnapshot>,
+		nowMs: number,
+	): void => {
+		const st = arm.metarSelectorState;
+		if (!st) return;
+		const candidates: MetarWeatherCandidateInput[] = [];
+		const held: MetarWeatherHeldMarket[] = [];
+		for (const m of markets) {
+			const spec = metarWeatherSpecByCond.get(m.conditionId);
+			const tokPair = metarTokensByCond.get(m.conditionId);
+			if (!spec || !tokPair) continue;
+			const eventSlug =
+				m.eventSlug && m.eventSlug.trim() !== ""
+					? m.eventSlug.trim()
+					: m.conditionId;
+			const flags = resolveMetarMarketPitFlags(m, nowMs);
+			const yesBookSnap = lookupBook(
+				snap.books,
+				booksLower,
+				m.conditionId,
+				tokPair.yesTokenId,
+			);
+			const spreadCents =
+				yesBookSnap &&
+				yesBookSnap.bid !== null &&
+				yesBookSnap.ask !== null &&
+				Number.isFinite(yesBookSnap.bid) &&
+				Number.isFinite(yesBookSnap.ask) &&
+				yesBookSnap.ask >= yesBookSnap.bid
+					? Number(((yesBookSnap.ask - yesBookSnap.bid) * 100).toFixed(4))
+					: null;
+			candidates.push({
+				conditionId: m.conditionId,
+				eventId: eventSlug,
+				eventSlug,
+				stationIcao: spec.icao,
+				bracketLabel: spec.bracketLabel,
+				unit: spec.unit,
+				bracketMinInclusive: spec.bracketMinInclusive,
+				bracketMaxInclusive: spec.bracketMaxInclusive,
+				yesTokenId: tokPair.yesTokenId,
+				noTokenId: tokPair.noTokenId,
+				tickSize: tickSizeAt(m, nowMs),
+				minOrderShares: m.minOrderShares,
+				closed: flags.closed,
+				acceptingOrders: flags.acceptingOrders,
+				umaDisputed: null,
+				pendingReview: null,
+				dayEndUtcMs: spec.dayEndUtcMs,
+				liquidityUsd: m.liquidityUsd ?? null,
+				spreadCents,
+			});
+			const holdsInv =
+				(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+				(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
+			const hasOpen = arm.ownOrders.some(
+				(o) =>
+					o.conditionId === m.conditionId ||
+					o.tokenId === m.tokens[0].tokenId ||
+					o.tokenId === m.tokens[1].tokenId,
+			);
+			if (holdsInv || hasOpen) {
+				held.push({ conditionId: m.conditionId });
+			}
+		}
+		const rankRes = rankMetarWeatherAtVersion(st.resolved, {
+			markets: candidates,
+			held,
+			nowMs,
+			scanComplete: true,
+			liveSlots: st.maxMarkets ?? candidates.length,
+			paperSlots: 0,
+		});
+		const nextAdmitted = new Set<string>();
+		for (const k of rankRes.keep) nextAdmitted.add(k.conditionId);
+		for (const cid of rankRes.admit) nextAdmitted.add(cid);
+		st.admittedIds = nextAdmitted;
+		st.evaluations += 1;
+		st.totalAdmittedMarketMinutes += nextAdmitted.size;
+		for (const cid of nextAdmitted) st.uniqueAdmitted.add(cid);
+		for (const [reason, count] of Object.entries(rankRes.excludedByReason)) {
+			if (
+				FORBIDDEN_REASON_KEYS.has(reason) ||
+				typeof count !== "number" ||
+				!Number.isFinite(count) ||
+				count <= 0
+			) {
+				continue;
+			}
+			st.excludedByReason.set(
+				reason,
+				(st.excludedByReason.get(reason) ?? 0) + count,
+			);
+		}
+	};
 	const clampSubStep = (at: number, nextCycleMs: number): number =>
 		hasExplicitEnd
 			? Math.min(at, nextCycleMs, endMs)
@@ -3703,7 +3992,170 @@ export async function runCatalogReplay(
 		let fairA: number | null;
 		let gameKey: string;
 
-		if (isRewardsMaker) {
+		if (isMetarLock) {
+			const mktOpen = arm.ownOrders.filter(
+				(o) =>
+					o.conditionId === m.conditionId ||
+					o.tokenId === m.tokens[0].tokenId ||
+					o.tokenId === m.tokens[1].tokenId,
+			);
+			const holdsInventory =
+				(arm.holdings.get(m.tokens[0].tokenId)?.shares ?? 0) > EPS ||
+				(arm.holdings.get(m.tokens[1].tokenId)?.shares ?? 0) > EPS;
+			const heldOrOpen = holdsInventory || mktOpen.length > 0;
+			const spec = metarWeatherSpecByCond.get(m.conditionId) ?? null;
+			const tokPair = metarTokensByCond.get(m.conditionId) ?? null;
+			fairA = null;
+			gameKey = "metar-lock";
+			if (!spec || !tokPair) {
+				arm.refusedByReason.non_metar_weather_market =
+					(arm.refusedByReason.non_metar_weather_market ?? 0) + 1;
+				arm.plans += 1;
+				planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+				planIntents = [];
+			} else if (
+				arm.metarSelectorState !== null &&
+				!arm.metarSelectorState.admittedIds.has(m.conditionId) &&
+				!heldOrOpen
+			) {
+				planCancels = [];
+				planIntents = [];
+			} else {
+				const stationUtcOffsetMin = getVerifiedIcaoUtcOffsetMin(
+					spec.icao,
+					nowMs,
+				);
+				if (stationUtcOffsetMin === null) {
+					arm.refusedByReason.unverified_icao_offset =
+						(arm.refusedByReason.unverified_icao_offset ?? 0) + 1;
+					arm.plans += 1;
+					planCancels = mktOpen.map((o) => ({ orderId: o.orderId }));
+					planIntents = [];
+				} else {
+					const metarSnap = (
+						metarObsTimeline as NonNullable<typeof metarObsTimeline>
+					).snapshotAt(spec.icao, spec.dayStartUtcMs, spec.dayEndUtcMs, nowMs);
+					const toBookTop = (
+						b: CatalogBookSnapshot | undefined,
+					): MetarLockBookTop | null => {
+						if (
+							!b ||
+							b.bid === null ||
+							b.ask === null ||
+							!Number.isFinite(b.bid) ||
+							!Number.isFinite(b.ask) ||
+							b.bid <= 0 ||
+							b.ask >= 1 ||
+							b.ask < b.bid
+						) {
+							return null;
+						}
+						return {
+							bestBid: b.bid,
+							bestAsk: b.ask,
+							...(b.bid_size !== null &&
+							Number.isFinite(b.bid_size) &&
+							b.bid_size >= 0
+								? { bidQueueAheadSh: b.bid_size }
+								: {}),
+						};
+					};
+					const yesBook = toBookTop(
+						lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							tokPair.yesTokenId,
+						),
+					);
+					const noBook = toBookTop(
+						lookupBook(
+							snap.books,
+							booksLower,
+							m.conditionId,
+							tokPair.noTokenId,
+						),
+					);
+					const flags = resolveMetarMarketPitFlags(m, nowMs);
+					const eventSlug =
+						m.eventSlug && m.eventSlug.trim() !== ""
+							? m.eventSlug.trim()
+							: m.conditionId;
+					const openOrders: MetarLockOpenOrder[] = mktOpen.map((o) => ({
+						orderId: o.orderId,
+						tokenId: o.tokenId,
+						side: o.side ?? "BUY",
+						price: o.limitPrice,
+						shares: o.shares,
+						placedAtMs: o.placedAtMs,
+					}));
+					const cfg = arm.config as MetarLockConfig;
+					const mlPlan = planMetarLockOrders({
+						input: {
+							conditionId: m.conditionId,
+							eventId: eventSlug,
+							eventSlug,
+							bracketLabel: spec.bracketLabel,
+							unit: spec.unit,
+							bracketMinInclusive: spec.bracketMinInclusive,
+							bracketMaxInclusive: spec.bracketMaxInclusive,
+							yesTokenId: tokPair.yesTokenId,
+							noTokenId: tokPair.noTokenId,
+							tickSize,
+							minOrderShares: m.minOrderShares,
+							acceptingOrders: flags.acceptingOrders,
+							pendingReview: null,
+							dayEndUtcMs: spec.dayEndUtcMs,
+							stationIcao: spec.icao,
+							stationUtcOffsetMin,
+							alreadyEntered:
+								holdsInventory || arm.metarEnteredMarkets.has(m.conditionId),
+							metarObs: metarSnap.metarObs,
+							nowMs,
+							bookObservedAtMs:
+								yesBook !== null || noBook !== null ? nowMs : null,
+							metarReceiptAtMs: metarSnap.metarReceiptAtMs,
+							yesBook,
+							noBook,
+							openOrders,
+						},
+						config: cfg,
+					});
+					const detail =
+						typeof mlPlan.diagnostics.detail === "string"
+							? mlPlan.diagnostics.detail
+							: null;
+					const rk = detail ? `${mlPlan.reason}:${detail}` : mlPlan.reason;
+					arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
+					arm.plans += 1;
+					planCancels = mlPlan.cancellations.map((c) => ({
+						orderId: c.orderId,
+					}));
+					if (cfg.executionMode === "diagnostic_cross") {
+						planIntents = [];
+						planTakes = mlPlan.orders.map((o) => ({
+							tokenId: o.tokenId,
+							outcome:
+								o.outcome === "YES" ? tokPair.yesOutcome : tokPair.noOutcome,
+							limitPrice: o.limitPrice,
+							shares: o.shares,
+							sizeUsdc: o.shares * o.limitPrice,
+						}));
+					} else {
+						planIntents = mlPlan.orders.map((o, idx) => ({
+							tokenId: o.tokenId,
+							outcome:
+								o.outcome === "YES" ? tokPair.yesOutcome : tokPair.noOutcome,
+							level: idx,
+							limitPrice: o.limitPrice,
+							shares: o.shares,
+							sizeUsdc: o.shares * o.limitPrice,
+							side: o.side,
+						}));
+					}
+				}
+			}
+		} else if (isRewardsMaker) {
 			const mktOpen = arm.ownOrders.filter(
 				(o) =>
 					o.conditionId === m.conditionId ||
@@ -4366,6 +4818,13 @@ export async function runCatalogReplay(
 					break;
 				}
 				recordTakerReceiptFeePatch(arm, r0.body, takerFeeRate);
+				if (
+					isMetarLock &&
+					Number(r0.body.total_shares ?? r0.body.attributes.sizeMatched ?? 0) >
+						EPS
+				) {
+					arm.metarEnteredMarkets.add(m.conditionId);
+				}
 			} else {
 				if (typeof client.placeTakerFok !== "function") {
 					throw new Error(
@@ -4413,12 +4872,20 @@ export async function runCatalogReplay(
 					break;
 				}
 				recordTakerReceiptFeePatch(arm, receipt, takerFeeRate);
+				if (
+					isMetarLock &&
+					Number(receipt.total_shares ?? receipt.attributes.sizeMatched ?? 0) >
+						EPS
+				) {
+					arm.metarEnteredMarkets.add(m.conditionId);
+				}
 			}
 		}
 		return { sawBootLost, sawBootChange };
 	};
 
 	let lastSampledMinuteBucket = -1;
+	let lastMetarSelectorMinuteBucket = -1;
 	let exhausted = false;
 	for (let stepMs = startMs; ; stepMs += options.cycleMs) {
 		const minNextMs = ceilNsToMs(lastNowNsBig);
@@ -4542,6 +5009,8 @@ export async function runCatalogReplay(
 		}
 
 		if (!useLatencyLoop) {
+			const shouldEvalMetarSelector =
+				anyMetarSelector && nowMinuteBucket > lastMetarSelectorMinuteBucket;
 			for (let armIdx = 0; armIdx < arms.length; armIdx += 1) {
 				const arm = arms[armIdx] as (typeof arms)[number];
 				const hasRewardsBand = armRewardsFlags[armIdx] === true;
@@ -4552,6 +5021,9 @@ export async function runCatalogReplay(
 					await syncArm(arm, nowMs);
 				}
 				if (arm.faulted || arm.gapUnknown) continue;
+				if (shouldEvalMetarSelector && arm.metarSelectorState !== null) {
+					evaluateMetarSelectorForArm(arm, curSnap, curBooksLower, nowMs);
+				}
 				runMergeSimAndRewardsScore(
 					arm,
 					hasRewardsBand,
@@ -4659,9 +5131,26 @@ export async function runCatalogReplay(
 					}
 				}
 			}
+			if (shouldEvalMetarSelector) {
+				lastMetarSelectorMinuteBucket = nowMinuteBucket;
+			}
 		} else {
 			// Latency + sub-cycle frameCancels execution loop (Slice 2b + Slice 3).
 			const cycleStartMs = nowMs;
+			if (anyMetarSelector && nowMinuteBucket > lastMetarSelectorMinuteBucket) {
+				for (const arm of arms) {
+					if (arm.faulted || arm.gapUnknown || !arm.metarSelectorState) {
+						continue;
+					}
+					evaluateMetarSelectorForArm(
+						arm,
+						curSnap,
+						curBooksLower,
+						cycleStartMs,
+					);
+				}
+				lastMetarSelectorMinuteBucket = nowMinuteBucket;
+			}
 			const nextCycleMs = hasExplicitEnd
 				? Math.min(stepMs + options.cycleMs, endMs)
 				: stepMs + options.cycleMs;
@@ -4901,6 +5390,7 @@ export async function runCatalogReplay(
 				!cycleBootChanged &&
 				frameCheckMs > 0 &&
 				!isRewardsMaker &&
+				!isMetarLock &&
 				!exhausted &&
 				!(hasExplicitEnd && lastNowMs >= endMs)
 			) {
@@ -5156,15 +5646,16 @@ export async function runCatalogReplay(
 		}
 	}
 
-	const warnings = isRewardsMaker
-		? []
-		: armsInput.flatMap((a) =>
-				replayWarnings(
-					a.spec,
-					a.config as MarketMakerConfig,
-					a.overrides ?? {},
-				),
-			);
+	const warnings =
+		isRewardsMaker || isMetarLock
+			? []
+			: armsInput.flatMap((a) =>
+					replayWarnings(
+						a.spec,
+						a.config as MarketMakerConfig,
+						a.overrides ?? {},
+					),
+				);
 	if (bootChanges > 0) {
 		warnings.push(
 			`catalog crossed ${bootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset, fills inside the final sub-cycle before reset cannot be recovered, and finalBalance reflects only the final boot's Venue`,
@@ -5518,6 +6009,33 @@ export async function runCatalogReplay(
 				: {}),
 		};
 
+		const metarSelectorFields: Partial<
+			Pick<CatalogArmResult, "metarSelector">
+		> = arm.metarSelectorState
+			? (() => {
+					const excludedByReason: Record<string, number> = {};
+					for (const k of [
+						...arm.metarSelectorState.excludedByReason.keys(),
+					].sort(cmpStr)) {
+						if (FORBIDDEN_REASON_KEYS.has(k)) continue;
+						excludedByReason[k] = arm.metarSelectorState.excludedByReason.get(
+							k,
+						) as number;
+					}
+					return {
+						metarSelector: {
+							version: arm.metarSelectorState.resolved.id,
+							maxMarkets: arm.metarSelectorState.maxMarkets,
+							evaluations: arm.metarSelectorState.evaluations,
+							uniqueAdmittedMarkets: arm.metarSelectorState.uniqueAdmitted.size,
+							totalAdmittedMarketMinutes:
+								arm.metarSelectorState.totalAdmittedMarketMinutes,
+							excludedByReason,
+						},
+					};
+				})()
+			: {};
+
 		return {
 			accountId: arm.accountId,
 			spec: arm.spec,
@@ -5531,6 +6049,7 @@ export async function runCatalogReplay(
 			...rewardsFields,
 			...simMergeFields,
 			...rewardsSelectorFields,
+			...metarSelectorFields,
 			...sellTakeFields,
 		};
 	});
