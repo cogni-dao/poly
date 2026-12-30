@@ -67,6 +67,11 @@ export interface SharpSportsBookQuote {
 	readonly observedAtMs: number;
 }
 
+/**
+ * Incremental causal lineup/injury shock in log-odds units.
+ * Caller obligation: supply only shocks NOT already reflected in `sharpQuotes`
+ * (avoid double-counting news that predates `quote.observedAtMs`).
+ */
 export interface SportsLineupShock {
 	readonly shockId: string;
 	readonly deltaLogOdds: number;
@@ -91,6 +96,11 @@ export interface SportsGameState {
 	readonly shocks?: readonly SportsLineupShock[];
 	readonly scoreClock?: SportsScoreClockState | null;
 	readonly expectedTotalGoals?: number | null;
+	/**
+	 * Optional empirically calibrated probability that the home team wins an
+	 * overtime/shootout tiebreaker for 2-way hockey/soccer markets `(0, 1)`.
+	 */
+	readonly otHomeWinProbOverride?: number | null;
 	readonly asOfMs: number;
 }
 
@@ -107,6 +117,14 @@ export interface SportsGameStateParams {
 	readonly nflFieldPositionPtsPerYard: number;
 	readonly nhlExpectedTotalGoals: number;
 	readonly soccerExpectedTotalGoals: number;
+	/**
+	 * Base home OT/shootout win probability `(0, 1)` used when no state override is set.
+	 * Default `(otHomeBaseProb=0.5, otPriorShrinkageWeight=0.5)` is a neutral uncalibrated
+	 * prior that must be empirically fitted on NHL/Soccer OT outcomes before live quoting.
+	 */
+	readonly otHomeBaseProb: number;
+	/** Shrinkage weight `[0, 1]` toward `pPriorAdj` in `pOtHome = (1-w)*base + w*pPriorAdj`. */
+	readonly otPriorShrinkageWeight: number;
 }
 
 export const DEFAULT_SPORTS_GAME_STATE_PARAMS: SportsGameStateParams =
@@ -123,6 +141,8 @@ export const DEFAULT_SPORTS_GAME_STATE_PARAMS: SportsGameStateParams =
 		nflFieldPositionPtsPerYard: 0.05,
 		nhlExpectedTotalGoals: 6.0,
 		soccerExpectedTotalGoals: 2.65,
+		otHomeBaseProb: 0.5,
+		otPriorShrinkageWeight: 0.5,
 	});
 
 const REGULATION_MINUTES: Readonly<Record<SportCode, number>> = {
@@ -166,7 +186,13 @@ function areParamsValid(p: SportsGameStateParams): boolean {
 		p.nhlExpectedTotalGoals <= 30 &&
 		Number.isFinite(p.soccerExpectedTotalGoals) &&
 		p.soccerExpectedTotalGoals > 0 &&
-		p.soccerExpectedTotalGoals <= 20
+		p.soccerExpectedTotalGoals <= 20 &&
+		Number.isFinite(p.otHomeBaseProb) &&
+		p.otHomeBaseProb > 0 &&
+		p.otHomeBaseProb < 1 &&
+		Number.isFinite(p.otPriorShrinkageWeight) &&
+		p.otPriorShrinkageWeight >= 0 &&
+		p.otPriorShrinkageWeight <= 1
 	);
 }
 
@@ -354,6 +380,15 @@ export function evaluateSportsGameStateFairValue(
 	) {
 		return fail("invalid_state", "invalid_expected_total_goals", asOfMs);
 	}
+	if (
+		state.otHomeWinProbOverride !== undefined &&
+		state.otHomeWinProbOverride !== null &&
+		(!Number.isFinite(state.otHomeWinProbOverride) ||
+			state.otHomeWinProbOverride <= 0 ||
+			state.otHomeWinProbOverride >= 1)
+	) {
+		return fail("invalid_state", "invalid_ot_home_win_prob", asOfMs);
+	}
 
 	const seenBooks = new Set<string>();
 	let weightSum = 0;
@@ -362,6 +397,7 @@ export function evaluateSportsGameStateFairValue(
 	let weightedLogD = 0;
 	let weightedLogA = 0;
 	let minQuoteObsMs = Number.POSITIVE_INFINITY;
+	let maxQuoteObsMs = Number.NEGATIVE_INFINITY;
 	let minBookDisp = Number.POSITIVE_INFINITY;
 	let maxBookDisp = Number.NEGATIVE_INFINITY;
 
@@ -436,10 +472,12 @@ export function evaluateSportsGameStateFairValue(
 		}
 		weightSum += weight;
 		if (quote.observedAtMs < minQuoteObsMs) minQuoteObsMs = quote.observedAtMs;
+		if (quote.observedAtMs > maxQuoteObsMs) maxQuoteObsMs = quote.observedAtMs;
 	}
 
 	let totalShockLogOdds = 0;
 	let shockVarLogOdds = 0;
+	let shockPredatesQuoteCount = 0;
 	let minObservedAtMs = minQuoteObsMs;
 	const seenShocks = new Set<string>();
 	for (const shock of state.shocks ?? []) {
@@ -472,6 +510,9 @@ export function evaluateSportsGameStateFairValue(
 				return fail("invalid_state", "invalid_shock_sigma", asOfMs);
 			}
 			shockVarLogOdds += shock.sigmaLogOdds * shock.sigmaLogOdds;
+		}
+		if (shock.observedAtMs < minQuoteObsMs) {
+			shockPredatesQuoteCount += 1;
 		}
 		totalShockLogOdds += shock.deltaLogOdds;
 		if (shock.observedAtMs < minObservedAtMs) {
@@ -562,8 +603,13 @@ export function evaluateSportsGameStateFairValue(
 		devigMethod: params.devigMethod,
 		bookCount: state.sharpQuotes.length,
 		totalShockLogOdds: Number(totalShockLogOdds.toFixed(6)),
+		shockPredatesQuoteCount,
 		fracRemaining: Number(fracRemaining.toFixed(4)),
 		scoreDiff,
+		issuedAtMs: asOfMs,
+		earliestQuoteObservedAtMs: minQuoteObsMs,
+		latestQuoteObservedAtMs: maxQuoteObsMs,
+		scoreClockObservedAtMs: sc ? sc.observedAtMs : null,
 	};
 
 	if (state.sport === "nba" || state.sport === "nfl") {
@@ -609,9 +655,13 @@ export function evaluateSportsGameStateFairValue(
 		diagnostics.possPts = Number(possPts.toFixed(4));
 		diagnostics.remSigmaPts = Number(remSigma.toFixed(4));
 	} else if (threeWay) {
-		const rawH = Math.exp(weightedLogH / weightSum + totalShockLogOdds);
-		const rawD = Math.exp(weightedLogD / weightSum);
-		const rawA = Math.exp(weightedLogA / weightSum);
+		const logH = weightedLogH / weightSum + totalShockLogOdds;
+		const logD = weightedLogD / weightSum;
+		const logA = weightedLogA / weightSum;
+		const maxLog = Math.max(logH, logD, logA);
+		const rawH = Math.exp(logH - maxLog);
+		const rawD = Math.exp(logD - maxLog);
+		const rawA = Math.exp(logA - maxLog);
 		const rawSum = rawH + rawD + rawA;
 		const pH0 = rawH / rawSum;
 		const pD0 = rawD / rawSum;
@@ -656,7 +706,13 @@ export function evaluateSportsGameStateFairValue(
 				? params.nhlExpectedTotalGoals
 				: params.soccerExpectedTotalGoals;
 		const muTotal = state.expectedTotalGoals ?? defaultTotal;
-		const pOtHome = 0.5 * (0.5 + pPriorAdj);
+		const hasOtOverride =
+			state.otHomeWinProbOverride !== undefined &&
+			state.otHomeWinProbOverride !== null;
+		const pOtHome = hasOtOverride
+			? (state.otHomeWinProbOverride as number)
+			: (1 - params.otPriorShrinkageWeight) * params.otHomeBaseProb +
+				params.otPriorShrinkageWeight * pPriorAdj;
 		const homeShare = solveHomeShareForTwoWay(muTotal, pPriorAdj, pOtHome);
 		const lambdaHome = muTotal * homeShare;
 		const lambdaAway = muTotal * (1 - homeShare);
@@ -676,6 +732,9 @@ export function evaluateSportsGameStateFairValue(
 		diagnostics.lambdaHomeRem = Number((fracRemaining * lambdaHome).toFixed(4));
 		diagnostics.lambdaAwayRem = Number((fracRemaining * lambdaAway).toFixed(4));
 		diagnostics.pOtHome = Number(pOtHome.toFixed(4));
+		diagnostics.pOtHomeSource = hasOtOverride
+			? "state_override"
+			: "param_shrinkage";
 	}
 
 	const shockProbUnc = pStar * (1 - pStar) * shockSigma;

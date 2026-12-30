@@ -523,6 +523,10 @@ export function evaluateWeatherMetarDistributionFairValue(
 			sigmaRem: Number(sigmaRem.toFixed(3)),
 			rewarmTailProb: wTail,
 			eliminated,
+			issuedAtMs: state.asOfMs,
+			forecastIssuedAtMs: forecast ? forecast.issuedAtMs : null,
+			metarReceiptAtMs: state.metarReceiptAtMs,
+			latestRoutineObsAtMs: derived.latestRoutineObsAtMs,
 		},
 	});
 }
