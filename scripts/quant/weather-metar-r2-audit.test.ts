@@ -16,6 +16,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	aggregateHistoricalOosShards,
 	aggregateHostedCatalogRuns,
 	assertNonLockboxBoot,
 	bonferroniTThreshold,
@@ -29,13 +30,23 @@ import {
 	E0_WEATHER_COUNTERPARTY_ECOLOGY,
 	extractCityDayKey,
 	extractDateKey,
+	filterRoutineCadenceCausal,
+	getStationUtcOffsetMin,
+	type HistoricalOosShardReceipt,
+	isLockboxDateExcluded,
 	LOCKBOX_BOOT_IDS,
+	type OosBracketSpec,
+	type OosPricePt,
+	type OosPriceSource,
 	POST_993_996_WEATHER_BOOTS,
 	parseBookTelemetry,
 	parseClobMarketTelemetry,
+	parseExtendedMetarResolution,
 	priceBandFor,
 	renderMarkdownReport,
 	shortArmLabel,
+	simulateDailyHighEventWithProductionPlanner,
+	simulateDailyLowDiagnostic,
 } from "./weather-metar-r2-audit";
 
 describe("weather-metar-r2-audit", () => {
@@ -362,5 +373,338 @@ describe("weather-metar-r2-audit", () => {
 			]),
 			["0xaaa", "0xbbb", "0xccc", "0xddd"],
 		);
+	});
+
+	it("parses all 3 METAR resolution formats, DST offsets, and lockbox date exclusion", () => {
+		const awc = parseExtendedMetarResolution(
+			"https://aviationweather.gov/api/data/metar?ids=EGLC&format=json&hours=24&date=2026-11-16T03:00:00Z",
+			"highest-temperature-in-london-on-november-15-2026",
+			"2026-11-15T23:59:59Z",
+		);
+		assert.equal(awc?.icao, "EGLC");
+		assert.equal(awc?.sourceKind, "awc");
+		assert.equal(awc?.timezoneVerified, true);
+
+		const wu = parseExtendedMetarResolution(
+			"https://www.wunderground.com/history/daily/gb/london/EGLC/date/2026-06-15",
+			"highest-temperature-in-london-on-june-15-2026",
+			"2026-06-15T23:59:59Z",
+		);
+		assert.equal(wu?.icao, "EGLC");
+		assert.equal(wu?.sourceKind, "wunderground");
+		assert.equal(wu?.timezoneVerified, true);
+
+		const wgov = parseExtendedMetarResolution(
+			"https://www.weather.gov/wrh/timeseries?site=eglc",
+			"highest-temperature-in-london-on-october-2-2026",
+			"2026-10-02T23:59:59Z",
+		);
+		assert.equal(wgov?.icao, "EGLC");
+		assert.equal(wgov?.sourceKind, "weather_gov");
+		assert.equal(wgov?.timezoneVerified, true);
+		assert.equal(
+			wgov?.dayEndUtcMs !== undefined && wgov?.dayStartUtcMs !== undefined
+				? (wgov.dayEndUtcMs - wgov.dayStartUtcMs) / 3_600_000
+				: 0,
+			24,
+		);
+
+		const unk = parseExtendedMetarResolution(
+			"https://www.weather.gov/wrh/timeseries?site=zzzz",
+			"highest-temperature-in-nowhere-on-october-2-2026",
+			"2026-10-02T23:59:59Z",
+		);
+		assert.equal(unk?.timezoneVerified, false);
+
+		// DST checks: KLGA EDT (-240) in July vs EST (-300) in December
+		assert.equal(
+			getStationUtcOffsetMin(Date.parse("2026-07-15T12:00:00Z"), "KLGA"),
+			-240,
+		);
+		assert.equal(
+			getStationUtcOffsetMin(Date.parse("2026-12-15T12:00:00Z"), "KLGA"),
+			-300,
+		);
+		assert.equal(
+			getStationUtcOffsetMin(Date.parse("2026-07-15T12:00:00Z"), "EGLC"),
+			60,
+		);
+		assert.equal(
+			getStationUtcOffsetMin(Date.parse("2026-12-15T12:00:00Z"), "EGLC"),
+			0,
+		);
+		assert.equal(
+			getStationUtcOffsetMin(Date.parse("2026-12-15T12:00:00Z"), "ZZZZ"),
+			null,
+		);
+
+		// Lockbox calendar date 2026-12-23 exclusion
+		assert.equal(
+			isLockboxDateExcluded(
+				Date.parse("2026-12-23T00:00:00Z"),
+				Date.parse("2026-12-24T00:00:00Z"),
+				"highest-temperature-in-london-on-december-23-2026",
+				"2026-12-23T23:59:59Z",
+			),
+			true,
+		);
+		assert.equal(
+			isLockboxDateExcluded(
+				Date.parse("2026-12-22T00:00:00Z"),
+				Date.parse("2026-12-23T00:00:00Z"),
+				"highest-temperature-in-london-on-december-22-2026",
+				"2026-12-22T23:59:59Z",
+			),
+			false,
+		);
+		assert.equal(
+			isLockboxDateExcluded(
+				Date.parse("2026-12-24T00:00:00Z"),
+				Date.parse("2026-12-25T00:00:00Z"),
+				"highest-temperature-in-london-on-december-24-2026",
+				"2026-12-24T23:59:59Z",
+			),
+			false,
+		);
+	});
+
+	it("detects routine cadence strictly causally using only prior 7 days", () => {
+		const dayStart = Date.parse("2026-11-15T00:00:00Z");
+		const dayEnd = Date.parse("2026-11-16T00:00:00Z");
+		const prior = Array.from({ length: 12 }, (_, i) => ({
+			obsMs: dayStart - (i + 1) * 3_600_000, // minute :00
+			tenthsC: 100,
+			isSpeci: false,
+		}));
+		const inDay = [
+			{ obsMs: dayStart + 12 * 3_600_000, tenthsC: 150, isSpeci: false }, // :00 routine
+			{
+				obsMs: dayStart + 12 * 3_600_000 + 17 * 60_000,
+				tenthsC: 190,
+				isSpeci: false,
+			}, // :17 off-cadence SPECI
+		];
+		const futurePerturb = Array.from({ length: 40 }, (_, i) => ({
+			obsMs: dayEnd + i * 3_600_000 + 17 * 60_000, // minute :17 in future must NOT leak
+			tenthsC: 100,
+			isSpeci: false,
+		}));
+		const r1 = filterRoutineCadenceCausal(
+			[...prior, ...inDay],
+			dayStart,
+			dayEnd,
+		);
+		const r2 = filterRoutineCadenceCausal(
+			[...prior, ...inDay, ...futurePerturb],
+			dayStart,
+			dayEnd,
+		);
+		assert.deepEqual(r1, r2);
+		assert.equal(r1[0]?.isSpeci, false);
+		assert.equal(r1[1]?.isSpeci, true);
+	});
+
+	it("runs production planMetarLockOrders parity, rewarm_cancel, strict PIT, and live fd fees", () => {
+		const dayStart = Date.parse("2026-11-15T00:00:00Z");
+		const dayEnd = Date.parse("2026-11-16T00:00:00Z");
+		const obs = [
+			{ obsAtMs: dayStart + 13 * 3_600_000, tempC: 20, isSpeci: false },
+			{ obsAtMs: dayStart + 14 * 3_600_000, tempC: 19, isSpeci: false },
+			// Post-peak lock activates at 15:00Z (localHour=15, 2h since high, drop 2C)
+			{ obsAtMs: dayStart + 15 * 3_600_000, tempC: 18, isSpeci: false },
+			// Rewarm invalidates lock at 15:10Z (obs pub 15:13Z)
+			{
+				obsAtMs: dayStart + 15 * 3_600_000 + 10 * 60_000,
+				tempC: 21,
+				isSpeci: false,
+			},
+		];
+		const winner: OosBracketSpec = {
+			conditionId: `0x${"a".repeat(64)}`,
+			label: "20C",
+			minInclusive: 20,
+			maxInclusive: 20,
+			yesTokenId: "yes-20",
+			noTokenId: "no-20",
+			wonYes: 0,
+		};
+		const banned: OosBracketSpec = {
+			conditionId: `0x${"b".repeat(64)}`,
+			label: "21C",
+			minInclusive: 21,
+			maxInclusive: 21,
+			yesTokenId: "yes-21",
+			noTokenId: "no-21",
+			wonYes: 1,
+		};
+		const pxMap = new Map<string, readonly OosPricePt[]>([
+			[
+				winner.conditionId,
+				[
+					{ tsMs: dayStart + 15 * 3_600_000 + 180_000, pYes: 0.9 }, // placed at 15:03Z, bid 0.90
+					// Dip at 15:20Z occurs AFTER rewarm_cancel at 15:13Z -> MUST NOT fill
+					{ tsMs: dayStart + 15 * 3_600_000 + 20 * 60_000, pYes: 0.8 },
+				],
+			],
+			[
+				banned.conditionId,
+				[
+					{ tsMs: dayStart + 15 * 3_600_000 + 180_000, pYes: 0.03 }, // NO = 0.97 (banned upper tail)
+					{ tsMs: dayStart + 15 * 3_600_000 + 240_000, pYes: 0.02 }, // NO = 0.98 (stays banned)
+					{ tsMs: dayStart + 15 * 3_600_000 + 600_000, pYes: 0.01 },
+				],
+			],
+		]);
+		const srcMap = new Map<string, OosPriceSource>([
+			[winner.conditionId, "ph5m"],
+			[banned.conditionId, "ph30m"],
+		]);
+		const rows = simulateDailyHighEventWithProductionPlanner({
+			eventSlug: "highest-temperature-in-london-on-november-15-2026",
+			icao: "EGLC",
+			unit: "C",
+			dayEndUtcMs: dayEnd,
+			causalObs: obs,
+			brackets: [winner, banned],
+			pricesByCond: pxMap,
+			priceSourceByCond: srcMap,
+		});
+		const prodWin = rows.find(
+			(r) => r.arm === "ML_PROD_900s" && r.conditionId === winner.conditionId,
+		);
+		assert.ok(prodWin);
+		assert.equal(prodWin.branch, "post_peak_winner_yes");
+		assert.equal(prodWin.flags & 2, 0, "rewarm_cancel must prevent late fill");
+		assert.equal(prodWin.flags & 8, 8, "FLAG_REWARM must be set");
+
+		// Exact live fd fee on ML_DIAG_CROSS (bestAsk=0.90 -> 0.01 * 0.90 * 0.10 = 0.0009)
+		const diag = rows.find(
+			(r) => r.arm === "ML_DIAG_CROSS" && r.conditionId === winner.conditionId,
+		);
+		assert.ok(diag);
+		assert.equal(diag.feePerSh, 0.0009);
+
+		// Upper-tail >=0.96 banned in ML_PROD_900s, tracked in ML_96_100_NEG_CTRL
+		const prodBanned = rows.find(
+			(r) => r.arm === "ML_PROD_900s" && r.conditionId === banned.conditionId,
+		);
+		assert.equal(prodBanned, undefined);
+		const negCtrl = rows.find(
+			(r) =>
+				r.arm === "ML_96_100_NEG_CTRL" && r.conditionId === banned.conditionId,
+		);
+		assert.ok(negCtrl);
+		assert.equal(negCtrl.pFill, 0.97);
+	});
+
+	it("isolates daily_low post-trough diagnostic and aggregates shards with exact dedup, parity, and flags", () => {
+		const dayStart = Date.parse("2026-11-15T00:00:00Z");
+		const dayEnd = Date.parse("2026-11-16T00:00:00Z");
+		const loObs = [
+			{ obsAtMs: dayStart + 6 * 3_600_000, tempC: 5, isSpeci: false },
+			{ obsAtMs: dayStart + 8 * 3_600_000, tempC: 6, isSpeci: false },
+			{ obsAtMs: dayStart + 9 * 3_600_000, tempC: 7, isSpeci: false }, // localHour=9, >=1.5h since low, +2C
+		];
+		const b: OosBracketSpec = {
+			conditionId: `0x${"c".repeat(64)}`,
+			label: "5C",
+			minInclusive: 5,
+			maxInclusive: 5,
+			yesTokenId: "yes-5",
+			noTokenId: "no-5",
+			wonYes: 1,
+		};
+		const dlRows = simulateDailyLowDiagnostic({
+			eventSlug: "lowest-temperature-in-london-on-november-15-2026",
+			icao: "EGLC",
+			unit: "C",
+			dayEndUtcMs: dayEnd,
+			causalObs: loObs,
+			brackets: [b],
+			pricesByCond: new Map([
+				[
+					b.conditionId,
+					[
+						{ tsMs: dayStart + 9 * 3_600_000 + 180_000, pYes: 0.9 },
+						{ tsMs: dayStart + 9 * 3_600_000 + 300_000, pYes: 0.88 },
+						{ tsMs: dayStart + 9 * 3_600_000 + 900_000, pYes: 0.94 },
+					],
+				],
+			]),
+			priceSourceByCond: new Map([[b.conditionId, "ph5m"]]),
+		});
+		assert.ok(
+			dlRows.some(
+				(r) =>
+					r.arm === "DL_POST_TROUGH_87_95" &&
+					r.kind === "daily_low" &&
+					r.branch === "low_winner_yes" &&
+					(r.flags & 1) === 1,
+			),
+		);
+
+		const shard1: HistoricalOosShardReceipt = {
+			schemaVersion: 1,
+			shardId: "s1",
+			runId: "run-s1",
+			startDate: "2026-11-01",
+			endDate: "2026-11-15",
+			lockboxDateExcluded: "2026-12-23",
+			excludedLockboxDateEvents: 0,
+			fetchedAtUtc: "2026-12-30T00:00:00Z",
+			eventsScanned: 10,
+			highEventsAnalyzed: 2,
+			lowEventsAnalyzed: 1,
+			skippedUnverifiedTz: 0,
+			skippedNoIem: 0,
+			skippedNoPrice: 0,
+			tradesTruncatedCount: 0,
+			iemStationsFetched: 2,
+			iemStationsFailed: 0,
+			events: [
+				["ev-hi-1", "EGLC", "C", dayEnd, "2026-Q4", 0, 1, 0],
+				// Unfilled event included in iemGammaParity
+				["ev-hi-unfilled", "MMMX", "C", dayEnd, "2026-Q4", 0, 0, 0],
+				["ev-lo-1", "EGLC", "C", dayEnd, "2026-Q4", 1, 1, 2],
+			],
+			rows: [
+				[
+					0,
+					0,
+					"0x1111111111",
+					2,
+					dayStart,
+					1,
+					0.9,
+					0.94,
+					0,
+					1 | 2 | (1 << 6), // ph30m packed in bits 6..7
+				],
+				[2, 5, "0x2222222222", 5, dayStart, 1, 0.9, 0.93, 0, 1 | 2 | (2 << 6)], // trv2
+			],
+		};
+		const shard2: HistoricalOosShardReceipt = {
+			...shard1,
+			shardId: "s2",
+			runId: "run-s2",
+			highEventsAnalyzed: 0,
+			lowEventsAnalyzed: 0,
+			excludedLockboxDateEvents: 1,
+			events: [["ev-hi-1", "EGLC", "C", dayEnd, "2026-Q4", 0, 1, 0]],
+			rows: [[0, 0, "0x1111111111", 2, dayStart, 1, 0.9, 0.94, 0, 1 | 2]], // duplicate
+		};
+		const agg = aggregateHistoricalOosShards([shard1, shard2]);
+		assert.equal(agg.excludedLockboxDateEvents, 1);
+		assert.equal(agg.iemGammaParity.dailyHighTotal, 2);
+		assert.equal(agg.iemGammaParity.dailyHighMatched, 1);
+		assert.equal(agg.iemGammaParity.mismatchStations.MMMX, 1);
+		const prod = agg.arms.find(
+			(a) => a.arm === "ML_PROD_900s" && a.execMode === "maker_strict",
+		);
+		assert.equal(prod?.nFills, 1);
+		assert.ok(prod?.maxReconErr !== null && prod.maxReconErr < 1e-12);
+		assert.equal(agg.prodByPriceSource.ph30m?.nFills, 1);
+		assert.equal(agg.prodByQuarter["2026-Q4"]?.nFills, 1);
+		assert.equal(agg.prodExMmmx.nFills, 1);
 	});
 });

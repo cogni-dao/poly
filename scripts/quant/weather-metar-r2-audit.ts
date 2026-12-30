@@ -1,46 +1,60 @@
 #!/usr/bin/env -S pnpm exec tsx
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
-
 /**
  * Module: `scripts/quant/weather-metar-r2-audit`
- * Purpose: Sterile post-PR-#993/#996 weather R2 FIFO replay audit and EU live
- *   metadata/L2/trade probe for `poly.metar-lock` (BeefSlayer post-peak fresh
- *   lock) and two-sided bracket spread MM (`0xcd154f05` hypothesis across both
- *   `daily_high` and preserved `daily_low` markets).
- * Scope: Read-only research CLI under `scripts/quant/`. Uses only safe Node
- *   builtins (`fs`, `path`, `url`, `crypto`) and `fetch` so `--mode live-meta`
- *   executes under EU `poly-sandbox` Node 22 `--permission` (`<= 65,536` B).
- *   Zero runtime edits, zero wallet keys, zero orders.
+ * Purpose: Hosted EU `poly-sandbox` weather audit for `poly.metar-lock` and
+ *   two-sided bracket spread MM (`0xcd154f05`): aggregates post-#993/#996 R2 FIFO
+ *   boots (`daily_high` & `daily_low`), probes live `fd`/`tick_size`/L2/trades,
+ *   and runs multi-quarter resolved historical METAR OOS (`--mode historical-oos`)
+ *   driving production `planMetarLockOrders` directly.
+ * Scope: Read-only CLI under `scripts/quant/` executed via hosted EU
+ *   `poly-sandbox` `repo_script` mode (`--script --commit-sha <40-hex>`) under
+ *   Node 22 `--permission` (no 64 KiB inline cap). Zero runtime edits or orders.
  * Invariants:
- *   - LOCKBOX_UNTOUCHED: `preview/cd7425ab858c` throws immediately.
- *   - BUG_5373_PARITY: verifies 0 `daily_low` fills on every `poly.metar-lock` arm.
- *   - FIVE_TERM_CONSERVATION: `T1+T2+T3+T4+T5 === net` (or `T1T3+T2+T4+T5 === net`
- *     when `mid_t` is omitted by catalog fill schema), error `< 1e-12`.
- *   - ANTI_FALSE_KILL: scoped `UNPROVEN` / `BASELINE_REJECTED` only; live capital
- *     stays `BLOCK RELEASE`.
+ *   - LOCKBOX_UNTOUCHED: `preview/cd7425ab858c` and date `2026-12-23` excluded.
+ *   - BUG_5373_PARITY: 0 `daily_low` fills on `poly.metar-lock`; `daily_low` isolated.
+ *   - STRICT_PIT: causal prior-7d routine cadence, `obsAtMs+pubLag<=nowMs`, fill `>placed`.
+ *   - FIVE_TERM_CONSERVATION: `T1+T2+T3+T4+T5 === net` (`<1e-12`).
  * Links: https://poly.cognidao.org/work/items/spike.5047,
  *   https://poly.cognidao.org/knowledge/metar-lock-algorithm,
  *   https://poly.cognidao.org/knowledge/metar-replay-0xcd15-forensics,
  *   https://poly.cognidao.org/knowledge/quant-proof-checklist
  * @internal
  */
-
 // biome-ignore-all lint/suspicious/noConsole: CLI quant research tool
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+	DEFAULT_METAR_LOCK_CONFIG,
+	deriveMetarLockState,
+	floorToTick,
+	HARD_UPPER_TAIL_BAN_PRICE,
+	type MetarLockConfig,
+	type MetarLockInput,
+	type MetarLockObs,
+	type MetarLockOpenOrder,
+	planMetarLockOrders,
+} from "../../app/src/features/algorithms/metar-lock/planner/plan";
+import {
+	classifyTempContract,
+	type MetarObsPoint,
+	parseBracketBounds,
+	parseIemCsv,
+	parseMetarResolutionSource,
+	roundTenthsToWhole,
+	VERIFIED_ICAO_TIMEZONES,
+} from "./analyze-0xcd154f05-weather";
 
 export type WeatherContractKind =
 	| "daily_high"
 	| "daily_low"
 	| "other_weather"
 	| "non_weather";
-
 export type BootEra = "post_993_pre_996" | "post_996";
 export type PriceBand = "<15c" | "15-50c" | "50-85c" | "85-96c" | "96-100c";
-
 export interface WeatherBootSpec {
 	readonly bootId: string;
 	readonly windowUtc: string;
@@ -50,97 +64,112 @@ export interface WeatherBootSpec {
 }
 
 export const LOCKBOX_BOOT_IDS: ReadonlySet<string> = new Set(["cd7425ab858c"]);
-export const PRE_REGISTERED_TRIALS = 8; // 4 poly.metar-lock + 4 two-sided
+export const LOCKBOX_DATE = "2026-12-23";
+export const PRE_REGISTERED_TRIALS = 8;
 export const MIN_DAYS_GATE = 30;
 export const MIN_EVENTS_GATE = 20;
 export const MAX_LIVE_META_RESULT_BYTES = 24_000;
+export const MAX_OOS_RESULT_BYTES = 220_000;
 export const DUST_MIN_SHARES = 25;
 
 const EPS = 1e-12;
-const GAMMA_API = "https://gamma-api.polymarket.com";
-const CLOB_API = "https://clob.polymarket.com";
-const DATA_API = "https://data-api.polymarket.com";
+const DAY_MS = 86_400_000;
+const HR_MS = 3_600_000;
+const MAX_STALE_MS = 6 * HR_MS;
+const GAMMA = "https://gamma-api.polymarket.com";
+const CLOB = "https://clob.polymarket.com";
+const DATA = "https://data-api.polymarket.com";
+const IEM = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py";
 const UA = "CogniPoly-Research/1.0";
+const LIVE_FD: FeeDescriptor = { r: 0.01, e: 1, to: true };
+
+const bSpec = (
+	bootId: string,
+	windowUtc: string,
+	era: BootEra,
+	buildSha: string,
+	approxMb: number,
+): WeatherBootSpec => ({ bootId, windowUtc, era, buildSha, approxMb });
 
 export const POST_993_996_WEATHER_BOOTS: readonly WeatherBootSpec[] =
 	Object.freeze([
-		{
-			bootId: "23444e44d474",
-			windowUtc: "2026-12-30T05:15..05:42Z",
-			era: "post_993_pre_996",
-			buildSha: "726f7b241",
-			approxMb: 134.4,
-		},
-		{
-			bootId: "ed6a4c401ead",
-			windowUtc: "2026-12-30T05:38..06:07Z",
-			era: "post_993_pre_996",
-			buildSha: "0b1e868fe",
-			approxMb: 135.6,
-		},
-		{
-			bootId: "699bc5771ccd",
-			windowUtc: "2026-12-30T06:04..06:16Z",
-			era: "post_996",
-			buildSha: "1a447f608",
-			approxMb: 48.1,
-		},
-		{
-			bootId: "d20da5b81a8b",
-			windowUtc: "2026-12-30T06:15..06:31Z",
-			era: "post_996",
-			buildSha: "3dbf52b00",
-			approxMb: 30.3,
-		},
-		{
-			bootId: "e5529549f785",
-			windowUtc: "2026-12-30T06:30..07:21Z",
-			era: "post_996",
-			buildSha: "18a3b21c6",
-			approxMb: 84.0,
-		},
-		{
-			bootId: "f760f0037543",
-			windowUtc: "2026-12-30T07:20..07:43Z",
-			era: "post_996",
-			buildSha: "3642fb241",
-			approxMb: 36.4,
-		},
-		{
-			bootId: "ea332cbd3760",
-			windowUtc: "2026-12-30T07:39..07:49Z",
-			era: "post_996",
-			buildSha: "7e0a3fcf9",
-			approxMb: 15.5,
-		},
-		{
-			bootId: "cc8894dee037",
-			windowUtc: "2026-12-30T07:48..07:59Z",
-			era: "post_996",
-			buildSha: "81e5c5133",
-			approxMb: 17.0,
-		},
-		{
-			bootId: "ce0ee2a6cf56",
-			windowUtc: "2026-12-30T07:57..08:20Z",
-			era: "post_996",
-			buildSha: "32afb5856",
-			approxMb: 33.8,
-		},
-		{
-			bootId: "36722226b820",
-			windowUtc: "2026-12-30T08:18..09:28Z",
-			era: "post_996",
-			buildSha: "b05144a14",
-			approxMb: 126.7,
-		},
-		{
-			bootId: "beb568bd1769",
-			windowUtc: "2026-12-30T09:23..10:18Z",
-			era: "post_996",
-			buildSha: "8eeec83a2",
-			approxMb: 100.9,
-		},
+		bSpec(
+			"23444e44d474",
+			"2026-12-30T05:15..05:42Z",
+			"post_993_pre_996",
+			"726f7b241",
+			134.4,
+		),
+		bSpec(
+			"ed6a4c401ead",
+			"2026-12-30T05:38..06:07Z",
+			"post_993_pre_996",
+			"0b1e868fe",
+			135.6,
+		),
+		bSpec(
+			"699bc5771ccd",
+			"2026-12-30T06:04..06:16Z",
+			"post_996",
+			"1a447f608",
+			48.1,
+		),
+		bSpec(
+			"d20da5b81a8b",
+			"2026-12-30T06:15..06:31Z",
+			"post_996",
+			"3dbf52b00",
+			30.3,
+		),
+		bSpec(
+			"e5529549f785",
+			"2026-12-30T06:30..07:21Z",
+			"post_996",
+			"18a3b21c6",
+			84.0,
+		),
+		bSpec(
+			"f760f0037543",
+			"2026-12-30T07:20..07:43Z",
+			"post_996",
+			"3642fb241",
+			36.4,
+		),
+		bSpec(
+			"ea332cbd3760",
+			"2026-12-30T07:39..07:49Z",
+			"post_996",
+			"7e0a3fcf9",
+			15.5,
+		),
+		bSpec(
+			"cc8894dee037",
+			"2026-12-30T07:48..07:59Z",
+			"post_996",
+			"81e5c5133",
+			17.0,
+		),
+		bSpec(
+			"ce0ee2a6cf56",
+			"2026-12-30T07:57..08:20Z",
+			"post_996",
+			"32afb5856",
+			33.8,
+		),
+		bSpec(
+			"36722226b820",
+			"2026-12-30T08:18..09:28Z",
+			"post_996",
+			"b05144a14",
+			126.7,
+		),
+		bSpec(
+			"beb568bd1769",
+			"2026-12-30T09:23..10:18Z",
+			"post_996",
+			"8eeec83a2",
+			100.9,
+		),
 	]);
 
 export const E0_WEATHER_COUNTERPARTY_ECOLOGY = Object.freeze({
@@ -149,100 +178,87 @@ export const E0_WEATHER_COUNTERPARTY_ECOLOGY = Object.freeze({
 		whoOnOtherSide:
 			"Discretionary weather bettors and lagging static resting quotes across 48+ airport timezones.",
 		whyTheyAcceptNegativeEv:
-			"Entertainment, timezone inattention, and 84.5-313.8s METAR polling/update lag after afternoon peak temperature locks.",
+			"Entertainment, timezone inattention, and 84.5-313.8s METAR polling/update lag after peak lock.",
 		whyFasterDesksLeaveIt:
-			"Thin per-bracket top-bid notional (~$603 across 23 books, median 20sh queue) falls below institutional HFT capital floors.",
+			"Thin per-bracket top-bid notional (~$603 across 23 books, median 20sh queue) falls below HFT floors.",
 		complete: true,
 	},
 	two_sided_bracket_mm_0xcd15: {
 		strategy:
 			"0xcd154f05 two-sided bracket spread MM (daily_high & preserved daily_low)",
 		whoOnOtherSide:
-			"Impatient retail directional weather bettors crossing 2-6c spreads across 4+ brackets/event (<50c cheap brackets and daily_low).",
+			"Impatient retail directional weather bettors crossing 2-6c spreads across 4+ brackets/event.",
 		whyTheyAcceptNegativeEv:
-			"Entertainment, forecast conviction, and impatience paying half-spread to enter or exit intraday before resolution.",
+			"Entertainment, forecast conviction, and impatience paying half-spread before resolution.",
 		whyFasterDesksLeaveIt:
-			"Fragmented 60+ global cities x 9-11 brackets with thin L1 depth ($50-$500), distinct daily_low vs daily_high METAR physics, and ~$15K/9mo realized wallet scale.",
+			"Fragmented 60+ cities x 9-11 brackets with thin L1 depth ($50-$500) and ~$15K/9mo scale.",
 		complete: true,
 	},
 });
 
-const LOW_TEMP_RE =
-	/\b(?:lowest|minimum|min|coldest)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:low|min(?:imum)?)\s+temp(?:erature)?\b|\blow\s+temp(?:erature)?\b/i;
-const HIGH_TEMP_RE =
-	/\b(?:highest|maximum|max)\s+(?:daily\s+)?temp(?:erature)?\b|\bdaily\s+(?:high|max(?:imum)?)\s+temp(?:erature)?\b/i;
-const HIGH_WORD_RE = /\b(?:highest|maximum|max|high)\b/i;
-const LOW_WORD_RE = /\b(?:lowest|minimum|min|coldest|low)\b/i;
-const OTHER_WEATHER_RE =
-	/\b(?:weather|rainfall|rain|snow(?:ed|ing|fall)?|precipitation|hurricane|tornado|celsius|fahrenheit|temperature|°\s*[cf])\b/i;
 const CITY_DAY_RE =
 	/^(highest|lowest)-temperature-in-([a-z0-9-]+)-on-([a-z0-9-]+)$/i;
 const DATE_SUFFIX_RE = /-on-([a-z]+-\d{1,2}-\d{4})$/i;
-
+const SLUG_DT_RE =
+	/-on-(january|february|march|april|may|june|july|august|september|october|november|december)-(\d{1,2})(?:-(\d{4}))?(?:$|-)/i;
+const MO_IDX: Record<string, number> = Object.fromEntries(
+	"january,february,march,april,may,june,july,august,september,october,november,december"
+		.split(",")
+		.map((n, i) => [n, i + 1]),
+);
 const r2 = (n: number): number => Math.round(n * 100) / 100;
 const r4 = (n: number): number => Math.round(n * 10_000) / 10_000;
 const r5 = (n: number): number => Math.round(n * 100_000) / 100_000;
 const fin = Number.isFinite;
+const mean = (xs: readonly number[]): number | null =>
+	xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+const numOrNull = (v: unknown): number | null => {
+	const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+	return fin(n) && n > 0 ? n : null;
+};
 
 export function assertNonLockboxBoot(bootId: string): string {
-	const cleaned = bootId
+	const c = bootId
 		.trim()
 		.toLowerCase()
 		.replace(/^preview\//, "")
 		.replace(/^\/+|\/+$/g, "");
-	if (LOCKBOX_BOOT_IDS.has(cleaned)) {
-		throw new Error(
-			`LOCKBOX_VIOLATION: boot "${bootId}" is sealed lockbox and must never be read or replayed`,
-		);
+	if (LOCKBOX_BOOT_IDS.has(c)) {
+		throw new Error(`LOCKBOX_VIOLATION: boot "${bootId}" is sealed lockbox`);
 	}
-	return cleaned;
+	return c;
 }
 
-export function classifyWeatherContract(input: {
+export function classifyWeatherContract(inp: {
 	eventSlug?: string | null;
 	slug?: string | null;
 	question?: string | null;
 }): WeatherContractKind {
-	const combined = [input.eventSlug, input.slug, input.question]
-		.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-		.join(" ")
-		.toLowerCase()
-		.replace(/['’]+/g, "")
-		.replace(/[-_]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	if (!combined) return "non_weather";
-	const hasLowPhrase = LOW_TEMP_RE.test(combined);
-	const hasHighPhrase = HIGH_TEMP_RE.test(combined);
-	const mentionsTemp = /\btemp(?:erature)?\b/.test(combined);
-	const hasLow = hasLowPhrase || (mentionsTemp && LOW_WORD_RE.test(combined));
-	const hasHigh =
-		hasHighPhrase || (mentionsTemp && HIGH_WORD_RE.test(combined));
-	if (hasLow && hasHigh) return "other_weather";
-	if (hasLow) return "daily_low";
-	if (hasHigh) return "daily_high";
-	if (OTHER_WEATHER_RE.test(combined)) return "other_weather";
-	return "non_weather";
+	const s = [inp.eventSlug, inp.slug, inp.question]
+		.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+		.join(" ");
+	return classifyTempContract(s);
 }
 
 export function extractCityDayKey(eventSlug: string): string | null {
 	const m = CITY_DAY_RE.exec(eventSlug.trim().toLowerCase());
-	if (!m) return null;
-	const kind = m[1] === "highest" ? "daily_high" : "daily_low";
-	return `${kind}:${m[2]}:${m[3]}`;
+	return m
+		? `${m[1] === "highest" ? "daily_high" : "daily_low"}:${m[2]}:${m[3]}`
+		: null;
 }
-
 export function extractDateKey(eventSlug: string): string | null {
-	const m = DATE_SUFFIX_RE.exec(eventSlug.trim().toLowerCase());
-	return m?.[1] ?? null;
+	return DATE_SUFFIX_RE.exec(eventSlug.trim().toLowerCase())?.[1] ?? null;
 }
-
-export function priceBandFor(price: number): PriceBand {
-	if (price < 0.15) return "<15c";
-	if (price < 0.5) return "15-50c";
-	if (price < 0.85) return "50-85c";
-	if (price < 0.96) return "85-96c";
-	return "96-100c";
+export function priceBandFor(p: number): PriceBand {
+	return p < 0.15
+		? "<15c"
+		: p < 0.5
+			? "15-50c"
+			: p < 0.85
+				? "50-85c"
+				: p < 0.96
+					? "85-96c"
+					: "96-100c";
 }
 
 export interface FeeDescriptor {
@@ -250,17 +266,23 @@ export interface FeeDescriptor {
 	readonly e: number;
 	readonly to: boolean;
 }
-
 export function computeLiveTakerFeeUsdc(
 	shares: number,
 	price: number,
 	fd: FeeDescriptor | null,
 ): number {
-	if (!fd?.to || !fin(shares) || !fin(price)) return 0;
-	if (shares <= 0 || price <= 0 || price >= 1) return 0;
-	const base = price * (1 - price);
-	if (base <= 0 || fd.r <= 0) return 0;
-	return r5(shares * fd.r * base ** fd.e);
+	if (
+		!fd?.to ||
+		!fin(shares) ||
+		!fin(price) ||
+		shares <= 0 ||
+		price <= 0 ||
+		price >= 1 ||
+		fd.r <= 0
+	)
+		return 0;
+	const b = price * (1 - price);
+	return b > 0 ? r5(shares * fd.r * b ** fd.e) : 0;
 }
 
 export interface ClobMarketTelemetry {
@@ -275,82 +297,61 @@ export interface ClobMarketTelemetry {
 	readonly yesTokenId: string | null;
 	readonly noTokenId: string | null;
 }
-
-function parsePosNum(v: unknown): number | null {
-	const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
-	return fin(n) && n > 0 ? n : null;
-}
-
 export function parseClobMarketTelemetry(
 	raw: unknown,
-	fallbackCondId = "",
+	fallback = "",
 ): ClobMarketTelemetry {
 	const o =
 		typeof raw === "object" && raw !== null
 			? (raw as Record<string, unknown>)
 			: {};
-	const fdRaw =
-		typeof o.fd === "object" && o.fd !== null
-			? (o.fd as Record<string, unknown>)
-			: typeof o.feeSchedule === "object" && o.feeSchedule !== null
-				? (o.feeSchedule as Record<string, unknown>)
-				: null;
+	const fr = (o.fd ?? o.feeSchedule) as
+		| Record<string, unknown>
+		| null
+		| undefined;
 	let fd: FeeDescriptor | null = null;
-	if (fdRaw) {
-		const rVal = Number(fdRaw.r ?? fdRaw.rate);
-		const eVal = Number(fdRaw.e ?? fdRaw.exponent);
-		const toVal = fdRaw.to ?? fdRaw.takerOnly ?? fdRaw.taker_only;
-		if (fin(rVal) && rVal >= 0 && fin(eVal) && eVal >= 0) {
-			fd = { r: rVal, e: eVal, to: toVal !== false };
+	if (fr && typeof fr === "object") {
+		const rv = Number(fr.r ?? fr.rate);
+		const ev = Number(fr.e ?? fr.exponent);
+		if (fin(rv) && rv >= 0 && fin(ev) && ev >= 0) {
+			fd = {
+				r: rv,
+				e: ev,
+				to: (fr.to ?? fr.takerOnly ?? fr.taker_only) !== false,
+			};
 		}
 	}
-	const fdKey = fd ? `r=${fd.r},e=${fd.e},to=${fd.to}` : "missing";
-	const tickSize =
-		parsePosNum(o.tick_size) ??
-		parsePosNum(o.minimum_tick_size) ??
-		parsePosNum(o.ts) ??
-		null;
-	const minOrderSize =
-		parsePosNum(o.min_order_size) ?? parsePosNum(o.mos) ?? null;
-	const negRisk =
-		typeof o.neg_risk === "boolean"
-			? o.neg_risk
-			: typeof o.nr === "boolean"
-				? o.nr
-				: null;
-	const acceptingOrders =
-		typeof o.accepting_orders === "boolean"
-			? o.accepting_orders
-			: typeof o.ao === "boolean"
-				? o.ao
-				: null;
-	const tokens = Array.isArray(o.t)
+	let yesTokenId: string | null = null;
+	let noTokenId: string | null = null;
+	const toks = Array.isArray(o.t)
 		? o.t
 		: Array.isArray(o.tokens)
 			? o.tokens
 			: [];
-	let yesTokenId: string | null = null;
-	let noTokenId: string | null = null;
-	for (const tok of tokens) {
-		if (typeof tok !== "object" || tok === null) continue;
-		const tr = tok as Record<string, unknown>;
-		const label = String(tr.o ?? tr.outcome ?? "")
+	for (const tk of toks) {
+		if (!tk || typeof tk !== "object") continue;
+		const r = tk as Record<string, unknown>;
+		const lbl = String(r.o ?? r.outcome ?? "")
 			.trim()
 			.toLowerCase();
-		const tid = String(tr.t ?? tr.token_id ?? "").trim();
-		if (!tid) continue;
-		if (label === "yes") yesTokenId = tid;
-		else if (label === "no") noTokenId = tid;
+		const tid = String(r.t ?? r.token_id ?? "").trim();
+		if (tid && lbl === "yes") yesTokenId = tid;
+		else if (tid && lbl === "no") noTokenId = tid;
 	}
+	const boolOr = (a: unknown, b: unknown) =>
+		typeof a === "boolean" ? a : typeof b === "boolean" ? b : null;
 	return {
-		conditionId: String(o.condition_id ?? o.c ?? fallbackCondId).toLowerCase(),
-		tickSize,
+		conditionId: String(o.condition_id ?? o.c ?? fallback).toLowerCase(),
+		tickSize:
+			numOrNull(o.tick_size) ??
+			numOrNull(o.minimum_tick_size) ??
+			numOrNull(o.ts),
 		fd,
-		fdKey,
+		fdKey: fd ? `r=${fd.r},e=${fd.e},to=${fd.to}` : "missing",
 		feesEnabled: fd ? fd.to && fd.r > 0 : null,
-		minOrderSize,
-		negRisk,
-		acceptingOrders,
+		minOrderSize: numOrNull(o.min_order_size) ?? numOrNull(o.mos),
+		negRisk: boolOr(o.neg_risk, o.nr),
+		acceptingOrders: boolOr(o.accepting_orders, o.ao),
 		yesTokenId,
 		noTokenId,
 	};
@@ -368,7 +369,6 @@ export interface BookTelemetry {
 	readonly topBidShares: number;
 	readonly topAskShares: number;
 }
-
 export function parseBookTelemetry(
 	raw: unknown,
 	minShares = DUST_MIN_SHARES,
@@ -381,60 +381,51 @@ export function parseBookTelemetry(
 		if (!Array.isArray(arr)) return [];
 		const out: Array<[number, number]> = [];
 		for (const lv of arr) {
-			if (typeof lv !== "object" || lv === null) continue;
+			if (!lv || typeof lv !== "object") continue;
 			const r = lv as Record<string, unknown>;
 			const p = Number(r.price);
 			const s = Number(r.size);
 			if (fin(p) && p > 0 && p < 1 && fin(s) && s > 0) out.push([p, s]);
 		}
-		out.sort((a, b) => (desc ? b[0] - a[0] : a[0] - b[0]));
-		return out;
+		return out.sort((a, b) => (desc ? b[0] - a[0] : a[0] - b[0]));
 	};
 	const bids = norm(o.bids, true);
 	const asks = norm(o.asks, false);
-	let cumBid = 0;
-	let bestBid25: number | null = null;
-	for (const [p, s] of bids) {
-		cumBid += s;
-		if (cumBid >= minShares) {
-			bestBid25 = p;
-			break;
+	const pick = (lv: Array<[number, number]>) => {
+		let cum = 0;
+		for (const [p, s] of lv) {
+			cum += s;
+			if (cum >= minShares) return p;
 		}
-	}
-	let cumAsk = 0;
-	let bestAsk25: number | null = null;
-	for (const [p, s] of asks) {
-		cumAsk += s;
-		if (cumAsk >= minShares) {
-			bestAsk25 = p;
-			break;
-		}
-	}
-	const mid25 =
-		bestBid25 !== null && bestAsk25 !== null && bestAsk25 > bestBid25
-			? (bestBid25 + bestAsk25) / 2
-			: null;
-	const spreadCents25 =
-		bestBid25 !== null && bestAsk25 !== null && bestAsk25 >= bestBid25
-			? r4((bestAsk25 - bestBid25) * 100)
-			: null;
+		return null;
+	};
+	const bestBid25 = pick(bids);
+	const bestAsk25 = pick(asks);
 	const b0 = bids[0]?.[0] ?? 0;
 	const a0 = asks[0]?.[0] ?? 1;
-	const bidDepthUsdTop2c = bids
-		.filter(([p]) => b0 - p <= 0.02 + 1e-9)
-		.reduce((acc, [p, s]) => acc + p * s, 0);
-	const askDepthUsdTop2c = asks
-		.filter(([p]) => p - a0 <= 0.02 + 1e-9)
-		.reduce((acc, [p, s]) => acc + p * s, 0);
 	return {
-		tickSize: parsePosNum(o.tick_size),
-		minOrderSize: parsePosNum(o.min_order_size),
+		tickSize: numOrNull(o.tick_size),
+		minOrderSize: numOrNull(o.min_order_size),
 		bestBid25,
 		bestAsk25,
-		mid25,
-		spreadCents25,
-		bidDepthUsdTop2c: r2(bidDepthUsdTop2c),
-		askDepthUsdTop2c: r2(askDepthUsdTop2c),
+		mid25:
+			bestBid25 !== null && bestAsk25 !== null && bestAsk25 > bestBid25
+				? (bestBid25 + bestAsk25) / 2
+				: null,
+		spreadCents25:
+			bestBid25 !== null && bestAsk25 !== null && bestAsk25 >= bestBid25
+				? r4((bestAsk25 - bestBid25) * 100)
+				: null,
+		bidDepthUsdTop2c: r2(
+			bids
+				.filter(([p]) => b0 - p <= 0.02 + 1e-9)
+				.reduce((a, [p, s]) => a + p * s, 0),
+		),
+		askDepthUsdTop2c: r2(
+			asks
+				.filter(([p]) => p - a0 <= 0.02 + 1e-9)
+				.reduce((a, [p, s]) => a + p * s, 0),
+		),
 		topBidShares: r2(bids[0]?.[1] ?? 0),
 		topAskShares: r2(asks[0]?.[1] ?? 0),
 	};
@@ -452,15 +443,6 @@ export interface FiveTermMarkoutResult {
 	readonly netPerShare: number | null;
 	readonly reconErr: number | null;
 }
-
-/**
- * Exact 5-term markout decomposition per share:
- *   net = s*(mid_t - p) + Incentives - s*(mid_t - mid_{t+60s})
- *       - s*(mid_{t+60s} - Y_settle) - Fees/Slip
- * When `midT` is omitted (e.g. Nautilus `BacktestCatalogFillRow`), `t1HalfSpread`
- * and `t3InstantToxicity` are explicitly `null` while `t1PlusT3 = s*(mid60 - p)`
- * and conservation holds identically to `< 1e-12`.
- */
 export function computeFiveTermMarkout(inp: {
 	side: 1 | -1;
 	shares: number;
@@ -474,64 +456,46 @@ export function computeFiveTermMarkout(inp: {
 }): FiveTermMarkoutResult {
 	const s = inp.side;
 	const sh = inp.shares > 0 && fin(inp.shares) ? inp.shares : 1;
-	const t2Incentives = (inp.incentivesUsd ?? 0) / sh;
-	const t5FeesSlip = -(inp.feeUsd ?? 0) / sh;
-	const t1HalfSpread =
-		inp.midT !== null && fin(inp.midT) ? s * (inp.midT - inp.fillPrice) : null;
-	const t3InstantToxicity =
-		inp.midT !== null && fin(inp.midT) && inp.mid60 !== null && fin(inp.mid60)
-			? -s * (inp.midT - inp.mid60)
-			: null;
-	const t1PlusT3 =
-		inp.mid60 !== null && fin(inp.mid60)
-			? s * (inp.mid60 - inp.fillPrice)
-			: null;
+	const t2 = (inp.incentivesUsd ?? 0) / sh;
+	const t5 = -(inp.feeUsd ?? 0) / sh;
+	const mT = inp.midT !== null && fin(inp.midT) ? inp.midT : null;
+	const m60 = inp.mid60 !== null && fin(inp.mid60) ? inp.mid60 : null;
+	const t1 = mT !== null ? s * (mT - inp.fillPrice) : null;
+	const t3 = mT !== null && m60 !== null ? -s * (mT - m60) : null;
+	const t13 = m60 !== null ? s * (m60 - inp.fillPrice) : null;
 	const m300 =
-		inp.mid300 !== undefined && inp.mid300 !== null && fin(inp.mid300)
+		inp.mid300 != null && fin(inp.mid300)
 			? s * (inp.mid300 - inp.fillPrice)
 			: null;
-	const t4MacroDrift =
-		inp.ySettle !== null && inp.mid60 !== null && fin(inp.mid60)
-			? -s * (inp.mid60 - inp.ySettle)
+	const t4 =
+		inp.ySettle !== null && m60 !== null ? -s * (m60 - inp.ySettle) : null;
+	const net =
+		inp.ySettle !== null ? s * (inp.ySettle - inp.fillPrice) + t2 + t5 : null;
+	const err =
+		net !== null && t4 !== null
+			? t1 !== null && t3 !== null
+				? Math.abs(t1 + t2 + t3 + t4 + t5 - net)
+				: t13 !== null
+					? Math.abs(t13 + t2 + t4 + t5 - net)
+					: null
 			: null;
-	const netPerShare =
-		inp.ySettle !== null
-			? s * (inp.ySettle - inp.fillPrice) + t2Incentives + t5FeesSlip
-			: null;
-	let reconErr: number | null = null;
-	if (netPerShare !== null && t4MacroDrift !== null) {
-		if (t1HalfSpread !== null && t3InstantToxicity !== null) {
-			reconErr = Math.abs(
-				t1HalfSpread +
-					t2Incentives +
-					t3InstantToxicity +
-					t4MacroDrift +
-					t5FeesSlip -
-					netPerShare,
-			);
-		} else if (t1PlusT3 !== null) {
-			reconErr = Math.abs(
-				t1PlusT3 + t2Incentives + t4MacroDrift + t5FeesSlip - netPerShare,
-			);
-		}
-	}
 	return {
 		side: s,
-		t1HalfSpread,
-		t2Incentives,
-		t3InstantToxicity,
-		t1PlusT3,
+		t1HalfSpread: t1,
+		t2Incentives: t2,
+		t3InstantToxicity: t3,
+		t1PlusT3: t13,
 		m300,
-		t4MacroDrift,
-		t5FeesSlip,
-		netPerShare,
-		reconErr,
+		t4MacroDrift: t4,
+		t5FeesSlip: t5,
+		netPerShare: net,
+		reconErr: err,
 	};
 }
 
-function erf(x: number): number {
-	const sign = x >= 0 ? 1 : -1;
-	const ax = Math.abs(x);
+export function normalCdf(z: number): number {
+	const s = z >= 0 ? 1 : -1;
+	const ax = Math.abs(z) / Math.SQRT2;
 	const t = 1 / (1 + 0.3275911 * ax);
 	const y =
 		1 -
@@ -540,14 +504,8 @@ function erf(x: number): number {
 			0.254829592) *
 			t *
 			Math.exp(-ax * ax);
-	return sign * y;
+	return 0.5 * (1 + s * y);
 }
-
-export function normalCdf(z: number): number {
-	return 0.5 * (1 + erf(z / Math.SQRT2));
-}
-
-/** Acklam rational inverse standard normal approximation (error < 1.15e-9). */
 export function inverseNormalCdf(p: number): number {
 	if (p <= 0) return Number.NEGATIVE_INFINITY;
 	if (p >= 1) return Number.POSITIVE_INFINITY;
@@ -567,65 +525,22 @@ export function inverseNormalCdf(p: number): number {
 		0.007784695709041462, 0.3224671290700398, 2.445134137142996,
 		3.754408661907416,
 	];
-	const pLow = 0.02425;
-	const pHigh = 1 - pLow;
-	if (p < pLow) {
-		const q = Math.sqrt(-2 * Math.log(p));
-		return (
-			((((((c[0] as number) * q + (c[1] as number)) * q + (c[2] as number)) *
-				q +
-				(c[3] as number)) *
-				q +
-				(c[4] as number)) *
-				q +
-				(c[5] as number)) /
-			(((((d[0] as number) * q + (d[1] as number)) * q + (d[2] as number)) * q +
-				(d[3] as number)) *
-				q +
-				1)
-		);
+	const horner = (xs: number[], x: number) =>
+		xs.reduce((acc, v) => acc * x + v, 0);
+	if (p < 0.02425 || p > 1 - 0.02425) {
+		const q = Math.sqrt(-2 * Math.log(p < 0.02425 ? p : 1 - p));
+		const v = horner(c, q) / (horner(d, q) * q + 1);
+		return p < 0.02425 ? v : -v;
 	}
-	if (p <= pHigh) {
-		const q = p - 0.5;
-		const r = q * q;
-		return (
-			(((((((a[0] as number) * r + (a[1] as number)) * r + (a[2] as number)) *
-				r +
-				(a[3] as number)) *
-				r +
-				(a[4] as number)) *
-				r +
-				(a[5] as number)) *
-				q) /
-			((((((b[0] as number) * r + (b[1] as number)) * r + (b[2] as number)) *
-				r +
-				(b[3] as number)) *
-				r +
-				(b[4] as number)) *
-				r +
-				1)
-		);
-	}
-	const q = Math.sqrt(-2 * Math.log(1 - p));
-	return (
-		-(
-			(((((c[0] as number) * q + (c[1] as number)) * q + (c[2] as number)) * q +
-				(c[3] as number)) *
-				q +
-				(c[4] as number)) *
-				q +
-			(c[5] as number)
-		) /
-		(((((d[0] as number) * q + (d[1] as number)) * q + (d[2] as number)) * q +
-			(d[3] as number)) *
-			q +
-			1)
-	);
+	const q = p - 0.5;
+	const r = q * q;
+	return (horner(a, r) * q) / (horner(b, r) * r + 1);
 }
-
 export function bonferroniTThreshold(nTrials: number, zFloor = 2): number {
-	const n = Math.max(1, Math.trunc(nTrials));
-	return Math.max(zFloor, inverseNormalCdf(1 - 0.05 / n));
+	return Math.max(
+		zFloor,
+		inverseNormalCdf(1 - 0.05 / Math.max(1, Math.trunc(nTrials))),
+	);
 }
 
 export interface EventObservation {
@@ -635,7 +550,6 @@ export interface EventObservation {
 	readonly fills: number;
 	readonly sortKeyMs?: number;
 }
-
 export interface EventClusteredStats {
 	readonly nEvents: number;
 	readonly nPositive: number;
@@ -656,51 +570,37 @@ export interface EventClusteredStats {
 	readonly nStarEventsAtRMin: number | null;
 	readonly rMinRoi: number;
 }
-
-function sampleSd(xs: readonly number[]): number | null {
+const sampleSd = (xs: readonly number[]): number | null => {
 	if (xs.length < 2) return null;
-	const mu = xs.reduce((a, b) => a + b, 0) / xs.length;
-	const v =
-		xs.reduce((acc, x) => acc + (x - mu) * (x - mu), 0) / (xs.length - 1);
-	return Math.sqrt(Math.max(0, v));
-}
-
-function clusterEventsBySlug(events: readonly EventObservation[]): Array<{
-	slug: string;
-	netUsd: number;
-	costUsd: number;
-	fills: number;
-	sortKeyMs: number;
-}> {
-	const grouped = new Map<
+	const mu = mean(xs) as number;
+	return Math.sqrt(
+		Math.max(0, xs.reduce((a, x) => a + (x - mu) ** 2, 0) / (xs.length - 1)),
+	);
+};
+function clusterEventsBySlug(events: readonly EventObservation[]) {
+	const m = new Map<
 		string,
-		{
-			netUsd: number;
-			costUsd: number;
-			fills: number;
-			sortKeyMs: number | null;
-		}
+		{ netUsd: number; costUsd: number; fills: number; sortKeyMs: number | null }
 	>();
 	for (const ev of events) {
 		const slug = ev.eventSlug.trim().toLowerCase();
-		const cur = grouped.get(slug) ?? {
+		const c = m.get(slug) ?? {
 			netUsd: 0,
 			costUsd: 0,
 			fills: 0,
 			sortKeyMs: null,
 		};
-		cur.netUsd += ev.netUsd;
-		cur.costUsd += ev.costUsd;
-		cur.fills += ev.fills;
+		c.netUsd += ev.netUsd;
+		c.costUsd += ev.costUsd;
+		c.fills += ev.fills;
 		if (
 			ev.sortKeyMs !== undefined &&
-			(cur.sortKeyMs === null || ev.sortKeyMs < cur.sortKeyMs)
-		) {
-			cur.sortKeyMs = ev.sortKeyMs;
-		}
-		grouped.set(slug, cur);
+			(c.sortKeyMs === null || ev.sortKeyMs < c.sortKeyMs)
+		)
+			c.sortKeyMs = ev.sortKeyMs;
+		m.set(slug, c);
 	}
-	return [...grouped.entries()].map(([slug, v]) => ({
+	return [...m.entries()].map(([slug, v]) => ({
 		slug,
 		netUsd: v.netUsd,
 		costUsd: v.costUsd,
@@ -708,7 +608,6 @@ function clusterEventsBySlug(events: readonly EventObservation[]): Array<{
 		sortKeyMs: v.sortKeyMs ?? 0,
 	}));
 }
-
 export function computeEventClusteredStats(
 	events: readonly EventObservation[],
 	opts: { nTrials?: number; zFloor?: number; rMinRoi?: number } = {},
@@ -717,7 +616,6 @@ export function computeEventClusteredStats(
 	const zFloor = opts.zFloor ?? 2;
 	const rMinRoi = opts.rMinRoi ?? 0.02;
 	const tBonf = r4(bonferroniTThreshold(nTrials, zFloor));
-
 	const list = clusterEventsBySlug(events);
 	const n = list.length;
 	if (n === 0) {
@@ -749,36 +647,19 @@ export function computeEventClusteredStats(
 	const sd = sampleSd(nets);
 	const tStat =
 		sd !== null && sd > EPS ? meanNetUsd / (sd / Math.sqrt(n)) : null;
-	const oneSidedP = tStat !== null ? 1 - normalCdf(tStat) : null;
-
-	const desc = [...list].sort((a, b) => b.netUsd - a.netUsd);
-	const exTop3 = desc.slice(Math.min(3, desc.length));
+	const exTop3 = [...list]
+		.sort((a, b) => b.netUsd - a.netUsd)
+		.slice(Math.min(3, list.length));
 	const exTop3NetUsd = exTop3.reduce((a, x) => a + x.netUsd, 0);
 	const exTop3CostUsd = exTop3.reduce((a, x) => a + x.costUsd, 0);
-	const exTop3Sd = sampleSd(exTop3.map((x) => x.netUsd));
-	const exTop3TStat =
-		exTop3.length >= 2 && exTop3Sd !== null && exTop3Sd > EPS
-			? exTop3NetUsd / exTop3.length / (exTop3Sd / Math.sqrt(exTop3.length))
-			: null;
-
-	const chrono = [...list].sort((a, b) =>
-		a.sortKeyMs !== b.sortKeyMs
-			? a.sortKeyMs - b.sortKeyMs
-			: a.slug.localeCompare(b.slug),
+	const exSd = sampleSd(exTop3.map((x) => x.netUsd));
+	const chrono = [...list].sort(
+		(a, b) => a.sortKeyMs - b.sortKeyMs || a.slug.localeCompare(b.slug),
 	);
 	const mid = Math.floor(chrono.length / 2);
-	const h1NetUsd = chrono.slice(0, mid).reduce((a, x) => a + x.netUsd, 0);
-	const h2NetUsd = chrono.slice(mid).reduce((a, x) => a + x.netUsd, 0);
-
-	const evRois = list
-		.filter((x) => x.costUsd > 0)
-		.map((x) => x.netUsd / x.costUsd);
-	const roiSd = sampleSd(evRois);
-	const nStarEventsAtRMin =
-		roiSd !== null && roiSd > 0 && rMinRoi > 0
-			? Math.ceil((((zFloor + 0.84) * roiSd) / rMinRoi) ** 2)
-			: null;
-
+	const roiSd = sampleSd(
+		list.filter((x) => x.costUsd > 0).map((x) => x.netUsd / x.costUsd),
+	);
 	return {
 		nEvents: n,
 		nPositive: list.filter((x) => x.netUsd > 0).length,
@@ -788,7 +669,7 @@ export function computeEventClusteredStats(
 		meanNetUsd: r4(meanNetUsd),
 		sdNetUsd: sd !== null ? r4(sd) : null,
 		tStat: tStat !== null ? r4(tStat) : null,
-		oneSidedP: oneSidedP !== null ? r4(oneSidedP) : null,
+		oneSidedP: tStat !== null ? r4(1 - normalCdf(tStat)) : null,
 		tBonf,
 		passesTBonf:
 			n >= MIN_EVENTS_GATE &&
@@ -798,10 +679,16 @@ export function computeEventClusteredStats(
 		exTop3NetUsd: r4(exTop3NetUsd),
 		exTop3RoiPct:
 			exTop3CostUsd > 0 ? r4((exTop3NetUsd / exTop3CostUsd) * 100) : null,
-		exTop3TStat: exTop3TStat !== null ? r4(exTop3TStat) : null,
-		h1NetUsd: r4(h1NetUsd),
-		h2NetUsd: r4(h2NetUsd),
-		nStarEventsAtRMin,
+		exTop3TStat:
+			exTop3.length >= 2 && exSd !== null && exSd > EPS
+				? r4(exTop3NetUsd / exTop3.length / (exSd / Math.sqrt(exTop3.length)))
+				: null,
+		h1NetUsd: r4(chrono.slice(0, mid).reduce((a, x) => a + x.netUsd, 0)),
+		h2NetUsd: r4(chrono.slice(mid).reduce((a, x) => a + x.netUsd, 0)),
+		nStarEventsAtRMin:
+			roiSd !== null && roiSd > 0 && rMinRoi > 0
+				? Math.ceil((((zFloor + 0.84) * roiSd) / rMinRoi) ** 2)
+				: null,
 		rMinRoi,
 	};
 }
@@ -815,7 +702,6 @@ export interface DailyLowVsHighComparison {
 	readonly prior0xcd15DailyHighRoiPct: 21.88;
 	readonly lowRoiSurvivesPositive: boolean | null;
 }
-
 export function computeDailyLowVsHighComparison(
 	highEvents: readonly EventObservation[],
 	lowEvents: readonly EventObservation[],
@@ -823,32 +709,30 @@ export function computeDailyLowVsHighComparison(
 ): DailyLowVsHighComparison {
 	const dailyHigh = computeEventClusteredStats(highEvents, opts);
 	const dailyLow = computeEventClusteredStats(lowEvents, opts);
-	const roiDiffLowMinusHighPct =
-		dailyLow.roiPct !== null && dailyHigh.roiPct !== null
-			? r4(dailyLow.roiPct - dailyHigh.roiPct)
-			: null;
 	const hiRois = clusterEventsBySlug(highEvents)
 		.filter((e) => e.costUsd > 0)
 		.map((e) => e.netUsd / e.costUsd);
 	const loRois = clusterEventsBySlug(lowEvents)
 		.filter((e) => e.costUsd > 0)
 		.map((e) => e.netUsd / e.costUsd);
-	let welchTStatLowMinusHigh: number | null = null;
+	let welch: number | null = null;
 	if (hiRois.length >= 2 && loRois.length >= 2) {
-		const mHi = hiRois.reduce((a, b) => a + b, 0) / hiRois.length;
-		const mLo = loRois.reduce((a, b) => a + b, 0) / loRois.length;
 		const sHi = sampleSd(hiRois) ?? 0;
 		const sLo = sampleSd(loRois) ?? 0;
 		const se = Math.sqrt(
 			(sHi * sHi) / hiRois.length + (sLo * sLo) / loRois.length,
 		);
-		if (se > EPS) welchTStatLowMinusHigh = r4((mLo - mHi) / se);
+		if (se > EPS)
+			welch = r4(((mean(loRois) as number) - (mean(hiRois) as number)) / se);
 	}
 	return {
 		dailyHigh,
 		dailyLow,
-		roiDiffLowMinusHighPct,
-		welchTStatLowMinusHigh,
+		roiDiffLowMinusHighPct:
+			dailyLow.roiPct !== null && dailyHigh.roiPct !== null
+				? r4(dailyLow.roiPct - dailyHigh.roiPct)
+				: null,
+		welchTStatLowMinusHigh: welch,
 		prior0xcd15DailyLowRoiPct: 33.11,
 		prior0xcd15DailyHighRoiPct: 21.88,
 		lowRoiSurvivesPositive:
@@ -858,22 +742,1469 @@ export function computeDailyLowVsHighComparison(
 	};
 }
 
+// ===========================================================================
+// Wave 2: Multi-Quarter Resolved Historical METAR OOS (real planMetarLockOrders)
+// ===========================================================================
+
+export type OosArmId =
+	| "ML_PROD_900s"
+	| "ML_3600s"
+	| "ML_DIAG_CROSS"
+	| "ML_PUB_LAG_5M"
+	| "ML_96_100_NEG_CTRL"
+	| "DL_POST_TROUGH_87_95"
+	| "DL_MID_BAND_50_85";
+export type OosExecMode =
+	| "maker_strict"
+	| "maker_touch"
+	| "maker_m1c_strict"
+	| "taker_diag";
+export type OosBranch =
+	| "eliminated_no"
+	| "post_peak_above_no"
+	| "post_peak_winner_yes"
+	| "low_eliminated_no"
+	| "low_below_no"
+	| "low_winner_yes";
+export type OosPriceSource = "ph5m" | "ph30m" | "trv2";
+
+const OOS_ARMS: readonly OosArmId[] = [
+	"ML_PROD_900s",
+	"ML_3600s",
+	"ML_DIAG_CROSS",
+	"ML_PUB_LAG_5M",
+	"ML_96_100_NEG_CTRL",
+	"DL_POST_TROUGH_87_95",
+	"DL_MID_BAND_50_85",
+];
+const OOS_BRANCHES: readonly OosBranch[] = [
+	"eliminated_no",
+	"post_peak_above_no",
+	"post_peak_winner_yes",
+	"low_eliminated_no",
+	"low_below_no",
+	"low_winner_yes",
+];
+const OOS_SOURCES: readonly OosPriceSource[] = ["ph5m", "ph30m", "trv2"];
+const FLAG_STRICT = 1;
+const FLAG_TOUCH = 2;
+const FLAG_M1C = 4;
+const FLAG_REWARM = 8;
+const FLAG_EXPIRED = 16;
+const FLAG_TAKER = 32;
+
+const TZ_FMT = new Map<string, Intl.DateTimeFormat>();
+function tzParts(utcMs: number, tz: string) {
+	try {
+		let f = TZ_FMT.get(tz);
+		if (!f) {
+			f = new Intl.DateTimeFormat("en-CA", {
+				timeZone: tz,
+				year: "numeric",
+				month: "2-digit",
+				day: "2-digit",
+				hour: "2-digit",
+				minute: "2-digit",
+				second: "2-digit",
+				hourCycle: "h23",
+			});
+			TZ_FMT.set(tz, f);
+		}
+		const m: Record<string, number> = {};
+		for (const p of f.formatToParts(new Date(utcMs)))
+			if (p.type !== "literal") m[p.type] = Number(p.value);
+		if (
+			m.year === undefined ||
+			m.month === undefined ||
+			m.day === undefined ||
+			m.hour === undefined ||
+			m.minute === undefined ||
+			m.second === undefined
+		)
+			return null;
+		return {
+			y: m.year,
+			mo: m.month,
+			d: m.day,
+			h: m.hour === 24 ? 0 : m.hour,
+			mi: m.minute,
+			s: m.second,
+		};
+	} catch {
+		return null;
+	}
+}
+function resolveLocalMidnightUtc(
+	y: number,
+	mo: number,
+	d: number,
+	tz: string,
+): number | null {
+	const target = Date.UTC(y, mo - 1, d, 0, 0, 0);
+	let cand = target;
+	for (let i = 0; i < 3; i += 1) {
+		const p = tzParts(cand, tz);
+		if (!p) return null;
+		const next = target - (Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - cand);
+		if (next === cand) break;
+		cand = next;
+	}
+	const v = tzParts(cand, tz);
+	return v && v.y === y && v.mo === mo && v.d === d && v.h === 0 && v.mi === 0
+		? cand
+		: null;
+}
+
+export function getStationUtcOffsetMin(
+	utcMs: number,
+	icao: string,
+): number | null {
+	const k = icao.trim().toUpperCase();
+	if (!fin(utcMs) || !Object.hasOwn(VERIFIED_ICAO_TIMEZONES, k)) return null;
+	const tz = VERIFIED_ICAO_TIMEZONES[k];
+	const p = tz ? tzParts(utcMs, tz) : null;
+	return p
+		? Math.round(
+				(Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - utcMs) / 60_000,
+			)
+		: null;
+}
+
+export interface ExtendedMetarWindow {
+	readonly icao: string;
+	readonly dayStartUtcMs: number;
+	readonly dayEndUtcMs: number;
+	readonly timezoneVerified: boolean;
+	readonly sourceKind: "awc" | "wunderground" | "weather_gov";
+}
+export function parseExtendedMetarResolution(
+	resolutionSource?: string | null,
+	slug?: string | null,
+	endDate?: string | null,
+): ExtendedMetarWindow | null {
+	const base = parseMetarResolutionSource(resolutionSource, slug, endDate);
+	const raw = resolutionSource?.trim() ?? "";
+	if (base) {
+		const kind = /wunderground\.com/i.test(raw) ? "wunderground" : "awc";
+		return { ...base, sourceKind: kind };
+	}
+	if (!raw) return null;
+	let u: URL;
+	try {
+		u = new URL(raw);
+	} catch {
+		return null;
+	}
+	const h = u.hostname.toLowerCase();
+	if (
+		u.protocol !== "https:" ||
+		(h !== "weather.gov" && h !== "www.weather.gov") ||
+		u.pathname !== "/wrh/timeseries"
+	)
+		return null;
+	const icao = (u.searchParams.get("site") ?? "").trim().toUpperCase();
+	if (!/^[A-Z]{4}$/.test(icao)) return null;
+	const sm = SLUG_DT_RE.exec(slug ?? "");
+	const endIso = /^(\d{4})-(\d{2})-(\d{2})/.exec((endDate ?? "").trim());
+	const y = sm?.[3] ? Number(sm[3]) : endIso ? Number(endIso[1]) : 0;
+	const mo = sm?.[1]
+		? (MO_IDX[sm[1].toLowerCase()] ?? 0)
+		: endIso
+			? Number(endIso[2])
+			: 0;
+	const d = sm?.[2] ? Number(sm[2]) : endIso ? Number(endIso[3]) : 0;
+	if (y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+	const tz = Object.hasOwn(VERIFIED_ICAO_TIMEZONES, icao)
+		? VERIFIED_ICAO_TIMEZONES[icao]
+		: undefined;
+	if (tz) {
+		const st = resolveLocalMidnightUtc(y, mo, d, tz);
+		const nx = new Date(Date.UTC(y, mo - 1, d + 1));
+		const en = resolveLocalMidnightUtc(
+			nx.getUTCFullYear(),
+			nx.getUTCMonth() + 1,
+			nx.getUTCDate(),
+			tz,
+		);
+		if (
+			st !== null &&
+			en !== null &&
+			en - st >= 22 * HR_MS &&
+			en - st <= 26 * HR_MS
+		) {
+			return {
+				icao,
+				dayStartUtcMs: st,
+				dayEndUtcMs: en,
+				timezoneVerified: true,
+				sourceKind: "weather_gov",
+			};
+		}
+	}
+	const st = Date.UTC(y, mo - 1, d);
+	return {
+		icao,
+		dayStartUtcMs: st,
+		dayEndUtcMs: st + DAY_MS,
+		timezoneVerified: false,
+		sourceKind: "weather_gov",
+	};
+}
+
+export function isLockboxDateExcluded(
+	dayStartUtcMs: number,
+	dayEndUtcMs: number,
+	slug?: string | null,
+	endDate?: string | null,
+): boolean {
+	if ((endDate ?? "").startsWith(LOCKBOX_DATE)) return true;
+	if (/december-23-2026/i.test(slug ?? "")) return true;
+	const mid = new Date((dayStartUtcMs + dayEndUtcMs) / 2)
+		.toISOString()
+		.slice(0, 10);
+	return mid === LOCKBOX_DATE;
+}
+
+const minuteBin = (ms: number) =>
+	Math.floor((((Math.floor(ms / 1000) % 3600) + 3600) % 3600) / 60);
+
+/** Strictly causal routine minute detection using ONLY prior 7 days `[dayStart-7d, dayStart)`. */
+export function filterRoutineCadenceCausal(
+	allStationObs: readonly MetarObsPoint[],
+	dayStartUtcMs: number,
+	dayEndUtcMs: number,
+): MetarLockObs[] {
+	const seen = new Set<number>();
+	const counts = new Map<number, number>();
+	for (const r of allStationObs) {
+		if (
+			r.isSpeci ||
+			r.obsMs < dayStartUtcMs - 7 * DAY_MS ||
+			r.obsMs >= dayStartUtcMs
+		)
+			continue;
+		const sec = Math.floor(r.obsMs / 1000);
+		if (seen.has(sec)) continue;
+		seen.add(sec);
+		const b = minuteBin(r.obsMs);
+		counts.set(b, (counts.get(b) ?? 0) + 1);
+	}
+	let dom: Set<number> | null = null;
+	if (seen.size >= 10) {
+		const cand = new Set<number>();
+		let cov = 0;
+		for (const [b, c] of counts) {
+			if (c / seen.size >= 0.1) {
+				cand.add(b);
+				cov += c;
+			}
+		}
+		let adj = false;
+		for (const b of cand) if (cand.has((b + 1) % 60)) adj = true;
+		if (cand.size >= 1 && cand.size <= 3 && !adj && cov / seen.size >= 0.75)
+			dom = cand;
+	}
+	return allStationObs
+		.filter((r) => r.obsMs >= dayStartUtcMs && r.obsMs < dayEndUtcMs)
+		.sort((a, b) => a.obsMs - b.obsMs || Number(a.isSpeci) - Number(b.isSpeci))
+		.map((r) => ({
+			obsAtMs: r.obsMs,
+			tempC: r.tenthsC / 10,
+			isSpeci: r.isSpeci || (dom !== null && !dom.has(minuteBin(r.obsMs))),
+		}));
+}
+
+export interface OosPricePt {
+	readonly tsMs: number;
+	readonly pYes: number;
+}
+export interface OosBracketSpec {
+	readonly conditionId: string;
+	readonly label: string;
+	readonly minInclusive: number | null;
+	readonly maxInclusive: number | null;
+	readonly yesTokenId: string;
+	readonly noTokenId: string;
+	readonly wonYes: 0 | 1;
+}
+export interface OosFillRow {
+	readonly arm: OosArmId;
+	readonly eventSlug: string;
+	readonly conditionId: string;
+	readonly icao: string;
+	readonly unit: "C" | "F";
+	readonly branch: OosBranch;
+	readonly dayEndUtcMs: number;
+	readonly quarter: string;
+	readonly kind: "daily_high" | "daily_low";
+	readonly iemGammaMatch: boolean;
+	readonly priceSource: OosPriceSource;
+	readonly placedAtMs: number;
+	readonly won: 0 | 1;
+	readonly pFill: number;
+	readonly midNext: number | null;
+	readonly feePerSh: number;
+	readonly flags: number;
+}
+
+const quarterOf = (ms: number): string => {
+	const d = new Date(ms);
+	return `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`;
+};
+const pxAtOrBefore = (
+	pts: readonly OosPricePt[],
+	atMs: number,
+): OosPricePt | null => {
+	let lo = 0;
+	let hi = pts.length - 1;
+	let ans = -1;
+	while (lo <= hi) {
+		const m = (lo + hi) >> 1;
+		const pt = pts[m] as OosPricePt;
+		if (pt.tsMs <= atMs) {
+			ans = m;
+			lo = m + 1;
+		} else hi = m - 1;
+	}
+	if (ans < 0) return null;
+	const chosen = pts[ans] as OosPricePt;
+	return atMs - chosen.tsMs <= MAX_STALE_MS ? chosen : null;
+};
+const nextPxIn = (
+	pts: readonly OosPricePt[],
+	minMs: number,
+	maxMs: number,
+): OosPricePt | null => {
+	let lo = 0;
+	let hi = pts.length - 1;
+	let idx = pts.length;
+	while (lo <= hi) {
+		const m = (lo + hi) >> 1;
+		if ((pts[m] as OosPricePt).tsMs >= minMs) {
+			idx = m;
+			hi = m - 1;
+		} else lo = m + 1;
+	}
+	const pt = pts[idx];
+	return pt && pt.tsMs <= maxMs ? pt : null;
+};
+const mkBook = (pSide: number, maker: boolean) => {
+	if (maker) {
+		const bb = floorToTick(pSide, 0.01);
+		if (bb === null || bb <= 0 || bb >= 0.999) return null;
+		return {
+			bestBid: bb,
+			bestAsk: Math.min(0.999, Number((bb + 0.01).toFixed(4))),
+		};
+	}
+	const ba = floorToTick(pSide, 0.01);
+	if (ba === null || ba <= 0.01 || ba > 0.999) return null;
+	return {
+		bestBid: Math.max(0.001, Number((ba - 0.01).toFixed(4))),
+		bestAsk: ba,
+	};
+};
+const bracketContains = (minI: number | null, maxI: number | null, v: number) =>
+	(minI === null || v >= minI) && (maxI === null || v <= maxI);
+
+export function finalCausalExtremum(
+	obs: readonly MetarLockObs[],
+	unit: "C" | "F",
+	mode: "high" | "low",
+): number | null {
+	const r = obs.filter((o) => !o.isSpeci);
+	const first = r[0];
+	if (!first) return null;
+	let ext = Math.round(first.tempC * 10);
+	for (const o of r) {
+		const t = Math.round(o.tempC * 10);
+		if (mode === "high" ? t > ext : t < ext) ext = t;
+	}
+	return roundTenthsToWhole(ext, unit);
+}
+
+function firstDailyHighSignalObsMs(
+	routine: readonly MetarLockObs[],
+	unit: "C" | "F",
+	icao: string,
+	off: number,
+	dayEndUtcMs: number,
+	b: { minInclusive: number | null; maxInclusive: number | null },
+	cfg: MetarLockConfig,
+): number | null {
+	for (let i = 1; i <= routine.length; i += 1) {
+		const sub = routine.slice(0, i);
+		const last = sub[sub.length - 1];
+		if (!last) continue;
+		const inp: MetarLockInput = {
+			conditionId: "c",
+			eventId: "e",
+			eventSlug: "s",
+			bracketLabel: "b",
+			unit,
+			bracketMinInclusive: b.minInclusive,
+			bracketMaxInclusive: b.maxInclusive,
+			yesTokenId: "y",
+			noTokenId: "n",
+			tickSize: 0.01,
+			minOrderShares: 5,
+			acceptingOrders: true,
+			pendingReview: false,
+			dayEndUtcMs,
+			stationIcao: icao,
+			stationUtcOffsetMin: off,
+			alreadyEntered: false,
+			metarObs: sub.slice(-256),
+			nowMs: last.obsAtMs + 180_000,
+			bookObservedAtMs: last.obsAtMs + 180_000,
+			metarReceiptAtMs: last.obsAtMs + 180_000,
+			yesBook: null,
+			noBook: null,
+			openOrders: [],
+		};
+		if (deriveMetarLockState(inp, cfg).signalKind !== "none") {
+			return last.obsAtMs;
+		}
+	}
+	return null;
+}
+
+/** Causal check whether a bracket ever forms a METAR lock signal (zero price/outcome peek). */
+export function hasCausalMetarSignal(args: {
+	readonly kind: "daily_high" | "daily_low";
+	readonly obs: readonly MetarLockObs[];
+	readonly unit: "C" | "F";
+	readonly icao: string;
+	readonly dayEndUtcMs: number;
+	readonly bracket: {
+		minInclusive: number | null;
+		maxInclusive: number | null;
+	};
+}): boolean {
+	const off = getStationUtcOffsetMin(args.dayEndUtcMs - 12 * HR_MS, args.icao);
+	if (off === null || args.obs.length === 0) return false;
+	const routine = args.obs.filter((o) => !o.isSpeci);
+	if (routine.length === 0) return false;
+	if (args.kind === "daily_high") {
+		return (
+			firstDailyHighSignalObsMs(
+				routine,
+				args.unit,
+				args.icao,
+				off,
+				args.dayEndUtcMs,
+				args.bracket,
+				DEFAULT_METAR_LOCK_CONFIG,
+			) !== null
+		);
+	}
+	const firstRoutine = routine[0];
+	if (!firstRoutine) return false;
+	const minRise = args.unit === "C" ? 1 : 2;
+	let loT = Math.round(firstRoutine.tempC * 10);
+	let loMs = firstRoutine.obsAtMs;
+	for (const o of routine) {
+		const t = Math.round(o.tempC * 10);
+		if (t < loT) {
+			loT = t;
+			loMs = o.obsAtMs;
+		}
+		const obsLo = roundTenthsToWhole(loT, args.unit);
+		const lat = roundTenthsToWhole(t, args.unit);
+		if (args.bracket.minInclusive !== null && obsLo < args.bracket.minInclusive)
+			return true;
+		const hr =
+			((((o.obsAtMs + off * 60_000) % DAY_MS) + DAY_MS) % DAY_MS) / HR_MS;
+		if (
+			hr >= 9 &&
+			(o.obsAtMs - loMs) / HR_MS >= 1.5 &&
+			lat - obsLo >= minRise
+		) {
+			if (
+				args.bracket.maxInclusive !== null &&
+				args.bracket.maxInclusive <= obsLo - 1
+			)
+				return true;
+			if (
+				bracketContains(
+					args.bracket.minInclusive,
+					args.bracket.maxInclusive,
+					obsLo,
+				)
+			)
+				return true;
+		}
+	}
+	return false;
+}
+
+function makePlannerInput(args: {
+	eventSlug: string;
+	icao: string;
+	unit: "C" | "F";
+	dayEndUtcMs: number;
+	off: number;
+	b: OosBracketSpec;
+	obs: readonly MetarLockObs[];
+	nowMs: number;
+	latestObsAtMs: number;
+	pubLagMs: number;
+	yesBook: { bestBid: number; bestAsk: number } | null;
+	noBook: { bestBid: number; bestAsk: number } | null;
+	openOrders: readonly MetarLockOpenOrder[];
+}): MetarLockInput {
+	return {
+		conditionId: args.b.conditionId,
+		eventId: args.eventSlug,
+		eventSlug: args.eventSlug,
+		bracketLabel: args.b.label,
+		unit: args.unit,
+		bracketMinInclusive: args.b.minInclusive,
+		bracketMaxInclusive: args.b.maxInclusive,
+		yesTokenId: args.b.yesTokenId,
+		noTokenId: args.b.noTokenId,
+		tickSize: 0.01,
+		minOrderShares: 5,
+		acceptingOrders: true,
+		pendingReview: false,
+		dayEndUtcMs: args.dayEndUtcMs,
+		stationIcao: args.icao,
+		stationUtcOffsetMin: args.off,
+		alreadyEntered: false,
+		metarObs: args.obs.slice(-256),
+		nowMs: args.nowMs,
+		bookObservedAtMs: args.yesBook || args.noBook ? args.nowMs : null,
+		metarReceiptAtMs: args.latestObsAtMs + args.pubLagMs,
+		yesBook: args.yesBook,
+		noBook: args.noBook,
+		openOrders: args.openOrders,
+	};
+}
+
+function evalMakerLifecycle(
+	pts: readonly OosPricePt[],
+	placedAtMs: number,
+	cancelAtMs: number,
+	side: "YES" | "NO",
+	limitPx: number,
+): { flags: number; fillTs: number | null; midNext: number | null } {
+	let flags = 0;
+	let fillTs: number | null = null;
+	let strictTs: number | null = null;
+	const m1c = floorToTick(limitPx - 0.01, 0.01) ?? -1;
+	for (const pt of pts) {
+		if (pt.tsMs <= placedAtMs) continue;
+		if (pt.tsMs >= cancelAtMs) break;
+		const ps = side === "YES" ? pt.pYes : 1 - pt.pYes;
+		if (ps <= limitPx + 1e-9) {
+			flags |= FLAG_TOUCH;
+			if (fillTs === null) fillTs = pt.tsMs;
+		}
+		if (ps < limitPx - 1e-9) {
+			flags |= FLAG_STRICT;
+			if (strictTs === null) strictTs = pt.tsMs;
+		}
+		if (m1c > 0 && ps < m1c - 1e-9) flags |= FLAG_M1C;
+	}
+	const refTs = strictTs ?? fillTs;
+	const nx =
+		refTs !== null ? nextPxIn(pts, refTs + 300_000, refTs + HR_MS) : null;
+	return {
+		flags,
+		fillTs: refTs,
+		midNext: nx ? (side === "YES" ? nx.pYes : 1 - nx.pYes) : null,
+	};
+}
+
+/** Runs REAL production `planMetarLockOrders` / `deriveMetarLockState` causally across 5 daily_high arms. */
+export function simulateDailyHighEventWithProductionPlanner(args: {
+	readonly eventSlug: string;
+	readonly icao: string;
+	readonly unit: "C" | "F";
+	readonly dayEndUtcMs: number;
+	readonly causalObs: readonly MetarLockObs[];
+	readonly brackets: readonly OosBracketSpec[];
+	readonly pricesByCond: ReadonlyMap<string, readonly OosPricePt[]>;
+	readonly priceSourceByCond: ReadonlyMap<string, OosPriceSource>;
+}): OosFillRow[] {
+	const off = getStationUtcOffsetMin(args.dayEndUtcMs - 12 * HR_MS, args.icao);
+	if (off === null || args.causalObs.length === 0) return [];
+	const finHigh = finalCausalExtremum(args.causalObs, args.unit, "high");
+	const winB = args.brackets.find((b) => b.wonYes === 1);
+	const iemMatch =
+		finHigh !== null &&
+		winB !== undefined &&
+		bracketContains(winB.minInclusive, winB.maxInclusive, finHigh);
+	const quarter = quarterOf(args.dayEndUtcMs);
+	const configs: Array<{
+		arm: OosArmId;
+		cfg: MetarLockConfig;
+		pubLagMs: number;
+		negCtrl?: boolean;
+	}> = [
+		{ arm: "ML_PROD_900s", cfg: DEFAULT_METAR_LOCK_CONFIG, pubLagMs: 180_000 },
+		{
+			arm: "ML_3600s",
+			cfg: { ...DEFAULT_METAR_LOCK_CONFIG, maxLockAgeSec: 3600 },
+			pubLagMs: 180_000,
+		},
+		{
+			arm: "ML_DIAG_CROSS",
+			cfg: { ...DEFAULT_METAR_LOCK_CONFIG, executionMode: "diagnostic_cross" },
+			pubLagMs: 180_000,
+		},
+		{ arm: "ML_PUB_LAG_5M", cfg: DEFAULT_METAR_LOCK_CONFIG, pubLagMs: 300_000 },
+		{
+			arm: "ML_96_100_NEG_CTRL",
+			cfg: DEFAULT_METAR_LOCK_CONFIG,
+			pubLagMs: 180_000,
+			negCtrl: true,
+		},
+	];
+	const out: OosFillRow[] = [];
+	const routineAll = args.causalObs.filter((o) => !o.isSpeci);
+	for (const b of args.brackets) {
+		const pts = args.pricesByCond.get(b.conditionId);
+		if (!pts || pts.length === 0) continue;
+		const src = args.priceSourceByCond.get(b.conditionId) ?? "ph5m";
+		const firstSigObs = firstDailyHighSignalObsMs(
+			routineAll,
+			args.unit,
+			args.icao,
+			off,
+			args.dayEndUtcMs,
+			b,
+			DEFAULT_METAR_LOCK_CONFIG,
+		);
+		if (firstSigObs === null) continue;
+		for (const ac of configs) {
+			const minDecisionMs = firstSigObs + ac.pubLagMs;
+			const obsTimes = routineAll
+				.map((o) => o.obsAtMs + ac.pubLagMs)
+				.filter((t) => t >= minDecisionMs && t < args.dayEndUtcMs);
+			const timesSet = new Set<number>(obsTimes);
+			for (const pt of pts)
+				if (pt.tsMs >= minDecisionMs && pt.tsMs < args.dayEndUtcMs)
+					timesSet.add(pt.tsMs);
+			const times = [...timesSet].sort((a, b2) => a - b2);
+			for (const nowMs of times) {
+				const vis = args.causalObs.filter(
+					(o) => o.obsAtMs + ac.pubLagMs <= nowMs,
+				);
+				const latest = vis[vis.length - 1];
+				if (!latest) continue;
+				if (nowMs - latest.obsAtMs > 4200_000) continue;
+				const px = pxAtOrBefore(pts, nowMs);
+				if (!px) continue;
+				if (ac.negCtrl) {
+					const inp = makePlannerInput({
+						eventSlug: args.eventSlug,
+						icao: args.icao,
+						unit: args.unit,
+						dayEndUtcMs: args.dayEndUtcMs,
+						off,
+						b,
+						obs: vis,
+						nowMs,
+						latestObsAtMs: latest.obsAtMs,
+						pubLagMs: ac.pubLagMs,
+						yesBook: null,
+						noBook: null,
+						openOrders: [],
+					});
+					const d = deriveMetarLockState(inp, ac.cfg);
+					if (
+						d.signalKind === "none" ||
+						!d.targetSide ||
+						d.lockActivatedAtMs === null
+					)
+						continue;
+					const ageS = (nowMs - d.lockActivatedAtMs) / 1000;
+					if (ageS < 0 || ageS > ac.cfg.maxLockAgeSec) continue;
+					const pSide = d.targetSide === "YES" ? px.pYes : 1 - px.pYes;
+					const bid = floorToTick(pSide, 0.01);
+					if (
+						bid === null ||
+						bid < HARD_UPPER_TAIL_BAN_PRICE - 1e-9 ||
+						bid > 0.995
+					)
+						continue;
+					let cancelAt = Math.min(
+						args.dayEndUtcMs,
+						nowMs + ac.cfg.maxQuoteHoldSec * 1000,
+					);
+					let cFlag = FLAG_EXPIRED;
+					for (const o of args.causalObs) {
+						const t = o.obsAtMs + ac.pubLagMs;
+						if (t <= nowMs || t >= cancelAt) continue;
+						const dv = deriveMetarLockState(
+							makePlannerInput({
+								eventSlug: args.eventSlug,
+								icao: args.icao,
+								unit: args.unit,
+								dayEndUtcMs: args.dayEndUtcMs,
+								off,
+								b,
+								obs: args.causalObs.filter((x) => x.obsAtMs + ac.pubLagMs <= t),
+								nowMs: t,
+								latestObsAtMs: o.obsAtMs,
+								pubLagMs: ac.pubLagMs,
+								yesBook: null,
+								noBook: null,
+								openOrders: [],
+							}),
+							ac.cfg,
+						);
+						if (dv.lockInvalidated) {
+							cancelAt = t;
+							cFlag = FLAG_REWARM;
+							break;
+						}
+					}
+					const lc = evalMakerLifecycle(
+						pts,
+						nowMs,
+						cancelAt,
+						d.targetSide,
+						bid,
+					);
+					out.push({
+						arm: ac.arm,
+						eventSlug: args.eventSlug,
+						conditionId: b.conditionId,
+						icao: args.icao,
+						unit: args.unit,
+						branch: d.signalKind,
+						dayEndUtcMs: args.dayEndUtcMs,
+						quarter,
+						kind: "daily_high",
+						iemGammaMatch: iemMatch,
+						priceSource: src,
+						placedAtMs: nowMs,
+						won: d.targetSide === "YES" ? b.wonYes : ((1 - b.wonYes) as 0 | 1),
+						pFill: r4(bid),
+						midNext: lc.midNext !== null ? r4(lc.midNext) : null,
+						feePerSh: 0,
+						flags:
+							lc.flags |
+							((lc.flags & FLAG_TOUCH) === 0
+								? cFlag === FLAG_REWARM
+									? FLAG_REWARM
+									: cancelAt < args.dayEndUtcMs
+										? FLAG_EXPIRED
+										: 0
+								: 0),
+					});
+					break;
+				}
+				const isMaker = ac.cfg.executionMode === "maker_only";
+				const yb = mkBook(px.pYes, isMaker);
+				const nb = mkBook(1 - px.pYes, isMaker);
+				const plan = planMetarLockOrders({
+					input: makePlannerInput({
+						eventSlug: args.eventSlug,
+						icao: args.icao,
+						unit: args.unit,
+						dayEndUtcMs: args.dayEndUtcMs,
+						off,
+						b,
+						obs: vis,
+						nowMs,
+						latestObsAtMs: latest.obsAtMs,
+						pubLagMs: ac.pubLagMs,
+						yesBook: yb,
+						noBook: nb,
+						openOrders: [],
+					}),
+					config: ac.cfg,
+				});
+				const ord = plan.orders[0];
+				if (plan.status !== "ready" || !ord) continue;
+				const side = ord.outcome;
+				const won: 0 | 1 =
+					side === "YES" ? b.wonYes : ((1 - b.wonYes) as 0 | 1);
+				if (!isMaker) {
+					const ask =
+						(side === "YES" ? yb?.bestAsk : nb?.bestAsk) ?? ord.limitPrice;
+					const nx = nextPxIn(pts, nowMs + 300_000, nowMs + HR_MS);
+					out.push({
+						arm: ac.arm,
+						eventSlug: args.eventSlug,
+						conditionId: b.conditionId,
+						icao: args.icao,
+						unit: args.unit,
+						branch: ord.positionBranch,
+						dayEndUtcMs: args.dayEndUtcMs,
+						quarter,
+						kind: "daily_high",
+						iemGammaMatch: iemMatch,
+						priceSource: src,
+						placedAtMs: nowMs,
+						won,
+						pFill: r4(ask),
+						midNext: nx ? r4(side === "YES" ? nx.pYes : 1 - nx.pYes) : null,
+						feePerSh: computeLiveTakerFeeUsdc(1, ask, LIVE_FD),
+						flags: FLAG_TAKER | FLAG_STRICT | FLAG_TOUCH,
+					});
+					break;
+				}
+				const resting: MetarLockOpenOrder = {
+					orderId: "sim-1",
+					tokenId: ord.tokenId,
+					side: "BUY",
+					price: ord.limitPrice,
+					shares: ord.shares,
+					placedAtMs: nowMs,
+				};
+				let cancelAt = Math.min(
+					args.dayEndUtcMs,
+					nowMs + ac.cfg.maxQuoteHoldSec * 1000,
+				);
+				let cFlag = cancelAt < args.dayEndUtcMs ? FLAG_EXPIRED : 0;
+				for (const o of args.causalObs) {
+					const t = o.obsAtMs + ac.pubLagMs;
+					if (t <= nowMs || t > cancelAt) continue;
+					const sub = args.causalObs.filter(
+						(x) => x.obsAtMs + ac.pubLagMs <= t,
+					);
+					const cPlan = planMetarLockOrders({
+						input: makePlannerInput({
+							eventSlug: args.eventSlug,
+							icao: args.icao,
+							unit: args.unit,
+							dayEndUtcMs: args.dayEndUtcMs,
+							off,
+							b,
+							obs: sub,
+							nowMs: t,
+							latestObsAtMs: o.obsAtMs,
+							pubLagMs: ac.pubLagMs,
+							yesBook: null,
+							noBook: null,
+							openOrders: [resting],
+						}),
+						config: ac.cfg,
+					});
+					if (cPlan.cancellations.length > 0) {
+						cancelAt = t;
+						cFlag =
+							cPlan.cancellations[0]?.reason === "rewarm_cancel"
+								? FLAG_REWARM
+								: FLAG_EXPIRED;
+						break;
+					}
+				}
+				const lc = evalMakerLifecycle(
+					pts,
+					nowMs,
+					cancelAt,
+					side,
+					ord.limitPrice,
+				);
+				out.push({
+					arm: ac.arm,
+					eventSlug: args.eventSlug,
+					conditionId: b.conditionId,
+					icao: args.icao,
+					unit: args.unit,
+					branch: ord.positionBranch,
+					dayEndUtcMs: args.dayEndUtcMs,
+					quarter,
+					kind: "daily_high",
+					iemGammaMatch: iemMatch,
+					priceSource: src,
+					placedAtMs: nowMs,
+					won,
+					pFill: r4(ord.limitPrice),
+					midNext: lc.midNext !== null ? r4(lc.midNext) : null,
+					feePerSh: 0,
+					flags: lc.flags | ((lc.flags & FLAG_TOUCH) === 0 ? cFlag : 0),
+				});
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+function deriveDailyLowSignal(
+	obs: readonly MetarLockObs[],
+	unit: "C" | "F",
+	off: number,
+	b: OosBracketSpec,
+): {
+	branch: OosBranch | null;
+	side: "YES" | "NO" | null;
+	lockAtMs: number | null;
+	invalidated: boolean;
+} {
+	const routine = obs.filter((o) => !o.isSpeci);
+	const firstRoutine = routine[0];
+	if (!firstRoutine)
+		return { branch: null, side: null, lockAtMs: null, invalidated: false };
+	const minRise = unit === "C" ? 1 : 2;
+	let loT = Math.round(firstRoutine.tempC * 10);
+	let loMs = firstRoutine.obsAtMs;
+	let prevBr: OosBranch | null = null;
+	let lockAtMs: number | null = null;
+	let invalidated = false;
+	for (const o of routine) {
+		const t = Math.round(o.tempC * 10);
+		if (t < loT) {
+			loT = t;
+			loMs = o.obsAtMs;
+		}
+		const obsLo = roundTenthsToWhole(loT, unit);
+		const lat = roundTenthsToWhole(t, unit);
+		const hr =
+			((((o.obsAtMs + off * 60_000) % DAY_MS) + DAY_MS) % DAY_MS) / HR_MS;
+		const postTrough =
+			hr >= 9 && (o.obsAtMs - loMs) / HR_MS >= 1.5 && lat - obsLo >= minRise;
+		let br: OosBranch | null = null;
+		if (b.minInclusive !== null && obsLo < b.minInclusive)
+			br = "low_eliminated_no";
+		else if (
+			postTrough &&
+			b.maxInclusive !== null &&
+			b.maxInclusive <= obsLo - 1
+		)
+			br = "low_below_no";
+		else if (
+			postTrough &&
+			bracketContains(b.minInclusive, b.maxInclusive, obsLo)
+		)
+			br = "low_winner_yes";
+		if (prevBr !== null && br !== prevBr) {
+			invalidated = true;
+			lockAtMs = null;
+		}
+		if (br !== null && lockAtMs === null) lockAtMs = o.obsAtMs;
+		if (br === null) lockAtMs = null;
+		prevBr = br;
+	}
+	return {
+		branch: prevBr,
+		side: prevBr === "low_winner_yes" ? "YES" : prevBr ? "NO" : null,
+		lockAtMs,
+		invalidated,
+	};
+}
+
+/** Separate daily_low post-trough diagnostic (never mixed into poly.metar-lock daily_high). */
+export function simulateDailyLowDiagnostic(args: {
+	readonly eventSlug: string;
+	readonly icao: string;
+	readonly unit: "C" | "F";
+	readonly dayEndUtcMs: number;
+	readonly causalObs: readonly MetarLockObs[];
+	readonly brackets: readonly OosBracketSpec[];
+	readonly pricesByCond: ReadonlyMap<string, readonly OosPricePt[]>;
+	readonly priceSourceByCond: ReadonlyMap<string, OosPriceSource>;
+}): OosFillRow[] {
+	const off = getStationUtcOffsetMin(args.dayEndUtcMs - 12 * HR_MS, args.icao);
+	if (off === null || args.causalObs.length === 0) return [];
+	const finLow = finalCausalExtremum(args.causalObs, args.unit, "low");
+	const winB = args.brackets.find((b) => b.wonYes === 1);
+	const iemMatch =
+		finLow !== null &&
+		winB !== undefined &&
+		bracketContains(winB.minInclusive, winB.maxInclusive, finLow);
+	const quarter = quarterOf(args.dayEndUtcMs);
+	const pubLagMs = 180_000;
+	const bands: Array<{ arm: OosArmId; lo: number; hi: number }> = [
+		{ arm: "DL_POST_TROUGH_87_95", lo: 0.87, hi: 0.95 },
+		{ arm: "DL_MID_BAND_50_85", lo: 0.5, hi: 0.85 },
+	];
+	const out: OosFillRow[] = [];
+	const routineAll = args.causalObs.filter((o) => !o.isSpeci);
+	const firstObs = routineAll[0];
+	if (!firstObs) return [];
+	const minDecisionMs = firstObs.obsAtMs + pubLagMs;
+	for (const b of args.brackets) {
+		const pts = args.pricesByCond.get(b.conditionId);
+		if (!pts || pts.length === 0) continue;
+		const src = args.priceSourceByCond.get(b.conditionId) ?? "ph5m";
+		const timesSet = new Set<number>(
+			routineAll
+				.map((o) => o.obsAtMs + pubLagMs)
+				.filter((t) => t >= minDecisionMs && t < args.dayEndUtcMs),
+		);
+		for (const pt of pts)
+			if (pt.tsMs >= minDecisionMs && pt.tsMs < args.dayEndUtcMs)
+				timesSet.add(pt.tsMs);
+		const times = [...timesSet].sort((a, b2) => a - b2);
+		for (const bd of bands) {
+			for (const nowMs of times) {
+				const vis = args.causalObs.filter((o) => o.obsAtMs + pubLagMs <= nowMs);
+				if (vis.length === 0) continue;
+				const st = deriveDailyLowSignal(vis, args.unit, off, b);
+				if (!st.branch || !st.side || st.lockAtMs === null) continue;
+				const ageS = (nowMs - st.lockAtMs) / 1000;
+				if (ageS < 0 || ageS > 900) continue;
+				const px = pxAtOrBefore(pts, nowMs);
+				if (!px) continue;
+				const bid = floorToTick(
+					st.side === "YES" ? px.pYes : 1 - px.pYes,
+					0.01,
+				);
+				if (bid === null || bid < bd.lo - 1e-9 || bid > bd.hi + 1e-9) continue;
+				let cancelAt = Math.min(args.dayEndUtcMs, nowMs + HR_MS);
+				let cFlag = cancelAt < args.dayEndUtcMs ? FLAG_EXPIRED : 0;
+				for (const o of args.causalObs) {
+					const t = o.obsAtMs + pubLagMs;
+					if (t <= nowMs || t >= cancelAt) continue;
+					const nxt = deriveDailyLowSignal(
+						args.causalObs.filter((x) => x.obsAtMs + pubLagMs <= t),
+						args.unit,
+						off,
+						b,
+					);
+					if (nxt.branch !== st.branch || nxt.invalidated) {
+						cancelAt = t;
+						cFlag = FLAG_REWARM;
+						break;
+					}
+				}
+				const lc = evalMakerLifecycle(pts, nowMs, cancelAt, st.side, bid);
+				out.push({
+					arm: bd.arm,
+					eventSlug: args.eventSlug,
+					conditionId: b.conditionId,
+					icao: args.icao,
+					unit: args.unit,
+					branch: st.branch,
+					dayEndUtcMs: args.dayEndUtcMs,
+					quarter,
+					kind: "daily_low",
+					iemGammaMatch: iemMatch,
+					priceSource: src,
+					placedAtMs: nowMs,
+					won: st.side === "YES" ? b.wonYes : ((1 - b.wonYes) as 0 | 1),
+					pFill: r4(bid),
+					midNext: lc.midNext !== null ? r4(lc.midNext) : null,
+					feePerSh: 0,
+					flags: lc.flags | ((lc.flags & FLAG_TOUCH) === 0 ? cFlag : 0),
+				});
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+export interface HistoricalOosShardReceipt {
+	readonly schemaVersion: 1;
+	readonly shardId: string;
+	readonly runId?: string | null;
+	readonly startDate: string;
+	readonly endDate: string;
+	readonly lockboxDateExcluded: typeof LOCKBOX_DATE;
+	readonly excludedLockboxDateEvents: number;
+	readonly fetchedAtUtc: string;
+	readonly eventsScanned: number;
+	readonly highEventsAnalyzed: number;
+	readonly lowEventsAnalyzed: number;
+	readonly skippedUnverifiedTz: number;
+	readonly skippedNoIem: number;
+	readonly skippedNoPrice: number;
+	readonly tradesTruncatedCount: number;
+	readonly iemStationsFetched: number;
+	readonly iemStationsFailed: number;
+	// [slug, icao, unit, dayEndMs, quarter, kind(0=hi,1=lo), iemMatch(0/1), srcIdx]
+	readonly events: Array<
+		[string, string, "C" | "F", number, string, 0 | 1, 0 | 1, number]
+	>;
+	// [evIdx, armIdx, cid10, branchIdx, placedAtMs, won, pFill, midNextOrNull, feePerSh, flags (bits 6..7 = srcIdx)]
+	readonly rows: Array<
+		[
+			number,
+			number,
+			string,
+			number,
+			number,
+			0 | 1,
+			number,
+			number | null,
+			number,
+			number,
+		]
+	>;
+}
+
+export interface OosArmSliceSummary {
+	readonly arm: OosArmId;
+	readonly execMode: OosExecMode;
+	readonly nSignals: number;
+	readonly nFills: number;
+	readonly fillRate: number;
+	readonly nEvents: number;
+	readonly winRate: number;
+	readonly nUpsets: number;
+	readonly avgCost: number;
+	readonly roiPct: number | null;
+	readonly totalNetPerSh: number;
+	readonly eventClusteredT: number | null;
+	readonly tBonf: number;
+	readonly passesTBonf: boolean;
+	readonly exTop3NetPerSh: number;
+	readonly exTop5NetPerSh: number;
+	readonly h1RoiPct: number | null;
+	readonly h1Events: number;
+	readonly h2RoiPct: number | null;
+	readonly h2Events: number;
+	readonly rewarmCancels: number;
+	readonly expiredCancels: number;
+	readonly zeroEdgeZeroUpsetProb: number | null;
+	readonly t1PlusT3Cents: number | null;
+	readonly t4DriftCents: number | null;
+	readonly t5FeeCents: number | null;
+	readonly maxReconErr: number | null;
+}
+
+export interface HistoricalOosAggregate {
+	readonly shardsIncluded: number;
+	readonly shardRunIds: Array<{
+		shardId: string;
+		runId: string | null;
+		startDate: string;
+		endDate: string;
+		highEvents: number;
+		lowEvents: number;
+	}>;
+	readonly lockboxDateExcluded: typeof LOCKBOX_DATE;
+	readonly excludedLockboxDateEvents: number;
+	readonly totalHighEventsAnalyzed: number;
+	readonly totalLowEventsAnalyzed: number;
+	readonly uniqueHighEventsWithSignals: number;
+	readonly uniqueLowEventsWithSignals: number;
+	readonly tradesTruncatedCount: number;
+	readonly iemStationsFailedTotal: number;
+	readonly iemGammaParity: {
+		dailyHighMatched: number;
+		dailyHighTotal: number;
+		dailyLowMatched: number;
+		dailyLowTotal: number;
+		mismatchStations: Record<string, number>;
+	};
+	readonly arms: OosArmSliceSummary[];
+	readonly prodByQuarter: Record<string, OosArmSliceSummary>;
+	readonly prodByBranch: Record<string, OosArmSliceSummary>;
+	readonly prodByRegion: Record<string, OosArmSliceSummary>;
+	readonly prodByPriceSource: Record<string, OosArmSliceSummary>;
+	readonly prodExMmmx: OosArmSliceSummary;
+	readonly dailyLowVsHigh: DailyLowVsHighComparison;
+}
+
+function summarizeOosRows(
+	arm: OosArmId,
+	execMode: OosExecMode,
+	rows: readonly OosFillRow[],
+	nTrials = 7,
+): OosArmSliceSummary {
+	const tBonf = r4(bonferroniTThreshold(nTrials, 2));
+	const fills = rows.filter((r) =>
+		execMode === "taker_diag"
+			? (r.flags & FLAG_TAKER) !== 0
+			: execMode === "maker_strict"
+				? (r.flags & FLAG_TAKER) === 0 && (r.flags & FLAG_STRICT) !== 0
+				: execMode === "maker_touch"
+					? (r.flags & FLAG_TAKER) === 0 && (r.flags & FLAG_TOUCH) !== 0
+					: (r.flags & FLAG_TAKER) === 0 && (r.flags & FLAG_M1C) !== 0,
+	);
+	const rewarmCancels = rows.filter(
+		(r) => (r.flags & FLAG_REWARM) !== 0,
+	).length;
+	const expiredCancels = rows.filter(
+		(r) => (r.flags & FLAG_EXPIRED) !== 0,
+	).length;
+	if (fills.length === 0) {
+		return {
+			arm,
+			execMode,
+			nSignals: rows.length,
+			nFills: 0,
+			fillRate: 0,
+			nEvents: 0,
+			winRate: 0,
+			nUpsets: 0,
+			avgCost: 0,
+			roiPct: null,
+			totalNetPerSh: 0,
+			eventClusteredT: null,
+			tBonf,
+			passesTBonf: false,
+			exTop3NetPerSh: 0,
+			exTop5NetPerSh: 0,
+			h1RoiPct: null,
+			h1Events: 0,
+			h2RoiPct: null,
+			h2Events: 0,
+			rewarmCancels,
+			expiredCancels,
+			zeroEdgeZeroUpsetProb: null,
+			t1PlusT3Cents: null,
+			t4DriftCents: null,
+			t5FeeCents: null,
+			maxReconErr: null,
+		};
+	}
+	const evObs: EventObservation[] = fills.map((f) => ({
+		eventSlug: f.eventSlug,
+		netUsd: f.won - f.pFill - f.feePerSh,
+		costUsd: f.pFill + f.feePerSh,
+		fills: 1,
+		sortKeyMs: f.dayEndUtcMs,
+	}));
+	const st = computeEventClusteredStats(evObs, { nTrials });
+	const byEv = clusterEventsBySlug(evObs);
+	const ex5 = [...byEv]
+		.sort((a, b) => b.netUsd - a.netUsd)
+		.slice(5)
+		.reduce((a, x) => a + x.netUsd, 0);
+	const chrono = [...byEv].sort(
+		(a, b) => a.sortKeyMs - b.sortKeyMs || a.slug.localeCompare(b.slug),
+	);
+	const mid = Math.floor(chrono.length / 2);
+	const h1 = chrono.slice(0, mid);
+	const h2 = chrono.slice(mid);
+	const roiOf = (xs: typeof byEv) => {
+		const c = xs.reduce((a, x) => a + x.costUsd, 0);
+		return c > 0 ? r4((xs.reduce((a, x) => a + x.netUsd, 0) / c) * 100) : null;
+	};
+	const wins = fills.reduce((a, f) => a + f.won, 0);
+	const avgCost = st.totalCostUsd / fills.length;
+	let moN = 0;
+	let sum13 = 0;
+	let sum4 = 0;
+	let sum5 = 0;
+	let maxErr = 0;
+	for (const f of fills) {
+		if (f.midNext === null) continue;
+		const mk = computeFiveTermMarkout({
+			side: 1,
+			shares: 1,
+			fillPrice: f.pFill,
+			midT: null,
+			mid60: f.midNext,
+			ySettle: f.won,
+			feeUsd: f.feePerSh,
+		});
+		if (
+			mk.t1PlusT3 === null ||
+			mk.t4MacroDrift === null ||
+			mk.reconErr === null
+		)
+			continue;
+		moN += 1;
+		sum13 += mk.t1PlusT3;
+		sum4 += mk.t4MacroDrift;
+		sum5 += mk.t5FeesSlip;
+		if (mk.reconErr > maxErr) maxErr = mk.reconErr;
+	}
+	return {
+		arm,
+		execMode,
+		nSignals: rows.length,
+		nFills: fills.length,
+		fillRate: r4(fills.length / Math.max(1, rows.length)),
+		nEvents: st.nEvents,
+		winRate: r4(wins / fills.length),
+		nUpsets: fills.length - wins,
+		avgCost: r4(avgCost),
+		roiPct: st.roiPct,
+		totalNetPerSh: st.totalNetUsd,
+		eventClusteredT: st.tStat,
+		tBonf,
+		passesTBonf: st.passesTBonf,
+		exTop3NetPerSh: st.exTop3NetUsd,
+		exTop5NetPerSh: r4(ex5),
+		h1RoiPct: roiOf(h1),
+		h1Events: h1.length,
+		h2RoiPct: roiOf(h2),
+		h2Events: h2.length,
+		rewarmCancels,
+		expiredCancels,
+		zeroEdgeZeroUpsetProb: r4(Math.min(1, avgCost ** fills.length)),
+		t1PlusT3Cents: moN > 0 ? r4((sum13 / moN) * 100) : null,
+		t4DriftCents: moN > 0 ? r4((sum4 / moN) * 100) : null,
+		t5FeeCents: moN > 0 ? r4((sum5 / moN) * 100) : null,
+		maxReconErr: moN > 0 ? Number(maxErr.toFixed(12)) : null,
+	};
+}
+
+export function aggregateHistoricalOosShards(
+	shards: readonly HistoricalOosShardReceipt[],
+): HistoricalOosAggregate {
+	const dedup = new Map<string, OosFillRow>();
+	const hiEv = new Map<string, { icao: string; match: boolean }>();
+	const loEv = new Map<string, { icao: string; match: boolean }>();
+	let excludedLockbox = 0;
+	let totalHi = 0;
+	let totalLo = 0;
+	let trunc = 0;
+	let iemFail = 0;
+	const shardRunIds: HistoricalOosAggregate["shardRunIds"] = [];
+	for (const sh of shards) {
+		excludedLockbox += sh.excludedLockboxDateEvents;
+		totalHi += sh.highEventsAnalyzed;
+		totalLo += sh.lowEventsAnalyzed;
+		trunc += sh.tradesTruncatedCount;
+		iemFail += sh.iemStationsFailed;
+		shardRunIds.push({
+			shardId: sh.shardId,
+			runId: sh.runId ?? null,
+			startDate: sh.startDate,
+			endDate: sh.endDate,
+			highEvents: sh.highEventsAnalyzed,
+			lowEvents: sh.lowEventsAnalyzed,
+		});
+		for (const ev of sh.events) {
+			const [slug, icao, , , , kind, match] = ev;
+			(kind === 0 ? hiEv : loEv).set(slug, { icao, match: match === 1 });
+		}
+		for (const r of sh.rows) {
+			const ev = sh.events[r[0]];
+			const arm = OOS_ARMS[r[1]];
+			const branch = OOS_BRANCHES[r[3]];
+			if (!ev || !arm || !branch) continue;
+			const [slug, icao, unit, dayEndUtcMs, quarter, kind, match, evSrcIdx] =
+				ev;
+			const key = `${arm}::${slug}::${r[2]}`;
+			if (dedup.has(key)) continue;
+			const rowFlags = r[9];
+			const rowSrcIdx = (rowFlags >> 6) & 3;
+			dedup.set(key, {
+				arm,
+				eventSlug: slug,
+				conditionId: r[2],
+				icao,
+				unit,
+				branch,
+				dayEndUtcMs,
+				quarter,
+				kind: kind === 0 ? "daily_high" : "daily_low",
+				iemGammaMatch: match === 1,
+				priceSource: OOS_SOURCES[rowSrcIdx] ?? OOS_SOURCES[evSrcIdx] ?? "ph5m",
+				placedAtMs: r[4],
+				won: r[5],
+				pFill: r[6],
+				midNext: r[7],
+				feePerSh: r[8],
+				flags: rowFlags & 63,
+			});
+		}
+	}
+	const all = [...dedup.values()];
+	const mismatchStations: Record<string, number> = {};
+	const countParity = (m: Map<string, { icao: string; match: boolean }>) => {
+		let ok = 0;
+		for (const v of m.values()) {
+			if (v.match) ok += 1;
+			else mismatchStations[v.icao] = (mismatchStations[v.icao] ?? 0) + 1;
+		}
+		return ok;
+	};
+	const hiMatched = countParity(hiEv);
+	const loMatched = countParity(loEv);
+	const arms: OosArmSliceSummary[] = [];
+	for (const arm of OOS_ARMS) {
+		const rs = all.filter((r) => r.arm === arm);
+		if (arm === "ML_DIAG_CROSS")
+			arms.push(summarizeOosRows(arm, "taker_diag", rs));
+		else {
+			arms.push(summarizeOosRows(arm, "maker_strict", rs));
+			arms.push(summarizeOosRows(arm, "maker_touch", rs));
+			if (arm === "ML_PROD_900s" || arm === "ML_3600s")
+				arms.push(summarizeOosRows(arm, "maker_m1c_strict", rs));
+		}
+	}
+	const prod = all.filter((r) => r.arm === "ML_PROD_900s");
+	const group = (fn: (r: OosFillRow) => string) => {
+		const m = new Map<string, OosFillRow[]>();
+		for (const r of prod) {
+			const k = fn(r);
+			const arr = m.get(k) ?? [];
+			arr.push(r);
+			m.set(k, arr);
+		}
+		return Object.fromEntries(
+			[...m.entries()]
+				.sort()
+				.map(([k, v]) => [
+					k,
+					summarizeOosRows("ML_PROD_900s", "maker_strict", v),
+				]),
+		);
+	};
+	const toObs = (rs: readonly OosFillRow[]): EventObservation[] =>
+		rs
+			.filter(
+				(r) => (r.flags & FLAG_STRICT) !== 0 && (r.flags & FLAG_TAKER) === 0,
+			)
+			.map((r) => ({
+				eventSlug: r.eventSlug,
+				netUsd: r.won - r.pFill,
+				costUsd: r.pFill,
+				fills: 1,
+				sortKeyMs: r.dayEndUtcMs,
+			}));
+	return {
+		shardsIncluded: shards.length,
+		shardRunIds,
+		lockboxDateExcluded: LOCKBOX_DATE,
+		excludedLockboxDateEvents: excludedLockbox,
+		totalHighEventsAnalyzed: totalHi,
+		totalLowEventsAnalyzed: totalLo,
+		uniqueHighEventsWithSignals: new Set(
+			all.filter((r) => r.kind === "daily_high").map((r) => r.eventSlug),
+		).size,
+		uniqueLowEventsWithSignals: new Set(
+			all.filter((r) => r.kind === "daily_low").map((r) => r.eventSlug),
+		).size,
+		tradesTruncatedCount: trunc,
+		iemStationsFailedTotal: iemFail,
+		iemGammaParity: {
+			dailyHighMatched: hiMatched,
+			dailyHighTotal: hiEv.size,
+			dailyLowMatched: loMatched,
+			dailyLowTotal: loEv.size,
+			mismatchStations,
+		},
+		arms,
+		prodByQuarter: group((r) => r.quarter),
+		prodByBranch: group((r) => r.branch),
+		prodByRegion: group((r) =>
+			/^K[A-Z]{3}$/.test(r.icao) ? "US_F" : "INTL_C",
+		),
+		prodByPriceSource: group((r) => r.priceSource),
+		prodExMmmx: summarizeOosRows(
+			"ML_PROD_900s",
+			"maker_strict",
+			prod.filter((r) => r.icao !== "MMMX"),
+		),
+		dailyLowVsHigh: computeDailyLowVsHighComparison(
+			toObs(prod),
+			toObs(all.filter((r) => r.arm === "DL_POST_TROUGH_87_95")),
+			{ nTrials: 7 },
+		),
+	};
+}
+
+// ===========================================================================
+// Wave 1: Catalog Aggregation & Report Rendering
+// ===========================================================================
+
 interface RawCatalogMarket {
 	conditionId?: string;
 	eventSlug?: string;
 	slug?: string;
 	settled?: boolean;
-	winnerTokenId?: string | null;
 	fills?: number;
 	costUsdc?: number;
-	valueUsdc?: number | null;
 	netUsdc?: number | null;
 	feesUsdc?: number;
 	makerRebateUsdc?: number;
-	markout60sMeanCents?: number | null;
-	markout300sMeanCents?: number | null;
 }
-
 interface RawCatalogFill {
 	t: number;
 	conditionId: string;
@@ -883,46 +2214,29 @@ interface RawCatalogFill {
 	markout60sCents?: number | null;
 	markout300sCents?: number | null;
 }
-
 interface RawCatalogArm {
 	spec?: string;
-	hash?: string;
 	fillsCount?: number;
-	settledMarkets?: number;
-	totalMarkets?: number;
-	settledNetUsdc?: number | null;
-	markout60sMeanCents?: number | null;
-	markout300sMeanCents?: number | null;
 	feesUsdc?: number | null;
 	makerRebateUsdc?: number | null;
 	refusedByReason?: Record<string, number>;
 	markets?: RawCatalogMarket[];
 	fills?: RawCatalogFill[];
 }
-
 export interface HostedRunRecord {
 	runId?: string;
 	status?: string;
-	errorCode?: string | null;
 	bootId?: string;
-	envPrefix?: string;
 	manifest?: { algorithmId?: string | null };
 	summary?: {
 		bootId?: string;
-		envPrefix?: string;
 		durationSeconds?: number;
-		setupSeconds?: number;
-		replaySeconds?: number;
 		tapeObjects?: number;
 		tapeDownloadedObjects?: number;
-		tapeBytes?: number;
 		externalSignalCounts?: Record<string, number> | null;
-		catalogHealth?: Record<string, unknown> | null;
-		executionModel?: Record<string, unknown> | null;
 		catalogArms?: RawCatalogArm[] | null;
 	} | null;
 }
-
 export interface ContractSliceAggregate {
 	marketsTotal: number;
 	marketsSettled: number;
@@ -938,18 +2252,16 @@ export interface ContractSliceAggregate {
 	mtmNetUsdc: number;
 	m60MeanCents: number | null;
 	m300MeanCents: number | null;
-	t1HalfSpreadCents: null; // omitted by BacktestCatalogFillRow
-	t2IncentivesCents: 0; // ex-rebate
-	t3InstantToxCents: null; // omitted by BacktestCatalogFillRow
+	t1HalfSpreadCents: null;
+	t2IncentivesCents: 0;
+	t3InstantToxCents: null;
 	t1PlusT3Cents: number | null;
 	t4ImpliedDriftCents: number | null;
 	t5FeesSlipCents: number | null;
 	reconErrCents: number | null;
 	stats: EventClusteredStats;
-	/** Diagnostic-only MTM stats across filled markets (NOT settlement proof per quant-proof-checklist #8). */
 	mtmDiagnosticStats: EventClusteredStats;
 }
-
 export interface ArmAggregate {
 	algorithmId: string;
 	spec: string;
@@ -965,7 +2277,17 @@ export interface ArmAggregate {
 	lowVsHigh: DailyLowVsHighComparison;
 	refusedByReason: Record<string, number>;
 }
-
+export interface SeparateTradeMarkoutSummary {
+	marketsSampled: number;
+	simulatedFills: number;
+	t1HalfSpreadCents: number | null;
+	t2IncentivesCents: 0;
+	t3InstantToxCents: number | null;
+	t4MacroDriftCents: number | null;
+	t5FeesSlipCents: 0;
+	netCentsPerShare: number | null;
+	maxReconErr: number | null;
+}
 export interface LiveMetaReceipt {
 	runId?: string | null;
 	fetchedAtUtc: string;
@@ -985,19 +2307,6 @@ export interface LiveMetaReceipt {
 		dailyLow: SeparateTradeMarkoutSummary;
 	};
 }
-
-export interface SeparateTradeMarkoutSummary {
-	marketsSampled: number;
-	simulatedFills: number;
-	t1HalfSpreadCents: number | null;
-	t2IncentivesCents: 0;
-	t3InstantToxCents: number | null;
-	t4MacroDriftCents: number | null;
-	t5FeesSlipCents: 0;
-	netCentsPerShare: number | null;
-	maxReconErr: number | null;
-}
-
 export interface AuditReceipt {
 	schemaVersion: 1;
 	generatedAtUtc: string;
@@ -1029,6 +2338,7 @@ export interface AuditReceipt {
 	}>;
 	arms: ArmAggregate[];
 	liveMeta: LiveMetaReceipt | null;
+	historicalOos?: HistoricalOosAggregate | null;
 	e0Ecology: typeof E0_WEATHER_COUNTERPARTY_ECOLOGY;
 	verdict: {
 		scopedVerdict: "UNPROVEN" | "BASELINE_REJECTED";
@@ -1059,66 +2369,58 @@ interface MutableSlice {
 	m60Vals: number[];
 	m300Vals: number[];
 	settledM60Vals: number[];
-	settledM60WeightedSum: number;
-	settledM60WeightSh: number;
+	settledM60W: number;
+	settledM60Sh: number;
 	events: EventObservation[];
 	mtmEvents: EventObservation[];
 }
-
-function emptySlice(): MutableSlice {
-	return {
-		marketsTotal: 0,
-		marketsSettled: 0,
-		marketsWithFills: 0,
-		settledMarketsWithFills: 0,
-		fills: 0,
-		filledShares: 0,
-		settledFilledShares: 0,
-		costUsdc: 0,
-		settledCostUsdc: 0,
-		settledNetUsdc: 0,
-		settledFeesUsdc: 0,
-		feesUsdc: 0,
-		makerRebateUsdc: 0,
-		mtmNetUsdc: 0,
-		m60Vals: [],
-		m300Vals: [],
-		settledM60Vals: [],
-		settledM60WeightedSum: 0,
-		settledM60WeightSh: 0,
-		events: [],
-		mtmEvents: [],
-	};
-}
-
+const emptySlice = (): MutableSlice => ({
+	marketsTotal: 0,
+	marketsSettled: 0,
+	marketsWithFills: 0,
+	settledMarketsWithFills: 0,
+	fills: 0,
+	filledShares: 0,
+	settledFilledShares: 0,
+	costUsdc: 0,
+	settledCostUsdc: 0,
+	settledNetUsdc: 0,
+	settledFeesUsdc: 0,
+	feesUsdc: 0,
+	makerRebateUsdc: 0,
+	mtmNetUsdc: 0,
+	m60Vals: [],
+	m300Vals: [],
+	settledM60Vals: [],
+	settledM60W: 0,
+	settledM60Sh: 0,
+	events: [],
+	mtmEvents: [],
+});
 function finalizeSlice(
 	s: MutableSlice,
 	nTrials: number,
 ): ContractSliceAggregate {
-	const mean = (xs: readonly number[]): number | null =>
-		xs.length > 0 ? r4(xs.reduce((a, b) => a + b, 0) / xs.length) : null;
-	const m60MeanCents = mean(s.m60Vals);
-	const m300MeanCents = mean(s.m300Vals);
-	const settledM60 =
-		s.settledM60WeightSh > 0
-			? r4(s.settledM60WeightedSum / s.settledM60WeightSh)
+	const m60 = mean(s.m60Vals);
+	const m300 = mean(s.m300Vals);
+	const sm60 =
+		s.settledM60Sh > 0
+			? r4(s.settledM60W / s.settledM60Sh)
 			: mean(s.settledM60Vals);
-	const t1PlusT3Cents = settledM60 ?? m60MeanCents;
-	const t5FeesSlipCents =
+	const t13 = sm60 ?? (m60 !== null ? r4(m60) : null);
+	const t5 =
 		s.settledFilledShares > 0
 			? r4((-s.settledFeesUsdc / s.settledFilledShares) * 100)
 			: s.filledShares > 0
 				? r4((-s.feesUsdc / s.filledShares) * 100)
 				: null;
-	let t4ImpliedDriftCents: number | null = null;
-	let reconErrCents: number | null = null;
-	if (s.settledFilledShares > 0 && settledM60 !== null) {
-		const netCentsSh = (s.settledNetUsdc / s.settledFilledShares) * 100;
-		const feesCentsSh = (-s.settledFeesUsdc / s.settledFilledShares) * 100;
-		t4ImpliedDriftCents = r4(netCentsSh - settledM60 - feesCentsSh);
-		reconErrCents = Math.abs(
-			settledM60 + 0 + t4ImpliedDriftCents + feesCentsSh - netCentsSh,
-		);
+	let t4: number | null = null;
+	let err: number | null = null;
+	if (s.settledFilledShares > 0 && sm60 !== null) {
+		const netC = (s.settledNetUsdc / s.settledFilledShares) * 100;
+		const feeC = (-s.settledFeesUsdc / s.settledFilledShares) * 100;
+		t4 = r4(netC - sm60 - feeC);
+		err = Number(Math.abs(sm60 + t4 + feeC - netC).toFixed(6));
 	}
 	return {
 		marketsTotal: s.marketsTotal,
@@ -1133,16 +2435,15 @@ function finalizeSlice(
 		feesUsdc: r4(s.feesUsdc),
 		makerRebateUsdc: r4(s.makerRebateUsdc),
 		mtmNetUsdc: r4(s.mtmNetUsdc),
-		m60MeanCents,
-		m300MeanCents,
+		m60MeanCents: m60 !== null ? r4(m60) : null,
+		m300MeanCents: m300 !== null ? r4(m300) : null,
 		t1HalfSpreadCents: null,
 		t2IncentivesCents: 0,
 		t3InstantToxCents: null,
-		t1PlusT3Cents,
-		t4ImpliedDriftCents,
-		t5FeesSlipCents,
-		reconErrCents:
-			reconErrCents !== null ? Number(reconErrCents.toFixed(6)) : null,
+		t1PlusT3Cents: t13,
+		t4ImpliedDriftCents: t4,
+		t5FeesSlipCents: t5,
+		reconErrCents: err,
 		stats: computeEventClusteredStats(s.events, { nTrials }),
 		mtmDiagnosticStats: computeEventClusteredStats(s.mtmEvents, { nTrials }),
 	};
@@ -1152,95 +2453,86 @@ export function aggregateHostedCatalogRuns(
 	runs: readonly HostedRunRecord[],
 	liveMeta: LiveMetaReceipt | null = null,
 	nTrials = PRE_REGISTERED_TRIALS,
+	historicalOos: HistoricalOosAggregate | null = null,
 ): AuditReceipt {
-	const bootsSet = new Set<string>();
-	const weatherCondSet = new Set<string>();
-	const hiEventSet = new Set<string>();
-	const loEventSet = new Set<string>();
-	const dateSet = new Set<string>();
+	const boots = new Set<string>();
+	const conds = new Set<string>();
+	const hiEv = new Set<string>();
+	const loEv = new Set<string>();
+	const dates = new Set<string>();
 	const runIds: AuditReceipt["runIds"] = [];
-
-	const armBuckets = new Map<
+	const buckets = new Map<
 		string,
 		{
-			algorithmId: string;
+			algo: string;
 			spec: string;
-			runsIncluded: number;
+			n: number;
 			hi: MutableSlice;
 			lo: MutableSlice;
-			otherWeather: { markets: number; fills: number };
-			nonWeather: { markets: number; fills: number };
-			refused: Record<string, number>;
-			totalFills: number;
-			totalFees: number;
-			totalRebate: number;
+			ow: { markets: number; fills: number };
+			nw: { markets: number; fills: number };
+			ref: Record<string, number>;
+			totF: number;
+			totFee: number;
+			totReb: number;
 		}
 	>();
-
 	for (const run of runs) {
-		if (run.status !== "done") continue;
-		const arms = run.summary?.catalogArms;
-		if (!Array.isArray(arms) || arms.length === 0) continue;
-		const rawBoot = run.bootId ?? run.summary?.bootId ?? "";
-		if (!rawBoot) {
+		if (run.status !== "done" || !run.summary?.catalogArms?.length) continue;
+		const rawBoot = run.bootId ?? run.summary.bootId ?? "";
+		if (!rawBoot)
 			throw new Error(
 				`MISSING_BOOT_ID: done run ${run.runId ?? "unknown"} missing bootId`,
 			);
-		}
 		const bootId = assertNonLockboxBoot(rawBoot);
 		const algo = run.manifest?.algorithmId ?? "unknown";
-
-		bootsSet.add(bootId);
+		boots.add(bootId);
 		runIds.push({
 			bootId,
 			algorithmId: algo,
 			runId: run.runId ?? "unknown",
 			status: run.status,
-			durationSeconds: run.summary?.durationSeconds ?? null,
-			tapeObjects: run.summary?.tapeObjects ?? null,
-			tapeDownloadedObjects: run.summary?.tapeDownloadedObjects ?? null,
-			externalSignalCounts: run.summary?.externalSignalCounts ?? null,
+			durationSeconds: run.summary.durationSeconds ?? null,
+			tapeObjects: run.summary.tapeObjects ?? null,
+			tapeDownloadedObjects: run.summary.tapeDownloadedObjects ?? null,
+			externalSignalCounts: run.summary.externalSignalCounts ?? null,
 		});
-
-		for (const arm of arms) {
+		for (const arm of run.summary.catalogArms) {
 			const spec = arm.spec ?? "UNKNOWN";
-			const key = `${algo}::${spec}`;
-			let b = armBuckets.get(key);
+			const k = `${algo}::${spec}`;
+			let b = buckets.get(k);
 			if (!b) {
 				b = {
-					algorithmId: algo,
+					algo,
 					spec,
-					runsIncluded: 0,
+					n: 0,
 					hi: emptySlice(),
 					lo: emptySlice(),
-					otherWeather: { markets: 0, fills: 0 },
-					nonWeather: { markets: 0, fills: 0 },
-					refused: {},
-					totalFills: 0,
-					totalFees: 0,
-					totalRebate: 0,
+					ow: { markets: 0, fills: 0 },
+					nw: { markets: 0, fills: 0 },
+					ref: {},
+					totF: 0,
+					totFee: 0,
+					totReb: 0,
 				};
-				armBuckets.set(key, b);
+				buckets.set(k, b);
 			}
-			b.runsIncluded += 1;
-			b.totalFills += arm.fillsCount ?? 0;
-			b.totalFees += arm.feesUsdc ?? 0;
-			b.totalRebate += arm.makerRebateUsdc ?? 0;
+			b.n += 1;
+			b.totF += arm.fillsCount ?? 0;
+			b.totFee += arm.feesUsdc ?? 0;
+			b.totReb += arm.makerRebateUsdc ?? 0;
 			for (const [rk, rv] of Object.entries(arm.refusedByReason ?? {})) {
-				if (rk === "__proto__" || rk === "constructor" || rk === "prototype") {
+				if (rk === "__proto__" || rk === "constructor" || rk === "prototype")
 					continue;
-				}
-				b.refused[rk] = (b.refused[rk] ?? 0) + (fin(rv) ? Number(rv) : 0);
+				b.ref[rk] = (b.ref[rk] ?? 0) + (fin(rv) ? Number(rv) : 0);
 			}
-
-			const fillMap = new Map<string, RawCatalogFill[]>();
+			const fm = new Map<string, RawCatalogFill[]>();
 			for (const f of arm.fills ?? []) {
 				const cid = String(f.conditionId ?? "").toLowerCase();
-				const list = fillMap.get(cid) ?? [];
-				list.push(f);
-				fillMap.set(cid, list);
+				const arr = fm.get(cid) ?? [];
+				arr.push(f);
+				fm.set(cid, arr);
 			}
-
 			for (const m of arm.markets ?? []) {
 				const cid = String(m.conditionId ?? "").toLowerCase();
 				const evSlug = String(m.eventSlug ?? m.slug ?? cid);
@@ -1248,140 +2540,103 @@ export function aggregateHostedCatalogRuns(
 					eventSlug: evSlug,
 					slug: m.slug ?? null,
 				});
-				const mFills = fillMap.get(cid) ?? [];
-				const fillCount = m.fills ?? mFills.length;
+				const mf = fm.get(cid) ?? [];
+				const fc = m.fills ?? mf.length;
 				if (kind === "daily_high" || kind === "daily_low") {
-					weatherCondSet.add(cid);
+					conds.add(cid);
 					const dk = extractDateKey(evSlug);
-					if (dk) dateSet.add(dk);
-					if (kind === "daily_high") hiEventSet.add(evSlug.toLowerCase());
-					else loEventSet.add(evSlug.toLowerCase());
-				}
-				if (kind === "other_weather") {
-					b.otherWeather.markets += 1;
-					b.otherWeather.fills += fillCount;
+					if (dk) dates.add(dk);
+					(kind === "daily_high" ? hiEv : loEv).add(evSlug.toLowerCase());
+				} else {
+					const t = kind === "other_weather" ? b.ow : b.nw;
+					t.markets += 1;
+					t.fills += fc;
 					continue;
 				}
-				if (kind === "non_weather") {
-					b.nonWeather.markets += 1;
-					b.nonWeather.fills += fillCount;
-					continue;
-				}
-				const target = kind === "daily_high" ? b.hi : b.lo;
-				target.marketsTotal += 1;
-				if (m.settled) target.marketsSettled += 1;
-				if (fillCount > 0) target.marketsWithFills += 1;
-				target.fills += fillCount;
-				const sh = mFills.reduce(
-					(acc, f) => acc + (fin(f.shares) ? f.shares : 0),
-					0,
-				);
-				target.filledShares += sh;
+				const s = kind === "daily_high" ? b.hi : b.lo;
+				s.marketsTotal += 1;
+				if (m.settled) s.marketsSettled += 1;
+				if (fc > 0) s.marketsWithFills += 1;
+				s.fills += fc;
+				const sh = mf.reduce((a, f) => a + (fin(f.shares) ? f.shares : 0), 0);
 				const cost = fin(m.costUsdc) ? Number(m.costUsdc) : 0;
 				const fees = fin(m.feesUsdc) ? Number(m.feesUsdc) : 0;
-				const reb = fin(m.makerRebateUsdc) ? Number(m.makerRebateUsdc) : 0;
-				const net =
-					m.netUsdc !== null && m.netUsdc !== undefined && fin(m.netUsdc)
-						? Number(m.netUsdc)
-						: 0;
-				target.costUsdc += cost;
-				target.feesUsdc += fees;
-				target.makerRebateUsdc += reb;
-				target.mtmNetUsdc += net;
-
-				for (const f of mFills) {
-					if (
-						f.markout60sCents !== null &&
-						f.markout60sCents !== undefined &&
-						fin(f.markout60sCents)
-					) {
-						target.m60Vals.push(f.markout60sCents);
+				const net = m.netUsdc != null && fin(m.netUsdc) ? Number(m.netUsdc) : 0;
+				s.filledShares += sh;
+				s.costUsdc += cost;
+				s.feesUsdc += fees;
+				s.makerRebateUsdc += fin(m.makerRebateUsdc)
+					? Number(m.makerRebateUsdc)
+					: 0;
+				s.mtmNetUsdc += net;
+				for (const f of mf) {
+					if (f.markout60sCents != null && fin(f.markout60sCents)) {
+						s.m60Vals.push(f.markout60sCents);
 						if (m.settled) {
-							target.settledM60Vals.push(f.markout60sCents);
-							const fSh = fin(f.shares) && f.shares > 0 ? f.shares : 0;
-							target.settledM60WeightedSum += f.markout60sCents * fSh;
-							target.settledM60WeightSh += fSh;
+							s.settledM60Vals.push(f.markout60sCents);
+							const fsh = fin(f.shares) && f.shares > 0 ? f.shares : 0;
+							s.settledM60W += f.markout60sCents * fsh;
+							s.settledM60Sh += fsh;
 						}
 					}
-					if (
-						f.markout300sCents !== null &&
-						f.markout300sCents !== undefined &&
-						fin(f.markout300sCents)
-					) {
-						target.m300Vals.push(f.markout300sCents);
-					}
+					if (f.markout300sCents != null && fin(f.markout300sCents))
+						s.m300Vals.push(f.markout300sCents);
 				}
-				if (fillCount > 0) {
-					target.mtmEvents.push({
+				if (fc > 0)
+					s.mtmEvents.push({
 						eventSlug: evSlug,
 						netUsd: net,
 						costUsd: cost,
-						fills: fillCount,
-						sortKeyMs: mFills[0]?.t ?? 0,
+						fills: fc,
+						sortKeyMs: mf[0]?.t ?? 0,
 					});
-				}
-				if (m.settled) {
-					if (fillCount > 0) {
-						target.settledMarketsWithFills += 1;
-						target.settledFilledShares += sh;
-						target.settledCostUsdc += cost;
-						target.settledNetUsdc += net;
-						target.settledFeesUsdc += fees;
-						target.events.push({
-							eventSlug: evSlug,
-							netUsd: net,
-							costUsd: cost,
-							fills: fillCount,
-							sortKeyMs: mFills[0]?.t ?? 0,
-						});
-					}
+				if (m.settled && fc > 0) {
+					s.settledMarketsWithFills += 1;
+					s.settledFilledShares += sh;
+					s.settledCostUsdc += cost;
+					s.settledNetUsdc += net;
+					s.settledFeesUsdc += fees;
+					s.events.push({
+						eventSlug: evSlug,
+						netUsd: net,
+						costUsd: cost,
+						fills: fc,
+						sortKeyMs: mf[0]?.t ?? 0,
+					});
 				}
 			}
 		}
 	}
-
-	const armsOut: ArmAggregate[] = [...armBuckets.values()].map((b) => {
-		const dailyHigh = finalizeSlice(b.hi, nTrials);
-		const dailyLow = finalizeSlice(b.lo, nTrials);
-		const isMetarLock = b.algorithmId === "poly.metar-lock";
-		return {
-			algorithmId: b.algorithmId,
-			spec: b.spec,
-			runsIncluded: b.runsIncluded,
-			totalFills: b.totalFills,
-			totalFeesUsdc: r4(b.totalFees),
-			totalRebateUsdc: r4(b.totalRebate),
-			bug5373DailyLowFillsZero: isMetarLock ? b.lo.fills === 0 : null,
-			dailyHigh,
-			dailyLow,
-			otherWeather: b.otherWeather,
-			nonWeather: b.nonWeather,
-			lowVsHigh: computeDailyLowVsHighComparison(b.hi.events, b.lo.events, {
-				nTrials,
-			}),
-			refusedByReason: b.refused,
-		};
-	});
-
-	const distinctDates = [...dateSet].sort();
-	const calendarDaysSpan = distinctDates.length;
-	const maxSettledWeatherEvents = Math.max(
+	const armsOut: ArmAggregate[] = [...buckets.values()].map((b) => ({
+		algorithmId: b.algo,
+		spec: b.spec,
+		runsIncluded: b.n,
+		totalFills: b.totF,
+		totalFeesUsdc: r4(b.totFee),
+		totalRebateUsdc: r4(b.totReb),
+		bug5373DailyLowFillsZero:
+			b.algo === "poly.metar-lock" ? b.lo.fills === 0 : null,
+		dailyHigh: finalizeSlice(b.hi, nTrials),
+		dailyLow: finalizeSlice(b.lo, nTrials),
+		otherWeather: b.ow,
+		nonWeather: b.nw,
+		lowVsHigh: computeDailyLowVsHighComparison(b.hi.events, b.lo.events, {
+			nTrials,
+		}),
+		refusedByReason: b.ref,
+	}));
+	const distinctDates = [...dates].sort();
+	const maxEv = Math.max(
 		0,
 		...armsOut.map((a) => a.dailyHigh.stats.nEvents + a.dailyLow.stats.nEvents),
 	);
-	const clears30dGate = calendarDaysSpan >= MIN_DAYS_GATE;
-	const clearsNEv20Gate = maxSettledWeatherEvents >= MIN_EVENTS_GATE;
-
-	const anyBug5373Violation = armsOut.some(
-		(a) => a.bug5373DailyLowFillsZero === false,
-	);
-	const mlDefault = armsOut.find(
+	const anyBug = armsOut.some((a) => a.bug5373DailyLowFillsZero === false);
+	const mlDef = armsOut.find(
 		(a) => a.algorithmId === "poly.metar-lock" && a.spec === "DEFAULT",
 	);
-	const summary = anyBug5373Violation
+	const summary = anyBug
 		? "FAIL bug.5373 parity: daily_low fill leaked into poly.metar-lock."
-		: `Underpowered (${calendarDaysSpan} date bucket(s) vs >=${MIN_DAYS_GATE}d gate; max settled filled weather events=${maxSettledWeatherEvents} vs nEv>=${MIN_EVENTS_GATE}). poly.metar-lock DEFAULT fills=${mlDefault?.dailyHigh.fills ?? 0}. Live capital stays BLOCK RELEASE.`;
-
+		: `R2 FIFO underpowered (${distinctDates.length} date bucket(s) vs >=${MIN_DAYS_GATE}d; max settled events=${maxEv} vs nEv>=${MIN_EVENTS_GATE}). poly.metar-lock DEFAULT fills=${mlDef?.dailyHigh.fills ?? 0}. Historical OOS=${historicalOos ? `${historicalOos.totalHighEventsAnalyzed} high / ${historicalOos.totalLowEventsAnalyzed} low` : "none"}. Live capital stays BLOCK RELEASE.`;
 	return {
 		schemaVersion: 1,
 		generatedAtUtc: new Date().toISOString(),
@@ -1392,33 +2647,35 @@ export function aggregateHostedCatalogRuns(
 		preRegisteredTrials: nTrials,
 		tapeDepth: {
 			runsProcessed: runIds.length,
-			bootsCovered: [...bootsSet].sort(),
-			uniqueWeatherConditions: weatherCondSet.size,
-			uniqueDailyHighEvents: hiEventSet.size,
-			uniqueDailyLowEvents: loEventSet.size,
+			bootsCovered: [...boots].sort(),
+			uniqueWeatherConditions: conds.size,
+			uniqueDailyHighEvents: hiEv.size,
+			uniqueDailyLowEvents: loEv.size,
 			distinctDates,
-			calendarDaysSpan,
-			clears30dGate,
-			clearsNEv20Gate,
+			calendarDaysSpan: distinctDates.length,
+			clears30dGate: distinctDates.length >= MIN_DAYS_GATE,
+			clearsNEv20Gate: maxEv >= MIN_EVENTS_GATE,
 		},
 		runIds,
 		arms: armsOut,
 		liveMeta,
+		historicalOos,
 		e0Ecology: E0_WEATHER_COUNTERPARTY_ECOLOGY,
 		verdict: {
 			scopedVerdict: "UNPROVEN",
 			liveCapitalGate: "BLOCK RELEASE",
 			summary,
 			testedScope:
-				"Hosted EU poly-sandbox Nautilus R2 FIFO catalog replays across non-lockbox post-#993/#996 preview/ weather boots (poly.metar-lock 4 arms + two-sided weather bracket MM 4 arms) plus EU live clob-markets/book/trades metadata probe.",
+				"Hosted EU poly-sandbox R2 FIFO replays across post-#993/#996 preview/ weather boots, live clob-markets/book/trades probe, and multi-quarter resolved historical METAR OOS (production planMetarLockOrders).",
 			notTested:
-				"Sealed lockbox preview/cd7425ab858c (100% untouched), >=30d multi-regime weather R2 archive (not yet accumulated), live/paper order placement, rebates (>$200K/30d floor), and cross-event NegRisk CONVERSION.",
+				"Sealed lockbox preview/cd7425ab858c (date 2026-12-23 excluded), >=30d weather R2 archive, live order placement, rebates (>$200K/30d floor), and cross-event NegRisk CONVERSION.",
 			exemplarAttribution:
-				"BeefSlayer (+$98,797, 79.4% maker, 96-100c hard-banned) and 0xcd154f05 (+$14,975 position PnL, +33.11% daily_low / +21.88% daily_high, ~10-26m passive flipping) remain un-replicated on >=30d R2 FIFO; zero negative closeout claimed.",
+				"BeefSlayer (+$98,797, 79.4% maker, 96-100c banned) and 0xcd154f05 (+$14,975, +33.11% daily_low / +21.88% daily_high) remain un-replicated on >=30d R2 FIFO.",
 		},
 		catalogSchemaLimitations: [
-			"BacktestCatalogFillRow emits {t, conditionId, tokenId, price, shares, markout60sCents, markout300sCents} without mid_t or side; Nautilus R2 markouts report exact T1+T3=m60, T2=0, T4_implied, T5. Separate T1 vs T3 comes from the EU live-meta /v2/trades passive probe (anchor print midT, first print >=fill+60s variable lag in thin books).",
-			"Adjacent post-#993/#996 boots overlap by a few minutes; duplicate fills across boots are summed in MTM diagnostics (e.g. shenzhen-20c in cc8894dee037/ce0ee2a6cf56 and overlapping two-sided fills), which does not affect the UNPROVEN / BLOCK RELEASE verdict.",
+			"BacktestCatalogFillRow omits mid_t/side; Nautilus reports T1+T3=m60, T2=0, T4_implied, T5. Separate T1 vs T3 comes from EU live-meta /v2/trades (variable lag).",
+			"Adjacent post-#993/#996 boots overlap by a few minutes; duplicate fills across boots are summed in MTM diagnostics, not changing UNPROVEN / BLOCK RELEASE.",
+			"Historical OOS uses Data API v2 prices-history (5m Nov-Dec, 30m Oct) or v2/trades (Q2-Q3) without live L2 queue depth; cannot substitute for >=30d R2 L2 FIFO.",
 		],
 	};
 }
@@ -1431,63 +2688,73 @@ export function shortArmLabel(spec: string): string {
 	if (spec.startsWith("poly-maker-core")) return "poly-maker-core (BUY hold)";
 	const mode = /sellCycleMode=([a-z_]+)/.exec(spec)?.[1];
 	const hi = /maxOpenPrice=([0-9.]+)/.exec(spec)?.[1];
-	if (mode)
-		return `osc:${mode}${hi ? ` <${Math.round(Number(hi) * 100)}c` : ""}`;
-	return spec.slice(0, 48);
+	return mode
+		? `osc:${mode}${hi ? ` <${Math.round(Number(hi) * 100)}c` : ""}`
+		: spec.slice(0, 48);
 }
 
 export function renderMarkdownReport(receipt: AuditReceipt): string {
-	const lines: string[] = [
-		"# Weather METAR & Two-Sided R2 FIFO Audit (`spike.5047` / `story.5073`)",
+	const lines = [
+		"# Weather METAR & Two-Sided Audit (`spike.5047` / `story.5073`)",
 		"",
 		`- **Verdict:** \`${receipt.verdict.scopedVerdict}\` · **Live capital:** \`${receipt.verdict.liveCapitalGate}\``,
 		`- **Lockbox:** \`${receipt.lockboxBootExcluded}\` untouched (\`${receipt.lockboxVerifiedUntouched}\`)`,
-		`- **Tape depth:** \`${receipt.tapeDepth.bootsCovered.length}\` boots (\`${receipt.tapeDepth.runsProcessed}\` runs), \`${receipt.tapeDepth.uniqueWeatherConditions}\` weather conditions (\`${receipt.tapeDepth.uniqueDailyHighEvents}\` high / \`${receipt.tapeDepth.uniqueDailyLowEvents}\` low events), \`${receipt.tapeDepth.calendarDaysSpan}\` date bucket(s) (\`>=30d\`: \`${receipt.tapeDepth.clears30dGate}\`, \`nEv>=20\`: \`${receipt.tapeDepth.clearsNEv20Gate}\`)`,
-		`- **Trials (` +
-			"`N`" +
-			`):** \`${receipt.preRegisteredTrials}\` (\`t_bonf = ${bonferroniTThreshold(receipt.preRegisteredTrials).toFixed(4)}\`)`,
+		`- **R2 depth:** \`${receipt.tapeDepth.bootsCovered.length}\` boots (\`${receipt.tapeDepth.runsProcessed}\` runs), \`${receipt.tapeDepth.uniqueWeatherConditions}\` conds (\`${receipt.tapeDepth.uniqueDailyHighEvents}\` hi / \`${receipt.tapeDepth.uniqueDailyLowEvents}\` lo), \`${receipt.tapeDepth.calendarDaysSpan}\` date(s)`,
+		`- **Trials (N):** \`${receipt.preRegisteredTrials}\` (\`t_bonf=${bonferroniTThreshold(receipt.preRegisteredTrials).toFixed(4)}\`)`,
 		"",
-		"## Arms (`daily_high` vs `daily_low`)",
-		"",
-		"| Algo | Arm | Low0 (`bug.5373`) | Hi Fills / SettledNet / MTM (diag) / `T1+T3 (m60)` / `m300` / `T5` | Lo Fills / SettledNet / MTM (diag) / `m60` | `mtm_t_hi` / `mtm_exTop3_hi` |",
+		"| Algo | Arm | Low0 | Hi Fills/Settled/MTM/m60/m300/T5 | Lo Fills/Settled/MTM/m60 | mtm_t/exTop3 |",
 		"| --- | --- | --- | --- | --- | --- |",
+		...receipt.arms.map((a) => {
+			const h = a.dailyHigh;
+			const l = a.dailyLow;
+			return `| \`${a.algorithmId}\` | \`${shortArmLabel(a.spec)}\` | ${a.bug5373DailyLowFillsZero === null ? "n/a" : a.bug5373DailyLowFillsZero ? "PASS" : "FAIL"} | ${h.fills}/$${h.settledNetUsdc.toFixed(2)}/$${h.mtmNetUsdc.toFixed(2)}/${h.t1PlusT3Cents ?? "n/a"}¢/${h.m300MeanCents ?? "n/a"}¢/${h.t5FeesSlipCents ?? "n/a"}¢ | ${l.fills}/$${l.settledNetUsdc.toFixed(2)}/$${l.mtmNetUsdc.toFixed(2)}/${l.m60MeanCents ?? "n/a"}¢ | ${h.mtmDiagnosticStats.tStat ?? "n/a"}/$${h.mtmDiagnosticStats.exTop3NetUsd.toFixed(2)} |`;
+		}),
 	];
-	for (const a of receipt.arms) {
-		const fmtHi = (s: ContractSliceAggregate) =>
-			`${s.fills} / $${s.settledNetUsdc.toFixed(2)} / $${s.mtmNetUsdc.toFixed(2)} (${s.mtmDiagnosticStats.roiPct ?? "n/a"}%) / ${s.t1PlusT3Cents ?? "n/a"}¢ / ${s.m300MeanCents ?? "n/a"}¢ / ${s.t5FeesSlipCents ?? "n/a"}¢`;
-		const fmtLo = (s: ContractSliceAggregate) =>
-			`${s.fills} / $${s.settledNetUsdc.toFixed(2)} / $${s.mtmNetUsdc.toFixed(2)} / ${s.m60MeanCents ?? "n/a"}¢`;
+	if (receipt.historicalOos) {
+		const o = receipt.historicalOos;
 		lines.push(
-			`| \`${a.algorithmId}\` | \`${shortArmLabel(a.spec)}\` | ${a.bug5373DailyLowFillsZero === null ? "n/a" : a.bug5373DailyLowFillsZero ? "PASS" : "FAIL"} | ${fmtHi(a.dailyHigh)} | ${fmtLo(a.dailyLow)} | ${a.dailyHigh.mtmDiagnosticStats.tStat ?? "n/a"} / $${a.dailyHigh.mtmDiagnosticStats.exTop3NetUsd.toFixed(2)} |`,
+			"",
+			`## Multi-Quarter Historical METAR OOS (\`${o.totalHighEventsAnalyzed}\` high / \`${o.totalLowEventsAnalyzed}\` low, lockbox \`${o.lockboxDateExcluded}\` excl=${o.excludedLockboxDateEvents})`,
+			"| Arm | Mode | Sig | Fills | Ev | Win | Upsets | ROI% | t | exTop3 | exTop5 | H1% | H2% |",
+			"| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+			...o.arms.map(
+				(r) =>
+					`| \`${r.arm}\` | \`${r.execMode}\` | ${r.nSignals} | ${r.nFills} | ${r.nEvents} | ${(r.winRate * 100).toFixed(1)}% | ${r.nUpsets} | ${r.roiPct ?? "n/a"} | ${r.eventClusteredT ?? "n/a"} | ${r.exTop3NetPerSh} | ${r.exTop5NetPerSh} | ${r.h1RoiPct ?? "n/a"} | ${r.h2RoiPct ?? "n/a"} |`,
+			),
 		);
 	}
 	if (receipt.liveMeta) {
+		const lm = receipt.liveMeta;
 		lines.push(
 			"",
-			"## Live `fd` / `tick_size` & Separate `T1..T5` (EU `poly-sandbox`)",
-			`- Conditions checked: \`${receipt.liveMeta.conditionsChecked}\``,
-			`- \`fd\` distribution: \`${JSON.stringify(receipt.liveMeta.fdDistribution)}\``,
-			`- \`tick_size\` distribution: \`${JSON.stringify(receipt.liveMeta.tickSizeDistribution)}\``,
-			`- Passive trade markout \`daily_high\`: \`${JSON.stringify(receipt.liveMeta.passiveTradeMarkoutSeparate.dailyHigh)}\``,
-			`- Passive trade markout \`daily_low\`: \`${JSON.stringify(receipt.liveMeta.passiveTradeMarkoutSeparate.dailyLow)}\``,
+			"## Live `fd` / `tick_size`",
+			`- n=\`${lm.conditionsChecked}\`, fd=\`${JSON.stringify(lm.fdDistribution)}\`, tick=\`${JSON.stringify(lm.tickSizeDistribution)}\``,
 		);
 	}
 	return lines.join("\n");
 }
 
-async function fetchJson(url: string, timeoutMs = 15_000): Promise<unknown> {
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+// ===========================================================================
+// Network Runners (EU poly-sandbox)
+// ===========================================================================
+
+async function fetchText(
+	url: string,
+	timeoutMs = 20_000,
+	retries = 3,
+): Promise<string | null> {
+	for (let i = 0; i <= retries; i += 1) {
 		const ac = new AbortController();
-		const timer = setTimeout(() => ac.abort(), timeoutMs);
+		const tm = setTimeout(() => ac.abort(), timeoutMs);
 		try {
 			const res = await fetch(url, {
-				headers: { "User-Agent": UA, Accept: "application/json" },
+				headers: { "User-Agent": UA },
 				signal: ac.signal,
 			});
 			if (res.status === 429 || res.status >= 500) {
 				await res.body?.cancel().catch(() => undefined);
-				if (attempt === 0) {
-					await new Promise((r) => setTimeout(r, 800));
+				if (i < retries) {
+					await new Promise((r) => setTimeout(r, 900 * 2 ** i));
 					continue;
 				}
 				return null;
@@ -1496,35 +2763,428 @@ async function fetchJson(url: string, timeoutMs = 15_000): Promise<unknown> {
 				await res.body?.cancel().catch(() => undefined);
 				return null;
 			}
-			return await res.json();
+			return await res.text();
 		} catch {
-			if (attempt === 1) return null;
+			if (i === retries) return null;
+			await new Promise((r) => setTimeout(r, 700 * 2 ** i));
 		} finally {
-			clearTimeout(timer);
+			clearTimeout(tm);
 		}
 	}
 	return null;
 }
-
+async function fetchJson(url: string, timeoutMs = 15_000): Promise<unknown> {
+	const txt = await fetchText(url, timeoutMs, 2);
+	if (!txt) return null;
+	try {
+		return JSON.parse(txt);
+	} catch {
+		return null;
+	}
+}
 async function mapLimit<T, R>(
 	items: readonly T[],
-	concurrency: number,
-	fn: (item: T) => Promise<R>,
+	conc: number,
+	fn: (x: T) => Promise<R>,
 ): Promise<R[]> {
 	const out: R[] = new Array(items.length);
-	let idx = 0;
-	const workers = Array.from(
-		{ length: Math.min(concurrency, items.length) },
-		async () => {
-			while (idx < items.length) {
-				const i = idx;
-				idx += 1;
-				out[i] = await fn(items[i] as T);
+	let i = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(conc, items.length) }, async () => {
+			while (i < items.length) {
+				const k = i++;
+				out[k] = await fn(items[k] as T);
 			}
-		},
+		}),
 	);
-	await Promise.all(workers);
 	return out;
+}
+
+const parseArr = (v: unknown): unknown[] => {
+	if (Array.isArray(v)) return v;
+	if (typeof v === "string") {
+		try {
+			const p: unknown = JSON.parse(v);
+			return Array.isArray(p) ? p : [];
+		} catch {
+			return [];
+		}
+	}
+	return [];
+};
+
+async function runHistoricalOosShard(opts: {
+	startDate: string;
+	endDate: string;
+	maxHigh: number;
+	maxLow: number;
+	shardId: string;
+}): Promise<HistoricalOosShardReceipt> {
+	const startMs = Date.parse(`${opts.startDate}T00:00:00Z`);
+	const endMs = Date.parse(`${opts.endDate}T23:59:59Z`);
+	if (!fin(startMs) || !fin(endMs) || startMs > endMs)
+		throw new Error("invalid --start-date/--end-date");
+	let excludedLockbox = 0;
+	let skippedUnverifiedTz = 0;
+	let eventsScanned = 0;
+	interface DiscEv {
+		slug: string;
+		kind: "daily_high" | "daily_low";
+		icao: string;
+		unit: "C" | "F";
+		dayStartMs: number;
+		dayEndMs: number;
+		brackets: OosBracketSpec[];
+	}
+	const discHigh: DiscEv[] = [];
+	const discLow: DiscEv[] = [];
+	const seenSlug = new Set<string>();
+	// 3-day chunks prevent Gamma offset 422
+	for (let t = startMs; t <= endMs; t += 3 * DAY_MS) {
+		const dMin = `${new Date(t).toISOString().slice(0, 19)}Z`;
+		const dMax = `${new Date(Math.min(endMs, t + 3 * DAY_MS - 1000)).toISOString().slice(0, 19)}Z`;
+		for (let off = 0; off < 600; off += 100) {
+			const raw = await fetchJson(
+				`${GAMMA}/events?tag_slug=weather&closed=true&end_date_min=${dMin}&end_date_max=${dMax}&limit=100&offset=${off}`,
+			);
+			if (!Array.isArray(raw) || raw.length === 0) break;
+			for (const evRaw of raw) {
+				const ev = evRaw as Record<string, unknown>;
+				eventsScanned += 1;
+				const slug = String(ev.slug ?? "")
+					.trim()
+					.toLowerCase();
+				if (!slug || seenSlug.has(slug)) continue;
+				const kind = classifyWeatherContract({
+					eventSlug: slug,
+					question: String(ev.title ?? ""),
+				});
+				if (kind !== "daily_high" && kind !== "daily_low") continue;
+				const mkts = Array.isArray(ev.markets)
+					? (ev.markets as Record<string, unknown>[])
+					: [];
+				if (mkts.length < 5) continue;
+				const resSrc = String(
+					ev.resolutionSource ??
+						mkts.find((m) => m.resolutionSource)?.resolutionSource ??
+						"",
+				);
+				const endDate = String(ev.endDate ?? "");
+				const w = parseExtendedMetarResolution(resSrc, slug, endDate);
+				if (!w) continue;
+				if (
+					isLockboxDateExcluded(w.dayStartUtcMs, w.dayEndUtcMs, slug, endDate)
+				) {
+					excludedLockbox += 1;
+					continue;
+				}
+				if (!w.timezoneVerified) {
+					skippedUnverifiedTz += 1;
+					continue;
+				}
+				let unit: "C" | "F" | null = null;
+				const brackets: OosBracketSpec[] = [];
+				let winners = 0;
+				let bad = false;
+				for (const m of mkts) {
+					const cid = String(m.conditionId ?? "").toLowerCase();
+					const lbl = String(m.groupItemTitle ?? m.question ?? "").trim();
+					const b = parseBracketBounds(lbl);
+					const toks = parseArr(m.clobTokenIds).map(String);
+					const outs = parseArr(m.outcomes).map(String);
+					const ps = parseArr(m.outcomePrices).map(Number);
+					if (
+						!/^0x[0-9a-f]{64}$/.test(cid) ||
+						!b ||
+						toks.length !== 2 ||
+						ps.length !== 2
+					) {
+						bad = true;
+						break;
+					}
+					const yi =
+						outs.length === 2
+							? Math.max(
+									0,
+									outs.findIndex((o) => /^yes$/i.test(o.trim())),
+								)
+							: 0;
+					const ni = yi === 0 ? 1 : 0;
+					const py = ps[yi];
+					const yesTokenId = toks[yi];
+					const noTokenId = toks[ni];
+					if (
+						py === undefined ||
+						!yesTokenId ||
+						!noTokenId ||
+						!fin(py) ||
+						(py > 0.01 && py < 0.99)
+					) {
+						bad = true;
+						break;
+					}
+					const wonYes: 0 | 1 = py >= 0.99 ? 1 : 0;
+					winners += wonYes;
+					if (unit === null) unit = b.unit;
+					else if (unit !== b.unit) {
+						bad = true;
+						break;
+					}
+					brackets.push({
+						conditionId: cid,
+						label: lbl.slice(0, 24),
+						minInclusive: b.minInclusive,
+						maxInclusive: b.maxInclusive,
+						yesTokenId,
+						noTokenId,
+						wonYes,
+					});
+				}
+				if (bad || !unit || winners !== 1) continue;
+				seenSlug.add(slug);
+				(kind === "daily_high" ? discHigh : discLow).push({
+					slug,
+					kind,
+					icao: w.icao,
+					unit,
+					dayStartMs: w.dayStartUtcMs,
+					dayEndMs: w.dayEndUtcMs,
+					brackets,
+				});
+			}
+			if (raw.length < 100) break;
+		}
+	}
+	const sampleEven = (arr: DiscEv[], maxN: number) => {
+		arr.sort((a, b) => a.dayEndMs - b.dayEndMs || a.slug.localeCompare(b.slug));
+		if (arr.length <= maxN) return arr;
+		const out: DiscEv[] = [];
+		for (let i = 0; i < maxN; i += 1) {
+			const item = arr[Math.floor((i * arr.length) / maxN)];
+			if (item) out.push(item);
+		}
+		return out;
+	};
+	const picked = [
+		...sampleEven(discHigh, opts.maxHigh),
+		...sampleEven(discLow, opts.maxLow),
+	];
+	// 1 batch IEM GET per station covering [minDayStart-8d, maxDayEnd+1d]
+	const byIcao = new Map<string, { min: number; max: number }>();
+	for (const e of picked) {
+		const c = byIcao.get(e.icao);
+		if (!c) byIcao.set(e.icao, { min: e.dayStartMs, max: e.dayEndMs });
+		else {
+			c.min = Math.min(c.min, e.dayStartMs);
+			c.max = Math.max(c.max, e.dayEndMs);
+		}
+	}
+	const iemData = new Map<string, MetarObsPoint[]>();
+	let iemFail = 0;
+	await mapLimit([...byIcao.entries()], 2, async ([icao, span]) => {
+		const stn = /^K[A-Z]{3}$/.test(icao) ? icao.slice(1) : icao;
+		const s = new Date(span.min - 8 * DAY_MS);
+		const en = new Date(span.max + DAY_MS);
+		const rt = /^K[A-Z]{3}$/.test(icao)
+			? "&report_type=3"
+			: "&report_type=3&report_type=4";
+		const url = `${IEM}?station=${encodeURIComponent(stn)}&data=tmpc,metar&year1=${s.getUTCFullYear()}&month1=${s.getUTCMonth() + 1}&day1=${s.getUTCDate()}&year2=${en.getUTCFullYear()}&month2=${en.getUTCMonth() + 1}&day2=${en.getUTCDate()}&tz=Etc%2FUTC&format=onlycomma&latlon=no&elev=no&missing=M&trace=T&direct=no${rt}`;
+		const csv = await fetchText(url, 30_000, 3);
+		if (!csv) iemFail += 1;
+		else iemData.set(icao, parseIemCsv(csv));
+	});
+
+	let skippedNoIem = 0;
+	let skippedNoPrice = 0;
+	let tradesTrunc = 0;
+	let hiAnalyzed = 0;
+	let loAnalyzed = 0;
+	const eventsTable: HistoricalOosShardReceipt["events"] = [];
+	const rowsTable: HistoricalOosShardReceipt["rows"] = [];
+
+	await mapLimit(picked, 3, async (e) => {
+		const stObs = iemData.get(e.icao);
+		if (!stObs?.length) {
+			skippedNoIem += 1;
+			return;
+		}
+		const causal = filterRoutineCadenceCausal(stObs, e.dayStartMs, e.dayEndMs);
+		if (causal.filter((o) => !o.isSpeci).length < 4) {
+			skippedNoIem += 1;
+			return;
+		}
+		// Pre-filter brackets strictly via causal METAR signal (zero price/outcome peek)
+		const active = e.brackets.filter((b) =>
+			hasCausalMetarSignal({
+				kind: e.kind,
+				obs: causal,
+				unit: e.unit,
+				icao: e.icao,
+				dayEndUtcMs: e.dayEndMs,
+				bracket: b,
+			}),
+		);
+		if (e.kind === "daily_high") hiAnalyzed += 1;
+		else loAnalyzed += 1;
+		const finExt = finalCausalExtremum(
+			causal,
+			e.unit,
+			e.kind === "daily_high" ? "high" : "low",
+		);
+		const winB = e.brackets.find((b) => b.wonYes === 1);
+		const iemMatch =
+			finExt !== null &&
+			winB !== undefined &&
+			bracketContains(winB.minInclusive, winB.maxInclusive, finExt);
+		const evIdx = eventsTable.length;
+		eventsTable.push([
+			e.slug,
+			e.icao,
+			e.unit,
+			e.dayEndMs,
+			quarterOf(e.dayEndMs),
+			e.kind === "daily_high" ? 0 : 1,
+			iemMatch ? 1 : 0,
+			0,
+		]);
+		if (active.length === 0) return;
+
+		const pxMap = new Map<string, OosPricePt[]>();
+		const srcMap = new Map<string, OosPriceSource>();
+		const sSec = Math.floor((e.dayStartMs - MAX_STALE_MS) / 1000);
+		const eSec = Math.floor((e.dayEndMs + 2 * HR_MS) / 1000);
+		await mapLimit(active, 4, async (b) => {
+			for (const [bk, src] of [
+				[300, "ph5m"],
+				[1800, "ph30m"],
+			] as const) {
+				const raw = (await fetchJson(
+					`${DATA}/v2/prices-history?token_id=${b.yesTokenId}&start=${sSec}&end=${eSec}&bucket_seconds=${bk}`,
+				)) as { data?: Array<{ timestamp?: number; price?: number }> } | null;
+				const pts: OosPricePt[] = [];
+				for (const r of Array.isArray(raw?.data) ? raw.data : []) {
+					if (
+						typeof r.timestamp !== "number" ||
+						!fin(r.timestamp) ||
+						typeof r.price !== "number" ||
+						!fin(r.price)
+					) {
+						continue;
+					}
+					pts.push({
+						tsMs: r.timestamp > 1e12 ? r.timestamp : r.timestamp * 1000,
+						pYes: Math.min(1, Math.max(0, r.price)),
+					});
+				}
+				pts.sort((a, b2) => a.tsMs - b2.tsMs);
+				if (pts.length >= 2) {
+					pxMap.set(b.conditionId, pts);
+					srcMap.set(b.conditionId, src);
+					return;
+				}
+			}
+			// Fallback to /v2/trades for Q2-Q3 2026
+			const bySec = new Map<number, number>();
+			for (const off of [0, 500]) {
+				const raw = (await fetchJson(
+					`${DATA}/v2/trades?condition=${b.conditionId}&taker_only=false&limit=500${off ? `&offset=${off}` : ""}`,
+				)) as { data?: Record<string, unknown>[] } | null;
+				const rows = Array.isArray(raw?.data) ? raw.data : [];
+				let minTs = Number.POSITIVE_INFINITY;
+				for (const r of rows) {
+					const ts = Number(r.timestamp);
+					const p = Number(r.price);
+					if (!fin(ts) || !fin(p)) continue;
+					minTs = Math.min(minTs, ts * 1000);
+					const oi =
+						typeof r.outcome_index === "number"
+							? r.outcome_index
+							: String(r.outcome ?? "")
+										.trim()
+										.toLowerCase() === "no"
+								? 1
+								: 0;
+					bySec.set(Math.floor(ts), oi === 1 ? 1 - p : p);
+				}
+				if (rows.length < 500) break;
+				if (off === 500 && minTs > e.dayStartMs) tradesTrunc += 1;
+				if (minTs <= e.dayStartMs) break;
+			}
+			const pts = [...bySec.entries()]
+				.sort((a, b2) => a[0] - b2[0])
+				.map(([ts, pYes]) => ({ tsMs: ts * 1000, pYes }));
+			if (pts.length >= 2) {
+				pxMap.set(b.conditionId, pts);
+				srcMap.set(b.conditionId, "trv2");
+			}
+		});
+		if (pxMap.size === 0) {
+			skippedNoPrice += 1;
+			return;
+		}
+		const fills =
+			e.kind === "daily_high"
+				? simulateDailyHighEventWithProductionPlanner({
+						eventSlug: e.slug,
+						icao: e.icao,
+						unit: e.unit,
+						dayEndUtcMs: e.dayEndMs,
+						causalObs: causal,
+						brackets: active,
+						pricesByCond: pxMap,
+						priceSourceByCond: srcMap,
+					})
+				: simulateDailyLowDiagnostic({
+						eventSlug: e.slug,
+						icao: e.icao,
+						unit: e.unit,
+						dayEndUtcMs: e.dayEndMs,
+						causalObs: causal,
+						brackets: active,
+						pricesByCond: pxMap,
+						priceSourceByCond: srcMap,
+					});
+		const f0 = fills[0];
+		if (!f0) return;
+		const evTuple = eventsTable[evIdx];
+		if (evTuple) evTuple[7] = Math.max(0, OOS_SOURCES.indexOf(f0.priceSource));
+		for (const f of fills) {
+			const srcBits =
+				(Math.max(0, OOS_SOURCES.indexOf(f.priceSource)) & 3) << 6;
+			rowsTable.push([
+				evIdx,
+				OOS_ARMS.indexOf(f.arm),
+				f.conditionId.slice(0, 12),
+				OOS_BRANCHES.indexOf(f.branch),
+				f.placedAtMs,
+				f.won,
+				f.pFill,
+				f.midNext,
+				f.feePerSh,
+				(f.flags & 63) | srcBits,
+			]);
+		}
+	});
+	return {
+		schemaVersion: 1,
+		shardId: opts.shardId,
+		startDate: opts.startDate,
+		endDate: opts.endDate,
+		lockboxDateExcluded: LOCKBOX_DATE,
+		excludedLockboxDateEvents: excludedLockbox,
+		fetchedAtUtc: new Date().toISOString(),
+		eventsScanned,
+		highEventsAnalyzed: hiAnalyzed,
+		lowEventsAnalyzed: loAnalyzed,
+		skippedUnverifiedTz,
+		skippedNoIem,
+		skippedNoPrice,
+		tradesTruncatedCount: tradesTrunc,
+		iemStationsFetched: byIcao.size,
+		iemStationsFailed: iemFail,
+		events: eventsTable,
+		rows: rowsTable,
+	};
 }
 
 interface TradePt {
@@ -1534,19 +3194,12 @@ interface TradePt {
 	side: "BUY" | "SELL";
 	outcomeIndex: number;
 }
-
-function simulatePassiveSeparateMarkout(
+function simPassiveMarkout(
 	trades: readonly TradePt[],
 	yYes: 0 | 1,
 	tickSize: number,
-): {
-	fills: number;
-	sumT1: number;
-	sumT3: number;
-	sumT4: number;
-	maxErr: number;
-} {
-	const yesPrints = trades
+) {
+	const pts = trades
 		.map((t) => ({
 			tsSec: t.tsSec,
 			pYes: t.outcomeIndex === 1 ? 1 - t.price : t.price,
@@ -1554,43 +3207,33 @@ function simulatePassiveSeparateMarkout(
 		}))
 		.filter((t) => fin(t.pYes) && t.pYes > 0.01 && t.pYes < 0.99 && t.size > 0)
 		.sort((a, b) => a.tsSec - b.tsSec);
-	if (yesPrints.length < 4) {
-		return { fills: 0, sumT1: 0, sumT3: 0, sumT4: 0, maxErr: 0 };
-	}
 	let fills = 0;
-	let sumT1 = 0;
-	let sumT3 = 0;
-	let sumT4 = 0;
+	let s1 = 0;
+	let s3 = 0;
+	let s4 = 0;
 	let maxErr = 0;
-	// Sample non-overlapping anchor windows (+1s causal fill, 60s markout, Y settlement)
-	let lastTs = -1;
-	for (let i = 0; i < yesPrints.length - 1; i += 1) {
-		const anchor = yesPrints[i] as {
-			tsSec: number;
-			pYes: number;
-			size: number;
-		};
-		if (anchor.tsSec - lastTs < 300) continue;
-		const midT = anchor.pYes;
+	let last = -1;
+	for (let i = 0; i < pts.length - 1; i += 1) {
+		const a = pts[i];
+		if (!a || a.tsSec - last < 300) continue;
 		const quote =
-			Math.floor((midT - Math.max(tickSize, 0.01)) / tickSize) * tickSize;
+			Math.floor((a.pYes - Math.max(tickSize, 0.01)) / tickSize) * tickSize;
 		if (quote <= 0.01 || quote >= 0.99) continue;
-		const fill = yesPrints.find(
+		const fill = pts.find(
 			(p, j) =>
 				j > i &&
-				p.tsSec >= anchor.tsSec + 1 &&
-				p.tsSec <= anchor.tsSec + 300 &&
+				p.tsSec >= a.tsSec + 1 &&
+				p.tsSec <= a.tsSec + 300 &&
 				p.pYes < quote,
 		);
-		if (!fill) continue;
-		const after60 = yesPrints.find((p) => p.tsSec >= fill.tsSec + 60);
-		if (!after60) continue;
+		const a60 = fill ? pts.find((p) => p.tsSec >= fill.tsSec + 60) : undefined;
+		if (!fill || !a60) continue;
 		const m = computeFiveTermMarkout({
 			side: 1,
 			shares: 1,
 			fillPrice: quote,
-			midT,
-			mid60: after60.pYes,
+			midT: a.pYes,
+			mid60: a60.pYes,
 			ySettle: yYes,
 			feeUsd: 0,
 		});
@@ -1599,239 +3242,191 @@ function simulatePassiveSeparateMarkout(
 			m.t3InstantToxicity === null ||
 			m.t4MacroDrift === null ||
 			m.reconErr === null
-		) {
+		)
 			continue;
-		}
 		fills += 1;
-		sumT1 += m.t1HalfSpread;
-		sumT3 += m.t3InstantToxicity;
-		sumT4 += m.t4MacroDrift;
+		s1 += m.t1HalfSpread;
+		s3 += m.t3InstantToxicity;
+		s4 += m.t4MacroDrift;
 		if (m.reconErr > maxErr) maxErr = m.reconErr;
-		lastTs = fill.tsSec;
+		last = fill.tsSec;
 	}
-	return { fills, sumT1, sumT3, sumT4, maxErr };
+	return { fills, s1, s3, s4, maxErr };
 }
 
 async function runLiveMetaProbe(
-	explicitConditionIds: readonly string[],
+	explicitCids: readonly string[],
 ): Promise<LiveMetaReceipt> {
 	const fdDistribution: Record<string, number> = {};
 	const tickSizeDistribution: Record<string, number> = {};
-	const bandAgg: Record<
-		PriceBand,
-		{ spreads: number[]; depthUsd: number; nTokens: number }
-	> = {
-		"<15c": { spreads: [], depthUsd: 0, nTokens: 0 },
-		"15-50c": { spreads: [], depthUsd: 0, nTokens: 0 },
-		"50-85c": { spreads: [], depthUsd: 0, nTokens: 0 },
-		"85-96c": { spreads: [], depthUsd: 0, nTokens: 0 },
-		"96-100c": { spreads: [], depthUsd: 0, nTokens: 0 },
-	};
-
-	const activeEvents = await fetchJson(
-		`${GAMMA_API}/events?active=true&closed=false&tag_slug=weather&order=volume24hr&ascending=false&limit=100`,
-	);
-	const closedEvents = await fetchJson(
-		`${GAMMA_API}/events?closed=true&tag_slug=weather&order=endDate&ascending=false&limit=100`,
-	);
-
-	const activeTokens: Array<{
+	const bandAgg = Object.fromEntries(
+		(["<15c", "15-50c", "50-85c", "85-96c", "96-100c"] as PriceBand[]).map(
+			(b) => [b, { sp: [] as number[], d: 0, n: 0 }],
+		),
+	) as Record<PriceBand, { sp: number[]; d: number; n: number }>;
+	const [activeEv, closedEv] = await Promise.all([
+		fetchJson(
+			`${GAMMA}/events?active=true&closed=false&tag_slug=weather&order=volume24hr&ascending=false&limit=100`,
+		),
+		fetchJson(
+			`${GAMMA}/events?closed=true&tag_slug=weather&order=endDate&ascending=false&limit=100`,
+		),
+	]);
+	const activeToks: Array<{
 		cond: string;
 		tokenId: string;
 		kind: "daily_high" | "daily_low";
 	}> = [];
-	const gammaTickByCond = new Map<string, number>();
-	const resolvedTargets: Array<{
+	const gTick = new Map<string, number>();
+	const resolved: Array<{
 		cond: string;
 		kind: "daily_high" | "daily_low";
 		yYes: 0 | 1;
 	}> = [];
-	const condSet = new Set<string>(
-		explicitConditionIds
+	const condSet = new Set(
+		explicitCids
 			.map((s) => s.trim().toLowerCase())
 			.filter((s) => /^0x[0-9a-f]{64}$/.test(s)),
 	);
-
-	if (Array.isArray(activeEvents)) {
-		for (const ev of activeEvents) {
-			const e = ev as Record<string, unknown>;
-			const slug = String(e.slug ?? "");
-			const kind = classifyWeatherContract({ eventSlug: slug });
-			if (kind !== "daily_high" && kind !== "daily_low") continue;
-			const mkts = Array.isArray(e.markets) ? e.markets : [];
-			for (const mk of mkts.slice(0, 3)) {
-				const m = mk as Record<string, unknown>;
-				const cid = String(m.conditionId ?? "").toLowerCase();
-				if (/^0x[0-9a-f]{64}$/.test(cid)) condSet.add(cid);
-				const gTick = parsePosNum(m.orderPriceMinTickSize ?? m.tickSize);
-				if (cid && gTick !== null) gammaTickByCond.set(cid, gTick);
-				let clobIds: unknown[] = [];
-				try {
-					clobIds =
-						typeof m.clobTokenIds === "string"
-							? JSON.parse(m.clobTokenIds)
-							: Array.isArray(m.clobTokenIds)
-								? m.clobTokenIds
-								: [];
-				} catch {
-					clobIds = [];
-				}
-				const tid = String(clobIds[0] ?? "");
-				const countKind = activeTokens.filter((x) => x.kind === kind).length;
-				if (cid && tid && countKind < 30) {
-					activeTokens.push({ cond: cid, tokenId: tid, kind });
-				}
+	for (const evRaw of parseArr(activeEv)) {
+		const e = evRaw as Record<string, unknown>;
+		const kind = classifyWeatherContract({ eventSlug: String(e.slug ?? "") });
+		if (kind !== "daily_high" && kind !== "daily_low") continue;
+		for (const mk of parseArr(e.markets).slice(0, 3)) {
+			const m = mk as Record<string, unknown>;
+			const cid = String(m.conditionId ?? "").toLowerCase();
+			if (/^0x[0-9a-f]{64}$/.test(cid)) condSet.add(cid);
+			const tk = numOrNull(m.orderPriceMinTickSize ?? m.tickSize);
+			if (cid && tk) gTick.set(cid, tk);
+			const tid = String(parseArr(m.clobTokenIds)[0] ?? "");
+			if (cid && tid && activeToks.filter((x) => x.kind === kind).length < 30)
+				activeToks.push({ cond: cid, tokenId: tid, kind });
+		}
+	}
+	for (const evRaw of parseArr(closedEv)) {
+		const e = evRaw as Record<string, unknown>;
+		const kind = classifyWeatherContract({ eventSlug: String(e.slug ?? "") });
+		if (kind !== "daily_high" && kind !== "daily_low") continue;
+		for (const mk of parseArr(e.markets)) {
+			const m = mk as Record<string, unknown>;
+			const cid = String(m.conditionId ?? "").toLowerCase();
+			if (!/^0x[0-9a-f]{64}$/.test(cid)) continue;
+			const tk = numOrNull(m.orderPriceMinTickSize ?? m.tickSize);
+			if (tk) gTick.set(cid, tk);
+			const ps = parseArr(m.outcomePrices).map(Number);
+			const p0 = ps[0];
+			const p1 = ps[1];
+			const yYes: 0 | 1 | null =
+				p0 !== undefined && p1 !== undefined
+					? p0 >= 0.99 && p1 <= 0.01
+						? 1
+						: p1 >= 0.99 && p0 <= 0.01
+							? 0
+							: null
+					: null;
+			if (
+				yYes !== null &&
+				resolved.filter((x) => x.kind === kind).length < 30
+			) {
+				resolved.push({ cond: cid, kind, yYes });
+				condSet.add(cid);
 			}
 		}
 	}
-
-	if (Array.isArray(closedEvents)) {
-		for (const ev of closedEvents) {
-			const e = ev as Record<string, unknown>;
-			const slug = String(e.slug ?? "");
-			const kind = classifyWeatherContract({ eventSlug: slug });
-			if (kind !== "daily_high" && kind !== "daily_low") continue;
-			const mkts = Array.isArray(e.markets) ? e.markets : [];
-			for (const mk of mkts) {
-				const m = mk as Record<string, unknown>;
-				const cid = String(m.conditionId ?? "").toLowerCase();
-				if (!/^0x[0-9a-f]{64}$/.test(cid)) continue;
-				const gTick = parsePosNum(m.orderPriceMinTickSize ?? m.tickSize);
-				if (gTick !== null) gammaTickByCond.set(cid, gTick);
-				let prices: unknown[] = [];
-				try {
-					prices =
-						typeof m.outcomePrices === "string"
-							? JSON.parse(m.outcomePrices)
-							: Array.isArray(m.outcomePrices)
-								? m.outcomePrices
-								: [];
-				} catch {
-					prices = [];
-				}
-				const p0 = Number(prices[0]);
-				const p1 = Number(prices[1]);
-				const yYes: 0 | 1 | null =
-					p0 >= 0.99 && p1 <= 0.01 ? 1 : p1 >= 0.99 && p0 <= 0.01 ? 0 : null;
-				if (yYes === null) continue;
-				const countKind = resolvedTargets.filter((x) => x.kind === kind).length;
-				if (countKind < 30) {
-					resolvedTargets.push({ cond: cid, kind, yYes });
-					condSet.add(cid);
-				}
-			}
-		}
-	}
-
 	const condList = [...condSet].slice(0, 160);
 	const tickByCond = new Map<string, number>();
-	const extraActiveTokens = new Set(activeTokens.map((x) => x.tokenId));
+	const seenTok = new Set(activeToks.map((x) => x.tokenId));
 	await mapLimit(condList, 6, async (cid) => {
-		const raw = await fetchJson(`${CLOB_API}/clob-markets/${cid}`);
+		const raw = await fetchJson(`${CLOB}/clob-markets/${cid}`);
 		if (!raw) {
 			fdDistribution.fetch_null = (fdDistribution.fetch_null ?? 0) + 1;
 			return;
 		}
 		const t = parseClobMarketTelemetry(raw, cid);
 		fdDistribution[t.fdKey] = (fdDistribution[t.fdKey] ?? 0) + 1;
-		const effTick = t.tickSize ?? gammaTickByCond.get(cid) ?? null;
-		const tkKey =
+		const eff = t.tickSize ?? gTick.get(cid) ?? null;
+		const k =
 			t.tickSize !== null
 				? `clob:${t.tickSize}`
-				: effTick !== null
-					? `gamma:${effTick}`
+				: eff !== null
+					? `gamma:${eff}`
 					: "missing";
-		tickSizeDistribution[tkKey] = (tickSizeDistribution[tkKey] ?? 0) + 1;
-		if (effTick !== null) tickByCond.set(cid, effTick);
+		tickSizeDistribution[k] = (tickSizeDistribution[k] ?? 0) + 1;
+		if (eff !== null) tickByCond.set(cid, eff);
 		if (
-			t.acceptingOrders === true &&
+			t.acceptingOrders &&
 			t.yesTokenId &&
-			!extraActiveTokens.has(t.yesTokenId) &&
-			activeTokens.length < 80
+			!seenTok.has(t.yesTokenId) &&
+			activeToks.length < 80
 		) {
-			extraActiveTokens.add(t.yesTokenId);
-			activeTokens.push({
-				cond: cid,
-				tokenId: t.yesTokenId,
-				kind: "daily_high",
-			});
+			seenTok.add(t.yesTokenId);
+			activeToks.push({ cond: cid, tokenId: t.yesTokenId, kind: "daily_high" });
 		}
 	});
-
-	await mapLimit(activeTokens, 6, async (item) => {
-		const raw = await fetchJson(`${CLOB_API}/book?token_id=${item.tokenId}`);
+	await mapLimit(activeToks, 6, async (it) => {
+		const raw = await fetchJson(`${CLOB}/book?token_id=${it.tokenId}`);
 		if (!raw) return;
 		const bt = parseBookTelemetry(raw);
 		if (bt.tickSize !== null) {
-			const bkKey = `book:${bt.tickSize}`;
-			tickSizeDistribution[bkKey] = (tickSizeDistribution[bkKey] ?? 0) + 1;
-			if (!tickByCond.has(item.cond)) tickByCond.set(item.cond, bt.tickSize);
+			tickSizeDistribution[`book:${bt.tickSize}`] =
+				(tickSizeDistribution[`book:${bt.tickSize}`] ?? 0) + 1;
+			if (!tickByCond.has(it.cond)) tickByCond.set(it.cond, bt.tickSize);
 		}
 		if (bt.mid25 !== null && bt.spreadCents25 !== null) {
-			const band = priceBandFor(bt.mid25);
-			bandAgg[band].nTokens += 1;
-			bandAgg[band].spreads.push(bt.spreadCents25);
-			bandAgg[band].depthUsd += bt.bidDepthUsdTop2c;
+			const ag = bandAgg[priceBandFor(bt.mid25)];
+			ag.n += 1;
+			ag.sp.push(bt.spreadCents25);
+			ag.d += bt.bidDepthUsdTop2c;
 		}
 	});
-
-	const summarizeTradeSep = async (
+	const sumSep = async (
 		kind: "daily_high" | "daily_low",
 	): Promise<SeparateTradeMarkoutSummary> => {
-		const subset = resolvedTargets.filter((x) => x.kind === kind);
+		const sub = resolved.filter((x) => x.kind === kind);
 		let fills = 0;
-		let sumT1 = 0;
-		let sumT3 = 0;
-		let sumT4 = 0;
+		let s1 = 0;
+		let s3 = 0;
+		let s4 = 0;
 		let maxErr = 0;
-		await mapLimit(subset, 4, async (tgt) => {
+		await mapLimit(sub, 4, async (tgt) => {
 			const raw = await fetchJson(
-				`${DATA_API}/v2/trades?condition_id=${tgt.cond}&taker_only=false&limit=500`,
+				`${DATA}/v2/trades?condition_id=${tgt.cond}&taker_only=false&limit=500`,
 			);
 			const rows = Array.isArray(raw)
 				? raw
-				: Array.isArray((raw as { data?: unknown[] } | null)?.data)
-					? ((raw as { data: unknown[] }).data ?? [])
-					: [];
+				: parseArr((raw as { data?: unknown } | null)?.data);
 			const pts: TradePt[] = [];
 			for (const row of rows) {
 				const r = row as Record<string, unknown>;
-				const tsSec = Number(r.timestamp);
-				const price = Number(r.price);
-				const size = Number(r.size);
+				const ts = Number(r.timestamp);
+				const p = Number(r.price);
+				const sz = Number(r.size);
 				const side = String(r.side ?? "").toUpperCase();
-				const oiRaw = r.outcome_index;
 				const oi =
-					typeof oiRaw === "number" && fin(oiRaw)
-						? oiRaw
+					typeof r.outcome_index === "number"
+						? r.outcome_index
 						: String(r.outcome ?? "")
 									.trim()
 									.toLowerCase() === "no"
 							? 1
 							: 0;
-				if (
-					fin(tsSec) &&
-					fin(price) &&
-					fin(size) &&
-					(side === "BUY" || side === "SELL")
-				) {
-					pts.push({ tsSec, price, size, side, outcomeIndex: oi });
-				}
+				if (fin(ts) && fin(p) && fin(sz) && (side === "BUY" || side === "SELL"))
+					pts.push({ tsSec: ts, price: p, size: sz, side, outcomeIndex: oi });
 			}
-			const sim = simulatePassiveSeparateMarkout(
+			const sm = simPassiveMarkout(
 				pts,
 				tgt.yYes,
 				tickByCond.get(tgt.cond) ?? 0.01,
 			);
-			fills += sim.fills;
-			sumT1 += sim.sumT1;
-			sumT3 += sim.sumT3;
-			sumT4 += sim.sumT4;
-			if (sim.maxErr > maxErr) maxErr = sim.maxErr;
+			fills += sm.fills;
+			s1 += sm.s1;
+			s3 += sm.s3;
+			s4 += sm.s4;
+			if (sm.maxErr > maxErr) maxErr = sm.maxErr;
 		});
-		if (fills === 0) {
+		if (!fills)
 			return {
-				marketsSampled: subset.length,
+				marketsSampled: sub.length,
 				simulatedFills: 0,
 				t1HalfSpreadCents: null,
 				t2IncentivesCents: 0,
@@ -1841,12 +3436,11 @@ async function runLiveMetaProbe(
 				netCentsPerShare: null,
 				maxReconErr: null,
 			};
-		}
-		const t1 = r4((sumT1 / fills) * 100);
-		const t3 = r4((sumT3 / fills) * 100);
-		const t4 = r4((sumT4 / fills) * 100);
+		const t1 = r4((s1 / fills) * 100);
+		const t3 = r4((s3 / fills) * 100);
+		const t4 = r4((s4 / fills) * 100);
 		return {
-			marketsSampled: subset.length,
+			marketsSampled: sub.length,
 			simulatedFills: fills,
 			t1HalfSpreadCents: t1,
 			t2IncentivesCents: 0,
@@ -1857,23 +3451,28 @@ async function runLiveMetaProbe(
 			maxReconErr: Number(maxErr.toFixed(12)),
 		};
 	};
-
 	const [dailyHigh, dailyLow] = await Promise.all([
-		summarizeTradeSep("daily_high"),
-		summarizeTradeSep("daily_low"),
+		sumSep("daily_high"),
+		sumSep("daily_low"),
 	]);
-
-	const activeBookDepthByBand = {} as LiveMetaReceipt["activeBookDepthByBand"];
-	for (const band of Object.keys(bandAgg) as PriceBand[]) {
-		const sp = [...bandAgg[band].spreads].sort((a, b) => a - b);
-		activeBookDepthByBand[band] = {
-			nTokens: bandAgg[band].nTokens,
-			medSpreadCents25:
-				sp.length > 0 ? r4(sp[Math.floor(sp.length / 2)] as number) : null,
-			sumBidDepthUsd2c: r2(bandAgg[band].depthUsd),
-		};
-	}
-
+	const activeBookDepthByBand = Object.fromEntries(
+		(
+			Object.entries(bandAgg) as Array<
+				[PriceBand, { sp: number[]; d: number; n: number }]
+			>
+		).map(([b, v]) => {
+			const s = [...v.sp].sort((a, b2) => a - b2);
+			const med = s[Math.floor(s.length / 2)];
+			return [
+				b,
+				{
+					nTokens: v.n,
+					medSpreadCents25: med !== undefined ? r4(med) : null,
+					sumBidDepthUsd2c: r2(v.d),
+				},
+			];
+		}),
+	) as LiveMetaReceipt["activeBookDepthByBand"];
 	return {
 		fetchedAtUtc: new Date().toISOString(),
 		conditionsChecked: condList.length,
@@ -1885,19 +3484,19 @@ async function runLiveMetaProbe(
 }
 
 export function buildFixtureReceipt(): AuditReceipt {
-	const mkRun = (
+	const mk = (
 		bootId: string,
-		algorithmId: string,
+		algo: string,
 		runId: string,
-		armSpec: string,
+		spec: string,
 		markets: RawCatalogMarket[],
 		fills: RawCatalogFill[],
-		refusedByReason: Record<string, number>,
+		ref: Record<string, number>,
 	): HostedRunRecord => ({
 		runId,
 		status: "done",
 		bootId,
-		manifest: { algorithmId },
+		manifest: { algorithmId: algo },
 		summary: {
 			bootId,
 			durationSeconds: 42,
@@ -1906,21 +3505,19 @@ export function buildFixtureReceipt(): AuditReceipt {
 			externalSignalCounts: { "awc_metar:metar_obs": 500 },
 			catalogArms: [
 				{
-					spec: armSpec,
+					spec,
 					fillsCount: fills.length,
-					settledMarkets: markets.filter((m) => m.settled).length,
 					feesUsdc: markets.reduce((a, m) => a + (m.feesUsdc ?? 0), 0),
 					makerRebateUsdc: 0,
-					refusedByReason,
+					refusedByReason: ref,
 					markets,
 					fills,
 				},
 			],
 		},
 	});
-
-	const runs: HostedRunRecord[] = [
-		mkRun(
+	return aggregateHostedCatalogRuns([
+		mk(
 			"ea332cbd3760",
 			"poly.metar-lock",
 			"fixture-ml-1",
@@ -1961,7 +3558,7 @@ export function buildFixtureReceipt(): AuditReceipt {
 				lock_window_expired: 50,
 			},
 		),
-		mkRun(
+		mk(
 			"ea332cbd3760",
 			"poly.market-maker.two-sided",
 			"fixture-mm-1",
@@ -2008,38 +3605,29 @@ export function buildFixtureReceipt(): AuditReceipt {
 			],
 			{},
 		),
-	];
-	return aggregateHostedCatalogRuns(runs);
+	]);
 }
 
-function getFlag(argv: readonly string[], name: string): string | null {
-	const idx = argv.indexOf(name);
-	if (idx === -1) return null;
-	return argv[idx + 1] ?? null;
-}
-
-function writeJsonBounded(path: string, obj: unknown, maxBytes?: number): void {
-	const text = JSON.stringify(obj, null, maxBytes ? 0 : 2);
-	if (maxBytes && Buffer.byteLength(text, "utf8") > maxBytes) {
+const getFlag = (argv: readonly string[], name: string): string | null => {
+	const i = argv.indexOf(name);
+	return i === -1 ? null : (argv[i + 1] ?? null);
+};
+const writeJsonBounded = (p: string, obj: unknown, maxBytes?: number): void => {
+	const txt = JSON.stringify(obj, null, maxBytes ? 0 : 2);
+	if (maxBytes && Buffer.byteLength(txt, "utf8") > maxBytes) {
 		throw new Error(
-			`result payload (${Buffer.byteLength(text, "utf8")} B) exceeds ${maxBytes} B budget`,
+			`payload ${Buffer.byteLength(txt, "utf8")} B > ${maxBytes} B`,
 		);
 	}
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${text}\n`, "utf8");
-}
-
+	mkdirSync(dirname(p), { recursive: true });
+	writeFileSync(p, `${txt}\n`, "utf8");
+};
 export function collectConditionIdArgs(argv: readonly string[]): string[] {
 	const out: string[] = [];
 	for (let i = 0; i < argv.length; i += 1) {
-		const tok = argv[i] ?? "";
-		if (tok === "--condition-ids") {
-			const next = argv[i + 1] ?? "";
-			out.push(...next.split(","));
-			i += 1;
-		} else if (tok.startsWith("--cids=")) {
-			out.push(...tok.slice("--cids=".length).split(","));
-		}
+		const t = argv[i] ?? "";
+		if (t === "--condition-ids") out.push(...(argv[++i] ?? "").split(","));
+		else if (t.startsWith("--cids=")) out.push(...t.slice(7).split(","));
 	}
 	return out.map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
@@ -2048,65 +3636,99 @@ async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	const mode = getFlag(argv, "--mode") ?? "fixture";
 	const outFlag = getFlag(argv, "--out");
-	const envResultFile = process.env.POLY_RESEARCH_RESULT_FILE;
-
+	const envRf = process.env.POLY_RESEARCH_RESULT_FILE;
 	if (mode === "fixture") {
-		const receipt = buildFixtureReceipt();
-		if (outFlag) writeJsonBounded(resolve(outFlag), receipt);
-		console.log(renderMarkdownReport(receipt));
+		const r = buildFixtureReceipt();
+		if (outFlag) writeJsonBounded(resolve(outFlag), r);
+		console.log(renderMarkdownReport(r));
 		return;
 	}
-
 	if (mode === "live-meta") {
-		const ids = collectConditionIdArgs(argv);
-		const receipt = await runLiveMetaProbe(ids);
-		const target = envResultFile ?? outFlag;
-		if (target) {
-			writeJsonBounded(resolve(target), receipt, MAX_LIVE_META_RESULT_BYTES);
-		}
-		console.log(JSON.stringify(receipt));
+		const r = await runLiveMetaProbe(collectConditionIdArgs(argv));
+		const t = envRf ?? outFlag;
+		if (t) writeJsonBounded(resolve(t), r, MAX_LIVE_META_RESULT_BYTES);
+		console.log(JSON.stringify(r));
 		return;
 	}
-
+	if (mode === "historical-oos") {
+		const startDate = getFlag(argv, "--start-date") ?? "2026-12-01";
+		const endDate = getFlag(argv, "--end-date") ?? "2026-12-29";
+		const maxHigh = Number(getFlag(argv, "--max-high") ?? 150);
+		const maxLow = Number(getFlag(argv, "--max-low") ?? 60);
+		const shardId = getFlag(argv, "--shard-id") ?? `${startDate}_${endDate}`;
+		const r = await runHistoricalOosShard({
+			startDate,
+			endDate,
+			maxHigh,
+			maxLow,
+			shardId,
+		});
+		const t = envRf ?? outFlag;
+		if (t) writeJsonBounded(resolve(t), r, MAX_OOS_RESULT_BYTES);
+		console.log(
+			JSON.stringify({
+				shardId: r.shardId,
+				highEvents: r.highEventsAnalyzed,
+				lowEvents: r.lowEventsAnalyzed,
+				rows: r.rows.length,
+				exclLockbox: r.excludedLockboxDateEvents,
+			}),
+		);
+		return;
+	}
 	if (mode === "aggregate") {
 		const runsDir = getFlag(argv, "--runs-dir");
-		if (!runsDir) {
-			throw new Error("--mode aggregate requires --runs-dir <dir>");
-		}
-		const liveMetaPath = getFlag(argv, "--live-meta");
-		const files = readdirSync(resolve(runsDir))
+		if (!runsDir) throw new Error("--mode aggregate requires --runs-dir");
+		const runs = readdirSync(resolve(runsDir))
 			.filter((f) => f.endsWith(".json") && !f.endsWith(".cli.json"))
-			.sort();
-		const runs: HostedRunRecord[] = [];
-		for (const file of files) {
-			const parsed = JSON.parse(
-				readFileSync(join(resolve(runsDir), file), "utf8"),
-			) as HostedRunRecord;
-			runs.push(parsed);
-		}
-		let liveMeta: LiveMetaReceipt | null = null;
-		if (liveMetaPath) {
-			const rawMeta = JSON.parse(
-				readFileSync(resolve(liveMetaPath), "utf8"),
+			.sort()
+			.map(
+				(f) =>
+					JSON.parse(
+						readFileSync(join(resolve(runsDir), f), "utf8"),
+					) as HostedRunRecord,
+			);
+		let lm: LiveMetaReceipt | null = null;
+		const lmPath = getFlag(argv, "--live-meta");
+		if (lmPath) {
+			const raw = JSON.parse(
+				readFileSync(resolve(lmPath), "utf8"),
 			) as LiveMetaReceipt & { resultJson?: LiveMetaReceipt; runId?: string };
-			if (rawMeta.resultJson) {
-				liveMeta = {
-					...rawMeta.resultJson,
-					runId: rawMeta.runId ?? rawMeta.resultJson.runId ?? null,
-				};
-			} else {
-				liveMeta = rawMeta;
-			}
+			lm = raw.resultJson
+				? {
+						...raw.resultJson,
+						runId: raw.runId ?? raw.resultJson.runId ?? null,
+					}
+				: raw;
 		}
-		const receipt = aggregateHostedCatalogRuns(runs, liveMeta);
-		if (outFlag) writeJsonBounded(resolve(outFlag), receipt);
-		console.log(renderMarkdownReport(receipt));
+		let oos: HistoricalOosAggregate | null = null;
+		const oosDir = getFlag(argv, "--historical-oos-dir");
+		if (oosDir) {
+			const shards = readdirSync(resolve(oosDir))
+				.filter((f) => f.endsWith(".json"))
+				.sort()
+				.map((f) => {
+					const raw = JSON.parse(
+						readFileSync(join(resolve(oosDir), f), "utf8"),
+					) as HistoricalOosShardReceipt & {
+						resultJson?: HistoricalOosShardReceipt;
+						runId?: string;
+					};
+					return raw.resultJson
+						? {
+								...raw.resultJson,
+								runId: raw.runId ?? raw.resultJson.runId ?? null,
+							}
+						: raw;
+				});
+			oos = aggregateHistoricalOosShards(shards);
+		}
+		const r = aggregateHostedCatalogRuns(runs, lm, PRE_REGISTERED_TRIALS, oos);
+		if (outFlag) writeJsonBounded(resolve(outFlag), r);
+		console.log(renderMarkdownReport(r));
 		return;
 	}
-
-	throw new Error(
-		`unknown --mode "${mode}" (expected fixture|live-meta|aggregate)`,
-	);
+	throw new Error(`unknown --mode "${mode}"`);
 }
 
 if (
