@@ -13,6 +13,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -26,17 +27,21 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	createSandboxResearchCapability,
 	RESEARCH_LAUNCH_COMMAND,
 	RESEARCH_LIST_COMMAND,
 	RESEARCH_OUTPUT_CHUNK_COMMAND,
+	RESEARCH_RESULT_CHUNK_COMMAND,
 	RESEARCH_STATUS_COMMAND,
 	RESEARCH_STOP_COMMAND,
 } from "@/bootstrap/capabilities/sandbox-research";
 import {
+	MAX_RESEARCH_RESULT_GZIP_BYTES,
 	MAX_RESEARCH_RESULT_JSON_BYTES,
+	RESEARCH_RESULT_SENTINEL,
 	RESEARCH_STATUS_SENTINEL,
 } from "@/features/backtest/research-contract";
 import {
@@ -302,6 +307,7 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 		const templates = {
 			RESEARCH_LAUNCH_COMMAND,
 			RESEARCH_STATUS_COMMAND,
+			RESEARCH_RESULT_CHUNK_COMMAND,
 			RESEARCH_OUTPUT_CHUNK_COMMAND,
 			RESEARCH_LIST_COMMAND,
 			RESEARCH_STOP_COMMAND,
@@ -451,8 +457,420 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 			);
 			expect(okRes.status).toBe(0);
 			expect(JSON.parse(readFileSync(dst, "utf8"))).toEqual({ ok: true });
+			// Atomic write leaves no stray temp files alongside dst.
+			const lsRes = spawnSync("ls", ["-A", tmp], { encoding: "utf8" });
+			expect(lsRes.stdout).not.toContain(".tmp.");
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps status/chunk/list frames <= 28k ASCII chars and round-trips inline_gzip, chunked_gzip, null, oversize, and refusals", async () => {
+		const extractPy = (tpl: string, sentinel: string, runsDir: string) => {
+			const m = tpl.match(/<<'PY'[^\n]*\n([\s\S]*?)\nPY(?:\s|$)/);
+			expect(m).not.toBeNull();
+			return {
+				py: (m?.[1] ?? "").replaceAll("/workspace/.research/runs", runsDir),
+				sentinel,
+			};
+		};
+		const runPy = (py: string, sentinel: string, args: string[]) => {
+			const res = spawnSync("python3", ["-I", "-c", py, ...args], {
+				encoding: "utf8",
+				maxBuffer: 4 * 1024 * 1024,
+			});
+			expect(res.status, res.stderr).toBe(0);
+			return `${sentinel}${res.stdout.trim()}`;
+		};
+
+		const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), "poly-res-32k-")));
+		try {
+			const runsDir = path.join(tmp, "runs");
+			mkdirSync(runsDir, { recursive: true });
+			const statusPy = extractPy(
+				RESEARCH_STATUS_COMMAND,
+				RESEARCH_STATUS_SENTINEL,
+				runsDir,
+			);
+			const chunkPy = extractPy(
+				RESEARCH_RESULT_CHUNK_COMMAND,
+				RESEARCH_RESULT_SENTINEL,
+				runsDir,
+			);
+
+			const cap = createSandboxResearchCapability({
+				SANDBOX_EXECD_TOKEN: "a".repeat(64),
+				APP_BASE_URL: "https://poly-test.cognidao.org",
+			} as never);
+			expect(cap).not.toBeNull();
+			if (!cap) return;
+
+			const makeRunDir = (
+				runId: string,
+				opts: {
+					resultRaw?: Buffer;
+					status?: Record<string, unknown>;
+					summary?: Record<string, unknown>;
+					stdout?: string;
+					stderr?: string;
+				},
+			) => {
+				const dir = path.join(runsDir, runId);
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(
+					path.join(dir, "status.json"),
+					JSON.stringify(
+						opts.status ?? {
+							runId,
+							status: "done",
+							phase: "done",
+							mode: "inline_script",
+							slot: 1,
+							exitCode: 0,
+							startedAt: "2026-12-30T00:00:00Z",
+						},
+					),
+				);
+				if (opts.summary) {
+					writeFileSync(
+						path.join(dir, "summary.json"),
+						JSON.stringify(opts.summary),
+					);
+				}
+				if (opts.resultRaw !== undefined) {
+					writeFileSync(path.join(dir, "result.json"), opts.resultRaw);
+				}
+				if (opts.stdout !== undefined) {
+					writeFileSync(path.join(dir, "script.stdout.log"), opts.stdout);
+				}
+				if (opts.stderr !== undefined) {
+					writeFileSync(path.join(dir, "script.stderr.log"), opts.stderr);
+				}
+			};
+
+			// 1. 45 KiB compressible result.json -> inline_gzip <= 28k chars + secret scrubbed.
+			const runInline = "10000000-0000-4000-8000-000000000001";
+			const inlineObj = {
+				ok: true,
+				leak: "EXECD_ACCESS_TOKEN=supersecretinline123",
+				rows: Array.from({ length: 900 }, (_, i) => ({
+					i,
+					tag: "same-event-spread-audit-ok",
+					val: i * 0.5,
+				})),
+			};
+			const inlineRaw = Buffer.from(JSON.stringify(inlineObj), "utf8");
+			expect(inlineRaw.length).toBeGreaterThan(45_000);
+			makeRunDir(runInline, { resultRaw: inlineRaw });
+			const inlineFrame = runPy(statusPy.py, statusPy.sentinel, [runInline]);
+			expect(inlineFrame.length).toBeLessThanOrEqual(28_000);
+			expect(inlineFrame).toContain('"resultEncoding":"inline_gzip"');
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: inlineFrame,
+			});
+			const inlineRes = await cap.getRunStatus(runInline);
+			expect(inlineRes.ok).toBe(true);
+			if (!inlineRes.ok) return;
+			expect(inlineRes.data.resultTruncated).toBe(false);
+			expect(inlineRes.data.resultBytes).toBe(inlineRaw.length);
+			expect(JSON.stringify(inlineRes.data.resultJson)).not.toContain(
+				"supersecretinline123",
+			);
+			expect((inlineRes.data.resultJson as typeof inlineObj).rows).toHaveLength(
+				900,
+			);
+
+			// 2. ~160 KiB incompressible high-entropy JSON -> chunked_gzip, every frame <= 28k.
+			const runChunk = "10000000-0000-4000-8000-000000000002";
+			const highEntropy = randomBytes(120_000).toString("base64");
+			const chunkObj = { ok: true, blob: highEntropy };
+			const chunkRaw = Buffer.from(JSON.stringify(chunkObj), "utf8");
+			expect(chunkRaw.length).toBeGreaterThan(155_000);
+			makeRunDir(runChunk, { resultRaw: chunkRaw });
+			const chunkStatusFrame = runPy(statusPy.py, statusPy.sentinel, [
+				runChunk,
+			]);
+			expect(chunkStatusFrame.length).toBeLessThanOrEqual(28_000);
+			expect(chunkStatusFrame).toContain('"resultEncoding":"chunked_gzip"');
+			execdMock.runCommand.mockImplementation(
+				async (req: { command: string; envs?: Record<string, string> }) => {
+					if (req.command === RESEARCH_STATUS_COMMAND) {
+						return { exitCode: 0, output: chunkStatusFrame };
+					}
+					const out = runPy(chunkPy.py, chunkPy.sentinel, [
+						req.envs?.RS_RUN_ID ?? "",
+						req.envs?.RS_OFFSET ?? "0",
+						req.envs?.RS_LENGTH ?? "1",
+					]);
+					expect(out.length).toBeLessThanOrEqual(28_000);
+					return { exitCode: 0, output: out };
+				},
+			);
+			const chunkRes = await cap.getRunStatus(runChunk);
+			expect(chunkRes.ok).toBe(true);
+			if (!chunkRes.ok) return;
+			expect(chunkRes.data.resultTruncated).toBe(false);
+			expect(chunkRes.data.resultBytes).toBe(chunkRaw.length);
+			expect(chunkRes.data.resultJson).toEqual(chunkObj);
+
+			// Verify gzip framing cap accepts incompressible 262,144 B random payload (262,242 B gzip).
+			const exactIncompGz = gzipSync(
+				randomBytes(MAX_RESEARCH_RESULT_JSON_BYTES),
+				{
+					level: 6,
+				},
+			);
+			expect(exactIncompGz.length).toBeGreaterThan(
+				MAX_RESEARCH_RESULT_JSON_BYTES,
+			);
+			expect(exactIncompGz.length).toBeLessThanOrEqual(
+				MAX_RESEARCH_RESULT_GZIP_BYTES,
+			);
+
+			// 3. Literal JSON `null` (4 bytes) -> inline_gzip, resultTruncated=false, resultBytes=4.
+			const runNull = "10000000-0000-4000-8000-000000000003";
+			makeRunDir(runNull, { resultRaw: Buffer.from("null", "utf8") });
+			const nullFrame = runPy(statusPy.py, statusPy.sentinel, [runNull]);
+			expect(nullFrame).toContain('"resultEncoding":"inline_gzip"');
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: nullFrame,
+			});
+			const nullRes = await cap.getRunStatus(runNull);
+			expect(nullRes.ok).toBe(true);
+			if (!nullRes.ok) return;
+			expect(nullRes.data.resultJson).toBeNull();
+			expect(nullRes.data.resultBytes).toBe(4);
+			expect(nullRes.data.resultTruncated).toBe(false);
+
+			// 4. Oversize > 256 KiB (both on-disk and runner-skipped metadata) -> HTTP 200 resultTruncated=true.
+			const runOver = "10000000-0000-4000-8000-000000000004";
+			const overRaw = Buffer.alloc(MAX_RESEARCH_RESULT_JSON_BYTES + 10, 0x61);
+			makeRunDir(runOver, { resultRaw: overRaw });
+			const overFrame = runPy(statusPy.py, statusPy.sentinel, [runOver]);
+			expect(overFrame.length).toBeLessThanOrEqual(28_000);
+			expect(overFrame).toContain('"resultEncoding":"oversize"');
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: overFrame,
+			});
+			const overRes = await cap.getRunStatus(runOver);
+			expect(overRes.ok).toBe(true);
+			if (!overRes.ok) return;
+			expect(overRes.data.resultJson).toBeNull();
+			expect(overRes.data.resultTruncated).toBe(true);
+			expect(overRes.data.resultBytes).toBe(overRaw.length);
+			expect(overRes.data.message).toContain(
+				String(MAX_RESEARCH_RESULT_JSON_BYTES),
+			);
+
+			const runSkipped = "10000000-0000-4000-8000-000000000005";
+			makeRunDir(runSkipped, {
+				status: {
+					runId: runSkipped,
+					status: "done",
+					phase: "done",
+					mode: "inline_script",
+					slot: 1,
+					exitCode: 0,
+					resultBytes: 280_000,
+					resultTruncated: true,
+					message: "result.json ignored (exceeds 262144 bytes)",
+				},
+			});
+			const skippedFrame = runPy(statusPy.py, statusPy.sentinel, [runSkipped]);
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: skippedFrame,
+			});
+			const skippedRes = await cap.getRunStatus(runSkipped);
+			expect(skippedRes.ok).toBe(true);
+			if (!skippedRes.ok) return;
+			expect(skippedRes.data.resultJson).toBeNull();
+			expect(skippedRes.data.resultTruncated).toBe(true);
+			expect(skippedRes.data.resultBytes).toBe(280_000);
+
+			// 5. Adversarial escaped tails + 32x256 non-ASCII Unicode args -> frame <= 28k ASCII chars.
+			const runAdv = "10000000-0000-4000-8000-000000000006";
+			makeRunDir(runAdv, {
+				summary: {
+					runId: runAdv,
+					status: "done",
+					mode: "inline_script",
+					args: Array.from({ length: 32 }, () => "\u00e9\u4e2d".repeat(128)),
+					label: "\u00e9".repeat(128),
+					message: "m".repeat(500),
+				},
+				stdout: '"\n\\'.repeat(2000),
+				stderr: '"\r\\'.repeat(2000),
+			});
+			const advFrame = runPy(statusPy.py, statusPy.sentinel, [runAdv]);
+			expect(advFrame.length).toBeLessThanOrEqual(28_000);
+			// Ensure strictly ASCII (Python len == JS UTF-16 length).
+			expect([...advFrame].every((ch) => ch.charCodeAt(0) <= 0x7f)).toBe(true);
+
+			// 6. RESEARCH_LIST_COMMAND with 50 long runs -> <= 27,000 ASCII chars, newest-first.
+			const listRunsDir = path.join(tmp, "list-runs");
+			mkdirSync(listRunsDir, { recursive: true });
+			const list50Py = extractPy(
+				RESEARCH_LIST_COMMAND,
+				"__POLY_RESEARCH_LIST__",
+				listRunsDir,
+			);
+			for (let i = 0; i < 50; i += 1) {
+				const hex = i.toString(16).padStart(12, "0");
+				const id = `20000000-0000-4000-8000-${hex}`;
+				const d = path.join(listRunsDir, id);
+				mkdirSync(d, { recursive: true });
+				writeFileSync(
+					path.join(d, "status.json"),
+					JSON.stringify({
+						runId: id,
+						status: "done",
+						phase: "done",
+						mode: "repo_script",
+						scriptPath: `scripts/quant/${"a".repeat(200)}-${i}.ts`,
+						scriptSha256: "b".repeat(64),
+						commitSha: "c".repeat(40),
+						label: `lbl-${"d".repeat(120)}`,
+						slot: 1,
+						startedAt: `2026-12-30T00:${String(Math.floor(i / 2)).padStart(2, "0")}:${String((i % 2) * 30).padStart(2, "0")}Z`,
+						updatedAt: "2026-12-30T00:59:00Z",
+						durationSeconds: i,
+						exitCode: 0,
+					}),
+				);
+			}
+			const listFrame = runPy(list50Py.py, list50Py.sentinel, ["50"]);
+			expect(listFrame.length).toBeLessThanOrEqual(27_000);
+			const listJson = JSON.parse(
+				listFrame.slice("__POLY_RESEARCH_LIST__".length),
+			);
+			expect(listJson.outcome).toBe("ok");
+			expect(listJson.runs.length).toBeGreaterThan(0);
+			expect(listJson.runs.length).toBeLessThanOrEqual(50);
+			expect(listJson.runs[0].durationSeconds).toBe(49);
+
+			// 7. Mid-transfer refusals: pruned -> 404, checksum mismatch -> 503, corrupt inline gzip -> 200 truncated, transport -> 503.
+			const fakeGz = gzipSync(Buffer.from('{"ok":true}', "utf8"), { level: 6 });
+			const fakeSha = createHash("sha256").update(fakeGz).digest("hex");
+			const badSha = "0".repeat(64);
+			const makeChunkedStatus = (sha: string) =>
+				`${RESEARCH_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: {
+						runId: runChunk,
+						status: "done",
+						phase: "done",
+						exitCode: 0,
+					},
+					summary: null,
+					resultEncoding: "chunked_gzip",
+					resultGzipB64: null,
+					resultGzipBytes: fakeGz.length,
+					resultGzipSha256: sha,
+					resultBytes: 11,
+				})}`;
+
+			// 7a. pruned -> 404
+			execdMock.runCommand
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: makeChunkedStatus(fakeSha),
+				})
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: `${RESEARCH_RESULT_SENTINEL}${JSON.stringify({ outcome: "not_found" })}`,
+				});
+			const prunedRes = await cap.getRunStatus(runChunk);
+			expect(prunedRes).toMatchObject({
+				ok: false,
+				status: 404,
+				error: "not_found",
+			});
+
+			// 7b. persistent checksum mismatch (both passes) -> 503
+			execdMock.runCommand.mockReset();
+			execdMock.runCommand
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: makeChunkedStatus(badSha),
+				})
+				.mockResolvedValue({
+					exitCode: 0,
+					output: `${RESEARCH_RESULT_SENTINEL}${JSON.stringify({
+						outcome: "ok",
+						totalBytes: fakeGz.length,
+						offset: 0,
+						b64: fakeGz.toString("base64"),
+					})}`,
+				});
+			const mismatchRes = await cap.getRunStatus(runChunk);
+			expect(mismatchRes).toMatchObject({ ok: false, status: 503 });
+
+			// 7c. corrupt inline gzip -> 200 with resultTruncated=true
+			const badGz = Buffer.from("not-a-gzip-stream", "utf8");
+			const badGzSha = createHash("sha256").update(badGz).digest("hex");
+			execdMock.runCommand.mockReset();
+			execdMock.runCommand.mockResolvedValueOnce({
+				exitCode: 0,
+				output: `${RESEARCH_STATUS_SENTINEL}${JSON.stringify({
+					outcome: "found",
+					alive: false,
+					status: {
+						runId: runInline,
+						status: "done",
+						phase: "done",
+						exitCode: 0,
+					},
+					summary: null,
+					resultEncoding: "inline_gzip",
+					resultGzipB64: badGz.toString("base64"),
+					resultGzipBytes: badGz.length,
+					resultGzipSha256: badGzSha,
+					resultBytes: badGz.length,
+				})}`,
+			});
+			const corruptRes = await cap.getRunStatus(runInline);
+			expect(corruptRes.ok).toBe(true);
+			if (!corruptRes.ok) return;
+			expect(corruptRes.data.resultJson).toBeNull();
+			expect(corruptRes.data.resultTruncated).toBe(true);
+			expect(corruptRes.data.message).toContain("invalid gzip");
+
+			// 7d. transient chunk timeout -> 503
+			execdMock.runCommand.mockReset();
+			execdMock.runCommand
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: makeChunkedStatus(fakeSha),
+				})
+				.mockRejectedValue(new Error("timeout"));
+			const xportRes = await cap.getRunStatus(runChunk);
+			expect(xportRes).toMatchObject({ ok: false, status: 503 });
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("formats non-JSON HTTP 502 error bodies cleanly in sandbox-research-run CLI", async () => {
+		const errs: string[] = [];
+		const res = await runResearchCli(
+			["--status", "0075fa2f-83af-4c74-900f-dafe00b8de4d"],
+			{
+				env: { COGNI_NODE_API_KEY: "cogni_ag_sk_v1_test" },
+				fetchImpl: async () =>
+					new Response("error code: 502", {
+						status: 502,
+						headers: { "content-type": "text/plain" },
+					}),
+				stderr: (l) => errs.push(l),
+			},
+		);
+		expect(res.exitCode).toBe(1);
+		expect(errs.join("\n")).toContain("HTTP 502 (http_502)");
+		expect(errs.join("\n")).not.toContain("SyntaxError");
 	});
 });

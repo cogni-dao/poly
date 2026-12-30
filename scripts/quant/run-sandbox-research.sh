@@ -126,7 +126,7 @@ release_slot_if_owner() {
 }
 
 write_status() {
-  local st="$1" ph="$2" err_code="${3:-}" msg="${4:-}" exit_code="${5:-null}" finished="${6:-null}" dur="${7:-null}"
+  local st="$1" ph="$2" err_code="${3:-}" msg="${4:-}" exit_code="${5:-null}" finished="${6:-null}" dur="${7:-null}" res_bytes="${8:-null}" res_truncated="${9:-false}"
   if is_stopped; then
     TERMINAL_WRITTEN=1
     return 0
@@ -152,6 +152,8 @@ write_status() {
     --argjson durationSeconds "$dur" \
     --argjson exitCode "$exit_code" \
     --argjson peakRssMb "$PEAK_RSS_MB" \
+    --argjson resultBytes "$res_bytes" \
+    --argjson resultTruncated "$res_truncated" \
     --arg errorCode "$err_code" \
     --arg message "$msg" \
     '{
@@ -171,6 +173,8 @@ write_status() {
       durationSeconds: $durationSeconds,
       exitCode: $exitCode,
       peakRssMb: $peakRssMb,
+      resultBytes: $resultBytes,
+      resultTruncated: $resultTruncated,
       errorCode: (if $errorCode == "" then null else $errorCode end),
       message: (if $message == "" then null else $message end)
     }' > "$tmp"
@@ -182,7 +186,7 @@ write_status() {
 }
 
 write_summary() {
-  local st="$1" err_code="${2:-}" msg="${3:-}" exit_code="${4:-null}" finished="$5" dur="$6"
+  local st="$1" err_code="${2:-}" msg="${3:-}" exit_code="${4:-null}" finished="$5" dur="$6" res_bytes="${7:-null}" res_truncated="${8:-false}"
   local tmp
   tmp="$(mktemp "$RUN_DIR/summary.XXXXXX.tmp")"
   jq -nc \
@@ -199,6 +203,8 @@ write_summary() {
     --argjson durationSeconds "$dur" \
     --argjson exitCode "$exit_code" \
     --argjson peakRssMb "$PEAK_RSS_MB" \
+    --argjson resultBytes "$res_bytes" \
+    --argjson resultTruncated "$res_truncated" \
     --arg errorCode "$err_code" \
     --arg message "$msg" \
     --slurpfile req "$REQUEST_FILE" \
@@ -217,6 +223,8 @@ write_summary() {
       durationSeconds: $durationSeconds,
       exitCode: $exitCode,
       peakRssMb: $peakRssMb,
+      resultBytes: $resultBytes,
+      resultTruncated: $resultTruncated,
       errorCode: (if $errorCode == "" then null else $errorCode end),
       message: (if $message == "" then null else $message end)
     }' > "$tmp"
@@ -533,8 +541,10 @@ CHILD_PID=""
 
 # Safely inspect candidate-writable result.json with O_NOFOLLOW + S_ISREG + 256 KiB cap.
 RESULT_NOTE=""
+RESULT_BYTES_JSON="null"
+RESULT_TRUNCATED="false"
 if [ -e "${OUT_DIR_REAL}/result.json" ] || [ -L "${OUT_DIR_REAL}/result.json" ]; then
-  if ! "$PY_BIN" -I - "${OUT_DIR_REAL}/result.json" "${RUN_DIR}/result.json" "$MAX_RESULT_BYTES" <<'PY'
+  if "$PY_BIN" -I - "${OUT_DIR_REAL}/result.json" "${RUN_DIR}/result.json" "$MAX_RESULT_BYTES" <<'PY'
 import json, os, stat, sys
 src, dst, max_b = sys.argv[1], sys.argv[2], int(sys.argv[3])
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -558,18 +568,45 @@ try:
     if len(raw) > max_b:
         sys.exit(3)
     json.loads(raw.decode("utf-8"))
-    out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    tmp_dst = f"{dst}.tmp.{os.getpid()}"
+    out_fd = None
     try:
+        out_fd = os.open(
+            tmp_dst,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
         mv = memoryview(raw)
         w = 0
         while w < len(mv):
             w += os.write(out_fd, mv[w:])
-    finally:
         os.close(out_fd)
+        out_fd = None
+        os.replace(tmp_dst, dst)
+    except Exception:
+        if out_fd is not None:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
 finally:
     os.close(fd)
 PY
   then
+    RESULT_BYTES_JSON="$("$PY_BIN" -I -c 'import os,stat,sys; st=os.lstat(sys.argv[1]); print(int(st.st_size) if stat.S_ISREG(st.st_mode) else "null")' "${RUN_DIR}/result.json" 2>/dev/null || echo null)"
+  else
+    RESULT_TRUNCATED="true"
+    RESULT_BYTES_JSON="$("$PY_BIN" -I -c 'import os,stat,sys
+try:
+    st=os.lstat(sys.argv[1])
+    print(int(st.st_size) if stat.S_ISREG(st.st_mode) else "null")
+except OSError:
+    print("null")' "${OUT_DIR_REAL}/result.json" 2>/dev/null || echo null)"
     RESULT_NOTE="result.json ignored (non-regular file, invalid JSON, or exceeds ${MAX_RESULT_BYTES} bytes)"
     echo "[research] warning: ${RESULT_NOTE}" >> "$STDERR_LOG"
   fi
@@ -585,23 +622,23 @@ if is_stopped; then
 fi
 
 if [ "$MEMORY_KILLED" -eq 1 ]; then
-  write_summary "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
-  write_status "failed" "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
+  write_summary "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+  write_status "failed" "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
   exit 0
 fi
 
 if [ "$CHILD_RC" -eq 124 ]; then
-  write_summary "failed" "timeout" "research script exceeded timeout (${TIMEOUT_S}s)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
-  write_status "failed" "failed" "timeout" "research script exceeded timeout (${TIMEOUT_S}s)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
+  write_summary "failed" "timeout" "research script exceeded timeout (${TIMEOUT_S}s)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+  write_status "failed" "failed" "timeout" "research script exceeded timeout (${TIMEOUT_S}s)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
   exit 0
 fi
 
 if [ "$CHILD_RC" -ne 0 ]; then
-  write_summary "failed" "script_exit_nonzero" "research script exited with code ${CHILD_RC}" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
-  write_status "failed" "failed" "script_exit_nonzero" "research script exited with code ${CHILD_RC}" "$CHILD_RC" "$NOW_ISO" "$DURATION_S"
+  write_summary "failed" "script_exit_nonzero" "research script exited with code ${CHILD_RC}" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+  write_status "failed" "failed" "script_exit_nonzero" "research script exited with code ${CHILD_RC}" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
   exit 0
 fi
 
-write_summary "done" "" "$RESULT_NOTE" 0 "$NOW_ISO" "$DURATION_S"
-write_status "done" "done" "" "$RESULT_NOTE" 0 "$NOW_ISO" "$DURATION_S"
+write_summary "done" "" "$RESULT_NOTE" 0 "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+write_status "done" "done" "" "$RESULT_NOTE" 0 "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
 echo "[research] completed runId=$RUN_ID slot=$SLOT durationS=$DURATION_S peakRssMb=$PEAK_RSS_MB"
