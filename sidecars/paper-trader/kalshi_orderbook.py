@@ -48,6 +48,7 @@ log = logging.getLogger("poly-paper-sidecar")
 
 KALSHI_PROVIDER = "kalshi_orderbook"
 KALSHI_SIGNAL_TYPE = "orderbook_delta"
+KALSHI_LIVENESS_ENTITY_KEY = "__ws_liveness__"
 
 DEFAULT_KALSHI_REST_URL = "https://api.elections.kalshi.com/trade-api/v2"
 DEFAULT_KALSHI_WS_URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
@@ -89,6 +90,14 @@ DEFAULT_GLOBAL_BURST = 40.0
 DEFAULT_WS_MAX_FRAME_BYTES = 1 * 1024 * 1024
 DEFAULT_WS_MAX_QUEUE = 64
 DEFAULT_IDLE_WATCHDOG_S = 60.0
+DEFAULT_KEEPALIVE_INTERVAL_S = 2.0
+DEFAULT_PONG_TIMEOUT_S = 2.0
+DEFAULT_HEARTBEAT_INTERVAL_S = 2.0
+DEFAULT_UPDATE_ACK_TIMEOUT_S = 5.0
+DEFAULT_UPDATE_ERROR_COOLDOWN_S = 5.0
+DEFAULT_RESYNC_FALLBACK_TIMEOUT_S = 2.0
+DEFAULT_SEQ_GAP_ESCALATION_COUNT = 3
+DEFAULT_SEQ_GAP_ESCALATION_WINDOW_S = 30.0
 DEFAULT_INITIAL_BACKOFF_S = 1.0
 DEFAULT_MAX_BACKOFF_S = 60.0
 
@@ -1111,6 +1120,14 @@ class _LastEmit:
     micro_ticks: int
 
 
+@dataclass(frozen=True)
+class _PendingUpdate:
+    cmd_id: int
+    action: str
+    tickers: tuple[str, ...]
+    sid: int
+
+
 class KalshiOrderbookSignalSource:
     """Streams authenticated Kalshi WS v2 `orderbook_delta` top-of-book & micro-price
     updates for held `sd=1s` NFL/CFB/NHL sports markets."""
@@ -1140,6 +1157,14 @@ class KalshiOrderbookSignalSource:
         ws_max_frame_bytes: int = DEFAULT_WS_MAX_FRAME_BYTES,
         ws_max_queue: int = DEFAULT_WS_MAX_QUEUE,
         idle_watchdog_s: float = DEFAULT_IDLE_WATCHDOG_S,
+        keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+        pong_timeout_s: float = DEFAULT_PONG_TIMEOUT_S,
+        heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+        update_ack_timeout_s: float = DEFAULT_UPDATE_ACK_TIMEOUT_S,
+        update_error_cooldown_s: float = DEFAULT_UPDATE_ERROR_COOLDOWN_S,
+        resync_fallback_timeout_s: float = DEFAULT_RESYNC_FALLBACK_TIMEOUT_S,
+        seq_gap_escalation_count: int = DEFAULT_SEQ_GAP_ESCALATION_COUNT,
+        seq_gap_escalation_window_s: float = DEFAULT_SEQ_GAP_ESCALATION_WINDOW_S,
         initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S,
         max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
         client_factory: Optional[Callable[[], Any]] = None,
@@ -1165,6 +1190,14 @@ class KalshiOrderbookSignalSource:
         self._ws_max_frame_bytes = ws_max_frame_bytes
         self._ws_max_queue = ws_max_queue
         self._idle_watchdog_s = idle_watchdog_s
+        self._keepalive_interval_s = max(0.1, float(keepalive_interval_s))
+        self._pong_timeout_s = max(0.1, float(pong_timeout_s))
+        self._heartbeat_interval_s = max(0.1, float(heartbeat_interval_s))
+        self._update_ack_timeout_s = max(0.1, float(update_ack_timeout_s))
+        self._update_error_cooldown_s = max(0.0, float(update_error_cooldown_s))
+        self._resync_fallback_timeout_s = max(0.1, float(resync_fallback_timeout_s))
+        self._seq_gap_escalation_count = max(1, int(seq_gap_escalation_count))
+        self._seq_gap_escalation_window_s = max(1.0, float(seq_gap_escalation_window_s))
         self._initial_backoff_s = initial_backoff_s
         self._max_backoff_s = max_backoff_s
         self._client_factory = client_factory
@@ -1185,9 +1218,22 @@ class KalshiOrderbookSignalSource:
         self._ws: Any = None
         self._ws_state = "disabled" if not self._enabled else "idle"
         self._ws_backoff_s = initial_backoff_s
+        self._connection_epoch = 0
+        self._ws_opened_ms = 0
+        self._last_live_mono: Optional[float] = None
+        self._last_heartbeat_mono: Optional[float] = None
         self._sid: Optional[int] = None
         self._last_seq: Optional[int] = None
         self._subscribe_in_flight = False
+        self._pending_update: Optional[_PendingUpdate] = None
+        self._pending_update_deadline_mono: Optional[float] = None
+        self._resyncing_sid: Optional[int] = None
+        self._resync_unsub_cmd_id: Optional[int] = None
+        self._resync_deadline_mono: Optional[float] = None
+        self._resync_forced_close = False
+        self._seq_gap_times_mono: list[float] = []
+        self._add_error_cooldown_until_mono: dict[str, float] = {}
+        self._delete_error_cooldown_until_mono: dict[str, float] = {}
         self._subscribed_tickers: set[str] = set()
         self._next_cmd_id = 1
         self._sub_lock = asyncio.Lock()
@@ -1203,6 +1249,10 @@ class KalshiOrderbookSignalSource:
         self._pre_snapshot_deltas = 0
         self._seq_gaps = 0
         self._ok_seq_noncontiguous = 0
+        self._in_place_resyncs = 0
+        self._update_timeouts = 0
+        self._pong_timeouts = 0
+        self._heartbeats_emitted = 0
         self._idle_timeouts = 0
         self._dropped_pressure = 0
         self._rate_limited = 0
@@ -1312,6 +1362,7 @@ class KalshiOrderbookSignalSource:
             except Exception:  # noqa: BLE001
                 pass
         self._reset_ws_state()
+        self._seq_gap_times_mono.clear()
         self._matches_by_ticker.clear()
         self._books.clear()
         self._last_emit.clear()
@@ -1330,6 +1381,12 @@ class KalshiOrderbookSignalSource:
             "pre_snapshot_deltas": self._pre_snapshot_deltas,
             "seq_gaps": self._seq_gaps,
             "ok_seq_noncontiguous": self._ok_seq_noncontiguous,
+            "in_place_resyncs": self._in_place_resyncs,
+            "update_timeouts": self._update_timeouts,
+            "pong_timeouts": self._pong_timeouts,
+            "heartbeats_emitted": self._heartbeats_emitted,
+            "pending_update": self._pending_update.action if self._pending_update is not None else None,
+            "resyncing": self._resyncing_sid is not None,
             "idle_timeouts": self._idle_timeouts,
             "dropped_pressure": self._dropped_pressure,
             "rate_limited": self._rate_limited,
@@ -1339,10 +1396,26 @@ class KalshiOrderbookSignalSource:
             "last_error": self._last_error,
         }
 
+    def _clear_pending_update(self) -> None:
+        self._pending_update = None
+        self._pending_update_deadline_mono = None
+
+    def _clear_resync_state(self) -> None:
+        self._resyncing_sid = None
+        self._resync_unsub_cmd_id = None
+        self._resync_deadline_mono = None
+
     def _reset_ws_state(self) -> None:
         self._sid = None
         self._last_seq = None
         self._subscribe_in_flight = False
+        self._clear_pending_update()
+        self._clear_resync_state()
+        self._add_error_cooldown_until_mono.clear()
+        self._delete_error_cooldown_until_mono.clear()
+        self._last_live_mono = None
+        self._last_heartbeat_mono = None
+        self._resync_forced_close = False
         self._subscribed_tickers.clear()
 
     def _open_http_client(self) -> Any:
@@ -1498,12 +1571,23 @@ class KalshiOrderbookSignalSource:
         return len(matched_by_ticker)
 
     async def _apply_matches(self, next_matches: dict[str, KalshiSportsMatch]) -> None:
+        prev_matches = self._matches_by_ticker
         self._matches_by_ticker = next_matches
         active_tickers = set(next_matches.keys())
+        rt_ms = self._wall_ms()
         for departed in list(self._books.keys()):
             if departed not in active_tickers:
+                prev_match = prev_matches.get(departed)
+                if departed in self._last_emit and prev_match is not None:
+                    self._emit_book_invalid(match=prev_match, seq=self._last_seq, receipt_time_ms=rt_ms)
                 self._books.pop(departed, None)
                 self._last_emit.pop(departed, None)
+        for existing in list(self._add_error_cooldown_until_mono.keys()):
+            if existing not in active_tickers:
+                self._add_error_cooldown_until_mono.pop(existing, None)
+        for existing in list(self._delete_error_cooldown_until_mono.keys()):
+            if existing in active_tickers:
+                self._delete_error_cooldown_until_mono.pop(existing, None)
         self._matches_changed.set()
         ws = self._ws
         if ws is not None:
@@ -1553,7 +1637,7 @@ class KalshiOrderbookSignalSource:
 
     async def _reconcile_subscriptions(self, ws: Any) -> None:
         async with self._sub_lock:
-            if ws is not self._ws:
+            if ws is not self._ws or self._resyncing_sid is not None or self._resync_forced_close:
                 return
             desired = set(self._matches_by_ticker.keys())
             sid = self._sid
@@ -1589,40 +1673,304 @@ class KalshiOrderbookSignalSource:
                 self._next_cmd_id += 1
                 await self._send_json(ws, {"id": cmd_id, "cmd": "unsubscribe", "params": {"sids": [sid]}})
                 return
-            to_add = sorted(desired - self._subscribed_tickers)
-            to_remove = sorted(self._subscribed_tickers - desired)
-            if to_add:
-                cmd_id = self._next_cmd_id
-                self._next_cmd_id += 1
+            # Strictly serialize update_subscription: wait for "ok"/"error" ack before sending the next.
+            if self._pending_update is not None:
+                return
+            now_mono = self._mono()
+            to_add: list[str] = []
+            for ticker in sorted(desired - self._subscribed_tickers):
+                cooldown_until = self._add_error_cooldown_until_mono.get(ticker)
+                if cooldown_until is not None:
+                    if cooldown_until > now_mono:
+                        continue
+                    self._add_error_cooldown_until_mono.pop(ticker, None)
+                to_add.append(ticker)
+            to_remove: list[str] = []
+            for ticker in sorted(self._subscribed_tickers - desired):
+                cooldown_until = self._delete_error_cooldown_until_mono.get(ticker)
+                if cooldown_until is not None:
+                    if cooldown_until > now_mono:
+                        continue
+                    self._delete_error_cooldown_until_mono.pop(ticker, None)
+                to_remove.append(ticker)
+            if not to_add and not to_remove:
+                return
+            action = "add_markets" if to_add else "delete_markets"
+            tickers = to_add if to_add else to_remove
+            cmd_id = self._next_cmd_id
+            self._next_cmd_id += 1
+            self._pending_update = _PendingUpdate(
+                cmd_id=cmd_id,
+                action=action,
+                tickers=tuple(tickers),
+                sid=sid,
+            )
+            self._pending_update_deadline_mono = now_mono + self._update_ack_timeout_s
+            try:
                 await self._send_json(
                     ws,
                     {
                         "id": cmd_id,
                         "cmd": "update_subscription",
-                        "params": {"sid": sid, "action": "add_markets", "market_tickers": to_add},
+                        "params": {"sid": sid, "action": action, "market_tickers": tickers},
                     },
                 )
-                if ws is self._ws and self._sid == sid:
-                    self._subscribed_tickers.update(to_add)
-            if to_remove:
-                if ws is not self._ws or self._sid != sid:
-                    return
-                cmd_id = self._next_cmd_id
-                self._next_cmd_id += 1
-                await self._send_json(
-                    ws,
-                    {
-                        "id": cmd_id,
-                        "cmd": "update_subscription",
-                        "params": {"sid": sid, "action": "delete_markets", "market_tickers": to_remove},
-                    },
-                )
-                if ws is self._ws and self._sid == sid:
-                    self._subscribed_tickers.difference_update(to_remove)
+            except BaseException:
+                if self._pending_update is not None and self._pending_update.cmd_id == cmd_id:
+                    self._clear_pending_update()
+                raise
+
+    def _emit_resync_marker(self, reason: str, *, sid: Optional[int], receipt_time_ms: int) -> None:
+        if self._emit is None:
+            return
+        if self._is_under_pressure():
+            self._dropped_pressure += 1
+            return
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
+        rec = ExternalSignalRecord(
+            provider=self.name,
+            signal_type=self.signal_type,
+            entity_key=KALSHI_LIVENESS_ENTITY_KEY,
+            obs_time_ms=None,
+            receipt_time_ms=rt_ms,
+            dedupe_key=f"{KALSHI_LIVENESS_ENTITY_KEY}:rs:e{self._connection_epoch}:s{sid or 0}:{reason}:t{rt_ms}",
+            payload={
+                "event": "resync",
+                "reason": reason,
+                "epoch": self._connection_epoch,
+                "ws_ms": self._ws_opened_ms,
+                "sid": sid,
+            },
+            condition_id="",
+        )
+        self._emit(rec)
+
+    def _emit_book_invalid(self, *, match: KalshiSportsMatch, seq: Optional[int], receipt_time_ms: int) -> None:
+        if self._emit is None:
+            return
+        if self._is_under_pressure():
+            self._dropped_pressure += 1
+            return
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
+        rec = ExternalSignalRecord(
+            provider=self.name,
+            signal_type=self.signal_type,
+            entity_key=match.condition_id,
+            obs_time_ms=None,
+            receipt_time_ms=rt_ms,
+            dedupe_key=f"{match.kalshi_ticker}:inv:e{self._connection_epoch}:s{self._sid or 0}:q{seq or 0}:{rt_ms}",
+            payload={
+                "event": "book_invalid",
+                "kalshi_ticker": match.kalshi_ticker,
+                "epoch": self._connection_epoch,
+                "ws_ms": self._ws_opened_ms,
+                "sid": self._sid,
+                "seq": seq,
+            },
+            condition_id=match.condition_id,
+        )
+        self._emit(rec)
+
+    async def _begin_in_place_resync_or_close(
+        self,
+        ws: Any,
+        *,
+        reason: str,
+        frame_type: Optional[str] = None,
+        expected_seq: Optional[int] = None,
+        got_seq: Optional[int] = None,
+        sid: Optional[int] = None,
+        update_in_flight: Optional[str] = None,
+        receipt_time_ms: Optional[int] = None,
+    ) -> str:
+        """Fail closed immediately, then attempt in-place `unsubscribe -> unsubscribed -> subscribe`
+        unless escalated to full socket teardown."""
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
+        old_sid = self._sid
+        had_state = bool(self._last_emit or self._books)
+        if had_state:
+            self._emit_resync_marker(reason, sid=old_sid if old_sid is not None else sid, receipt_time_ms=rt_ms)
+        self._books.clear()
+        self._last_emit.clear()
+        self._last_live_mono = None
+        self._last_heartbeat_mono = None
+        self._seq_gaps += 1
+        self._last_error = reason
+        log.warning(
+            "kalshi orderbook sequence gap; resyncing for snapshots",
+            extra={
+                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                "provider": self.name,
+                "signal_type": self.signal_type,
+                "reason": reason,
+                "frame_type": frame_type,
+                "sid": sid if sid is not None else old_sid,
+                "expected_seq": expected_seq,
+                "got_seq": got_seq,
+                "update_in_flight": update_in_flight,
+                "seq_gaps": self._seq_gaps,
+            },
+        )
+        now_mono = self._mono()
+        cutoff = now_mono - self._seq_gap_escalation_window_s
+        self._seq_gap_times_mono = [t for t in self._seq_gap_times_mono if t >= cutoff]
+        self._seq_gap_times_mono.append(now_mono)
+
+        if (
+            old_sid is None
+            or ws is None
+            or ws is not self._ws
+            or len(self._seq_gap_times_mono) >= self._seq_gap_escalation_count
+        ):
+            self._last_seq = None
+            self._clear_pending_update()
+            self._clear_resync_state()
+            self._resync_forced_close = True
+            return "resync"
+
+        self._clear_pending_update()
+        self._clear_resync_state()
+        self._resyncing_sid = old_sid
+        self._sid = None
+        self._last_seq = None
+        self._subscribe_in_flight = False
+        self._subscribed_tickers.clear()
+        cmd_id = self._next_cmd_id
+        self._next_cmd_id += 1
+        self._resync_unsub_cmd_id = cmd_id
+        self._resync_deadline_mono = now_mono + self._resync_fallback_timeout_s
+        self._in_place_resyncs += 1
+        try:
+            await self._send_json(ws, {"id": cmd_id, "cmd": "unsubscribe", "params": {"sids": [old_sid]}})
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - fall back to socket teardown
+            self._clear_resync_state()
+            self._resync_forced_close = True
+            return "resync"
+        return "ok"
+
+    def on_pong(self, *, ws: Any = None, receipt_time_ms: Optional[int] = None) -> int:
+        """Record server-proven RFC 6455 pong liveness and emit at most one bounded
+        connection-level heartbeat marker every `heartbeat_interval_s`."""
+        if (
+            self._ws is None
+            or (ws is not None and ws is not self._ws)
+            or self._resyncing_sid is not None
+            or self._resync_forced_close
+        ):
+            return 0
+        now_mono = self._mono()
+        self._last_live_mono = now_mono
+        if self._emit is None or self._sid is None or self._connection_epoch <= 0:
+            return 0
+        if self._last_heartbeat_mono is not None and (now_mono - self._last_heartbeat_mono) < self._heartbeat_interval_s:
+            return 0
+        active_cids: list[str] = []
+        for ticker, match in self._matches_by_ticker.items():
+            if ticker not in self._last_emit:
+                continue
+            book = self._books.get(ticker)
+            if book is None or not book.has_snapshot:
+                continue
+            if book.top_of_book(inverted=match.inverted) is None:
+                continue
+            active_cids.append(match.condition_id)
+        if not active_cids:
+            return 0
+        if self._is_under_pressure():
+            self._dropped_pressure += 1
+            return 0
+        if not self._bucket.allow():
+            self._rate_limited += 1
+            return 0
+        active_cids.sort()
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
+        rec = ExternalSignalRecord(
+            provider=self.name,
+            signal_type=self.signal_type,
+            entity_key=KALSHI_LIVENESS_ENTITY_KEY,
+            obs_time_ms=None,
+            receipt_time_ms=rt_ms,
+            dedupe_key=f"{KALSHI_LIVENESS_ENTITY_KEY}:hb:e{self._connection_epoch}:s{self._sid}:t{rt_ms}",
+            payload={
+                "event": "heartbeat",
+                "epoch": self._connection_epoch,
+                "ws_ms": self._ws_opened_ms,
+                "sid": self._sid,
+                "seq": self._last_seq,
+                "active_cids": active_cids,
+            },
+            condition_id="",
+        )
+        if not self._emit(rec):
+            return 0
+        self._last_heartbeat_mono = now_mono
+        self._heartbeats_emitted += 1
+        return 1
+
+    async def check_timers(self, ws: Any) -> str:
+        """Enforce pending `update_subscription` ack timeout, in-place resync fallback
+        timeout, and idle watchdog. Returns `"ok"` or `"resync"` (caller closes WS)."""
+        if self._resync_forced_close:
+            return "resync"
+        now_mono = self._mono()
+        if self._resync_deadline_mono is not None and now_mono >= self._resync_deadline_mono:
+            self._clear_resync_state()
+            self._resync_forced_close = True
+            self._last_error = "seq_gap"
+            log.warning(
+                "kalshi orderbook in-place resync timed out; reconnecting",
+                extra={
+                    "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                    "provider": self.name,
+                    "signal_type": self.signal_type,
+                    "reason": "resync_fallback_timeout",
+                },
+            )
+            return "resync"
+        if (
+            self._pending_update is not None
+            and self._pending_update_deadline_mono is not None
+            and now_mono >= self._pending_update_deadline_mono
+        ):
+            self._update_timeouts += 1
+            pending_action = self._pending_update.action
+            pending_sid = self._sid
+            return await self._begin_in_place_resync_or_close(
+                ws,
+                reason="update_subscription_timeout",
+                sid=pending_sid,
+                update_in_flight=pending_action,
+            )
+        if self._last_live_mono is not None and (now_mono - self._last_live_mono) >= self._idle_watchdog_s:
+            self._idle_timeouts += 1
+            self._last_error = "idle_timeout"
+            if self._books or self._last_emit:
+                self._emit_resync_marker("idle_timeout", sid=self._sid, receipt_time_ms=self._wall_ms())
+            self._books.clear()
+            self._last_emit.clear()
+            self._resync_forced_close = True
+            return "resync"
+        return "ok"
+
+    def _next_timer_wait_s(self, now_mono: float) -> float:
+        waits: list[float] = []
+        if self._last_live_mono is not None:
+            waits.append(self._idle_watchdog_s - (now_mono - self._last_live_mono))
+        else:
+            waits.append(self._idle_watchdog_s)
+        if self._pending_update_deadline_mono is not None:
+            waits.append(self._pending_update_deadline_mono - now_mono)
+        if self._resync_deadline_mono is not None:
+            waits.append(self._resync_deadline_mono - now_mono)
+        return max(0.01, min(waits))
 
     async def handle_frame(self, raw_text: str, *, ws: Any = None, receipt_time_ms: Optional[int] = None) -> str:
         """Process one Kalshi WS v2 JSON frame on the event-loop thread.
         Returns `"ok"`, `"resync"` (caller closes WS to force snapshot resync), or `"ignored"`."""
+        if self._resync_forced_close:
+            return "ignored"
         if len(raw_text) > self._ws_max_frame_bytes // 4 and len(raw_text.encode("utf-8")) > self._ws_max_frame_bytes:
             self._ws_errors += 1
             return "ignored"
@@ -1634,25 +1982,47 @@ class KalshiOrderbookSignalSource:
             return "ignored"
         ftype = frame.get("type")
         msg = frame.get("msg") if isinstance(frame.get("msg"), dict) else {}
+        frame_id = _strict_pos_int(frame.get("id"))
+        frame_sid = _strict_pos_int(msg.get("sid")) or _strict_pos_int(frame.get("sid"))
+
+        if ftype == "unsubscribed":
+            if self._resyncing_sid is not None and (
+                (frame_id is not None and frame_id == self._resync_unsub_cmd_id)
+                or (frame_sid is not None and frame_sid == self._resyncing_sid)
+            ):
+                self._clear_resync_state()
+                if ws is not None:
+                    await self._reconcile_subscriptions(ws)
+                return "ok"
+            return "ignored"
 
         if ftype == "subscribed":
+            if self._resyncing_sid is not None:
+                return "ignored"
             channel = msg.get("channel") if isinstance(msg.get("channel"), str) else frame.get("channel")
             if channel != "orderbook_delta":
                 return "ignored"
-            ack_sid = _strict_pos_int(msg.get("sid")) or _strict_pos_int(frame.get("sid"))
+            ack_sid = frame_sid
             self._subscribe_in_flight = False
             if ack_sid is not None:
+                if self._connection_epoch == 0:
+                    self._connection_epoch = 1
+                    self._ws_opened_ms = self._wall_ms()
                 self._sid = ack_sid
                 self._last_seq = None
                 self._ws_backoff_s = self._initial_backoff_s
+                self._last_live_mono = self._mono()
+                self._last_heartbeat_mono = None
                 if ws is not None:
                     await self._reconcile_subscriptions(ws)
             return "ok"
 
         if ftype == "ok":
+            if self._resyncing_sid is not None:
+                return "ignored"
+            self._last_live_mono = self._mono()
             # Kalshi v2 control "ok" frames can consume a sequence number on the active sid.
             # Advance only on exact +1 continuity; non-contiguous "ok" stays fail-closed.
-            frame_sid = _strict_pos_int(msg.get("sid")) or _strict_pos_int(frame.get("sid"))
             seq = _strict_pos_int(frame.get("seq"))
             if self._sid is not None and frame_sid == self._sid and seq is not None:
                 if self._last_seq is None or seq == self._last_seq + 1:
@@ -1669,46 +2039,91 @@ class KalshiOrderbookSignalSource:
                             "sid": self._sid,
                             "expected_seq": self._last_seq + 1,
                             "got_seq": seq,
+                            "update_in_flight": self._pending_update.action if self._pending_update is not None else None,
                             "ok_seq_noncontiguous": self._ok_seq_noncontiguous,
                         },
                     )
+            if (
+                self._pending_update is not None
+                and frame_id is not None
+                and frame_id == self._pending_update.cmd_id
+            ):
+                pending = self._pending_update
+                self._clear_pending_update()
+                if pending.action == "add_markets":
+                    for ticker in pending.tickers:
+                        self._add_error_cooldown_until_mono.pop(ticker, None)
+                        self._subscribed_tickers.add(ticker)
+                else:
+                    for ticker in pending.tickers:
+                        self._delete_error_cooldown_until_mono.pop(ticker, None)
+                        self._subscribed_tickers.discard(ticker)
+                if ws is not None:
+                    await self._reconcile_subscriptions(ws)
             return "ok"
 
         if ftype == "error":
             self._ws_errors += 1
             code = msg.get("code")
             self._last_error = f"ws_error:{code if type(code) is int else 'unknown'}"
+            if (
+                self._resyncing_sid is not None
+                and frame_id is not None
+                and frame_id == self._resync_unsub_cmd_id
+            ):
+                self._clear_pending_update()
+                self._clear_resync_state()
+                self._last_seq = None
+                self._last_live_mono = None
+                self._resync_forced_close = True
+                self._last_error = "seq_gap"
+                return "resync"
+            if (
+                self._resyncing_sid is None
+                and self._pending_update is not None
+                and frame_id is not None
+                and frame_id == self._pending_update.cmd_id
+            ):
+                pending = self._pending_update
+                self._clear_pending_update()
+                cooldown_until = self._mono() + self._update_error_cooldown_s
+                if pending.action == "add_markets":
+                    for ticker in pending.tickers:
+                        if ticker in self._matches_by_ticker:
+                            self._add_error_cooldown_until_mono[ticker] = cooldown_until
+                else:
+                    for ticker in pending.tickers:
+                        if ticker not in self._matches_by_ticker and ticker in self._subscribed_tickers:
+                            self._delete_error_cooldown_until_mono[ticker] = cooldown_until
+                if ws is not None:
+                    await self._reconcile_subscriptions(ws)
             return "ok"
 
         if ftype not in ("orderbook_snapshot", "orderbook_delta"):
             return "ignored"
 
-        frame_sid = _strict_pos_int(msg.get("sid")) or _strict_pos_int(frame.get("sid"))
+        if self._resyncing_sid is not None:
+            return "ignored"
+
         if self._sid is not None and frame_sid is not None and frame_sid != self._sid:
             return "ignored"
 
+        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
         seq = _strict_pos_int(frame.get("seq"))
         if seq is not None:
             if self._last_seq is not None and seq != self._last_seq + 1:
-                self._seq_gaps += 1
-                self._last_error = "seq_gap"
-                self._books.clear()
-                self._last_emit.clear()
-                log.warning(
-                    "kalshi orderbook sequence gap; reconnecting for snapshots",
-                    extra={
-                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
-                        "provider": self.name,
-                        "signal_type": self.signal_type,
-                        "frame_type": ftype,
-                        "sid": frame_sid if frame_sid is not None else self._sid,
-                        "expected_seq": self._last_seq + 1,
-                        "got_seq": seq,
-                        "seq_gaps": self._seq_gaps,
-                    },
+                return await self._begin_in_place_resync_or_close(
+                    ws,
+                    reason="seq_gap",
+                    frame_type=ftype,
+                    expected_seq=self._last_seq + 1,
+                    got_seq=seq,
+                    sid=frame_sid if frame_sid is not None else self._sid,
+                    update_in_flight=self._pending_update.action if self._pending_update is not None else None,
+                    receipt_time_ms=rt_ms,
                 )
-                return "resync"
             self._last_seq = seq
+        self._last_live_mono = self._mono()
 
         raw_ticker = msg.get("market_ticker")
         if not isinstance(raw_ticker, str) or not raw_ticker.strip():
@@ -1734,9 +2149,11 @@ class KalshiOrderbookSignalSource:
 
         top = book.top_of_book(inverted=match.inverted)
         if top is None:
+            if ticker in self._last_emit:
+                self._last_emit.pop(ticker, None)
+                self._emit_book_invalid(match=match, seq=seq, receipt_time_ms=rt_ms)
             return "ok"
 
-        rt_ms = receipt_time_ms if (type(receipt_time_ms) is int and receipt_time_ms > 0) else self._wall_ms()
         self._maybe_emit(
             match=match,
             top=top,
@@ -1809,6 +2226,9 @@ class KalshiOrderbookSignalSource:
             "micro_price": top.micro_price,
             "spread_cents": top.spread_cents,
             "seq": seq,
+            "epoch": self._connection_epoch,
+            "ws_ms": self._ws_opened_ms,
+            "sid": self._sid,
         }
         rec = ExternalSignalRecord(
             provider=self.name,
@@ -1839,10 +2259,56 @@ class KalshiOrderbookSignalSource:
             self._ws_url,
             max_size=self._ws_max_frame_bytes,
             max_queue=self._ws_max_queue,
-            ping_interval=20.0,
-            ping_timeout=10.0,
+            ping_interval=None,
+            ping_timeout=None,
             **{hdr_kw: headers},
         )
+
+    async def _ping_loop(self, ws: Any) -> None:
+        ping_fn = getattr(ws, "ping", None)
+        if not callable(ping_fn):
+            return
+        while not self._stopped and self._ws is ws and not self._resync_forced_close:
+            await asyncio.sleep(self._keepalive_interval_s)
+            if self._stopped or self._ws is not ws or self._resync_forced_close:
+                return
+            try:
+                waiter = await ping_fn()
+                if waiter is not None:
+                    await asyncio.wait_for(waiter, timeout=self._pong_timeout_s)
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                if self._stopped or self._ws is not ws or self._resync_forced_close:
+                    return
+                self._pong_timeouts += 1
+                self._last_error = "pong_timeout"
+                if self._books or self._last_emit:
+                    self._emit_resync_marker("pong_timeout", sid=self._sid, receipt_time_ms=self._wall_ms())
+                self._books.clear()
+                self._last_emit.clear()
+                self._last_live_mono = None
+                self._last_heartbeat_mono = None
+                self._resync_forced_close = True
+                log.warning(
+                    "kalshi orderbook ws pong timeout; reconnecting",
+                    extra={
+                        "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                        "provider": self.name,
+                        "signal_type": self.signal_type,
+                        "reason": "pong_timeout",
+                        "sid": self._sid,
+                        "pong_timeouts": self._pong_timeouts,
+                    },
+                )
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            except Exception:  # noqa: BLE001 - main recv loop reports disconnect
+                return
+            self.on_pong(ws=ws, receipt_time_ms=self._wall_ms())
 
     async def _ws_loop(self) -> None:
         self._ws_backoff_s = self._initial_backoff_s
@@ -1858,21 +2324,29 @@ class KalshiOrderbookSignalSource:
             self._reset_ws_state()
             self._books.clear()
             self._last_emit.clear()
+            ping_task: Optional[asyncio.Task[None]] = None
             try:
                 headers = build_kalshi_auth_headers(
                     self._api_key, self._private_key, "GET", self._ws_url, now_ms=self._wall_ms()
                 )
                 async with self._open_ws(headers) as ws:
                     self._ws = ws
+                    self._connection_epoch += 1
+                    self._ws_opened_ms = self._wall_ms()
+                    self._last_live_mono = self._mono()
                     self._ws_state = "live"
                     await self._reconcile_subscriptions(ws)
+                    ping_task = asyncio.create_task(self._ping_loop(ws), name="kalshi-ob-ping")
                     while not self._stopped and self._matches_by_ticker:
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=self._idle_watchdog_s)
-                        except asyncio.TimeoutError:
-                            self._idle_timeouts += 1
-                            self._last_error = "idle_timeout"
+                        if await self.check_timers(ws) == "resync":
                             break
+                        timeout_s = self._next_timer_wait_s(self._mono())
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=timeout_s)
+                        except asyncio.TimeoutError:
+                            if await self.check_timers(ws) == "resync":
+                                break
+                            continue
                         if isinstance(raw, (bytes, bytearray)):
                             text = raw.decode("utf-8", errors="replace")
                         elif isinstance(raw, str):
@@ -1880,7 +2354,7 @@ class KalshiOrderbookSignalSource:
                         else:
                             continue
                         action = await self.handle_frame(text, ws=ws, receipt_time_ms=self._wall_ms())
-                        if action == "resync":
+                        if action == "resync" or await self.check_timers(ws) == "resync":
                             break
             except asyncio.CancelledError:
                 raise
@@ -1899,6 +2373,16 @@ class KalshiOrderbookSignalSource:
                     },
                 )
             finally:
+                if ping_task is not None:
+                    ping_task.cancel()
+                    try:
+                        await asyncio.gather(ping_task, return_exceptions=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if self._books or self._last_emit:
+                    self._emit_resync_marker("disconnect", sid=self._sid, receipt_time_ms=self._wall_ms())
+                    self._books.clear()
+                    self._last_emit.clear()
                 self._ws = None
                 self._reset_ws_state()
             if self._stopped or not self._matches_by_ticker:
