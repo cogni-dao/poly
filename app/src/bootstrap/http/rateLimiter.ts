@@ -14,17 +14,25 @@
  * @public
  */
 
-import type { NextRequest } from "next/server";
+import {
+	extractClientIpWithTrust,
+	ipv6Prefix64,
+} from "@cogni/geo-perimeter/server";
 
 interface BucketState {
-  tokens: number; // Remaining tokens
-  lastSeen: number; // Timestamp of last update (ms)
+	tokens: number; // Remaining tokens
+	lastSeen: number; // Timestamp of last update (ms)
 }
 
 interface RateLimiterConfig {
-  maxTokens: number; // Bucket capacity (e.g., 10)
-  refillRate: number; // Tokens per second (e.g., 10/60 = 0.166...)
-  burstSize: number; // Burst allowance beyond maxTokens (e.g., 5)
+	maxTokens: number; // Bucket capacity (e.g., 10)
+	refillRate: number; // Tokens per second (e.g., 10/60 = 0.166...)
+	burstSize: number; // Burst allowance beyond maxTokens (e.g., 5)
+	/**
+	 * Cap on distinct keys (a bounded LRU). Past it, the least-recently-seen bucket is evicted to make room,
+	 * so a flood of invented keys cannot grow the map without bound. Default: no cap.
+	 */
+	maxKeys?: number;
 }
 
 /**
@@ -32,95 +40,126 @@ interface RateLimiterConfig {
  * Limitation: State is per-instance, not shared across horizontal replicas.
  */
 export class TokenBucketRateLimiter {
-  private readonly buckets = new Map<string, BucketState>();
-  private readonly config: RateLimiterConfig;
-  private cleanupInterval: ReturnType<typeof setInterval> | null = null;
+	private readonly buckets = new Map<string, BucketState>();
+	private readonly config: RateLimiterConfig;
+	private cleanupInterval: ReturnType<typeof setInterval> | null = null;
 
-  constructor(config: RateLimiterConfig) {
-    this.config = config;
-    // Cleanup stale entries every 60s
-    this.startCleanup();
-  }
+	constructor(config: RateLimiterConfig) {
+		this.config = config;
+		// Cleanup stale entries every 60s
+		this.startCleanup();
+	}
 
-  /**
-   * Check if request is allowed for given key (typically IP address).
-   * Returns true if allowed, false if rate limit exceeded.
-   */
-  public consume(key: string): boolean {
-    const now = Date.now();
-    let bucket = this.buckets.get(key);
+	/**
+	 * Check if request is allowed for given key (typically IP address).
+	 * Returns true if allowed, false if rate limit exceeded.
+	 */
+	public consume(key: string): boolean {
+		const now = Date.now();
+		let bucket = this.buckets.get(key);
+		if (bucket) {
+			// Most recently seen goes last, so the first entry is always the least recently seen.
+			this.buckets.delete(key);
+			this.buckets.set(key, bucket);
+		}
 
-    if (!bucket) {
-      // New client - initialize with full bucket including burst capacity
-      bucket = {
-        tokens: this.config.maxTokens + this.config.burstSize,
-        lastSeen: now,
-      };
-      this.buckets.set(key, bucket);
-    }
+		if (!bucket) {
+			// New client - initialize with full bucket including burst capacity
+			bucket = {
+				tokens: this.config.maxTokens + this.config.burstSize,
+				lastSeen: now,
+			};
+			const { maxKeys } = this.config;
+			if (maxKeys !== undefined && this.buckets.size >= maxKeys) {
+				const oldest = this.buckets.keys().next();
+				if (!oldest.done) this.buckets.delete(oldest.value);
+			}
+			this.buckets.set(key, bucket);
+		}
 
-    // Refill tokens based on time elapsed
-    const elapsedMs = now - bucket.lastSeen;
-    const elapsedSeconds = elapsedMs / 1000;
-    const tokensToAdd = elapsedSeconds * this.config.refillRate;
+		// Refill tokens based on time elapsed
+		const elapsedMs = now - bucket.lastSeen;
+		const elapsedSeconds = elapsedMs / 1000;
+		const tokensToAdd = elapsedSeconds * this.config.refillRate;
 
-    bucket.tokens = Math.min(
-      bucket.tokens + tokensToAdd,
-      this.config.maxTokens + this.config.burstSize
-    );
-    bucket.lastSeen = now;
+		bucket.tokens = Math.min(
+			bucket.tokens + tokensToAdd,
+			this.config.maxTokens + this.config.burstSize,
+		);
+		bucket.lastSeen = now;
 
-    // Consume 1 token
-    if (bucket.tokens >= 1) {
-      bucket.tokens -= 1;
-      return true;
-    }
+		// Consume 1 token
+		if (bucket.tokens >= 1) {
+			bucket.tokens -= 1;
+			return true;
+		}
 
-    return false;
-  }
+		return false;
+	}
 
-  /**
-   * Start periodic cleanup of stale entries (entries with full tokens unused for >60s).
-   */
-  private startCleanup(): void {
-    this.cleanupInterval = setInterval(() => {
-      const now = Date.now();
-      const staleThresholdMs = 60_000; // 60 seconds
+	/**
+	 * True when `consume(key)` would succeed. Refills elapsed tokens without mutating or creating a bucket,
+	 * so a client that only checks never spends tokens or grows the map.
+	 */
+	public hasTokens(key: string): boolean {
+		const bucket = this.buckets.get(key);
+		if (!bucket) return true;
+		const capacity = this.config.maxTokens + this.config.burstSize;
+		const refilled = Math.min(
+			bucket.tokens +
+				((Date.now() - bucket.lastSeen) / 1000) * this.config.refillRate,
+			capacity,
+		);
+		return refilled >= 1;
+	}
 
-      for (const [key, bucket] of this.buckets.entries()) {
-        const timeSinceLastSeen = now - bucket.lastSeen;
-        const isFull =
-          bucket.tokens >= this.config.maxTokens + this.config.burstSize;
+	/**
+	 * Start periodic cleanup of stale entries (entries idle >60s that have refilled to capacity).
+	 */
+	private startCleanup(): void {
+		this.cleanupInterval = setInterval(() => this.sweep(Date.now()), 60_000);
 
-        // Remove if bucket is full and unused for >60s
-        if (isFull && timeSinceLastSeen > staleThresholdMs) {
-          this.buckets.delete(key);
-        }
-      }
-    }, 60_000); // Run every 60s
+		// Prevent cleanup from keeping process alive in tests
+		if (this.cleanupInterval.unref) {
+			this.cleanupInterval.unref();
+		}
+	}
 
-    // Prevent cleanup from keeping process alive in tests
-    if (this.cleanupInterval.unref) {
-      this.cleanupInterval.unref();
-    }
-  }
+	/**
+	 * Remove buckets that are idle for >60s AND would be full by now. Fullness is the refilled count
+	 * (stored tokens + elapsed * rate, capped), so drained buckets are evicted once they refill.
+	 */
+	public sweep(now: number): void {
+		const capacity = this.config.maxTokens + this.config.burstSize;
+		const staleThresholdMs = 60_000;
+		for (const [key, bucket] of this.buckets.entries()) {
+			const idleMs = now - bucket.lastSeen;
+			const refilled = Math.min(
+				bucket.tokens + (idleMs / 1000) * this.config.refillRate,
+				capacity,
+			);
+			if (refilled >= capacity && idleMs > staleThresholdMs) {
+				this.buckets.delete(key);
+			}
+		}
+	}
 
-  /**
-   * Stop cleanup interval (for tests).
-   */
-  public destroy(): void {
-    if (this.cleanupInterval) {
-      clearInterval(this.cleanupInterval);
-      this.cleanupInterval = null;
-    }
-  }
+	/**
+	 * Stop cleanup interval (for tests).
+	 */
+	public destroy(): void {
+		if (this.cleanupInterval) {
+			clearInterval(this.cleanupInterval);
+			this.cleanupInterval = null;
+		}
+	}
 
-  /**
-   * Get current token count for a key (for testing/monitoring).
-   */
-  public getTokens(key: string): number {
-    return this.buckets.get(key)?.tokens ?? this.config.maxTokens;
-  }
+	/**
+	 * Get current token count for a key (for testing/monitoring).
+	 */
+	public getTokens(key: string): number {
+		return this.buckets.get(key)?.tokens ?? this.config.maxTokens;
+	}
 }
 
 /**
@@ -145,28 +184,56 @@ export class TokenBucketRateLimiter {
  * - Caddyfile: infra/compose/edge/configs/Caddyfile.tmpl (header_up X-Real-IP)
  * - Unit tests: tests/unit/bootstrap/http/rateLimiter.test.ts
  */
-export function extractClientIp(request: NextRequest): string {
-  // Prefer X-Real-IP (set by Caddy from TCP source, non-spoofable)
-  const realIp = request.headers.get("x-real-ip");
-  if (realIp) return realIp.trim();
+export function extractClientIp(request: {
+	headers: { get(name: string): string | null };
+}): string {
+	// Prefer X-Real-IP (set by Caddy from TCP source, non-spoofable)
+	const realIp = request.headers.get("x-real-ip");
+	if (realIp) return realIp.trim();
 
-  // Fallback: X-Forwarded-For first IP (for non-Caddy environments)
-  const forwardedFor = request.headers.get("x-forwarded-for");
-  if (forwardedFor) {
-    const firstIp = forwardedFor.split(",")[0]?.trim();
-    if (firstIp) return firstIp;
-  }
+	// Fallback: X-Forwarded-For first IP (for non-Caddy environments)
+	const forwardedFor = request.headers.get("x-forwarded-for");
+	if (forwardedFor) {
+		const firstIp = forwardedFor.split(",")[0]?.trim();
+		if (firstIp) return firstIp;
+	}
 
-  // Last resort: group all unidentified clients together
-  return "unknown";
+	// Last resort: group all unidentified clients together
+	return "unknown";
 }
+
+/**
+ * Client key for the credential-lookup limiter (TRUST_GATE): delegates peer CIDR verification to
+ * `extractClientIpWithTrust` from `@cogni/geo-perimeter/server`, trusting `cf-connecting-ip` ONLY when
+ * every present public peer header matches official Cloudflare CIDRs. IPv6 clients are grouped by /64.
+ * Unverified or missing peers map to their real non-CF peer IP or `"unknown"`.
+ */
+export function extractEdgeClientIp(request: {
+	headers: { get(name: string): string | null };
+}): string {
+	return (
+		ipv6Prefix64(extractClientIpWithTrust(request.headers).ip) ?? "unknown"
+	);
+}
+
+/**
+ * Per-IP limit on revocable-key lookups that find nothing (task.1791071437).
+ * SPEND_ON_MISS: `hasTokens` checks before lookup; `consume` spends only when lookup finds no usable key.
+ * 300 misses/min sustained + 100 burst per client; bounded LRU `maxKeys: 10_000`.
+ */
+export const credentialLookupLimiter = new TokenBucketRateLimiter({
+	maxTokens: 300,
+	refillRate: 300 / 60,
+	burstSize: 100,
+	maxKeys: 10_000,
+});
 
 /**
  * Public API rate limiter singleton.
  * Config: 10 requests per minute + burst 5.
  */
 export const publicApiLimiter = new TokenBucketRateLimiter({
-  maxTokens: 10,
-  refillRate: 10 / 60, // 10 tokens per 60 seconds
-  burstSize: 5,
+	maxTokens: 10,
+	refillRate: 10 / 60, // 10 tokens per 60 seconds
+	burstSize: 5,
 });

@@ -22,11 +22,11 @@ describe("mergeGateSpecSchema", () => {
     expect(() => mergeGateSpecSchema.parse({ mode: "advisory", extra: true })).toThrow();
   });
 
-  it("parses committed .cogni/repo-spec.yaml with advisory mode", () => {
+  it("parses committed .cogni/repo-spec.yaml with strict mode", () => {
     const specText = readFileSync(resolve(REPO_ROOT, ".cogni/repo-spec.yaml"), "utf8");
     const parsed = parseRepoSpec(specText);
     expect(parsed.merge_gate).toEqual({
-      mode: "advisory",
+      mode: "strict",
       require_candidate_release: true,
       allow_owner_waiver: true,
     });

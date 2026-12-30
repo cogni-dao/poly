@@ -4,28 +4,41 @@
 /**
  * Module: `@app/_lib/auth/request-identity`
  * Purpose: Unified request identity resolver — returns a SessionUser for
- *   either a valid HMAC-signed machine bearer token (`cogni_ag_sk_v1_...`)
- *   or a browser session cookie. One entry point for both auth surfaces.
+ *   either a valid HMAC-signed machine bearer token (`cogni_ag_sk_v1_...`),
+ *   a revocable hashed key (`cogni_ag_sk_v2_...`, one store lookup cached per request),
+ *   a service assertion JWT, or a browser session cookie. One entry point for all auth surfaces.
  * Scope: Bearer parser + HMAC signer/verifier (issueAgentApiKey exported to
- *   the register route only), and resolveRequestIdentity which
- *   wrapRouteHandlerWithLogging consumes via `auth.getSessionUser`. Does NOT
- *   read from the database — all session IO happens via getServerSessionUser.
+ *   the register route only), revocable-key helpers (`verifyRevocableKey`,
+ *   `currentBearerToken`), and resolveRequestIdentity / resolveRequestActorKind /
+ *   resolveRequestAgentExpiry. Never emits logs directly (HTTP boundaries log once).
  * Invariants:
+ *   - V1_PATH_UNCHANGED: `parseAgentToken` HMAC/expiry checks stay intact; revocable keys route before v1 and JWT checks.
+ *   - V1_SUPERSEDED: once a verified v1 user holds a confirmed revocable credential, `assertV1NotSuperseded` throws `V1SupersededError` (401 `v1_superseded`).
+ *   - REVOCABLE_ACTIVE_ONLY: ordinary routes admit only `active` v2 keys; credential routes opt in via `verifyRevocableKey`.
+ *   - SINGLE_LOOKUP_PER_REQUEST: active v2 lookup (admit + onInvalid + expiresAt) is memoized per headers object via `WeakMap`.
+ *   - STORE_OUTAGE_IS_NOT_401: store failure throws `CredentialStoreUnavailableError` (503), never null (401).
  *   - NO_AUTH_CYCLE: imports getServerSessionUser DIRECTLY from @/lib/auth/server.
- *     Must NOT import getSessionUser from @/app/_lib/auth/session (that module
- *     re-exports this resolver and would create unbounded async recursion on
- *     every non-bearer request — candidate-a OOM class of bug).
+ *     Must NOT import getSessionUser from @/app/_lib/auth/session.
  *   - BEARER_CLAIMS_EXCLUSIVE: when a bearer token is present but invalid,
- *     returns null (does not fall back to session cookies). Prevents a stolen
- *     cookie from winning when the client claimed machine identity.
- *   - NO_REDOS: extractBearerToken uses startsWith/slice (O(n)), not regex
- *     backtracking. Flagged by SonarQube on the original /^Bearer\s+(.+)$/i.
- * Side-effects: IO (next/headers read, NextAuth session fetch via server.ts).
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md, https://cognidao.org/knowledge/node-template-identity-model
+ *     returns null (does not fall back to session cookies).
+ *   - NO_REDOS: extractBearerToken uses startsWith/slice (O(n)), not regex backtracking.
+ * Side-effects: IO (next/headers read, NextAuth session fetch via server.ts, lazy credential store lookup).
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md, https://poly.cognidao.org/work/items/task.1791071437
  * @public
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+	assertV1NotSuperseded,
+	CredentialRateLimitedError,
+	type CredentialState,
+	CredentialStoreUnavailableError,
+	hashAgentKey,
+	isRevocableKey,
+	isWellFormedRevocableKey,
+	type VerifyResult,
+	verifyBearer,
+} from "@cogni/agent-grants/credentials";
 import type { SessionUser } from "@cogni/node-shared";
 import { headers } from "next/headers";
 import { ServiceAuthUnavailableError } from "@/bootstrap/service-auth-error";
@@ -179,6 +192,104 @@ function getServiceIdentity(
 	return verdict;
 }
 
+type CachedRevocableLookup =
+	| {
+			readonly ok: true;
+			readonly credentialId: string;
+			readonly userId: string;
+			readonly name: string | null;
+			readonly state: CredentialState;
+			readonly expiresAt: string;
+	  }
+	| {
+			readonly ok: false;
+			readonly reason: "invalid" | "unavailable" | "rate_limited";
+			readonly cause?: unknown;
+	  };
+
+/** One verdict per request: active v2 lookups (admit + lookup + onInvalid + expiresAt) run at most once per request. */
+const activeRevocableIdentityByRequest = new WeakMap<
+	object,
+	Promise<CachedRevocableLookup>
+>();
+
+/**
+ * Verify a revocable key against the credential store, accepting the listed states.
+ * Used by credential routes (rotate, confirm, revoke) that accept pending or renew_only keys.
+ */
+export async function verifyRevocableKey(
+	token: string,
+	allow: readonly CredentialState[],
+): Promise<VerifyResult> {
+	const {
+		getAgentCredentialStore,
+		admitCredentialLookup,
+		recordCredentialMiss,
+	} = await import("@/bootstrap/agent-credentials");
+	const h = await headers();
+	return verifyBearer(getAgentCredentialStore(), token, allow, {
+		admit: () => admitCredentialLookup(h),
+		onInvalid: () => recordCredentialMiss(h),
+	});
+}
+
+async function resolveActiveRevocableLookup(
+	h: { get(name: string): string | null },
+	token: string,
+): Promise<CachedRevocableLookup> {
+	if (!isWellFormedRevocableKey(token)) {
+		return { ok: false, reason: "invalid" };
+	}
+	const {
+		getAgentCredentialStore,
+		admitCredentialLookup,
+		recordCredentialMiss,
+	} = await import("@/bootstrap/agent-credentials");
+	if (!admitCredentialLookup(h)) {
+		return { ok: false, reason: "rate_limited" };
+	}
+	try {
+		const row = await getAgentCredentialStore().lookup(
+			await hashAgentKey(token),
+		);
+		if (row?.state !== "active") {
+			recordCredentialMiss(h);
+			return { ok: false, reason: "invalid" };
+		}
+		return {
+			ok: true,
+			credentialId: row.credentialId,
+			userId: row.userId,
+			name: row.name,
+			state: row.state,
+			expiresAt: row.expiresAt,
+		};
+	} catch (cause) {
+		return { ok: false, reason: "unavailable", cause };
+	}
+}
+
+function getActiveRevocableLookup(
+	h: { get(name: string): string | null },
+	token: string,
+): Promise<CachedRevocableLookup> {
+	let verdict = activeRevocableIdentityByRequest.get(h);
+	if (!verdict) {
+		verdict = resolveActiveRevocableLookup(h, token);
+		activeRevocableIdentityByRequest.set(h, verdict);
+	}
+	return verdict;
+}
+
+/** The bearer token of the current request, if any. */
+export async function currentBearerToken(): Promise<string | null> {
+	try {
+		return extractBearerToken((await headers()).get("authorization"));
+	} catch {
+		return null;
+	}
+}
+
 export async function resolveRequestIdentity(): Promise<SessionUser | null> {
 	let h: Awaited<ReturnType<typeof headers>>;
 	try {
@@ -188,12 +299,34 @@ export async function resolveRequestIdentity(): Promise<SessionUser | null> {
 	}
 	const bearer = extractBearerToken(h.get("authorization"));
 	if (bearer) {
+		if (isRevocableKey(bearer)) {
+			const verified = await getActiveRevocableLookup(h, bearer);
+			if (verified.ok) {
+				return {
+					id: verified.userId,
+					walletAddress: null,
+					displayName: verified.name,
+					avatarColor: null,
+				};
+			}
+			if (verified.reason === "unavailable") {
+				throw new CredentialStoreUnavailableError(verified.cause);
+			}
+			if (verified.reason === "rate_limited") {
+				throw new CredentialRateLimitedError();
+			}
+			return null;
+		}
 		if (!bearer.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(bearer)) {
 			const verified = await getServiceIdentity(h, bearer);
 			return verified ? verified.user : null;
 		}
 		const payload = parseAgentToken(bearer);
 		if (!payload) return null;
+		const { getAgentCredentialStore } = await import(
+			"@/bootstrap/agent-credentials"
+		);
+		await assertV1NotSuperseded(getAgentCredentialStore(), payload.sub);
 		return {
 			id: payload.sub,
 			walletAddress: null,
@@ -216,6 +349,22 @@ export async function resolveRequestActorKind(
 	const h = await headers();
 	const token = extractBearerToken(h.get("authorization"));
 	if (!token) return "user";
+	if (isRevocableKey(token)) {
+		const verified = await getActiveRevocableLookup(h, token);
+		if (!verified.ok) {
+			if (verified.reason === "unavailable") {
+				throw new CredentialStoreUnavailableError(verified.cause);
+			}
+			if (verified.reason === "rate_limited") {
+				throw new CredentialRateLimitedError();
+			}
+			throw new Error("invalid_principal_provenance");
+		}
+		if (verified.userId !== userId) {
+			throw new Error("invalid_principal_provenance");
+		}
+		return "agent";
+	}
 	if (!token.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(token)) {
 		const verified = await getServiceIdentity(h, token);
 		if (!verified || verified.user.id !== userId) {
@@ -236,6 +385,23 @@ export async function resolveRequestAgentExpiry(
 	const h = await headers();
 	const token = extractBearerToken(h.get("authorization"));
 	if (!token) return null;
+	if (isRevocableKey(token)) {
+		const verified = await getActiveRevocableLookup(h, token);
+		if (!verified.ok) {
+			if (verified.reason === "unavailable") {
+				throw new CredentialStoreUnavailableError(verified.cause);
+			}
+			if (verified.reason === "rate_limited") {
+				throw new CredentialRateLimitedError();
+			}
+			throw new Error("invalid_principal_provenance");
+		}
+		if (verified.userId !== userId) {
+			throw new Error("invalid_principal_provenance");
+		}
+		const expMs = Date.parse(verified.expiresAt);
+		return Number.isFinite(expMs) ? expMs : null;
+	}
 	if (!token.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(token)) {
 		const verified = await getServiceIdentity(h, token);
 		if (!verified || verified.user.id !== userId) {

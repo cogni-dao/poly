@@ -12,6 +12,11 @@
  * @internal
  */
 
+import {
+	CredentialRateLimitedError,
+	CredentialStoreUnavailableError,
+	V1SupersededError,
+} from "@cogni/agent-grants/credentials";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
@@ -127,6 +132,39 @@ describe("POST /api/v1/poly/backtest", () => {
 		io.hasCap = false;
 		expect((await POST(makePost("{}"))).status).toBe(503);
 		io.hasCap = true;
+	});
+
+	it("maps credential errors (401 v1_superseded, 429 rate_limited, 503 authz_unavailable) and logs invalid v2 denial", async () => {
+		io.user.mockRejectedValueOnce(new V1SupersededError("agent-bt"));
+		const superseded = await POST(makePost("{}"));
+		expect(superseded.status).toBe(401);
+		expect(await superseded.json()).toEqual({ error: "v1_superseded" });
+
+		io.user.mockRejectedValueOnce(new CredentialRateLimitedError());
+		const limited = await POST(makePost("{}"));
+		expect(limited.status).toBe(429);
+		expect(limited.headers.get("retry-after")).toBe("60");
+
+		io.user.mockRejectedValueOnce(
+			new CredentialStoreUnavailableError(new Error("boom")),
+		);
+		const unavailable = await POST(makePost("{}"));
+		expect(unavailable.status).toBe(503);
+		expect(await unavailable.json()).toEqual({ error: "authz_unavailable" });
+
+		io.warn.mockClear();
+		io.user.mockResolvedValueOnce(null);
+		const badV2 = await POST(
+			makePost("{}", { authorization: "Bearer cogni_ag_sk_v2_invalid" }),
+		);
+		expect(badV2.status).toBe(401);
+		expect(io.warn).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "agent.credential.invalid_denied",
+				routeId: "poly.backtest.start",
+			}),
+			"agent.credential.invalid_denied",
+		);
 	});
 
 	it("enforces live poly.backtest:run grant lifecycle (deny -> grant -> allow -> revoke -> deny) and 503 on outage", async () => {

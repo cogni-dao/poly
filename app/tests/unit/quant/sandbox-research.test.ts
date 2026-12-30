@@ -169,7 +169,18 @@ describe("sandbox_bundle_research.mjs & Node 22 --permission", () => {
 
 	it("bundles scripts/quant importing ./polymarket-research-lib and enforces Node --permission at runtime", () => {
 		const repo = path.join(workRoot, "real-import-repo");
-		mkdirSync(path.join(repo, "scripts/quant"), { recursive: true });
+		mkdirSync(path.join(repo, "scripts/quant/lib"), { recursive: true });
+		for (const libFile of [
+			"index.ts",
+			"polymarket-data.ts",
+			"sim-fills.ts",
+			"stats.ts",
+		]) {
+			writeFileSync(
+				path.join(repo, "scripts/quant/lib", libFile),
+				readFileSync(path.join(REPO_ROOT, "scripts/quant/lib", libFile)),
+			);
+		}
 		writeFileSync(
 			path.join(repo, "scripts/quant/polymarket-research-lib.ts"),
 			readFileSync(

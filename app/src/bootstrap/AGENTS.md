@@ -79,7 +79,8 @@ operator dependency-cruiser rules do not run in this repository.
   - `wrapPublicRoute()` - Lazy singleton wrapper for public routes with rate limiting (from `http/`)
   - `makeWrapPublicRoute()` - Pure factory for testing (from `http/wrapPublicRoute`)
   - `RateLimitBypassConfig` - Test bypass config type (from `http/wrapPublicRoute`)
-  - `TokenBucketRateLimiter`, `publicApiLimiter`, `extractClientIp` - Rate limiting utilities (from `http/`)
+  - `TokenBucketRateLimiter`, `publicApiLimiter`, `credentialLookupLimiter`, `extractClientIp`, `extractEdgeClientIp` - Rate limiting utilities (from `http/`)
+  - `getAgentCredentialStore()`, `admitCredentialLookup()`, `recordCredentialMiss()` - Revocable `v2` agent credential store and `SPEND_ON_MISS` lookup limiter wiring (from `agent-credentials.ts`, using `resolveServiceDb().$client`)
   - `createPolyWalletResetStateAdapter()` - RLS-scoped wallet-reset state adapter factory
 - **Env/Config keys:** none (uses `@/shared/env`)
 - **Files considered API:** `container.ts`, `graph-executor.factory.ts`, `agent-discovery.ts`, `identity.ts`, `http/index.ts`, `http/wrapPublicRoute.ts`, `http/rateLimiter.ts`

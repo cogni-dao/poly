@@ -17,6 +17,14 @@
  * @internal
  */
 
+import {
+	CredentialRateLimitedError,
+	CredentialStoreUnavailableError,
+	credentialErrorHttp,
+	isRevocableKey,
+	storeFailureFields,
+	V1SupersededError,
+} from "@cogni/agent-grants/credentials";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
@@ -38,6 +46,12 @@ const refuse = (error: string, status: number): BacktestAccessResult => ({
 		{ status, headers: { "cache-control": "no-store" } },
 	),
 });
+
+function bearerFromHeader(authHeader: string | null): string | null {
+	if (!authHeader?.toLowerCase().startsWith("bearer ")) return null;
+	const token = authHeader.slice(7).trimStart();
+	return token || null;
+}
 
 function isPublicOrigin(request: Request): boolean {
 	const origin = request.headers.get("origin");
@@ -68,9 +82,56 @@ export async function requireBacktestAccess(
 		| "poly.backtest.research.stop",
 ): Promise<BacktestAccessResult> {
 	const container = getContainer();
-	const user = await getSessionUser().catch(() => "unavailable" as const);
-	if (user === "unavailable") return refuse("authz_unavailable", 503);
-	if (!user) return refuse("unauthorized", 401);
+	let user: Awaited<ReturnType<typeof getSessionUser>>;
+	try {
+		user = await getSessionUser();
+	} catch (error) {
+		const http = credentialErrorHttp(error);
+		if (http) {
+			if (error instanceof V1SupersededError) {
+				container.log.warn(
+					{
+						event: EVENT_NAMES.AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED,
+						routeId,
+						userId: error.userId,
+					},
+					EVENT_NAMES.AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED,
+				);
+			} else if (error instanceof CredentialRateLimitedError) {
+				container.log.warn(
+					{ event: EVENT_NAMES.AGENT_CREDENTIAL_RATE_LIMITED, routeId },
+					EVENT_NAMES.AGENT_CREDENTIAL_RATE_LIMITED,
+				);
+			} else if (error instanceof CredentialStoreUnavailableError) {
+				container.log.warn(
+					{
+						event: EVENT_NAMES.AGENT_CREDENTIAL_STORE_UNAVAILABLE,
+						routeId,
+						...storeFailureFields(error),
+					},
+					EVENT_NAMES.AGENT_CREDENTIAL_STORE_UNAVAILABLE,
+				);
+			}
+			return {
+				ok: false,
+				response: NextResponse.json(http.body, {
+					status: http.status,
+					headers: { ...http.headers },
+				}),
+			};
+		}
+		return refuse("authz_unavailable", 503);
+	}
+	if (!user) {
+		const bearer = bearerFromHeader(request.headers.get("authorization"));
+		if (bearer && isRevocableKey(bearer)) {
+			container.log.warn(
+				{ event: EVENT_NAMES.AGENT_CREDENTIAL_INVALID_DENIED, routeId },
+				EVENT_NAMES.AGENT_CREDENTIAL_INVALID_DENIED,
+			);
+		}
+		return refuse("unauthorized", 401);
+	}
 
 	const authHeader = request.headers.get("authorization") ?? "";
 	const via: "bearer" | "session" = /^bearer\s+\S+/i.test(authHeader.trim())
