@@ -17,10 +17,15 @@ import { EVENT_NAMES } from "@/shared/observability/events";
 import {
 	computeRoutineMetarHigh,
 	computeRoutineMetarSnapshot,
+	computeStationAfternoonUtcOffsetMin,
 	detectFixedCadenceMinutes,
+	extractDayMetarObservations,
 	filterRoutineCadenceRecords,
 	getVerifiedIcaoTimezone,
+	type MetarBracketBounds,
 	type MetarFeedSource,
+	type MetarRawObservation,
+	parseMetarBracketBounds,
 	parseRoutineMetarTenthsC,
 	parseTgftpMetar,
 	parseWeatherLocalDayWindow,
@@ -38,10 +43,15 @@ import {
 export {
 	computeRoutineMetarHigh,
 	computeRoutineMetarSnapshot,
+	computeStationAfternoonUtcOffsetMin,
 	detectFixedCadenceMinutes,
+	extractDayMetarObservations,
 	filterRoutineCadenceRecords,
 	getVerifiedIcaoTimezone,
+	type MetarBracketBounds,
 	type MetarFeedSource,
+	type MetarRawObservation,
+	parseMetarBracketBounds,
 	parseRoutineMetarTenthsC,
 	parseTgftpMetar,
 	parseWeatherLocalDayWindow,
@@ -81,16 +91,41 @@ export interface MetarSlotSubscription {
 	stop(): void;
 }
 
+export interface MetarObsSnapshot {
+	readonly metarObs: readonly MetarRawObservation[];
+	readonly receiptAtMs: number | null;
+	readonly source?: MetarFeedSource | undefined;
+}
+
+export interface MetarObsSubscription {
+	current(): MetarObsSnapshot | null;
+	stop(): void;
+}
+
 export interface MetarWeatherFeed {
 	register(
 		spec: WeatherMarketSpec,
 		onUpdate: (observedAtMs: number) => void,
 	): MetarSlotSubscription;
+	registerObservations(
+		window: WeatherLocalDayWindow,
+		onUpdate: (observedAtMs: number) => void,
+	): MetarObsSubscription;
 	close(): void;
 }
 
 function cacheKey(spec: WeatherMarketSpec): string {
 	return `${spec.icao}:${spec.dayStartUtcMs}:${spec.dayEndUtcMs}:${spec.unit}`;
+}
+
+function obsCacheKey(window: WeatherLocalDayWindow): string {
+	return `obs:${window.icao}:${window.dayStartUtcMs}:${window.dayEndUtcMs}`;
+}
+
+function digestObservations(obs: readonly MetarRawObservation[]): string {
+	return obs
+		.map((item) => `${item.obsAtMs}:${item.tempC}:${item.isSpeci ? 1 : 0}`)
+		.join("|");
 }
 
 export function createMetarWeatherFeed(args: {
@@ -134,8 +169,18 @@ export function createMetarWeatherFeed(args: {
 		readonly key: string;
 		readonly onUpdate: (observedAtMs: number) => void;
 	};
+	type ObsSubEntry = {
+		readonly window: WeatherLocalDayWindow;
+		readonly key: string;
+		readonly onUpdate: (observedAtMs: number) => void;
+	};
 
 	const subs = new Set<SubEntry>();
+	const obsSubs = new Set<ObsSubEntry>();
+	const obsListMap = new Map<string, readonly MetarRawObservation[]>();
+	const obsDigestMap = new Map<string, string>();
+	const obsReceiptAtMsMap = new Map<string, number>();
+	const obsSourceMap = new Map<string, MetarFeedSource>();
 	const monotonicHigh = new Map<string, number>();
 	const monotonicHighTenthsC = new Map<string, number>();
 	const observedHighAtMsMap = new Map<string, number>();
@@ -213,8 +258,13 @@ export function createMetarWeatherFeed(args: {
 	};
 
 	const poll = async (): Promise<void> => {
-		if (closed || polling || subs.size === 0) return;
-		const icaos = [...new Set([...subs].map((s) => s.spec.icao))].sort();
+		if (closed || polling || (subs.size === 0 && obsSubs.size === 0)) return;
+		const icaos = [
+			...new Set([
+				...[...subs].map((s) => s.spec.icao),
+				...[...obsSubs].map((s) => s.window.icao),
+			]),
+		].sort();
 		if (icaos.length === 0) return;
 		polling = true;
 		const startedAtMs = now();
@@ -309,8 +359,10 @@ export function createMetarWeatherFeed(args: {
 
 			const atMs = now();
 			const changedKeys = new Set<string>();
+			const changedObsKeys = new Set<string>();
 			const activeKeys = new Set([...subs].map((s) => s.key));
-			const activeIcaos = new Set([...subs].map((s) => s.spec.icao));
+			const activeObsKeys = new Set([...obsSubs].map((s) => s.key));
+			const activeIcaos = new Set(icaos);
 			const latencies: number[] = [];
 			const sampledKeys = new Set<string>();
 			let filteredOffCadenceCount = 0;
@@ -366,6 +418,32 @@ export function createMetarWeatherFeed(args: {
 				}
 			}
 
+			for (const obsSub of obsSubs) {
+				const records = byIcao.get(obsSub.window.icao) ?? [];
+				const src = sourceByIcao.get(obsSub.window.icao);
+				const cadenceMinutes =
+					src === "tgftp"
+						? (cachedDominantMinutes.get(obsSub.window.icao) ?? null)
+						: undefined;
+				const extracted = extractDayMetarObservations({
+					records,
+					dayStartUtcMs: obsSub.window.dayStartUtcMs,
+					dayEndUtcMs: obsSub.window.dayEndUtcMs,
+					...(cadenceMinutes !== undefined
+						? { fixedCadenceMinutes: cadenceMinutes }
+						: {}),
+				});
+				obsReceiptAtMsMap.set(obsSub.key, atMs);
+				if (src) obsSourceMap.set(obsSub.key, src);
+				const nextDigest = digestObservations(extracted);
+				const prevDigest = obsDigestMap.get(obsSub.key);
+				if (extracted.length > 0 || prevDigest === undefined) {
+					obsListMap.set(obsSub.key, extracted);
+					obsDigestMap.set(obsSub.key, nextDigest);
+					if (prevDigest !== nextDigest) changedObsKeys.add(obsSub.key);
+				}
+			}
+
 			// Prune cache entries no longer referenced by any active subscription.
 			for (const m of [
 				monotonicHigh,
@@ -381,6 +459,16 @@ export function createMetarWeatherFeed(args: {
 					if (!activeKeys.has(k)) m.delete(k);
 				}
 			}
+			for (const m of [
+				obsListMap,
+				obsDigestMap,
+				obsReceiptAtMsMap,
+				obsSourceMap,
+			]) {
+				for (const k of m.keys()) {
+					if (!activeObsKeys.has(k)) m.delete(k);
+				}
+			}
 			for (const id of cachedDominantMinutes.keys()) {
 				if (!activeIcaos.has(id)) cachedDominantMinutes.delete(id);
 			}
@@ -392,7 +480,12 @@ export function createMetarWeatherFeed(args: {
 			const awcCount = [...sourceByIcao.values()].filter(
 				(s) => s === "awc",
 			).length;
-			if (!closed && (firstPollIcaos.length > 0 || changedKeys.size > 0)) {
+			if (
+				!closed &&
+				(firstPollIcaos.length > 0 ||
+					changedKeys.size > 0 ||
+					changedObsKeys.size > 0)
+			) {
 				args.logger.info(
 					{
 						event: EVENT_NAMES.POLY_REWARDS_MAKER_SLATE,
@@ -407,7 +500,7 @@ export function createMetarWeatherFeed(args: {
 						p95_latency_ms: percentileMs(latencies, 95),
 						max_latency_ms:
 							latencies.length > 0 ? Math.max(...latencies) : null,
-						updated_keys: changedKeys.size,
+						updated_keys: changedKeys.size + changedObsKeys.size,
 						elapsed_ms: Math.max(0, now() - startedAtMs),
 					},
 					"rewards-maker METAR poll succeeded",
@@ -419,9 +512,14 @@ export function createMetarWeatherFeed(args: {
 					if (changedKeys.has(sub.key)) sub.onUpdate(atMs);
 				}
 			}
+			if (!closed && changedObsKeys.size > 0) {
+				for (const obsSub of obsSubs) {
+					if (changedObsKeys.has(obsSub.key)) obsSub.onUpdate(atMs);
+				}
+			}
 		} finally {
 			polling = false;
-			if (!closed && pendingPoll && subs.size > 0) {
+			if (!closed && pendingPoll && (subs.size > 0 || obsSubs.size > 0)) {
 				pendingPoll = false;
 				void poll();
 			}
@@ -429,7 +527,7 @@ export function createMetarWeatherFeed(args: {
 	};
 
 	const scheduleImmediatePoll = () => {
-		if (closed || subs.size === 0) return;
+		if (closed || (subs.size === 0 && obsSubs.size === 0)) return;
 		if (registerCoalesceMs <= 0) {
 			if (polling) {
 				pendingPoll = true;
@@ -441,7 +539,7 @@ export function createMetarWeatherFeed(args: {
 		if (coalesceTimer !== null) return;
 		coalesceTimer = setTimeout(() => {
 			coalesceTimer = null;
-			if (closed || subs.size === 0) return;
+			if (closed || (subs.size === 0 && obsSubs.size === 0)) return;
 			if (polling) {
 				pendingPoll = true;
 			} else {
@@ -496,14 +594,69 @@ export function createMetarWeatherFeed(args: {
 					if (stopped) return;
 					stopped = true;
 					subs.delete(entry);
-					const remainingIcaos = new Set([...subs].map((s) => s.spec.icao));
+					const remainingIcaos = new Set([
+						...[...subs].map((s) => s.spec.icao),
+						...[...obsSubs].map((s) => s.window.icao),
+					]);
 					for (const icao of [...knownIcaos]) {
 						if (!remainingIcaos.has(icao)) {
 							knownIcaos.delete(icao);
 							polledIcaos.delete(icao);
 						}
 					}
-					if (subs.size === 0) {
+					if (subs.size === 0 && obsSubs.size === 0) {
+						pendingPoll = false;
+						if (coalesceTimer !== null) {
+							clearTimeout(coalesceTimer);
+							coalesceTimer = null;
+						}
+						if (timer !== null) {
+							clearInterval(timer);
+							timer = null;
+						}
+					}
+				},
+			};
+		},
+		registerObservations(window, onUpdate) {
+			const entry: ObsSubEntry = {
+				window,
+				key: obsCacheKey(window),
+				onUpdate,
+			};
+			obsSubs.add(entry);
+			ensureTimer();
+			if (!knownIcaos.has(window.icao)) {
+				knownIcaos.add(window.icao);
+				scheduleImmediatePoll();
+			}
+			let stopped = false;
+			return {
+				current() {
+					const list = obsListMap.get(entry.key);
+					if (list === undefined) return null;
+					const src = obsSourceMap.get(entry.key);
+					return {
+						metarObs: list,
+						receiptAtMs: obsReceiptAtMsMap.get(entry.key) ?? null,
+						...(src !== undefined ? { source: src } : {}),
+					};
+				},
+				stop() {
+					if (stopped) return;
+					stopped = true;
+					obsSubs.delete(entry);
+					const remainingIcaos = new Set([
+						...[...subs].map((s) => s.spec.icao),
+						...[...obsSubs].map((s) => s.window.icao),
+					]);
+					for (const icao of [...knownIcaos]) {
+						if (!remainingIcaos.has(icao)) {
+							knownIcaos.delete(icao);
+							polledIcaos.delete(icao);
+						}
+					}
+					if (subs.size === 0 && obsSubs.size === 0) {
 						pendingPoll = false;
 						if (coalesceTimer !== null) {
 							clearTimeout(coalesceTimer);
@@ -530,6 +683,7 @@ export function createMetarWeatherFeed(args: {
 				timer = null;
 			}
 			subs.clear();
+			obsSubs.clear();
 			knownIcaos.clear();
 			polledIcaos.clear();
 		},

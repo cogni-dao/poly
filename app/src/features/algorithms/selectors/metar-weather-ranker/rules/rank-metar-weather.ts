@@ -348,6 +348,24 @@ function scoreCandidate(
 	);
 }
 
+function canonicalSerialize(value: unknown): string {
+	if (value === null || typeof value !== "object") {
+		return JSON.stringify(value) ?? "undefined";
+	}
+	if (Array.isArray(value)) {
+		return `[${value.map((item) => canonicalSerialize(item)).join(",")}]`;
+	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record).sort(compareStrings);
+	const pairs: string[] = [];
+	for (const key of keys) {
+		const v = record[key];
+		if (v === undefined) continue;
+		pairs.push(`${JSON.stringify(key)}:${canonicalSerialize(v)}`);
+	}
+	return `{${pairs.join(",")}}`;
+}
+
 /**
  * Pure selector ranking one complete Polymarket daily airport-METAR weather
  * universe snapshot. Output bytes are invariant to input array ordering.
@@ -370,7 +388,7 @@ export function rankMetarWeatherMarkets(
 
 	// Canonicalize and deduplicate by conditionId so permutation order never shifts output.
 	const canonical = request.markets
-		.map((market) => ({ market, key: JSON.stringify(market) }))
+		.map((market) => ({ market, key: canonicalSerialize(market) }))
 		.sort(
 			(a, b) =>
 				compareStrings(a.market.conditionId, b.market.conditionId) ||

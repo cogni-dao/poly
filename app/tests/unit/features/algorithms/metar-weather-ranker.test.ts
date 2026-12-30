@@ -223,6 +223,42 @@ describe("metar-weather-ranker/v1", () => {
 		expect(r1.ranked.map((r) => r.conditionId)).toEqual(["c-1", "c-3", "c-2"]);
 		expect(r1.live).toEqual(["c-1", "c-3"]);
 		expect(r1.paper).toEqual(["c-2"]);
+
+		// Nit #5: duplicate conditionId tie-break is invariant to object key insertion order.
+		const dupA = makeCandidate({
+			conditionId: "c-dup",
+			eventId: "ev-d",
+			liquidityUsd: 1_000,
+		});
+		const dupB = makeCandidate({
+			conditionId: "c-dup",
+			eventId: "ev-d",
+			liquidityUsd: 2_000,
+		});
+		const dupBPermuted: typeof dupB = {
+			spreadCents: dupB.spreadCents,
+			liquidityUsd: dupB.liquidityUsd,
+			dayEndUtcMs: dupB.dayEndUtcMs,
+			acceptingOrders: dupB.acceptingOrders,
+			closed: dupB.closed,
+			minOrderShares: dupB.minOrderShares,
+			tickSize: dupB.tickSize,
+			noTokenId: dupB.noTokenId,
+			yesTokenId: dupB.yesTokenId,
+			bracketMaxInclusive: dupB.bracketMaxInclusive,
+			bracketMinInclusive: dupB.bracketMinInclusive,
+			unit: dupB.unit,
+			bracketLabel: dupB.bracketLabel,
+			stationIcao: dupB.stationIcao,
+			eventSlug: dupB.eventSlug,
+			eventId: dupB.eventId,
+			conditionId: dupB.conditionId,
+		};
+		const d1 = rankMetarWeatherMarkets(makeRequest({ markets: [dupA, dupB] }));
+		const d2 = rankMetarWeatherMarkets(
+			makeRequest({ markets: [dupBPermuted, dupA] }),
+		);
+		expect(JSON.stringify(d1)).toBe(JSON.stringify(d2));
 	});
 
 	it("resolves version safely via Object.hasOwn and preserves existing family digests (ABSENT_IS_OLD)", () => {

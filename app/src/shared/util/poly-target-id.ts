@@ -31,7 +31,10 @@ export function marketMakerTargetId(conditionId: string): string {
  * and never collides with a wallet-derived id.
  */
 export function lateSettleTargetId(levelKey: string): string {
-	return uuidv5(`poly.late-settle:level:${levelKey}`, POLY_TARGET_WALLET_NAMESPACE);
+	return uuidv5(
+		`poly.late-settle:level:${levelKey}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
 }
 
 /**
@@ -42,6 +45,18 @@ export function lateSettleTargetId(levelKey: string): string {
 export function rewardsMakerTargetId(conditionId: string): string {
 	return uuidv5(
 		`poly.rewards-maker:${conditionId.toLowerCase()}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
+}
+
+/**
+ * Ledger `target_id` of the METAR post-observation lock family (story.5073).
+ * Disjoint from `marketMakerTargetId` and `rewardsMakerTargetId` so families
+ * never collide under `one_open_per_market_token`.
+ */
+export function metarLockTargetId(conditionId: string): string {
+	return uuidv5(
+		`poly.metar-lock:${conditionId.toLowerCase()}`,
 		POLY_TARGET_WALLET_NAMESPACE,
 	);
 }

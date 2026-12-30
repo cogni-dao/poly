@@ -3361,7 +3361,10 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				if (lineage?.algorithm_id === "poly.market-maker.two-sided") {
 					return /^[a-f0-9]{40}$/.test(raw) ? raw : undefined;
 				}
-				if (lineage?.algorithm_id === "poly.rewards-maker") {
+				if (
+					lineage?.algorithm_id === "poly.rewards-maker" ||
+					lineage?.algorithm_id === "poly.metar-lock"
+				) {
 					return SHA256_TEXT.test(raw) ? raw : undefined;
 				}
 				return /^(?:[a-f0-9]{40}|sha256:[a-f0-9]{64})$/.test(raw)
@@ -5414,7 +5417,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
 						// task.1791071063, task.1791071339: late-settle and rewards-maker bids rest across
 						// hours; each runtime owns its own cancel and orphan recovery, not the 2-minute TTL.
-						sql`(${polyCopyTradeFills.algorithmId} IS NULL OR ${polyCopyTradeFills.algorithmId} NOT IN ('poly.late-settle', 'poly.rewards-maker'))`,
+						// task.1791071063, task.1791071339, story.5073: late-settle, rewards-maker, and metar-lock manage their own hold/orphan sweeps.
+						sql`(${polyCopyTradeFills.algorithmId} IS NULL OR ${polyCopyTradeFills.algorithmId} NOT IN ('poly.late-settle', 'poly.rewards-maker', 'poly.metar-lock'))`,
 						unresolvedOrder,
 						lt(
 							polyCopyTradeFills.createdAt,

@@ -559,8 +559,12 @@ describe("metar-lock contract, split/join, schema strictness, trace, and naming"
 		);
 		expect(METAR_LOCK_CONTROL).toMatchObject({
 			family: "metar-lock",
-			controlSurface: "planner_only",
-			supportsAccountWrite: false,
+			controlSurface: "account_algorithm_control",
+			capabilityIds: [
+				"poly.account.algorithms.v1",
+				"poly.account.algorithms-apply.v1",
+			],
+			supportsAccountWrite: true,
 		});
 		expect(METAR_LOCK_PLANNER_DIGEST).toMatch(/^sha256:[a-f0-9]{64}$/);
 	});
@@ -666,6 +670,70 @@ describe("metar-lock contract, split/join, schema strictness, trace, and naming"
 		];
 		for (const file of dirFiles) {
 			expect(file).not.toMatch(bannedRe);
+		}
+	});
+
+	it("handles Slice 1 review nits: future obs block, same-timestamp SPECI tie-break, post-floor minEntryPrice, and stationUtcOffsetMin bounds", () => {
+		// Nit #1: future obs fails closed before deriveMetarLockState even with openOrders.
+		const futureObs = planMetarLockOrders({
+			input: makeBaseInput({
+				openOrders: [
+					{
+						orderId: "ord-1",
+						tokenId: "no-token-1",
+						side: "BUY",
+						price: 0.9,
+						shares: 10,
+						placedAtMs: BASE_NOW_MS - 1_000,
+					},
+				],
+				metarObs: [
+					...makePostPeakObs({}),
+					{ obsAtMs: BASE_NOW_MS + 60_000, tempC: 10, isSpeci: false },
+				],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(futureObs.status).toBe("blocked");
+		expect(futureObs.reason).toBe("stale_metar_fact");
+		expect(futureObs.diagnostics.detail).toBe("future_metar_obs");
+
+		// Nit #2: same-obsAtMs SPECI + routine sorts SPECI last -> fail-safe speci_ignored.
+		const sameTs = BASE_NOW_MS - 2 * 60_000;
+		const tiedSpeci = planMetarLockOrders({
+			input: makeBaseInput({
+				metarObs: [
+					{ obsAtMs: sameTs - 3 * 3_600_000, tempC: 7, isSpeci: false },
+					{ obsAtMs: sameTs, tempC: 4, isSpeci: false },
+					{ obsAtMs: sameTs, tempC: 4.1, isSpeci: true },
+				],
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(tiedSpeci.status).toBe("skipped");
+		expect(tiedSpeci.diagnostics.detail).toBe("speci_ignored");
+
+		// Nit #3: off-tick bestBid above minEntryPrice whose floored tick falls below minEntryPrice skips.
+		const flooredBelowMin = planMetarLockOrders({
+			input: makeBaseInput({
+				tickSize: 0.01,
+				noBook: { bestBid: 0.875, bestAsk: 0.92 },
+			}),
+			config: { ...DEFAULT_METAR_LOCK_CONFIG, minEntryPrice: 0.872 },
+		});
+		expect(flooredBelowMin.status).toBe("skipped");
+		expect(flooredBelowMin.reason).toBe("price_below_crowd_floor");
+		expect(flooredBelowMin.diagnostics.limitPrice).toBe(0.87);
+
+		// Nit #6: direct planner call rejects non-integer or out-of-range stationUtcOffsetMin.
+		for (const badOffset of [60.5, -721, 841]) {
+			const res = planMetarLockOrders({
+				input: makeBaseInput({ stationUtcOffsetMin: badOffset }),
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			});
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.diagnostics.detail).toBe("invalid_clock_or_offset");
 		}
 	});
 });

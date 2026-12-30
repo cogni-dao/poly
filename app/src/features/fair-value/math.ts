@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/fair-value/math`
+ * Purpose: Pure closed-form probability, distribution, SVI Breeden-Litzenberger,
+ *   Gatheral-Jacquier Durrleman butterfly-free guard, and power-law devigging math.
+ * Scope: Zero I/O, zero `node:*`, zero clocks, zero randomness, zero external imports.
+ * References:
+ *   - Abramowitz & Stegun (1964) 26.2.17 (`normCdf`)
+ *   - Acklam (2003) rational inverse normal approximation (`normInv`)
+ *   - Lee (2004) moment formula & Gatheral-Jacquier (2014) Corollary 4.1 (`b*(1+|rho|) <= 2`)
+ *   - Gatheral (2004) raw SVI & Breeden-Litzenberger (1978) digital extraction
+ * Side-effects: none.
+ * Links: work/items/story.5074, https://poly.cognidao.org/knowledge/fair-value-models
+ * @public
+ */
+
+export const EPS = 1e-9;
+export const SVI_STENCIL_STEP = 0.01;
+
+const INV_SQRT_2PI = 0.3989422804014327;
+const LOG_2PI = Math.log(2 * Math.PI);
+
+export interface SviSliceParams {
+	readonly a: number;
+	readonly b: number;
+	readonly rho: number;
+	readonly m: number;
+	readonly sigma: number;
+}
+
+export type SviDigitalResult =
+	| {
+			readonly ok: true;
+			readonly prob: number;
+			readonly totalVariance: number;
+			readonly durrlemanG: number;
+			readonly wingMomentSlope: number;
+	  }
+	| {
+			readonly ok: false;
+			readonly detail: string;
+	  };
+
+export function clampProb(value: number, min = 0, max = 1): number {
+	if (!Number.isFinite(value)) return 0.5;
+	const clamped = Math.min(max, Math.max(min, value));
+	return clamped === 0 ? 0 : clamped;
+}
+
+export function logit(p: number, clipEps = 1e-6): number {
+	const safeEps = Math.min(0.49, Math.max(1e-12, clipEps));
+	const clipped = clampProb(p, safeEps, 1 - safeEps);
+	return Math.log(clipped / (1 - clipped));
+}
+
+export function sigmoid(x: number): number {
+	if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
+	if (x >= 0) {
+		const e = Math.exp(-x);
+		return 1 / (1 + e);
+	}
+	const e = Math.exp(x);
+	return e / (1 + e);
+}
+
+/** Standard normal PDF. */
+export function normPdf(x: number): number {
+	if (!Number.isFinite(x)) return 0;
+	return INV_SQRT_2PI * Math.exp(-0.5 * x * x);
+}
+
+/** Standard normal CDF (Abramowitz & Stegun 26.2.17, max abs error < 7.5e-8). */
+export function normCdf(x: number): number {
+	if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
+	const t = 1 / (1 + 0.2316419 * Math.abs(x));
+	const d = INV_SQRT_2PI * Math.exp(-0.5 * x * x);
+	const p =
+		d *
+		t *
+		(0.31938153 +
+			t *
+				(-0.356563782 +
+					t * (1.781477937 + t * (-1.821255978 + 1.330274429 * t))));
+	return x >= 0 ? 1 - p : p;
+}
+
+/** Inverse standard normal CDF (Acklam rational approximation, max error < 1.15e-9). */
+export function normInv(p: number): number {
+	if (p <= 0) return Number.NEGATIVE_INFINITY;
+	if (p >= 1) return Number.POSITIVE_INFINITY;
+	const a = [
+		-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269,
+		-30.66479806614716, 2.506628277459239,
+	] as const;
+	const b = [
+		-54.47609879822406, 161.5858368580409, -155.6989798598866,
+		66.80131188771972, -13.28068155288572,
+	] as const;
+	const c = [
+		-0.007784894002430293, -0.3223964580411365, -2.400758277161838,
+		-2.549732539343734, 4.374664141464968, 2.938163982698783,
+	] as const;
+	const d = [
+		0.007784695709041462, 0.3224671290700398, 2.445134137142996,
+		3.754408661907416,
+	] as const;
+	const pLow = 0.02425;
+	if (p < pLow) {
+		const q = Math.sqrt(-2 * Math.log(p));
+		return (
+			(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+			((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+		);
+	}
+	if (p > 1 - pLow) {
+		return -normInv(1 - p);
+	}
+	const q = p - 0.5;
+	const r = q * q;
+	return (
+		((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) *
+			q) /
+		(((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+	);
+}
+
+/** Unit-variance Student-t (nu=3) CDF evaluated at standardized z. */
+export function studentT3Cdf(z: number): number {
+	if (!Number.isFinite(z)) return z > 0 ? 1 : 0;
+	return 0.5 + (1 / Math.PI) * (z / (1 + z * z) + Math.atan(z));
+}
+
+/** Zero-drift digital probability P(S_T > K) or P(S_T < K). */
+export function digitalAboveProb(
+	spot: number,
+	strike: number,
+	sigmaAnn: number,
+	tYears: number,
+	direction: "above" | "below",
+	useT3 = false,
+): number {
+	if (spot <= 0 || strike <= 0 || sigmaAnn <= 0 || tYears <= 0) return 0.5;
+	const vt = sigmaAnn * Math.sqrt(tYears);
+	const d2 =
+		(Math.log(spot / strike) - 0.5 * sigmaAnn * sigmaAnn * tYears) / vt;
+	const pAbove = clampProb(useT3 ? studentT3Cdf(d2) : normCdf(d2));
+	return direction === "above" ? pAbove : 1 - pAbove;
+}
+
+/** Zero-drift digital bucket probability P(lowStrike <= S_T <= highStrike). */
+export function digitalBucketProb(
+	spot: number,
+	lowStrike: number,
+	highStrike: number,
+	sigmaAnn: number,
+	tYears: number,
+	useT3 = false,
+): number {
+	if (
+		spot <= 0 ||
+		lowStrike <= 0 ||
+		highStrike <= lowStrike ||
+		sigmaAnn <= 0 ||
+		tYears <= 0
+	) {
+		return 0;
+	}
+	const pAboveLow = digitalAboveProb(
+		spot,
+		lowStrike,
+		sigmaAnn,
+		tYears,
+		"above",
+		useT3,
+	);
+	const pAboveHigh = digitalAboveProb(
+		spot,
+		highStrike,
+		sigmaAnn,
+		tYears,
+		"above",
+		useT3,
+	);
+	return clampProb(pAboveLow - pAboveHigh);
+}
+
+/** Zero-drift Brownian reflection one-touch probability. */
+export function oneTouchReflectionProb(
+	spot: number,
+	barrier: number,
+	sigmaAnn: number,
+	tYears: number,
+	useT3 = false,
+): number {
+	if (spot <= 0 || barrier <= 0 || sigmaAnn <= 0 || tYears <= 0) return 0;
+	if (spot === barrier) return 1;
+	const d = Math.abs(Math.log(barrier / spot));
+	const vt = sigmaAnn * Math.sqrt(tYears);
+	const cdf = useT3 ? studentT3Cdf : normCdf;
+	return clampProb(2 * (1 - cdf(d / vt)));
+}
+
+function expScaledNormCdf(scale: number, z: number): number {
+	if (z >= -8) {
+		if (scale > 700) return 1;
+		return Math.exp(scale) * normCdf(z);
+	}
+	const absZ = Math.abs(z);
+	const logApprox = scale - 0.5 * z * z - Math.log(absZ) - 0.5 * LOG_2PI;
+	if (logApprox < -700) return 0;
+	if (logApprox > 0) return 1;
+	return Math.exp(logApprox);
+}
+
+/** Exact asymmetric GBM martingale (r=0, m=-0.5*sigma^2) one-touch probability. */
+export function oneTouchGbmProb(
+	spot: number,
+	barrier: number,
+	sigmaAnn: number,
+	tYears: number,
+	touchDir: "up" | "down",
+): number {
+	if (spot <= 0 || barrier <= 0 || sigmaAnn <= 0 || tYears <= 0) return 0;
+	if (touchDir === "up" && spot >= barrier) return 1;
+	if (touchDir === "down" && spot <= barrier) return 1;
+	const vt = sigmaAnn * Math.sqrt(tYears);
+	const halfSig2T = 0.5 * sigmaAnn * sigmaAnn * tYears;
+	if (touchDir === "up") {
+		const b = Math.log(barrier / spot);
+		return clampProb(
+			normCdf((-b - halfSig2T) / vt) +
+				expScaledNormCdf(-b, (-b + halfSig2T) / vt),
+		);
+	}
+	const a = Math.log(spot / barrier);
+	return clampProb(
+		normCdf((-a + halfSig2T) / vt) + expScaledNormCdf(a, (-a - halfSig2T) / vt),
+	);
+}
+
+/** Global minimum total variance at the raw SVI vertex. */
+export function sviVertexMinVariance(params: SviSliceParams): number {
+	const disc = 1 - params.rho * params.rho;
+	if (disc <= 0) return Number.NaN;
+	return params.a + params.b * params.sigma * Math.sqrt(disc);
+}
+
+/** Raw SVI total implied variance w(k) = a + b*(rho*(k-m) + sqrt((k-m)^2 + sigma^2)). */
+export function sviTotalVariance(k: number, params: SviSliceParams): number {
+	const dk = k - params.m;
+	return (
+		params.a +
+		params.b *
+			(params.rho * dk + Math.sqrt(dk * dk + params.sigma * params.sigma))
+	);
+}
+
+/** First derivative dw/dk of raw SVI total variance. */
+export function sviTotalVarianceDerivative(
+	k: number,
+	params: SviSliceParams,
+): number {
+	const dk = k - params.m;
+	const denom = Math.sqrt(dk * dk + params.sigma * params.sigma);
+	return params.b * (params.rho + dk / denom);
+}
+
+/** Second derivative d^2w/dk^2 of raw SVI total variance. */
+export function sviTotalVarianceSecondDerivative(
+	k: number,
+	params: SviSliceParams,
+): number {
+	const dk = k - params.m;
+	const base = dk * dk + params.sigma * params.sigma;
+	return (params.b * params.sigma * params.sigma) / (base * Math.sqrt(base));
+}
+
+/** Gatheral-Jacquier (2014) Durrleman density function g(k); butterfly-free requires g(k) >= 0. */
+export function sviDurrlemanG(k: number, params: SviSliceParams): number {
+	const w = sviTotalVariance(k, params);
+	if (!Number.isFinite(w) || w <= 0) return Number.NEGATIVE_INFINITY;
+	const wp = sviTotalVarianceDerivative(k, params);
+	const wpp = sviTotalVarianceSecondDerivative(k, params);
+	const term1 = 1 - (k * wp) / (2 * w);
+	return term1 * term1 - wp * wp * 0.25 * (1 / w + 0.25) + 0.5 * wpp;
+}
+
+/** Normalized forward Black-76 call price C(k)/F = Phi(d1) - e^k Phi(d2). */
+export function sviBlack76CallNormalized(
+	k: number,
+	params: SviSliceParams,
+): number | null {
+	const w = sviTotalVariance(k, params);
+	if (!Number.isFinite(w) || w <= 0) return null;
+	const sqW = Math.sqrt(w);
+	const d1 = -k / sqW + 0.5 * sqW;
+	const d2 = d1 - sqW;
+	return normCdf(d1) - Math.exp(k) * normCdf(d2);
+}
+
+/**
+ * Exact Breeden-Litzenberger digital P(S_T > K) extracted from a raw SVI slice,
+ * guarded by parameter finiteness, Lee (2004) / Gatheral-Jacquier (2014) Cor. 4.1
+ * wing bound `b*(1+|rho|) <= 2`, global vertex positivity `wMin > 0`, and
+ * Durrleman `g(k) >= minDurrlemanG` on stencil `[k - 0.01, k, k + 0.01]`.
+ */
+export function sviBreedenLitzenbergerAboveProb(
+	k: number,
+	params: SviSliceParams,
+	minDurrlemanG = 0,
+): SviDigitalResult {
+	if (
+		!Number.isFinite(k) ||
+		!Number.isFinite(params.a) ||
+		!Number.isFinite(params.b) ||
+		!Number.isFinite(params.rho) ||
+		!Number.isFinite(params.m) ||
+		!Number.isFinite(params.sigma) ||
+		!Number.isFinite(minDurrlemanG)
+	) {
+		return { ok: false, detail: "svi_non_finite_param" };
+	}
+	if (params.b < 0 || Math.abs(params.rho) >= 1 || params.sigma <= 0) {
+		return { ok: false, detail: "svi_invalid_domain" };
+	}
+	const wingMomentSlope = params.b * (1 + Math.abs(params.rho));
+	if (wingMomentSlope > 2 + EPS) {
+		return { ok: false, detail: "svi_lee_wing_bound_exceeded" };
+	}
+	const wMin = sviVertexMinVariance(params);
+	if (!Number.isFinite(wMin) || wMin <= 0) {
+		return { ok: false, detail: "svi_vertex_non_positive_variance" };
+	}
+
+	let gCenter = Number.NEGATIVE_INFINITY;
+	for (const offset of [-SVI_STENCIL_STEP, 0, SVI_STENCIL_STEP]) {
+		const ks = k + offset;
+		const ws = sviTotalVariance(ks, params);
+		if (!Number.isFinite(ws) || ws <= 0) {
+			return { ok: false, detail: "svi_non_positive_stencil_variance" };
+		}
+		const gs = sviDurrlemanG(ks, params);
+		if (!Number.isFinite(gs) || gs < minDurrlemanG) {
+			return { ok: false, detail: "svi_durrleman_butterfly_violation" };
+		}
+		if (offset === 0) gCenter = gs;
+	}
+
+	const w = sviTotalVariance(k, params);
+	const wp = sviTotalVarianceDerivative(k, params);
+	const sqW = Math.sqrt(w);
+	const d2 = -k / sqW - 0.5 * sqW;
+	const pAbove = normCdf(d2) - (normPdf(d2) * wp) / (2 * sqW);
+	if (!Number.isFinite(pAbove) || pAbove < -EPS || pAbove > 1 + EPS) {
+		return { ok: false, detail: "svi_bl_probability_out_of_bounds" };
+	}
+	return {
+		ok: true,
+		prob: clampProb(pAbove),
+		totalVariance: w,
+		durrlemanG: gCenter,
+		wingMomentSlope,
+	};
+}
+
+/**
+ * Solve unique power-law devig exponent `k > 0` satisfying `sum(m_j^k) = 1`
+ * for `n >= 2` strictly interior probabilities `m_j in (0, 1)`.
+ * Uses dynamic bracketing followed by 64-iteration bisection.
+ */
+export function solvePowerDevigExponent(
+	probs: readonly number[],
+): number | null {
+	if (probs.length < 2) return null;
+	for (const p of probs) {
+		if (!Number.isFinite(p) || p <= 0 || p >= 1) return null;
+	}
+	const residual = (k: number): number => {
+		let sum = 0;
+		for (const p of probs) sum += p ** k;
+		return sum - 1;
+	};
+	const f1 = residual(1);
+	if (Math.abs(f1) <= 1e-13) return 1;
+	let lo = 1;
+	let hi = 1;
+	if (f1 > 0) {
+		for (let i = 0; i < 64 && residual(hi) > 0; i += 1) {
+			hi *= 2;
+		}
+		if (residual(hi) > 0) return null;
+	} else {
+		for (let i = 0; i < 64 && residual(lo) < 0; i += 1) {
+			lo *= 0.5;
+		}
+		if (residual(lo) < 0) return null;
+	}
+	for (let i = 0; i < 64; i += 1) {
+		const mid = 0.5 * (lo + hi);
+		const fMid = residual(mid);
+		if (Math.abs(fMid) <= 1e-13 || hi - lo <= 1e-13) return mid;
+		if (fMid > 0) lo = mid;
+		else hi = mid;
+	}
+	return 0.5 * (lo + hi);
+}

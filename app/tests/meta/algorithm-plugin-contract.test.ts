@@ -725,8 +725,12 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		});
 		expect(getAlgorithmControlDescriptor("poly.metar-lock")).toMatchObject({
 			family: "metar-lock",
-			controlSurface: "planner_only",
-			supportsAccountWrite: false,
+			controlSurface: "account_algorithm_control",
+			capabilityIds: [
+				"poly.account.algorithms.v1",
+				"poly.account.algorithms-apply.v1",
+			],
+			supportsAccountWrite: true,
 		});
 	});
 
@@ -786,6 +790,14 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				const file = path.join(familyDir, pureEntry);
 				const src = readFileSync(file, "utf8");
 				expect(findPureModuleViolations(file, src), file).toEqual([]);
+			}
+			const reasonClassesFile = path.join(familyDir, "reason-classes.ts");
+			if (existsSync(reasonClassesFile)) {
+				const src = readFileSync(reasonClassesFile, "utf8");
+				expect(
+					findPureModuleViolations(reasonClassesFile, src),
+					reasonClassesFile,
+				).toEqual([]);
 			}
 			const traceFile = path.join(familyDir, "market-trace.ts");
 			const hasTraceProjector = Object.values(
