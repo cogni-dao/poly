@@ -25,12 +25,18 @@ import {
 	tradeThroughFillShares,
 } from "./negrisk-multiday-replay";
 import {
+	applyShadowFill,
 	auditClauseEquivalence,
+	type CrossEventCandidate,
 	computeParityMetrics,
+	computeShadowReconError,
 	computeTakerFee,
+	evaluatePairDirection,
 	type NormalizedBook,
 	type ParsedBinaryMilestone,
 	type ParsedNegRiskEvent,
+	type ShadowBookState,
+	type ShadowFillLedgerEntry,
 	snapToTick,
 	sortedQuantile,
 } from "./negrisk-surface-matcher";
@@ -263,6 +269,183 @@ describe("negrisk-surface-matcher math", () => {
 		assert.equal(res.status, "CLAUSE_MISMATCH");
 		assert.ok(res.reasons.some((r) => r.includes("timezone")));
 		assert.ok(res.reasons.some((r) => r.includes("domain")));
+	});
+
+	it("evaluates Dir A and Dir B parity with polarityNegated and per-market tickSize", () => {
+		const makeShadowBook = (
+			bestBid: number,
+			bestAsk: number,
+			tickSize: number,
+		): ShadowBookState => ({
+			bestBid,
+			bestAsk,
+			tickSize,
+			bids: new Map([[bestBid, 50]]),
+			asks: new Map([[bestAsk, 50]]),
+		});
+		const mkCand = (polarityNegated: boolean): CrossEventCandidate => ({
+			pairId: "p1",
+			status: "CLEAN",
+			mismatchReasons: [],
+			binary: {
+				eventSlug: "bin",
+				eventTitle: "Bin",
+				conditionId: "cb",
+				question: "Q",
+				yesTokenId: "by",
+				noTokenId: "bn",
+				polarityNegated,
+				targetDateIso: "2026-12-31",
+				endDateIso: "2026-12-31",
+				volume: 1000,
+			},
+			negRisk: {
+				eventSlug: "nr",
+				eventTitle: "NR",
+				taxonomy: "INCOMPLETE_AUGMENTED",
+				bucketCountTotal: 5,
+				coveredBuckets: [
+					{
+						conditionId: "c1",
+						groupItemTitle: "b1",
+						yesTokenId: "ny1",
+						noTokenId: "nn1",
+						bucketEndIso: "2026-12-30",
+					},
+					{
+						conditionId: "c2",
+						groupItemTitle: "b2",
+						yesTokenId: "ny2",
+						noTokenId: "nn2",
+						bucketEndIso: "2026-12-31",
+					},
+				],
+			},
+			sharedTokens: ["foo", "bar"],
+			jaccard: 0.8,
+			daysToExpiry: 2,
+		});
+		const books = new Map<string, ShadowBookState>([
+			["by", makeShadowBook(0.583, 0.623, 0.001)],
+			["bn", makeShadowBook(0.367, 0.407, 0.001)],
+			["ny1", makeShadowBook(0.256, 0.286, 0.01)],
+			["nn1", makeShadowBook(0.706, 0.746, 0.01)],
+			["ny2", makeShadowBook(0.306, 0.336, 0.01)],
+			["nn2", makeShadowBook(0.656, 0.696, 0.01)],
+		]);
+		const fd = { r: 0.01, e: 1, to: true };
+		// Normal polarity: Dir A = bn (0.367 @ 0.001 tick) + ny1 (0.25) + ny2 (0.30) = 0.917 -> +0.083
+		const dirA = evaluatePairDirection({
+			candidate: mkCand(false),
+			direction: "dirA",
+			books,
+			binFd: fd,
+			nrFds: [fd, fd],
+		});
+		assert.equal(dirA.valid, true);
+		assert.equal(dirA.payoff, 1);
+		assert.equal(dirA.binTokenId, "bn");
+		assert.ok(Math.abs(dirA.edgeBidBid - (1 - 0.917)) < 1e-6);
+
+		// Normal polarity: Dir B = by (0.583 @ 0.001 tick) + nn1 (0.70) + nn2 (0.65) = 1.933 -> +0.067
+		// Widest spread is bn/by/nn1/nn2 tied at 0.04 -> first widest is by with tickSize 0.001
+		const dirB = evaluatePairDirection({
+			candidate: mkCand(false),
+			direction: "dirB",
+			books,
+			binFd: fd,
+			nrFds: [fd, fd],
+		});
+		assert.equal(dirB.valid, true);
+		assert.equal(dirB.payoff, 2);
+		assert.equal(dirB.binTokenId, "by");
+		assert.equal(dirB.widestTokenId, "by");
+		assert.equal(dirB.widestTickSize, 0.001);
+		assert.equal(dirB.widestBid, 0.583);
+		assert.ok(Math.abs(dirB.edgeBidBid - (2 - 1.933)) < 1e-6);
+		assert.ok(dirB.estTakerUnwindFee > 0);
+
+		// Negated polarity swaps bin leg for Dir A and Dir B
+		const dirBNeg = evaluatePairDirection({
+			candidate: mkCand(true),
+			direction: "dirB",
+			books,
+			binFd: fd,
+			nrFds: [fd, fd],
+		});
+		assert.equal(dirBNeg.binTokenId, "bn");
+
+		// One-sided dead NO leg (bestAsk=null) still computes bid-bid edge without selecting dead leg as widest
+		books.set("nn2", {
+			bestBid: 0.999,
+			bestAsk: null,
+			tickSize: 0.001,
+			bids: new Map([[0.999, 100]]),
+			asks: new Map(),
+		});
+		const oneSided = evaluatePairDirection({
+			candidate: mkCand(false),
+			direction: "dirB",
+			books,
+			binFd: fd,
+			nrFds: [fd, fd],
+		});
+		assert.equal(oneSided.valid, true);
+		assert.notEqual(oneSided.widestTokenId, "nn2");
+		assert.ok(oneSided.widestTokenId !== null);
+
+		// Missing bestBid returns valid=false
+		books.delete("nn2");
+		const miss = evaluatePairDirection({
+			candidate: mkCand(false),
+			direction: "dirB",
+			books,
+			binFd: fd,
+			nrFds: [fd, fd],
+		});
+		assert.equal(miss.valid, false);
+	});
+
+	it("accumulates repeat shadow fills additively with zero cash conservation drift", () => {
+		const startCash = 1000;
+		const state = {
+			cash: startCash,
+			inventory: new Map<string, number>(),
+			pairLegLedger: new Map<string, Map<string, ShadowFillLedgerEntry>>(),
+		};
+		applyShadowFill(state, {
+			pairKey: "dirB:p1",
+			tokenId: "nn1",
+			price: 0.42,
+			shares: 5,
+		});
+		applyShadowFill(state, {
+			pairKey: "dirB:p1",
+			tokenId: "nn1",
+			price: 0.41,
+			shares: 10,
+		});
+		applyShadowFill(state, {
+			pairKey: "dirB:p1",
+			tokenId: "nn1",
+			price: 0.405,
+			shares: 4,
+		});
+		const entry = state.pairLegLedger.get("dirB:p1")?.get("nn1");
+		assert.ok(entry);
+		assert.equal(entry.fillCount, 3);
+		assert.equal(entry.totalShares, 19);
+		assert.equal(state.inventory.get("nn1"), 19);
+		const expectedCost = 5 * 0.42 + 10 * 0.41 + 4 * 0.405;
+		assert.ok(Math.abs(entry.totalCost - expectedCost) < 1e-9);
+		const recon = computeShadowReconError(
+			startCash,
+			state.cash,
+			state.pairLegLedger,
+			0,
+		);
+		assert.ok(Math.abs(recon.invCost - expectedCost) < 1e-9);
+		assert.ok(recon.reconMaxErr < 1e-9);
 	});
 });
 
