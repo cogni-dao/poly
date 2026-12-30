@@ -58,6 +58,7 @@ export const ALL_SLICES: readonly SliceId[] = [
 export type PrimaryLossTerm =
 	| "T3_INSTANT_TOX"
 	| "T4_MACRO_DRIFT"
+	| "T5_FEES"
 	| "T1_SPREAD_PICKOFF"
 	| "NO_LOSS_OR_ZERO_FILLS";
 
@@ -241,8 +242,14 @@ export interface ArmSliceMetrics {
 	readonly eventWins: number;
 	readonly eventMeanUsd: number;
 	readonly eventSeUsd: number;
+	readonly settledEventCount: number;
+	readonly settledEventWins: number;
+	readonly settledEventMeanUsd: number;
+	readonly settledEventSeUsd: number;
 	readonly tEv: number | null;
 	readonly exTop3Usd: number;
+	readonly mtmTEv: number | null;
+	readonly mtmExTop3Usd: number;
 	readonly eventNetsBySlug: Readonly<Record<string, number>>;
 	readonly settledEventNetsBySlug: Readonly<Record<string, number>>;
 }
@@ -421,12 +428,22 @@ export function canonicalEventSlug(slug: string): string {
 
 /** Hard fail-closed lockbox hygiene guard (`preview/cd7425ab858c` 100% untouched). */
 export function assertNonLockboxRun(run: RawBacktestRun): void {
-	const candidates: string[] = [];
-	if (run.bootId) candidates.push(run.bootId);
-	if (run.summary?.bootId) candidates.push(run.summary.bootId);
-	if (run.manifest?.bootId) candidates.push(run.manifest.bootId);
-	for (const root of run.summary?.roots ?? []) {
-		candidates.push(root.root);
+	const rawCandidates: (string | null | undefined)[] = [
+		run.bootId,
+		run.envPrefix,
+		run.summary?.bootId,
+		run.summary?.envPrefix,
+		run.manifest?.bootId,
+		run.manifest?.envPrefix,
+		...(run.summary?.roots ?? []).map((r) => r.root),
+	];
+	const candidates = rawCandidates
+		.map((s) => (typeof s === "string" ? s.trim() : ""))
+		.filter((s) => s.length > 0);
+	if (candidates.length === 0) {
+		throw new Error(
+			`LOCKBOX_VIOLATION: run ${run.runId} has no boot/root/envPrefix provenance to verify lockbox exclusion`,
+		);
 	}
 	for (const raw of candidates) {
 		const lower = raw.toLowerCase();
@@ -443,6 +460,30 @@ export function assertNonLockboxRun(run: RawBacktestRun): void {
 		throw new Error(
 			`LOCKBOX_VIOLATION: run ${run.runId} used forbidden datasetSplit="${split}"`,
 		);
+	}
+}
+
+/** Fail closed unless `?include=markets,fills` hydrated every arm cleanly. */
+export function assertHydratedRun(run: RawBacktestRun): void {
+	const detailStatus = run.summary?.catalogDetailStatus;
+	const fillsStatus = run.summary?.catalogFillsStatus;
+	if (detailStatus !== "included" || fillsStatus !== "included") {
+		throw new Error(
+			`HYDRATION_VIOLATION: run ${run.runId} has catalogDetailStatus=${String(detailStatus)} catalogFillsStatus=${String(fillsStatus)} (expected both "included")`,
+		);
+	}
+	const arms = run.summary?.catalogArms;
+	if (!Array.isArray(arms) || arms.length === 0) {
+		throw new Error(
+			`HYDRATION_VIOLATION: run ${run.runId} has no summary.catalogArms`,
+		);
+	}
+	for (const arm of arms) {
+		if (!Array.isArray(arm.markets) || !Array.isArray(arm.fills)) {
+			throw new Error(
+				`HYDRATION_VIOLATION: run ${run.runId} arm "${arm.spec}" is missing hydrated markets or fills arrays`,
+			);
+		}
 	}
 }
 
@@ -588,6 +629,14 @@ export function evaluateArmSlice(params: {
 
 	for (const m of markets) {
 		if (m.settled) settledMarkets += 1;
+		if (m.fills <= 0) continue;
+		filledMarkets += 1;
+		fillsCount += m.fills;
+		if (!isFiniteNum(m.netUsdc)) {
+			unpricedFilledMarkets += 1;
+			continue;
+		}
+
 		makerRebateUsdc += isFiniteNum(m.makerRebateUsdc) ? m.makerRebateUsdc : 0;
 		const mFees = isFiniteNum(m.feesUsdc) ? m.feesUsdc : 0;
 		feesUsdc += mFees;
@@ -611,19 +660,15 @@ export function evaluateArmSlice(params: {
 		}
 		const mHeldTotal = mHeld0 + mHeld1;
 		totalHeldShares += mHeldTotal;
-		if (m.fills > 0 && mFills.length === m.fills) {
+		if (mFills.length === m.fills) {
 			inferredSellShares += Math.max(0, (mFillShares - mHeldTotal) / 2);
 		}
 
-		if (m.fills > 0) {
-			filledMarkets += 1;
-			fillsCount += m.fills;
-			matchedPairShares += Math.min(mHeld0, mHeld1);
-			unmatchedResidualShares += Math.abs(mHeld0 - mHeld1);
-			if (mHeld0 > PAIR_DUST_SHARES && mHeld1 > PAIR_DUST_SHARES) {
-				bothOutcomesMarkets += 1;
-				pairCosts.push(mHeldCost0 / mHeld0 + mHeldCost1 / mHeld1);
-			}
+		matchedPairShares += Math.min(mHeld0, mHeld1);
+		unmatchedResidualShares += Math.abs(mHeld0 - mHeld1);
+		if (mHeld0 > PAIR_DUST_SHARES && mHeld1 > PAIR_DUST_SHARES) {
+			bothOutcomesMarkets += 1;
+			pairCosts.push(mHeldCost0 / mHeld0 + mHeldCost1 / mHeld1);
 		}
 
 		let m60MktUsd = 0;
@@ -653,34 +698,28 @@ export function evaluateArmSlice(params: {
 			}
 		}
 
-		if (m.fills > 0) {
-			if (!isFiniteNum(m.netUsdc)) {
-				unpricedFilledMarkets += 1;
-				continue;
+		mtmFilledMarkets += 1;
+		mtmCostUsdc += m.costUsdc;
+		mtmNetUsdc += m.netUsdc;
+		const ev = canonicalEventSlug(m.eventSlug || m.slug);
+		eventNets.set(ev, (eventNets.get(ev) ?? 0) + m.netUsdc);
+		if (m.settled) {
+			settledFilledMarkets += 1;
+			settledCostUsdc += m.costUsdc;
+			settledNetUsdc += m.netUsdc;
+			settledEventNets.set(ev, (settledEventNets.get(ev) ?? 0) + m.netUsdc);
+		}
+		const residualAfterM60 = m.netUsdc + mFees - m60MktUsd;
+		if (allM60Present) {
+			t4MacroDriftUsd += residualAfterM60;
+			t4FullCoverageShares += mFillShares;
+			if (allM300Present) {
+				d60to300Usd += m300MktUsd - m60MktUsd;
+				d300toSettleUsd += m.netUsdc + mFees - m300MktUsd;
+				d300FullCoverageShares += mFillShares;
 			}
-			mtmFilledMarkets += 1;
-			mtmCostUsdc += m.costUsdc;
-			mtmNetUsdc += m.netUsdc;
-			const ev = canonicalEventSlug(m.eventSlug || m.slug);
-			eventNets.set(ev, (eventNets.get(ev) ?? 0) + m.netUsdc);
-			if (m.settled) {
-				settledFilledMarkets += 1;
-				settledCostUsdc += m.costUsdc;
-				settledNetUsdc += m.netUsdc;
-				settledEventNets.set(ev, (settledEventNets.get(ev) ?? 0) + m.netUsdc);
-			}
-			const residualAfterM60 = m.netUsdc + mFees - m60MktUsd;
-			if (allM60Present) {
-				t4MacroDriftUsd += residualAfterM60;
-				t4FullCoverageShares += mFillShares;
-				if (allM300Present) {
-					d60to300Usd += m300MktUsd - m60MktUsd;
-					d300toSettleUsd += m.netUsdc + mFees - m300MktUsd;
-					d300FullCoverageShares += mFillShares;
-				}
-			} else {
-				horizonIncompleteNetUsd += residualAfterM60;
-			}
+		} else {
+			horizonIncompleteNetUsd += residualAfterM60;
 		}
 	}
 
@@ -699,6 +738,7 @@ export function evaluateArmSlice(params: {
 	const m300WeightedCents =
 		m300CoverageShares > EPS ? (100 * m300Usd) / m300CoverageShares : null;
 	const eventStats = eventClusteredStats([...eventNets.values()]);
+	const settledEventStats = eventClusteredStats([...settledEventNets.values()]);
 
 	return {
 		runId,
@@ -769,8 +809,14 @@ export function evaluateArmSlice(params: {
 		eventWins: eventStats.wins,
 		eventMeanUsd: eventStats.mean,
 		eventSeUsd: eventStats.se,
-		tEv: eventStats.t,
-		exTop3Usd: eventStats.exTop3,
+		settledEventCount: settledEventStats.n,
+		settledEventWins: settledEventStats.wins,
+		settledEventMeanUsd: settledEventStats.mean,
+		settledEventSeUsd: settledEventStats.se,
+		tEv: settledEventStats.t,
+		exTop3Usd: settledEventStats.exTop3,
+		mtmTEv: eventStats.t,
+		mtmExTop3Usd: eventStats.exTop3,
 		eventNetsBySlug: Object.fromEntries(eventNets),
 		settledEventNetsBySlug: Object.fromEntries(settledEventNets),
 	};
@@ -841,14 +887,17 @@ export function diagnosePrimaryLossTerm(
 			`settledNetUsdc=${metrics.settledNetUsdc.toFixed(2)} <= 0`,
 		);
 	}
+	const settledStats = eventClusteredStats(
+		Object.values(metrics.settledEventNetsBySlug),
+	);
 	const tReq = Math.max(3, tBonfOneSided);
-	if (metrics.tEv === null || metrics.tEv < tReq) {
+	if (settledStats.t === null || settledStats.t < tReq) {
 		failedGateReasons.push(
-			`tEv=${metrics.tEv === null ? "null" : metrics.tEv.toFixed(2)} < max(3, tBonf)=${tReq.toFixed(2)}`,
+			`tEv=${settledStats.t === null ? "null" : settledStats.t.toFixed(2)} < max(3, tBonf)=${tReq.toFixed(2)}`,
 		);
 	}
-	if (metrics.exTop3Usd <= 0) {
-		failedGateReasons.push(`exTop3Usd=${metrics.exTop3Usd.toFixed(2)} <= 0`);
+	if (settledStats.exTop3 <= 0) {
+		failedGateReasons.push(`exTop3Usd=${settledStats.exTop3.toFixed(2)} <= 0`);
 	}
 	const promotionGatePass = failedGateReasons.length === 0;
 	const researchVerdict: PrimaryLossDiagnosis["researchVerdict"] =
@@ -887,7 +936,7 @@ export function diagnosePrimaryLossTerm(
 	let nextSingleLeverFix: string;
 
 	if (t5Loss > m60Loss && t5Loss > t4Loss) {
-		primaryLossTerm = "T1_SPREAD_PICKOFF";
+		primaryLossTerm = "T5_FEES";
 		rationale = `T5 fees (${metrics.t5FeesUsd.toFixed(2)} USD) dominate remaining loss.`;
 		nextSingleLeverFix =
 			"Eliminate taker fees; enforce strictly post-only maker placement.";
@@ -977,6 +1026,45 @@ export function compareStitchedVsReset(
 	};
 }
 
+function extractRunRootsAndConditions(
+	label: string,
+	run: RawBacktestRun,
+): {
+	readonly roots: readonly string[];
+	readonly conditionIds: ReadonlySet<string>;
+} {
+	const roots = [
+		...new Set(
+			(run.summary?.roots ?? [])
+				.map((r) => (typeof r.root === "string" ? r.root.trim() : ""))
+				.filter((r) => r.length > 0),
+		),
+	].sort();
+	if (roots.length === 0) {
+		throw new Error(
+			`OVERLAP_AUDIT_UNAVAILABLE: run "${label}" (${run.runId}) has no summary.roots`,
+		);
+	}
+	const arms = run.summary?.catalogArms;
+	if (!Array.isArray(arms) || arms.length === 0) {
+		throw new Error(
+			`OVERLAP_AUDIT_UNAVAILABLE: run "${label}" (${run.runId}) has no summary.catalogArms`,
+		);
+	}
+	const conditionIds = new Set<string>();
+	for (const arm of arms) {
+		if (!Array.isArray(arm.markets)) {
+			throw new Error(
+				`OVERLAP_AUDIT_UNAVAILABLE: run "${label}" (${run.runId}) arm "${arm.spec}" is missing markets`,
+			);
+		}
+		for (const m of arm.markets) {
+			conditionIds.add(m.conditionId);
+		}
+	}
+	return { roots, conditionIds };
+}
+
 /** Audit cross-run `conditionId` overlap so pooled claims never double-count markets. */
 export function auditCrossRunOverlap(
 	labeledRuns: readonly {
@@ -989,17 +1077,15 @@ export function auditCrossRunOverlap(
 	const runsByCond = new Map<string, Set<string>>();
 
 	for (const { label, run } of labeledRuns) {
-		const rootKey = (run.summary?.roots ?? [])
-			.map((r) => r.root)
-			.sort()
-			.join("+");
-		const arm0 = run.summary?.catalogArms?.[0];
-		for (const m of arm0?.markets ?? []) {
+		const { roots, conditionIds } = extractRunRootsAndConditions(label, run);
+		for (const conditionId of conditionIds) {
 			totalRunConditionPairs += 1;
-			bootConds.add(`${rootKey}:${m.conditionId}`);
-			const set = runsByCond.get(m.conditionId) ?? new Set<string>();
+			for (const root of roots) {
+				bootConds.add(`${root}:${conditionId}`);
+			}
+			const set = runsByCond.get(conditionId) ?? new Set<string>();
 			set.add(label);
-			runsByCond.set(m.conditionId, set);
+			runsByCond.set(conditionId, set);
 		}
 	}
 
@@ -1029,8 +1115,8 @@ export function auditCrossRunOverlap(
 }
 
 /**
- * Pool strictly non-overlapping `(rootKey, conditionId)` runs by `(armSpec, slice)`.
- * Fails closed (`POOL_OVERLAP_VIOLATION`) if any pooled run repeats a `(rootKey, conditionId)`.
+ * Pool strictly non-overlapping `(root, conditionId)` runs by `(armSpec, slice)`.
+ * Fails closed (`POOL_OVERLAP_VIOLATION`) if any pooled run repeats any `(root, conditionId)`.
  */
 export function poolNonOverlappingSlices(params: {
 	readonly labeledRuns: readonly {
@@ -1049,23 +1135,21 @@ export function poolNonOverlappingSlices(params: {
 	let bareConditionOverlaps = 0;
 
 	for (const { label, run } of labeledRuns) {
-		const rootKey = (run.summary?.roots ?? [])
-			.map((r) => r.root)
-			.sort()
-			.join("+");
-		const arm0 = run.summary?.catalogArms?.[0];
-		for (const m of arm0?.markets ?? []) {
-			const bk = `${rootKey}:${m.conditionId}`;
-			if (seenBootConds.has(bk)) {
-				throw new Error(
-					`POOL_OVERLAP_VIOLATION: run "${label}" duplicates (${bk}) in pooled cohort`,
-				);
+		const { roots, conditionIds } = extractRunRootsAndConditions(label, run);
+		for (const conditionId of conditionIds) {
+			for (const root of roots) {
+				const bk = `${root}:${conditionId}`;
+				if (seenBootConds.has(bk)) {
+					throw new Error(
+						`POOL_OVERLAP_VIOLATION: run "${label}" duplicates (${bk}) in pooled cohort`,
+					);
+				}
+				seenBootConds.add(bk);
 			}
-			seenBootConds.add(bk);
-			if (seenConds.has(m.conditionId)) {
+			if (seenConds.has(conditionId)) {
 				bareConditionOverlaps += 1;
 			} else {
-				seenConds.add(m.conditionId);
+				seenConds.add(conditionId);
 			}
 		}
 	}
@@ -1133,6 +1217,9 @@ export function poolNonOverlappingSlices(params: {
 		}
 
 		const evStats = eventClusteredStats([...mergedEventNets.values()]);
+		const settledEvStats = eventClusteredStats([
+			...mergedSettledEventNets.values(),
+		]);
 		const m60WeightedCents =
 			m60CoverageShares > EPS ? (100 * m60Usd) / m60CoverageShares : null;
 		const m300WeightedCents =
@@ -1217,8 +1304,14 @@ export function poolNonOverlappingSlices(params: {
 			eventWins: evStats.wins,
 			eventMeanUsd: evStats.mean,
 			eventSeUsd: evStats.se,
-			tEv: evStats.t,
-			exTop3Usd: evStats.exTop3,
+			settledEventCount: settledEvStats.n,
+			settledEventWins: settledEvStats.wins,
+			settledEventMeanUsd: settledEvStats.mean,
+			settledEventSeUsd: settledEvStats.se,
+			tEv: settledEvStats.t,
+			exTop3Usd: settledEvStats.exTop3,
+			mtmTEv: evStats.t,
+			mtmExTop3Usd: evStats.exTop3,
 			eventNetsBySlug: Object.fromEntries(mergedEventNets),
 			settledEventNetsBySlug: Object.fromEntries(mergedSettledEventNets),
 		});
@@ -1242,6 +1335,7 @@ export function buildEvaluationBundle(params: {
 	for (const { run } of labeledRuns) {
 		assertNonLockboxRun(run);
 		assertMarketIndependence(run);
+		assertHydratedRun(run);
 	}
 
 	const sliceMetrics: ArmSliceMetrics[] = [];
@@ -1506,7 +1600,7 @@ export function renderMarkdownReport(bundle: EvaluationBundle): string {
 		"## Cross-Run Overlap Audit",
 		"",
 		`- Total run-condition pairs: ${bundle.overlapAudit.totalRunConditionPairs}`,
-		`- Unique \`(roots, conditionId)\`: ${bundle.overlapAudit.uniqueBootConditions}`,
+		`- Unique \`(root, conditionId)\`: ${bundle.overlapAudit.uniqueBootConditions}`,
 		`- Unique \`conditionId\`: ${bundle.overlapAudit.uniqueConditions}`,
 		`- Overlapping \`conditionId\`s across runs: ${bundle.overlapAudit.duplicateConditionCount}`,
 		"",

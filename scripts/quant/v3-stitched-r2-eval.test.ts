@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	assertHydratedRun,
 	assertMarketIndependence,
 	assertNonLockboxRun,
 	auditCrossRunOverlap,
@@ -170,6 +171,148 @@ describe("v3-stitched-r2-eval guards", () => {
 			/MARKET_INDEPENDENCE_VIOLATION/,
 		);
 		assert.doesNotThrow(() => assertMarketIndependence(makeRun()));
+	});
+
+	it("fails closed on lockbox envPrefix and missing provenance, and requires hydrated arms", () => {
+		assert.throws(
+			() =>
+				assertNonLockboxRun(
+					makeRun({
+						bootId: null,
+						envPrefix: "preview/cd7425ab858c",
+						manifest: null,
+						summary: { ...makeRun().summary, bootId: null, roots: [] },
+					}),
+				),
+			/LOCKBOX_VIOLATION/,
+		);
+		assert.throws(
+			() =>
+				assertNonLockboxRun(
+					makeRun({
+						bootId: null,
+						manifest: { envPrefix: "preview/cd7425ab858c" },
+						summary: { ...makeRun().summary, bootId: null, roots: [] },
+					}),
+				),
+			/LOCKBOX_VIOLATION/,
+		);
+		assert.throws(
+			() =>
+				assertNonLockboxRun(
+					makeRun({
+						bootId: null,
+						manifest: null,
+						summary: {
+							...makeRun().summary,
+							bootId: null,
+							envPrefix: "preview/cd7425ab858c",
+							roots: [],
+						},
+					}),
+				),
+			/LOCKBOX_VIOLATION/,
+		);
+		assert.throws(
+			() =>
+				assertNonLockboxRun(
+					makeRun({
+						bootId: "  ",
+						envPrefix: "",
+						manifest: { bootId: null, envPrefix: null },
+						summary: {
+							...makeRun().summary,
+							bootId: "",
+							envPrefix: " ",
+							roots: [],
+						},
+					}),
+				),
+			/LOCKBOX_VIOLATION/,
+		);
+
+		const hydratedArm: RawCatalogArm = {
+			spec: "poly-maker-core",
+			hash: "h1",
+			fillsCount: 1,
+			marketsWithFills: 1,
+			settledMarkets: 1,
+			totalMarkets: 1,
+			settledNetUsdc: 1,
+			unsettledMarkets: 0,
+			markout60sMeanCents: 0,
+			markout300sMeanCents: 0,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+			markets: [makeMarket({ conditionId: "0xhh1", netUsdc: 1 })],
+			fills: [],
+		};
+		assert.throws(
+			() =>
+				assertHydratedRun(
+					makeRun({
+						summary: {
+							...makeRun().summary,
+							catalogDetailStatus: "omitted",
+							catalogArms: [hydratedArm],
+						},
+					}),
+				),
+			/HYDRATION_VIOLATION/,
+		);
+		assert.throws(
+			() =>
+				buildEvaluationBundle({
+					labeledRuns: [
+						{
+							label: "unhydrated",
+							run: makeRun({
+								summary: {
+									...makeRun().summary,
+									catalogFillsStatus: "truncated",
+									catalogArms: [hydratedArm],
+								},
+							}),
+						},
+					],
+				}),
+			/HYDRATION_VIOLATION/,
+		);
+		assert.throws(
+			() =>
+				assertHydratedRun(
+					makeRun({
+						summary: {
+							...makeRun().summary,
+							catalogArms: [],
+						},
+					}),
+				),
+			/HYDRATION_VIOLATION/,
+		);
+		const { fills: _omitFills, ...armNoFills } = hydratedArm;
+		assert.throws(
+			() =>
+				assertHydratedRun(
+					makeRun({
+						summary: {
+							...makeRun().summary,
+							catalogArms: [armNoFills],
+						},
+					}),
+				),
+			/HYDRATION_VIOLATION/,
+		);
+		assert.doesNotThrow(() =>
+			assertHydratedRun(
+				makeRun({
+					summary: {
+						...makeRun().summary,
+						catalogArms: [hydratedArm],
+					},
+				}),
+			),
+		);
 	});
 });
 
@@ -362,6 +505,83 @@ describe("exact 5-term markout decomposition and inferred SELL shares", () => {
 		assertClose(res.settledNetUsdc, 2.2, 1e-9);
 		assertClose(res.mtmNetUsdc, 1.2, 1e-9);
 		assertClose(res.makerRebateUsdc, 0.2, 1e-9);
+	});
+
+	it("excludes unpriced filled markets (netUsdc: null) before markout/fee/rebate/share accumulation", () => {
+		const mPriced = makeMarket({
+			conditionId: "0xp1",
+			eventSlug: "ev-priced",
+			fills: 1,
+			costUsdc: 2.5,
+			netUsdc: 0.5,
+			feesUsdc: 0.02,
+			makerRebateUsdc: 0.01,
+			held: [{ tokenId: "tp1", outcome: "Yes", shares: 5, costUsdc: 2.5 }],
+		});
+		const mUnpriced = makeMarket({
+			conditionId: "0xu1",
+			eventSlug: "ev-unpriced",
+			settled: false,
+			fills: 1,
+			costUsdc: 3.0,
+			valueUsdc: null,
+			netUsdc: null,
+			feesUsdc: 0.1,
+			makerRebateUsdc: 0.05,
+			held: [{ tokenId: "tu1", outcome: "Yes", shares: 6, costUsdc: 3.0 }],
+		});
+		const arm: RawCatalogArm = {
+			spec: "poly-maker-core",
+			hash: "h-unpriced",
+			fillsCount: 2,
+			marketsWithFills: 2,
+			settledMarkets: 1,
+			totalMarkets: 2,
+			settledNetUsdc: 0.5,
+			unsettledMarkets: 1,
+			markout60sMeanCents: null,
+			markout300sMeanCents: null,
+			feesUsdc: 0.12,
+			makerRebateUsdc: 0.06,
+			markets: [mPriced, mUnpriced],
+			fills: [
+				{
+					t: 1,
+					conditionId: "0xp1",
+					tokenId: "tp1",
+					price: 0.5,
+					shares: 5,
+					markout60sCents: 2,
+					markout300sCents: 4,
+				},
+				{
+					t: 2,
+					conditionId: "0xu1",
+					tokenId: "tu1",
+					price: 0.5,
+					shares: 6,
+					markout60sCents: -8,
+					markout300sCents: -10,
+				},
+			],
+		};
+
+		const res = evaluateArmSlice({
+			runId: "r-unpriced",
+			bootLabel: "b1",
+			arm,
+			slice: "ALL",
+		});
+
+		assert.equal(res.filledMarkets, 2);
+		assert.equal(res.mtmFilledMarkets, 1);
+		assert.equal(res.unpricedFilledMarkets, 1);
+		assert.ok(res.fiveTermReconErrUsd <= RECON_TOL_USD);
+		assertClose(res.totalFillShares, 5, 1e-9);
+		assertClose(res.m60Usd, 0.1, 1e-9);
+		assertClose(res.t5FeesUsd, -0.02, 1e-9);
+		assertClose(res.makerRebateUsdc, 0.01, 1e-9);
+		assertClose(res.mtmNetUsdc, 0.5, 1e-9);
 	});
 });
 
@@ -595,5 +815,245 @@ describe("Bonferroni thresholds, paired t, continuity diff, overlap, and diagnos
 				}),
 			/POOL_OVERLAP_VIOLATION/,
 		);
+	});
+
+	it("detects multi-root subset overlap across all arms and fails closed on empty roots or missing markets", () => {
+		const armEmpty: RawCatalogArm = {
+			spec: "poly-maker-intelligent",
+			hash: "he",
+			fillsCount: 0,
+			marketsWithFills: 0,
+			settledMarkets: 0,
+			totalMarkets: 0,
+			settledNetUsdc: 0,
+			unsettledMarkets: 0,
+			markout60sMeanCents: null,
+			markout300sMeanCents: null,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+			markets: [],
+			fills: [],
+		};
+		const armWithCond: RawCatalogArm = {
+			...armEmpty,
+			spec: "poly-maker-core",
+			hash: "hc2",
+			fillsCount: 1,
+			marketsWithFills: 1,
+			settledMarkets: 1,
+			totalMarkets: 1,
+			settledNetUsdc: 1,
+			markets: [makeMarket({ conditionId: "0xc1", netUsdc: 1 })],
+		};
+		const multiRootRun = makeRun({
+			runId: "11111111-aaaa-4aaa-8aaa-111111111111",
+			summary: {
+				...makeRun().summary,
+				roots: [
+					{
+						root: "preview/boot1",
+						objects: 10,
+						bytes: 100,
+						newest: "2026-12-25T18:00:00Z",
+					},
+					{
+						root: "preview/boot2",
+						objects: 10,
+						bytes: 100,
+						newest: "2026-12-28T18:00:00Z",
+					},
+				],
+				catalogArms: [armEmpty, armWithCond],
+			},
+		});
+		const subsetRun = makeRun({
+			runId: "22222222-bbbb-4bbb-8bbb-222222222222",
+			summary: {
+				...makeRun().summary,
+				roots: [
+					{
+						root: "preview/boot2",
+						objects: 10,
+						bytes: 100,
+						newest: "2026-12-28T18:00:00Z",
+					},
+				],
+				catalogArms: [armWithCond],
+			},
+		});
+
+		const audit = auditCrossRunOverlap([
+			{ label: "multi", run: multiRootRun },
+			{ label: "subset", run: subsetRun },
+		]);
+		assert.equal(audit.duplicateConditionCount, 1);
+		assert.equal(audit.uniqueBootConditions, 2);
+		assert.throws(
+			() =>
+				poolNonOverlappingSlices({
+					labeledRuns: [
+						{ label: "multi", run: multiRootRun },
+						{ label: "subset", run: subsetRun },
+					],
+					sliceMetrics: [],
+				}),
+			/POOL_OVERLAP_VIOLATION/,
+		);
+
+		assert.throws(
+			() =>
+				auditCrossRunOverlap([
+					{
+						label: "no-roots",
+						run: makeRun({ summary: { ...makeRun().summary, roots: [] } }),
+					},
+				]),
+			/OVERLAP_AUDIT_UNAVAILABLE/,
+		);
+		const { markets: _omitMarkets, ...armNoMarkets } = armWithCond;
+		assert.throws(
+			() =>
+				poolNonOverlappingSlices({
+					labeledRuns: [
+						{
+							label: "no-markets",
+							run: makeRun({
+								summary: {
+									...makeRun().summary,
+									catalogArms: [armNoMarkets],
+								},
+							}),
+						},
+					],
+					sliceMetrics: [],
+				}),
+			/OVERLAP_AUDIT_UNAVAILABLE/,
+		);
+	});
+
+	it("gates promotion on settled event nets only and emits T5_FEES when fees dominate", () => {
+		const markets: RawMarketRow[] = [];
+		const fills = [];
+		for (let i = 0; i < 100; i += 1) {
+			const evIdx = i < 97 ? i % 3 : 3;
+			const net = i < 97 ? 1.0 : -0.1;
+			const cid = `0xs${i}`;
+			markets.push(
+				makeMarket({
+					conditionId: cid,
+					eventSlug: `ev-set-${evIdx}`,
+					settled: true,
+					fills: 1,
+					costUsdc: 2.5,
+					netUsdc: net,
+					feesUsdc: 0,
+				}),
+			);
+			fills.push({
+				t: i + 1,
+				conditionId: cid,
+				tokenId: `ts${i}`,
+				price: 0.5,
+				shares: 5,
+				markout60sCents: 0,
+				markout300sCents: 0,
+			});
+		}
+		for (let j = 0; j < 10; j += 1) {
+			const cid = `0xm${j}`;
+			markets.push(
+				makeMarket({
+					conditionId: cid,
+					eventSlug: `ev-mtm-${j}`,
+					settled: false,
+					fills: 1,
+					costUsdc: 2.5,
+					netUsdc: 10.0,
+					feesUsdc: 0,
+				}),
+			);
+			fills.push({
+				t: 200 + j,
+				conditionId: cid,
+				tokenId: `tm${j}`,
+				price: 0.5,
+				shares: 5,
+				markout60sCents: 0,
+				markout300sCents: 0,
+			});
+		}
+		const armGate: RawCatalogArm = {
+			spec: "poly-maker-core",
+			hash: "h-gate",
+			fillsCount: markets.length,
+			marketsWithFills: markets.length,
+			settledMarkets: 100,
+			totalMarkets: markets.length,
+			settledNetUsdc: 96.7,
+			unsettledMarkets: 10,
+			markout60sMeanCents: 0,
+			markout300sMeanCents: 0,
+			feesUsdc: 0,
+			makerRebateUsdc: 0,
+			markets,
+			fills,
+		};
+		const gateRes = evaluateArmSlice({
+			runId: "r-gate",
+			bootLabel: "b-gate",
+			arm: armGate,
+			slice: "ALL",
+		});
+		assert.ok(gateRes.exTop3Usd <= 0);
+		assert.ok(gateRes.mtmExTop3Usd > 20);
+		assert.ok(gateRes.mtmTEv !== null && gateRes.mtmTEv > 3);
+		const gateDiag = diagnosePrimaryLossTerm(gateRes, 3.09);
+		assert.equal(gateDiag.promotionGatePass, false);
+		assert.equal(gateDiag.promotionVerdict, "BLOCK RELEASE");
+
+		const feeArm: RawCatalogArm = {
+			spec: "poly-maker-core",
+			hash: "h-fee",
+			fillsCount: 1,
+			marketsWithFills: 1,
+			settledMarkets: 1,
+			totalMarkets: 1,
+			settledNetUsdc: -0.5,
+			unsettledMarkets: 0,
+			markout60sMeanCents: 0,
+			markout300sMeanCents: 0,
+			feesUsdc: 0.5,
+			makerRebateUsdc: 0,
+			markets: [
+				makeMarket({
+					conditionId: "0xfee",
+					eventSlug: "ev-fee",
+					fills: 1,
+					costUsdc: 2.5,
+					netUsdc: -0.5,
+					feesUsdc: 0.5,
+				}),
+			],
+			fills: [
+				{
+					t: 1,
+					conditionId: "0xfee",
+					tokenId: "tfee",
+					price: 0.5,
+					shares: 5,
+					markout60sCents: 0,
+					markout300sCents: 0,
+				},
+			],
+		};
+		const feeRes = evaluateArmSlice({
+			runId: "r-fee",
+			bootLabel: "b-fee",
+			arm: feeArm,
+			slice: "ALL",
+		});
+		assert.ok(feeRes.fiveTermReconErrUsd <= RECON_TOL_USD);
+		const feeDiag = diagnosePrimaryLossTerm(feeRes, 3.09);
+		assert.equal(feeDiag.primaryLossTerm, "T5_FEES");
 	});
 });
