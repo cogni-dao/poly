@@ -23,7 +23,12 @@ import {
 
 const DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com";
 const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_MAX_EVENTS = 100;
+const DEFAULT_TOTAL_TIMEOUT_MS = 25_000;
+const MAX_GAMMA_PAGE_SIZE = 100;
+const DEFAULT_PAGE_SIZE = 100;
+const DEFAULT_MAX_PAGES = 10;
+const DEFAULT_MAX_PAGE_BYTES = 16 * 1024 * 1024;
+const NON_NEG_INT_RE = /^[0-9]+$/;
 
 const GammaWeatherMarketSchema = z.object({
 	conditionId: z.string().optional(),
@@ -81,6 +86,8 @@ export interface MetarWeatherUniverseReadResult {
 	readonly scanComplete: boolean;
 	readonly readAtMs: number;
 	readonly warnings: readonly string[];
+	readonly pagesFetched?: number;
+	readonly eventsScanned?: number;
 }
 
 export interface MetarWeatherUniverseSource {
@@ -160,11 +167,59 @@ function isPendingReviewStatus(
 	);
 }
 
+function normalizePositiveInt(
+	raw: number | undefined,
+	fallback: number,
+): number {
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+		return fallback;
+	}
+	return Math.max(1, Math.floor(raw));
+}
+
+async function readResponseTextBounded(
+	res: Response,
+	maxBytes: number,
+): Promise<string | null> {
+	const contentLength = res.headers.get("content-length");
+	if (contentLength !== null && NON_NEG_INT_RE.test(contentLength.trim())) {
+		const declared = Number(contentLength.trim());
+		if (Number.isFinite(declared) && declared > maxBytes) {
+			await res.body?.cancel().catch(() => undefined);
+			return null;
+		}
+	}
+	if (!res.body) {
+		const buf = await res.arrayBuffer();
+		if (buf.byteLength > maxBytes) return null;
+		return Buffer.from(buf).toString("utf8");
+	}
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (!value) continue;
+		total += value.byteLength;
+		if (total > maxBytes) {
+			await reader.cancel().catch(() => undefined);
+			return null;
+		}
+		chunks.push(value);
+	}
+	return Buffer.concat(chunks, total).toString("utf8");
+}
+
 export function createMetarWeatherUniverseSource(args?: {
 	readonly fetchFn?: typeof fetch;
 	readonly gammaBaseUrl?: string;
 	readonly timeoutMs?: number;
+	readonly totalTimeoutMs?: number;
+	readonly pageSize?: number;
+	readonly maxPages?: number;
 	readonly maxEvents?: number;
+	readonly maxPageBytes?: number;
 	readonly now?: () => number;
 }): MetarWeatherUniverseSource {
 	const fetchFn = args?.fetchFn ?? fetch;
@@ -172,119 +227,201 @@ export function createMetarWeatherUniverseSource(args?: {
 		/\/+$/,
 		"",
 	);
-	const timeoutMs = args?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-	const maxEvents = Math.max(1, args?.maxEvents ?? DEFAULT_MAX_EVENTS);
+	const timeoutMs = normalizePositiveInt(args?.timeoutMs, DEFAULT_TIMEOUT_MS);
+	const totalTimeoutMs =
+		args?.totalTimeoutMs !== undefined &&
+		Number.isFinite(args.totalTimeoutMs) &&
+		args.totalTimeoutMs > 0
+			? Math.max(1, Math.floor(args.totalTimeoutMs))
+			: Math.max(DEFAULT_TOTAL_TIMEOUT_MS, timeoutMs);
+	const pageSize = Math.min(
+		MAX_GAMMA_PAGE_SIZE,
+		normalizePositiveInt(args?.pageSize, DEFAULT_PAGE_SIZE),
+	);
+	const maxPages = normalizePositiveInt(args?.maxPages, DEFAULT_MAX_PAGES);
+	const maxEvents =
+		args?.maxEvents !== undefined &&
+		Number.isFinite(args.maxEvents) &&
+		args.maxEvents > 0
+			? Math.max(1, Math.floor(args.maxEvents))
+			: pageSize * maxPages;
+	const maxPageBytes = normalizePositiveInt(
+		args?.maxPageBytes,
+		DEFAULT_MAX_PAGE_BYTES,
+	);
 	const now = args?.now ?? Date.now;
 
 	return {
 		async read(): Promise<MetarWeatherUniverseReadResult> {
 			const readAtMs = now();
+			const deadlineMs = readAtMs + totalTimeoutMs;
 			const warnings: string[] = [];
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), timeoutMs);
-			let raw: unknown;
-			try {
-				const url = `${gammaBaseUrl}/events?active=true&closed=false&limit=${maxEvents}&order=volume24hr&ascending=false&tag_slug=weather`;
-				const res = await fetchFn(url, {
-					method: "GET",
-					signal: controller.signal,
-					headers: { accept: "application/json" },
-				});
-				if (!res.ok) {
-					warnings.push(`gamma_weather_http_${res.status}`);
-					return { items: [], scanComplete: false, readAtMs, warnings };
-				}
-				raw = await res.json();
-			} catch (err) {
-				warnings.push(
-					`gamma_weather_${err instanceof Error ? err.name : "error"}`,
-				);
-				return { items: [], scanComplete: false, readAtMs, warnings };
-			} finally {
-				clearTimeout(timer);
-			}
-			if (!Array.isArray(raw)) {
-				warnings.push("gamma_weather_not_array");
-				return { items: [], scanComplete: false, readAtMs, warnings };
-			}
-
 			const items: MetarWeatherUniverseItem[] = [];
 			const seen = new Set<string>();
-			for (const entry of raw) {
-				const evParsed = GammaWeatherEventSchema.safeParse(entry);
-				if (!evParsed.success) continue;
-				const ev = evParsed.data;
-				const eventId =
-					ev.id !== undefined ? String(ev.id).trim() : (ev.slug?.trim() ?? "");
-				const eventSlug = ev.slug?.trim() ?? "";
-				if (!eventId || !eventSlug) continue;
+			const seenEventKeys = new Set<string>();
+			let offset = 0;
+			let fetchedEvents = 0;
+			let pagesFetched = 0;
+			let scanComplete = false;
 
-				for (const m of ev.markets ?? []) {
-					const conditionId = m.conditionId?.trim() ?? "";
-					if (!conditionId || seen.has(conditionId)) continue;
-					const resolutionSource =
-						m.resolutionSource?.trim() || ev.resolutionSource?.trim() || "";
-					const dayWindow = parseWeatherLocalDayWindow(resolutionSource);
-					if (!dayWindow) continue;
-					const offsetMin = computeStationAfternoonUtcOffsetMin(
-						dayWindow.icao,
-						dayWindow.dayEndUtcMs,
-					);
-					if (offsetMin === null) continue;
-					const bracketLabel =
-						m.groupItemTitle?.trim() || m.question?.trim() || "";
-					const bounds = parseMetarBracketBounds(bracketLabel);
-					if (!bounds) continue;
-					const tokenIds = parseTokenIds(m.clobTokenIds);
-					if (!tokenIds) continue;
-
-					const bestBid = toFiniteNumber(m.bestBid);
-					const bestAsk = toFiniteNumber(m.bestAsk);
-					const spreadCents =
-						bestBid !== null && bestAsk !== null && bestAsk >= bestBid
-							? Math.round((bestAsk - bestBid) * 10_000) / 100
-							: null;
-					const umaMany = parseUmaStatuses(m.umaResolutionStatuses);
-					const disputed = isDisputedStatus(m.umaResolutionStatus, umaMany);
-					const pendingReview = isPendingReviewStatus(
-						m.umaResolutionStatus,
-						umaMany,
-					);
-					seen.add(conditionId);
-					items.push({
-						conditionId,
-						eventId,
-						eventSlug,
-						stationIcao: dayWindow.icao,
-						stationUtcOffsetMin: offsetMin,
-						bracketLabel,
-						unit: bounds.unit,
-						bracketMinInclusive: bounds.minInclusive,
-						bracketMaxInclusive: bounds.maxInclusive,
-						yesTokenId: tokenIds[0],
-						noTokenId: tokenIds[1],
-						tickSize: toFiniteNumber(m.orderPriceMinTickSize),
-						minOrderShares: toFiniteNumber(m.orderMinSize),
-						closed: m.closed ?? null,
-						acceptingOrders: m.acceptingOrders ?? null,
-						umaDisputed: disputed,
-						pendingReview,
-						dayStartUtcMs: dayWindow.dayStartUtcMs,
-						dayEndUtcMs: dayWindow.dayEndUtcMs,
-						liquidityUsd:
-							toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity),
-						spreadCents,
-						question: m.question?.trim() || bracketLabel,
-						resolutionSource,
-					});
+			for (let page = 0; page < maxPages; page += 1) {
+				const remainingEvents = maxEvents - fetchedEvents;
+				if (remainingEvents <= 0) {
+					warnings.push("gamma_weather_truncated");
+					break;
 				}
+				const remainingMs = deadlineMs - now();
+				if (remainingMs <= 0) {
+					warnings.push("gamma_weather_timeout");
+					break;
+				}
+				const pageLimit = Math.min(pageSize, remainingEvents);
+				const pageTimeoutMs = Math.max(1, Math.min(timeoutMs, remainingMs));
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(), pageTimeoutMs);
+				let raw: unknown;
+				try {
+					const url = `${gammaBaseUrl}/events?active=true&closed=false&limit=${pageLimit}&offset=${offset}&order=id&ascending=true&tag_slug=weather`;
+					const res = await fetchFn(url, {
+						method: "GET",
+						signal: controller.signal,
+						headers: {
+							accept: "application/json",
+							"accept-encoding": "gzip",
+						},
+					});
+					if (!res.ok) {
+						await res.body?.cancel().catch(() => undefined);
+						warnings.push(`gamma_weather_http_${res.status}`);
+						break;
+					}
+					const bodyText = await readResponseTextBounded(res, maxPageBytes);
+					if (bodyText === null) {
+						warnings.push("gamma_weather_page_too_large");
+						break;
+					}
+					try {
+						raw = JSON.parse(bodyText);
+					} catch {
+						warnings.push("gamma_weather_invalid_json");
+						break;
+					}
+				} catch (err) {
+					warnings.push(
+						`gamma_weather_${err instanceof Error ? err.name : "error"}`,
+					);
+					break;
+				} finally {
+					clearTimeout(timer);
+				}
+				if (!Array.isArray(raw)) {
+					warnings.push("gamma_weather_not_array");
+					break;
+				}
+
+				pagesFetched += 1;
+				fetchedEvents += raw.length;
+				let newEventKeysOnPage = 0;
+
+				for (const entry of raw) {
+					const evParsed = GammaWeatherEventSchema.safeParse(entry);
+					if (!evParsed.success) continue;
+					const ev = evParsed.data;
+					const eventId =
+						ev.id !== undefined
+							? String(ev.id).trim()
+							: (ev.slug?.trim() ?? "");
+					const eventSlug = ev.slug?.trim() ?? "";
+					const eventKey = eventId || eventSlug;
+					if (eventKey && !seenEventKeys.has(eventKey)) {
+						seenEventKeys.add(eventKey);
+						newEventKeysOnPage += 1;
+					}
+					if (!eventId || !eventSlug) continue;
+
+					for (const m of ev.markets ?? []) {
+						const conditionId = m.conditionId?.trim() ?? "";
+						if (!conditionId || seen.has(conditionId)) continue;
+						const resolutionSource =
+							m.resolutionSource?.trim() || ev.resolutionSource?.trim() || "";
+						const dayWindow = parseWeatherLocalDayWindow(resolutionSource);
+						if (!dayWindow) continue;
+						const offsetMin = computeStationAfternoonUtcOffsetMin(
+							dayWindow.icao,
+							dayWindow.dayEndUtcMs,
+						);
+						if (offsetMin === null) continue;
+						const bracketLabel =
+							m.groupItemTitle?.trim() || m.question?.trim() || "";
+						const bounds = parseMetarBracketBounds(bracketLabel);
+						if (!bounds) continue;
+						const tokenIds = parseTokenIds(m.clobTokenIds);
+						if (!tokenIds) continue;
+
+						const bestBid = toFiniteNumber(m.bestBid);
+						const bestAsk = toFiniteNumber(m.bestAsk);
+						const spreadCents =
+							bestBid !== null && bestAsk !== null && bestAsk >= bestBid
+								? Math.round((bestAsk - bestBid) * 10_000) / 100
+								: null;
+						const umaMany = parseUmaStatuses(m.umaResolutionStatuses);
+						const disputed = isDisputedStatus(m.umaResolutionStatus, umaMany);
+						const pendingReview = isPendingReviewStatus(
+							m.umaResolutionStatus,
+							umaMany,
+						);
+						seen.add(conditionId);
+						items.push({
+							conditionId,
+							eventId,
+							eventSlug,
+							stationIcao: dayWindow.icao,
+							stationUtcOffsetMin: offsetMin,
+							bracketLabel,
+							unit: bounds.unit,
+							bracketMinInclusive: bounds.minInclusive,
+							bracketMaxInclusive: bounds.maxInclusive,
+							yesTokenId: tokenIds[0],
+							noTokenId: tokenIds[1],
+							tickSize: toFiniteNumber(m.orderPriceMinTickSize),
+							minOrderShares: toFiniteNumber(m.orderMinSize),
+							closed: m.closed ?? null,
+							acceptingOrders: m.acceptingOrders ?? null,
+							umaDisputed: disputed,
+							pendingReview,
+							dayStartUtcMs: dayWindow.dayStartUtcMs,
+							dayEndUtcMs: dayWindow.dayEndUtcMs,
+							liquidityUsd:
+								toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity),
+							spreadCents,
+							question: m.question?.trim() || bracketLabel,
+							resolutionSource,
+						});
+					}
+				}
+
+				if (raw.length < pageLimit) {
+					scanComplete = true;
+					break;
+				}
+				if (newEventKeysOnPage === 0) {
+					warnings.push("gamma_weather_pagination_stalled");
+					break;
+				}
+				if (page + 1 >= maxPages || fetchedEvents >= maxEvents) {
+					warnings.push("gamma_weather_truncated");
+					break;
+				}
+				offset += raw.length;
 			}
 
 			return {
 				items,
-				scanComplete: raw.length < maxEvents,
+				scanComplete,
 				readAtMs,
 				warnings,
+				pagesFetched,
+				eventsScanned: fetchedEvents,
 			};
 		},
 	};
