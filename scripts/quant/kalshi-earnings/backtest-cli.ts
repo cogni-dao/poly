@@ -28,6 +28,7 @@ import {
 	isBinaryMentionMarket,
 	normalizeMentionWord,
 	parseIsoMs,
+	parseMentionEventTicker,
 	resolveVerifiedCallClock,
 } from "./calendar";
 import {
@@ -461,6 +462,7 @@ async function main(): Promise<void> {
 		{ tickers: string[]; closeMs: number[] }
 	>();
 	for (const [eventTicker, ev] of eventsMap.entries()) {
+		if (!parseMentionEventTicker(eventTicker)) continue;
 		const chosen = ev.markets.slice(0, maxMarketsPerEvent);
 		allChosenByEvent.set(eventTicker, chosen);
 		for (const m of chosen) {
@@ -494,8 +496,10 @@ async function main(): Promise<void> {
 		}
 	}
 
+	const histTradeRows = chosenRows.filter((r) => r.isHistorical);
+	const liveTradeRows = chosenRows.filter((r) => !r.isHistorical);
 	console.log(
-		`[backtest-cli] Fetching in parallel: EDGAR=${symbols.length} symbols, batchCandles=${candleBatches.length}, trades=${chosenRows.length} mkts...`,
+		`[backtest-cli] Fetching in parallel: EDGAR=${symbols.length} symbols, batchCandles=${candleBatches.length}, histTrades=${histTradeRows.length}, liveTrades=${liveTradeRows.length}...`,
 	);
 	const candlesByTicker = new Map<string, KalshiCandleRow[]>();
 	const candlePromise = mapPool(candleBatches, 3, async (batch) => {
@@ -507,11 +511,11 @@ async function main(): Promise<void> {
 		}
 	});
 
-	// Run trades fetch in parallel on the separate fast tradesLimiter bucket.
+	// Separate historical trades (fast bucket) from live trades (meta bucket) so live calls never stall historical workers.
 	const tradesByTicker = new Map<string, HistoricalTradePrint[]>();
 	let tradesDone = 0;
 	let zeroVolumeSkipped = 0;
-	const tradesPromise = mapPool(chosenRows, 12, async (row) => {
+	const fetchTradeRow = async (row: (typeof chosenRows)[number]) => {
 		const { market, closeMs, isHistorical } = row;
 		const vol = toNum(market.volume_fp);
 		const allowOppositeFallback =
@@ -564,13 +568,21 @@ async function main(): Promise<void> {
 		}
 		tradesDone += 1;
 		if (tradesDone % 1000 === 0 || tradesDone === chosenRows.length) {
+			const elapsedS = Math.round((Date.now() - nowMs) / 1_000);
 			console.log(
-				`[backtest-cli] Trades fetched ${tradesDone}/${chosenRows.length} (zeroVolSkipped=${zeroVolumeSkipped})`,
+				`[backtest-cli] Trades fetched ${tradesDone}/${chosenRows.length} (zeroVolSkipped=${zeroVolumeSkipped}, elapsedS=${elapsedS}, limiters=${JSON.stringify(client.getLimiterStats())})`,
 			);
 		}
-	});
+	};
+	const histTradesPromise = mapPool(histTradeRows, 8, fetchTradeRow);
+	const liveTradesPromise = mapPool(liveTradeRows, 3, fetchTradeRow);
 
-	await Promise.all([edgarPromise, candlePromise, tradesPromise]);
+	await Promise.all([
+		edgarPromise,
+		candlePromise,
+		histTradesPromise,
+		liveTradesPromise,
+	]);
 
 	// Step 3: Build verified call clocks and assemble tape objects in memory.
 	const clockCounts: Record<string, number> = {};

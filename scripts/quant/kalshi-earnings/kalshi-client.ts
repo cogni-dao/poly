@@ -240,11 +240,32 @@ class SimpleRateLimiter {
 	private nextAllowedMs = 0;
 	private currentIntervalMs: number;
 	private readonly floorIntervalMs: number;
+	private readonly maxIntervalMs: number;
+	private readonly stepUpMs: number;
+	private readonly stepDownMs: number;
+	private readonly recoverEveryOk: number;
+	private readonly debounceMs: number;
+	private lastThrottleMs = 0;
+	private rateLimitHits = 0;
 	private consecutiveOk = 0;
 
-	constructor(minIntervalMs: number) {
-		this.floorIntervalMs = Math.max(0, minIntervalMs);
+	constructor(
+		floorIntervalMs: number,
+		options?: {
+			readonly maxIntervalMs?: number;
+			readonly stepUpMs?: number;
+			readonly stepDownMs?: number;
+			readonly recoverEveryOk?: number;
+			readonly debounceMs?: number;
+		},
+	) {
+		this.floorIntervalMs = Math.max(0, floorIntervalMs);
 		this.currentIntervalMs = this.floorIntervalMs;
+		this.maxIntervalMs = options?.maxIntervalMs ?? 600;
+		this.stepUpMs = options?.stepUpMs ?? 40;
+		this.stepDownMs = options?.stepDownMs ?? 15;
+		this.recoverEveryOk = options?.recoverEveryOk ?? 25;
+		this.debounceMs = options?.debounceMs ?? 2_000;
 	}
 
 	async acquire(): Promise<void> {
@@ -262,28 +283,43 @@ class SimpleRateLimiter {
 
 	recordStatus(status: number): void {
 		if (status === 429) {
+			const now = Date.now();
+			this.rateLimitHits += 1;
 			this.consecutiveOk = 0;
-			this.currentIntervalMs = Math.min(
-				1_000,
-				Math.round(this.currentIntervalMs * 1.25) + 10,
-			);
+			// Debounce interval bumps so concurrent workers in one 429 wave cannot multiply backoff.
+			if (now - this.lastThrottleMs >= this.debounceMs) {
+				this.currentIntervalMs = Math.min(
+					this.maxIntervalMs,
+					this.currentIntervalMs + this.stepUpMs,
+				);
+				this.lastThrottleMs = now;
+			}
 		} else if (status >= 200 && status < 300) {
 			this.consecutiveOk += 1;
-			if (this.consecutiveOk >= 100) {
+			if (this.consecutiveOk >= this.recoverEveryOk) {
 				this.consecutiveOk = 0;
-				const step = Math.max(2, Math.round(this.currentIntervalMs * 0.05));
 				this.currentIntervalMs = Math.max(
 					this.floorIntervalMs,
-					this.currentIntervalMs - step,
+					this.currentIntervalMs - this.stepDownMs,
 				);
 			}
 		}
+	}
+
+	getStats(): {
+		readonly currentIntervalMs: number;
+		readonly rateLimitHits: number;
+	} {
+		return {
+			currentIntervalMs: this.currentIntervalMs,
+			rateLimitHits: this.rateLimitHits,
+		};
 	}
 }
 
 export class KalshiReadOnlyClient {
 	private readonly metaLimiter: SimpleRateLimiter;
-	private readonly tradesLimiter: SimpleRateLimiter;
+	private readonly histTradesLimiter: SimpleRateLimiter;
 	private readonly edgarLimiter = new SimpleRateLimiter(210);
 	private readonly baseUrl: string;
 	private readonly cacheDir: string;
@@ -301,13 +337,55 @@ export class KalshiReadOnlyClient {
 		this.baseUrl = options?.baseUrl ?? DEFAULT_KALSHI_REST_URL;
 		this.cacheDir = options?.cacheDir ?? DEFAULT_EARNINGS_CACHE_DIR;
 		this.disableCache = options?.disableCache ?? false;
-		// Empirical EU unauth Kalshi limits: /trades allows ~30 req/s; meta/candles bucket throttles above ~3 req/s.
-		this.metaLimiter = new SimpleRateLimiter(
-			this.creds ? (options?.minIntervalMs ?? 15) : 340,
-		);
-		this.tradesLimiter = new SimpleRateLimiter(
-			this.creds ? (options?.minIntervalMs ?? 12) : 35,
-		);
+		// Empirical EU unauth Kalshi buckets:
+		//   /historical/trades -> fast bucket (~20-30 req/s sustained)
+		//   /markets/trades, /markets, /historical/markets, /markets/candlesticks, /events -> tight bucket (~3 req/s)
+		this.metaLimiter = this.creds
+			? new SimpleRateLimiter(options?.minIntervalMs ?? 15, {
+					maxIntervalMs: 200,
+					stepUpMs: 20,
+					stepDownMs: 5,
+					recoverEveryOk: 25,
+					debounceMs: 2_000,
+				})
+			: new SimpleRateLimiter(340, {
+					maxIntervalMs: 600,
+					stepUpMs: 40,
+					stepDownMs: 15,
+					recoverEveryOk: 25,
+					debounceMs: 2_000,
+				});
+		this.histTradesLimiter = this.creds
+			? new SimpleRateLimiter(options?.minIntervalMs ?? 12, {
+					maxIntervalMs: 120,
+					stepUpMs: 15,
+					stepDownMs: 5,
+					recoverEveryOk: 40,
+					debounceMs: 2_000,
+				})
+			: new SimpleRateLimiter(48, {
+					maxIntervalMs: 160,
+					stepUpMs: 15,
+					stepDownMs: 5,
+					recoverEveryOk: 40,
+					debounceMs: 2_000,
+				});
+	}
+
+	getLimiterStats(): {
+		readonly meta: {
+			readonly currentIntervalMs: number;
+			readonly rateLimitHits: number;
+		};
+		readonly histTrades: {
+			readonly currentIntervalMs: number;
+			readonly rateLimitHits: number;
+		};
+	} {
+		return {
+			meta: this.metaLimiter.getStats(),
+			histTrades: this.histTradesLimiter.getStats(),
+		};
 	}
 
 	async getJson<T>(
@@ -327,11 +405,10 @@ export class KalshiReadOnlyClient {
 			const cached = readJsonCache<T>(cpath, ttlMs);
 			if (cached !== null) return cached;
 		}
-		const bucketLimiter =
-			pathWithQuery.startsWith("/markets/trades") ||
-			pathWithQuery.startsWith("/historical/trades")
-				? this.tradesLimiter
-				: this.metaLimiter;
+		// Route ONLY /historical/trades to the fast bucket; /markets/trades shares metaLimiter.
+		const bucketLimiter = pathWithQuery.startsWith("/historical/trades")
+			? this.histTradesLimiter
+			: this.metaLimiter;
 		const url = new URL(`${this.baseUrl}${pathWithQuery}`);
 		let backoffMs = 500;
 		let lastStatus = 0;
