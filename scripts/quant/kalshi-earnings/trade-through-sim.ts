@@ -15,20 +15,29 @@
  */
 
 import {
+	type EarningsGuardHaltReason,
 	type EarningsGuardLimits,
 	evaluateEarningsAssignmentGuard,
 	evaluateSequentialEProcess,
+	resolveTopicCapBucket,
 	type SequentialEProcessStatus,
+	type TopicCapMode,
 } from "./assignment-guard";
 import type { CallClockSource, TopicFactor } from "./calendar";
 import { evaluateEarningsAlgorithm } from "./contract";
 import {
 	buildPeerMentionBaseRate,
+	buildPeerMentionBaseRateIndexed,
+	computeMentionFairValue,
+	createSettledMentionIndex,
+	type LogitShrinkageCalibrationObservation,
+	type SettledMentionIndex,
 	type SettledMentionObservation,
 } from "./fair-value";
 import {
 	PASSIVE_NO_MENTION_DEFINITION,
 	type PassiveNoMentionConfig,
+	planPassiveNoMention,
 } from "./planner";
 
 export interface HistoricalTradePrint {
@@ -83,6 +92,7 @@ export interface SimExecutionOptions {
 	readonly flattenHoursBeforeCall: number;
 	readonly implementationRevision: string;
 	readonly assignmentId: string;
+	readonly fastPlanMode?: boolean;
 }
 
 export interface SimulatedFillRecord {
@@ -111,13 +121,34 @@ export interface SimulatedFillRecord {
 	readonly fillKind: "trade_through" | "touch_queue" | "taker_flatten";
 }
 
+export type PriceBandLabel =
+	| "1c-10c"
+	| "11c-20c"
+	| "21c-50c"
+	| "51c-85c"
+	| "86c-99c";
+
+export interface PriceBandBucketSummary {
+	readonly band: PriceBandLabel;
+	readonly markets: number;
+	readonly filledMarkets: number;
+	readonly totalShares: number;
+	readonly boughtUsd: number;
+	readonly netPnlUsd: number;
+	readonly roiPct: number;
+}
+
 export interface MarketSimulationOutcome {
 	readonly ticker: string;
 	readonly eventTicker: string;
 	readonly topicFactor: TopicFactor;
+	readonly topicCapBucket: string;
 	readonly clockSource: CallClockSource;
 	readonly resultYes: boolean;
 	readonly hadEdgarShield: boolean;
+	readonly hadGuardHalt: boolean;
+	readonly guardHaltReason: EarningsGuardHaltReason;
+	readonly hadLongshotGate: boolean;
 	readonly ordersPlaced: number;
 	readonly ordersCanceledByShield: number;
 	readonly ordersCanceledByPreCall: number;
@@ -135,6 +166,9 @@ export interface MarketSimulationOutcome {
 	readonly logLossPeer: number | null;
 	readonly decisionYesMid: number | null;
 	readonly decisionPeerYes: number | null;
+	readonly decisionPHatYes: number | null;
+	readonly decisionPeerSampleCount: number;
+	readonly decisionEntryNoBid: number | null;
 }
 
 export interface CallClusterStats {
@@ -173,6 +207,14 @@ export interface BacktestSummaryStats {
 	readonly maxTelescopeErr: number;
 	readonly brierDelta: CallClusterStats | null;
 	readonly logLossDelta: CallClusterStats | null;
+	readonly brierDeltaVsLinear25: CallClusterStats | null;
+	readonly logLossDeltaVsLinear25: CallClusterStats | null;
+	readonly brierLinear25VsMarket: CallClusterStats | null;
+	readonly logLossLinear25VsMarket: CallClusterStats | null;
+	readonly guardHaltedMarkets: number;
+	readonly topicCapHaltedMarkets: number;
+	readonly longshotGatedMarkets: number;
+	readonly priceBandBreakdown: readonly PriceBandBucketSummary[];
 	readonly eProcess: SequentialEProcessStatus | null;
 }
 
@@ -360,6 +402,57 @@ interface RestingOrderState {
 	queueAheadShares: number;
 }
 
+function upperBoundCandles(
+	candles: readonly HistoricalCandlePoint[],
+	nowMs: number,
+): number {
+	let lo = 0;
+	let hi = candles.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((candles[mid]?.endTsMs ?? Number.POSITIVE_INFINITY) <= nowMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo - 1;
+}
+
+function upperBoundTrades(
+	trades: readonly HistoricalTradePrint[],
+	nowMs: number,
+): number {
+	let lo = 0;
+	let hi = trades.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((trades[mid]?.tsMs ?? Number.POSITIVE_INFINITY) <= nowMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo - 1;
+}
+
+function lowerBoundTrades(
+	trades: readonly HistoricalTradePrint[],
+	targetMs: number,
+): number {
+	let lo = 0;
+	let hi = trades.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((trades[mid]?.tsMs ?? Number.POSITIVE_INFINITY) < targetMs) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
 function deriveBookAt(
 	trades: readonly HistoricalTradePrint[],
 	candles: readonly HistoricalCandlePoint[],
@@ -376,21 +469,17 @@ function deriveBookAt(
 } | null {
 	// Prefer latest candlestick quote snapshot if fresh, falling back to recent trade print spread.
 	let latestCandle: HistoricalCandlePoint | null = null;
-	for (let i = candles.length - 1; i >= 0; i--) {
+	for (let i = upperBoundCandles(candles, nowMs); i >= 0; i--) {
 		const c = candles[i];
-		if (!c || c.endTsMs > nowMs) continue;
+		if (!c) continue;
 		if (c.yesBidClose !== null && c.yesAskClose !== null) {
 			latestCandle = c;
 			break;
 		}
 	}
-	let latestTrade: HistoricalTradePrint | null = null;
-	for (let i = trades.length - 1; i >= 0; i--) {
-		const tr = trades[i];
-		if (!tr || tr.tsMs > nowMs) continue;
-		latestTrade = tr;
-		break;
-	}
+	const trIdx = upperBoundTrades(trades, nowMs);
+	const latestTrade: HistoricalTradePrint | null =
+		trIdx >= 0 ? (trades[trIdx] ?? null) : null;
 	const candleFresh =
 		latestCandle !== null &&
 		latestCandle.yesBidClose !== null &&
@@ -490,14 +579,14 @@ function lookupNoMidAt(
 	fallbackMid: number,
 ): number {
 	// First trade at or after targetMs, else latest candle at or before targetMs, else fallback.
-	for (const tr of tape.trades) {
-		if (tr.tsMs >= targetMs) {
-			return tr.noPrice;
-		}
+	const trIdx = lowerBoundTrades(tape.trades, targetMs);
+	const tr = tape.trades[trIdx];
+	if (tr) {
+		return tr.noPrice;
 	}
-	for (let i = tape.candles.length - 1; i >= 0; i--) {
+	for (let i = upperBoundCandles(tape.candles, targetMs); i >= 0; i--) {
 		const c = tape.candles[i];
-		if (c && c.endTsMs <= targetMs) {
+		if (c) {
 			if (c.yesBidClose !== null && c.yesAskClose !== null) {
 				return 1 - (c.yesBidClose + c.yesAskClose) / 2;
 			}
@@ -516,9 +605,11 @@ function lookupNoMidAt(
 export function simulateHistoricalMentionMarket(args: {
 	readonly tape: HistoricalMentionMarketTape;
 	readonly settledHistory: readonly SettledMentionObservation[];
+	readonly settledIndex?: SettledMentionIndex;
 	readonly config: PassiveNoMentionConfig;
 	readonly guardLimits: EarningsGuardLimits;
 	readonly options: SimExecutionOptions;
+	readonly topicCapBucket?: string;
 	readonly priorExposure?: {
 		readonly callUsd: number;
 		readonly topicUsd: number;
@@ -527,7 +618,16 @@ export function simulateHistoricalMentionMarket(args: {
 		readonly settledCallReturns: readonly number[];
 	};
 }): MarketSimulationOutcome {
-	const { tape, settledHistory, config, guardLimits, options } = args;
+	const { tape, settledHistory, settledIndex, config, guardLimits, options } =
+		args;
+	const resolvedTopicCapBucket =
+		args.topicCapBucket ??
+		resolveTopicCapBucket({
+			topicFactor: tape.topicFactor,
+			word: tape.word,
+			eventTicker: tape.eventTicker,
+			ticker: tape.ticker,
+		});
 	const trades = [...tape.trades].sort((a, b) => a.tsMs - b.tsMs);
 	const candles = [...tape.candles].sort((a, b) => a.endTsMs - b.endTsMs);
 	const yNo = tape.resultYes ? 0 : 1;
@@ -576,6 +676,9 @@ export function simulateHistoricalMentionMarket(args: {
 					flattenBeforeCallHours: options.flattenHoursBeforeCall,
 				}
 			: { ...config, exitMode: "hold_to_settlement" };
+	const parsedFastConfig = options.fastPlanMode
+		? PASSIVE_NO_MENTION_DEFINITION.parseConfig(effectiveConfig)
+		: null;
 
 	let restingOrders: RestingOrderState[] = [];
 	let orderSeq = 0;
@@ -587,8 +690,14 @@ export function simulateHistoricalMentionMarket(args: {
 	let ordersCanceledByShield = 0;
 	let ordersCanceledByPreCall = 0;
 	let lastDecisionReason = "no_events_in_window";
+	let hadGuardHalt = false;
+	let guardHaltReason: EarningsGuardHaltReason = "none";
+	let hadLongshotGate = false;
 	let decisionYesMid: number | null = null;
 	let decisionPeerYes: number | null = null;
+	let decisionPHatYes: number | null = null;
+	let decisionPeerSampleCount = 0;
+	let decisionEntryNoBid: number | null = null;
 	let takerFlattened = false;
 	const fills: SimulatedFillRecord[] = [];
 
@@ -786,18 +895,42 @@ export function simulateHistoricalMentionMarket(args: {
 			nowMs,
 			effectiveConfig.maxBookAgeMs,
 		);
-		const peerEstimate = buildPeerMentionBaseRate({
-			settledHistory,
-			word: tape.word,
-			companySymbol: tape.symbol,
-			excludeEventTicker: tape.eventTicker,
-			nowMs,
-			windowDays: options.peerWindowDays,
-		});
+		const peerEstimate = settledIndex
+			? buildPeerMentionBaseRateIndexed({
+					index: settledIndex,
+					word: tape.word,
+					companySymbol: tape.symbol,
+					excludeEventTicker: tape.eventTicker,
+					nowMs,
+					windowDays: options.peerWindowDays,
+				})
+			: buildPeerMentionBaseRate({
+					settledHistory,
+					word: tape.word,
+					companySymbol: tape.symbol,
+					excludeEventTicker: tape.eventTicker,
+					nowMs,
+					windowDays: options.peerWindowDays,
+				});
 
 		if (decisionYesMid === null && bk !== null) {
 			decisionYesMid = bk.yesMid;
 			decisionPeerYes = peerEstimate.shrunkPeerRateYes;
+			decisionPeerSampleCount = peerEstimate.peerSampleCount;
+			decisionEntryNoBid = bk.bestNoBid;
+			const fv = computeMentionFairValue({
+				yesMid: bk.yesMid,
+				refNoPrice: 1 - bk.yesMid,
+				peerEstimate,
+				peerWeight: effectiveConfig.peerWeight,
+				structuralYesBiasLogit: effectiveConfig.structuralYesBiasLogit,
+				bestYesBidSize: bk.bestYesBidSize,
+				bestNoBidSize: bk.bestNoBidSize,
+				spreadCents: (bk.bestNoAsk - bk.bestNoBid) * 100,
+				recentYesTakerShares: 0,
+				recentYesMidJumpCents: 0,
+			});
+			decisionPHatYes = fv.pHatYes;
 		}
 
 		// Measure recent 5-minute YES taker flow + mid jump causally (only prints <= nowMs).
@@ -820,6 +953,7 @@ export function simulateHistoricalMentionMarket(args: {
 			{
 				eventTicker: tape.eventTicker,
 				topicFactor: tape.topicFactor,
+				topicCapBucket: resolvedTopicCapBucket,
 				currentWordExposureUsd: costBoughtUsd,
 				currentCallExposureUsd: prior.callUsd + costBoughtUsd,
 				currentTopicExposureUsd: prior.topicUsd + costBoughtUsd,
@@ -830,58 +964,83 @@ export function simulateHistoricalMentionMarket(args: {
 			},
 			guardLimits,
 		);
+		if (
+			guard.status === "halt" &&
+			guard.haltReason !== "word_cap_exhausted" &&
+			guard.haltReason !== "feed_stale_or_missing"
+		) {
+			hadGuardHalt = true;
+			if (guardHaltReason === "none" && guard.haltReason !== "none") {
+				guardHaltReason = guard.haltReason;
+			}
+		}
 
 		const edgarFilingTriggered =
 			options.edgarShieldEnabled &&
 			tape.edgarReleaseMs !== null &&
 			nowMs >= tape.edgarReleaseMs;
 
-		const evalOut = evaluateEarningsAlgorithm({
-			definition: PASSIVE_NO_MENTION_DEFINITION,
-			config: effectiveConfig,
-			implementationRevision: options.implementationRevision,
-			assignmentId: options.assignmentId,
-			correlationId: `${tape.ticker}:${nowMs}`,
-			input: {
-				ticker: tape.ticker,
-				eventTicker: tape.eventTicker,
-				symbol: tape.symbol,
-				word: tape.word,
-				callStartMs: tape.callStartMs,
-				guardStatus: guard.status,
-				guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
-				edgarFilingTriggered,
-				heldNoShares,
-				ownOrders: restingOrders
-					.filter((o) => o.cancelAtMs === null)
-					.map((o) => ({
-						orderId: o.orderId,
-						side: o.side,
-						limitPrice: o.limitPrice,
-						shares: o.remainingShares,
-					})),
-				peerEstimate,
-				recentYesTakerShares,
-				recentYesMidJumpCents,
-				nowMs,
-				book: bk
-					? {
-							bestNoBid: bk.bestNoBid,
-							bestNoAsk: bk.bestNoAsk,
-							bestYesBidSize: bk.bestYesBidSize,
-							bestNoBidSize: bk.bestNoBidSize,
-							visibleNoBidDepthShares: bk.visibleNoBidDepthShares,
+		const decisionInput = {
+			ticker: tape.ticker,
+			eventTicker: tape.eventTicker,
+			symbol: tape.symbol,
+			word: tape.word,
+			callStartMs: tape.callStartMs,
+			guardStatus: guard.status,
+			guardEffectiveWordCapUsd: guard.effectiveWordCapUsd,
+			edgarFilingTriggered,
+			heldNoShares,
+			ownOrders: restingOrders
+				.filter((o) => o.cancelAtMs === null)
+				.map((o) => ({
+					orderId: o.orderId,
+					side: o.side,
+					limitPrice: o.limitPrice,
+					shares: o.remainingShares,
+				})),
+			peerEstimate,
+			recentYesTakerShares,
+			recentYesMidJumpCents,
+			nowMs,
+			book: bk
+				? {
+						bestNoBid: bk.bestNoBid,
+						bestNoAsk: bk.bestNoAsk,
+						bestYesBidSize: bk.bestYesBidSize,
+						bestNoBidSize: bk.bestNoBidSize,
+						visibleNoBidDepthShares: bk.visibleNoBidDepthShares,
+					}
+				: null,
+			bookObservedAtMs: bk ? bk.observedAtMs : null,
+			shieldObservedAtMs: nowMs,
+		};
+		const decision =
+			parsedFastConfig !== null
+				? parsedFastConfig.success
+					? planPassiveNoMention(decisionInput, parsedFastConfig.data)
+					: {
+							status: "blocked" as const,
+							reason: "invalid_input",
+							orders: [],
+							cancellations: [],
+							diagnostics: {},
 						}
-					: null,
-				bookObservedAtMs: bk ? bk.observedAtMs : null,
-				shieldObservedAtMs: nowMs,
-			},
-		});
+				: evaluateEarningsAlgorithm({
+						definition: PASSIVE_NO_MENTION_DEFINITION,
+						config: effectiveConfig,
+						implementationRevision: options.implementationRevision,
+						assignmentId: options.assignmentId,
+						correlationId: `${tape.ticker}:${nowMs}`,
+						input: decisionInput,
+					}).decision;
 
-		lastDecisionReason = evalOut.decision.reason;
+		lastDecisionReason = decision.reason;
+		if (decision.reason === "no_price_out_of_band") {
+			hadLongshotGate = true;
+		}
 
 		// Schedule cancels with cancelLatencyMs.
-		for (const cancel of evalOut.decision.cancellations) {
+		for (const cancel of decision.cancellations) {
 			const target = restingOrders.find((o) => o.orderId === cancel.order_id);
 			if (target && target.cancelAtMs === null) {
 				target.cancelAtMs = nowMs + options.cancelLatencyMs;
@@ -894,7 +1053,7 @@ export function simulateHistoricalMentionMarket(args: {
 		}
 
 		// Schedule new passive orders with placeLatencyMs.
-		for (const ord of evalOut.decision.orders) {
+		for (const ord of decision.orders) {
 			orderSeq += 1;
 			ordersPlaced += 1;
 			restingOrders.push({
@@ -923,9 +1082,13 @@ export function simulateHistoricalMentionMarket(args: {
 		ticker: tape.ticker,
 		eventTicker: tape.eventTicker,
 		topicFactor: tape.topicFactor,
+		topicCapBucket: resolvedTopicCapBucket,
 		clockSource: tape.clockSource,
 		resultYes: tape.resultYes,
 		hadEdgarShield: tape.edgarReleaseMs !== null,
+		hadGuardHalt,
+		guardHaltReason,
+		hadLongshotGate,
 		ordersPlaced,
 		ordersCanceledByShield,
 		ordersCanceledByPreCall,
@@ -949,7 +1112,184 @@ export function simulateHistoricalMentionMarket(args: {
 			decisionPeerYes !== null ? logLoss(decisionPeerYes, yYes) : null,
 		decisionYesMid,
 		decisionPeerYes,
+		decisionPHatYes,
+		decisionPeerSampleCount,
+		decisionEntryNoBid,
 	};
+}
+
+/**
+ * Extract strictly PIT first-decision-tick observations on the Dev split
+ * using exact replay parity with `simulateHistoricalMentionMarket`.
+ */
+export function extractDevCalibrationObservations(args: {
+	readonly tapes: readonly HistoricalMentionMarketTape[];
+	readonly settledHistory: readonly SettledMentionObservation[];
+	readonly settledIndex?: SettledMentionIndex;
+	readonly config: PassiveNoMentionConfig;
+	readonly peerWindowDays: number;
+	readonly edgarShieldEnabled?: boolean;
+}): LogitShrinkageCalibrationObservation[] {
+	const index =
+		args.settledIndex ?? createSettledMentionIndex(args.settledHistory);
+	const shieldOn = args.edgarShieldEnabled ?? true;
+	const out: LogitShrinkageCalibrationObservation[] = [];
+
+	for (const tape of args.tapes) {
+		const trades = [...tape.trades].sort((a, b) => a.tsMs - b.tsMs);
+		const candles = [...tape.candles].sort((a, b) => a.endTsMs - b.endTsMs);
+		const entryStartMs =
+			tape.callStartMs - args.config.entryWindowMaxHours * 3_600_000;
+		const cutoffEndMs =
+			shieldOn && tape.edgarReleaseMs !== null
+				? Math.min(tape.callStartMs, tape.edgarReleaseMs + 10 * 60_000)
+				: tape.callStartMs;
+
+		const decisionSet = new Set<number>();
+		for (const c of candles) {
+			if (c.endTsMs >= entryStartMs && c.endTsMs <= cutoffEndMs) {
+				decisionSet.add(c.endTsMs);
+			}
+		}
+		for (const tr of trades) {
+			if (tr.tsMs >= entryStartMs && tr.tsMs <= cutoffEndMs) {
+				decisionSet.add(tr.tsMs);
+			}
+		}
+		const timeline = [...decisionSet].sort((a, b) => a - b);
+		for (const nowMs of timeline) {
+			const bk = deriveBookAt(trades, candles, nowMs, args.config.maxBookAgeMs);
+			if (bk === null) continue;
+			const peerEstimate = buildPeerMentionBaseRateIndexed({
+				index,
+				word: tape.word,
+				companySymbol: tape.symbol,
+				excludeEventTicker: tape.eventTicker,
+				nowMs,
+				windowDays: args.peerWindowDays,
+			});
+			out.push({
+				eventTicker: tape.eventTicker,
+				yesMid: bk.yesMid,
+				peerEstimate,
+				resultYes: tape.resultYes,
+			});
+			break;
+		}
+	}
+	return out;
+}
+
+/**
+ * Chronological portfolio simulation enforcing concurrent call, topic-bucket,
+ * and portfolio exposure caps using `resolveTopicCapBucket`.
+ */
+export function simulateMentionPortfolio(args: {
+	readonly tapes: readonly HistoricalMentionMarketTape[];
+	readonly settledHistory: readonly SettledMentionObservation[];
+	readonly settledIndex?: SettledMentionIndex;
+	readonly config: PassiveNoMentionConfig;
+	readonly guardLimits: EarningsGuardLimits;
+	readonly options: SimExecutionOptions;
+	readonly topicCapMode?: TopicCapMode;
+	readonly enforcePortfolioCaps?: boolean;
+}): MarketSimulationOutcome[] {
+	const index =
+		args.settledIndex ?? createSettledMentionIndex(args.settledHistory);
+	const enforceCaps = args.enforcePortfolioCaps !== false;
+	const sorted = [...args.tapes].sort(
+		(a, b) =>
+			a.callStartMs - b.callStartMs ||
+			a.eventTicker.localeCompare(b.eventTicker) ||
+			a.ticker.localeCompare(b.ticker),
+	);
+
+	const active: Array<{
+		settledAtMs: number;
+		eventTicker: string;
+		topicBucket: string;
+		usd: number;
+	}> = [];
+	const outcomes: MarketSimulationOutcome[] = [];
+
+	for (const tape of sorted) {
+		const entryStartMs =
+			tape.callStartMs - args.config.entryWindowMaxHours * 3_600_000;
+		// Release exposures strictly settled before this market's entry window opens.
+		if (enforceCaps && active.length > 0) {
+			let keep = 0;
+			for (let i = 0; i < active.length; i++) {
+				const item = active[i] as (typeof active)[number];
+				if (item.settledAtMs > entryStartMs) {
+					active[keep++] = item;
+				}
+			}
+			active.length = keep;
+		}
+
+		const topicBucket = resolveTopicCapBucket({
+			topicFactor: tape.topicFactor,
+			word: tape.word,
+			eventTicker: tape.eventTicker,
+			ticker: tape.ticker,
+			mode: args.topicCapMode,
+		});
+
+		let callUsd = 0;
+		let topicUsd = 0;
+		let portfolioUsd = 0;
+		if (enforceCaps) {
+			for (const item of active) {
+				portfolioUsd += item.usd;
+				if (item.eventTicker === tape.eventTicker) callUsd += item.usd;
+				if (item.topicBucket === topicBucket) topicUsd += item.usd;
+			}
+		}
+
+		const outcome = simulateHistoricalMentionMarket({
+			tape,
+			settledHistory: args.settledHistory,
+			settledIndex: index,
+			config: args.config,
+			guardLimits: args.guardLimits,
+			options: args.options,
+			topicCapBucket: topicBucket,
+			priorExposure: {
+				callUsd,
+				topicUsd,
+				portfolioUsd,
+				drawdownUsd: 0,
+				settledCallReturns: [],
+			},
+		});
+		outcomes.push(outcome);
+		if (enforceCaps && outcome.notionalBoughtUsd > 0) {
+			active.push({
+				settledAtMs: tape.settledAtMs,
+				eventTicker: tape.eventTicker,
+				topicBucket,
+				usd: outcome.notionalBoughtUsd,
+			});
+		}
+	}
+
+	return outcomes;
+}
+
+const PRICE_BAND_ORDER: readonly PriceBandLabel[] = [
+	"1c-10c",
+	"11c-20c",
+	"21c-50c",
+	"51c-85c",
+	"86c-99c",
+];
+
+function classifyPriceBand(noBid: number): PriceBandLabel {
+	if (noBid <= 0.105) return "1c-10c";
+	if (noBid <= 0.205) return "11c-20c";
+	if (noBid <= 0.505) return "21c-50c";
+	if (noBid <= 0.855) return "51c-85c";
+	return "86c-99c";
 }
 
 export function summarizeSimulationOutcomes(args: {
@@ -967,8 +1307,32 @@ export function summarizeSimulationOutcomes(args: {
 			filled: boolean;
 			brierDiffs: number[];
 			llDiffs: number[];
+			brierVsLin25Diffs: number[];
+			llVsLin25Diffs: number[];
+			brierLin25VsMktDiffs: number[];
+			llLin25VsMktDiffs: number[];
 		}
 	>();
+
+	const bands = new Map<
+		PriceBandLabel,
+		{
+			markets: number;
+			filledMarkets: number;
+			totalShares: number;
+			boughtUsd: number;
+			netPnlUsd: number;
+		}
+	>();
+	for (const band of PRICE_BAND_ORDER) {
+		bands.set(band, {
+			markets: 0,
+			filledMarkets: 0,
+			totalShares: 0,
+			boughtUsd: 0,
+			netPnlUsd: 0,
+		});
+	}
 
 	const buyFills: SimulatedFillRecord[] = [];
 	let totalOrdersPlaced = 0;
@@ -977,6 +1341,9 @@ export function summarizeSimulationOutcomes(args: {
 	let totalFeesUsd = 0;
 	let totalNetPnlUsd = 0;
 	let filledMarkets = 0;
+	let guardHaltedMarkets = 0;
+	let topicCapHaltedMarkets = 0;
+	let longshotGatedMarkets = 0;
 	let maxTelescopeErr = 0;
 
 	for (const o of outcomes) {
@@ -986,6 +1353,23 @@ export function summarizeSimulationOutcomes(args: {
 		totalFeesUsd += o.totalFeesUsd;
 		totalNetPnlUsd += o.realizedNetPnlUsd;
 		if (o.notionalBoughtUsd > 0) filledMarkets += 1;
+		if (o.hadGuardHalt) guardHaltedMarkets += 1;
+		if (o.guardHaltReason === "topic_factor_cap_exhausted") {
+			topicCapHaltedMarkets += 1;
+		}
+		if (o.hadLongshotGate) longshotGatedMarkets += 1;
+
+		if (o.decisionEntryNoBid !== null) {
+			const band = classifyPriceBand(o.decisionEntryNoBid);
+			const b = bands.get(band);
+			if (b) {
+				b.markets += 1;
+				if (o.notionalBoughtUsd > 0) b.filledMarkets += 1;
+				b.totalShares += o.filledBuyShares;
+				b.boughtUsd += o.notionalBoughtUsd;
+				b.netPnlUsd += o.realizedNetPnlUsd;
+			}
+		}
 
 		let entry = byCall.get(o.eventTicker);
 		if (!entry) {
@@ -995,6 +1379,10 @@ export function summarizeSimulationOutcomes(args: {
 				filled: false,
 				brierDiffs: [],
 				llDiffs: [],
+				brierVsLin25Diffs: [],
+				llVsLin25Diffs: [],
+				brierLin25VsMktDiffs: [],
+				llLin25VsMktDiffs: [],
 			};
 			byCall.set(o.eventTicker, entry);
 		}
@@ -1011,11 +1399,26 @@ export function summarizeSimulationOutcomes(args: {
 			o.logLossPeer !== null
 		) {
 			const yYes = o.resultYes ? 1 : 0;
-			const blended =
-				(1 - peerBlendWeight) * o.decisionYesMid +
-				peerBlendWeight * o.decisionPeerYes;
-			entry.brierDiffs.push(brier(blended, yYes) - o.brierMarket);
-			entry.llDiffs.push(logLoss(blended, yYes) - o.logLossMarket);
+			const linear25 = clamp01(
+				0.75 * o.decisionYesMid + 0.25 * o.decisionPeerYes,
+			);
+			const modelPred =
+				o.decisionPHatYes !== null
+					? clamp01(o.decisionPHatYes)
+					: clamp01(
+							(1 - peerBlendWeight) * o.decisionYesMid +
+								peerBlendWeight * o.decisionPeerYes,
+						);
+			const bModel = brier(modelPred, yYes);
+			const llModel = logLoss(modelPred, yYes);
+			const bLin25 = brier(linear25, yYes);
+			const llLin25 = logLoss(linear25, yYes);
+			entry.brierDiffs.push(bModel - o.brierMarket);
+			entry.llDiffs.push(llModel - o.logLossMarket);
+			entry.brierVsLin25Diffs.push(bModel - bLin25);
+			entry.llVsLin25Diffs.push(llModel - llLin25);
+			entry.brierLin25VsMktDiffs.push(bLin25 - o.brierMarket);
+			entry.llLin25VsMktDiffs.push(llLin25 - o.logLossMarket);
 		}
 
 		for (const f of o.fills) {
@@ -1026,18 +1429,33 @@ export function summarizeSimulationOutcomes(args: {
 		}
 	}
 
+	const avgPerCall = (
+		pick: (c: {
+			brierDiffs: number[];
+			llDiffs: number[];
+			brierVsLin25Diffs: number[];
+			llVsLin25Diffs: number[];
+			brierLin25VsMktDiffs: number[];
+			llLin25VsMktDiffs: number[];
+		}) => number[],
+	) =>
+		[...byCall.values()]
+			.map(pick)
+			.filter((arr) => arr.length > 0)
+			.map((arr) => arr.reduce((a, b) => a + b, 0) / arr.length);
+
 	const callPnls = [...byCall.values()]
 		.filter((c) => c.filled)
 		.map((c) => c.pnlUsd);
 	const callReturns = [...byCall.values()]
 		.filter((c) => c.filled && c.boughtUsd > 0)
 		.map((c) => c.pnlUsd / c.boughtUsd);
-	const callBrierDiffs = [...byCall.values()]
-		.filter((c) => c.brierDiffs.length > 0)
-		.map((c) => c.brierDiffs.reduce((a, b) => a + b, 0) / c.brierDiffs.length);
-	const callLlDiffs = [...byCall.values()]
-		.filter((c) => c.llDiffs.length > 0)
-		.map((c) => c.llDiffs.reduce((a, b) => a + b, 0) / c.llDiffs.length);
+	const callBrierDiffs = avgPerCall((c) => c.brierDiffs);
+	const callLlDiffs = avgPerCall((c) => c.llDiffs);
+	const callBrierVsLin25 = avgPerCall((c) => c.brierVsLin25Diffs);
+	const callLlVsLin25 = avgPerCall((c) => c.llVsLin25Diffs);
+	const callBrierLin25VsMkt = avgPerCall((c) => c.brierLin25VsMktDiffs);
+	const callLlLin25VsMkt = avgPerCall((c) => c.llLin25VsMktDiffs);
 
 	const totalBuyShares = buyFills.reduce((a, b) => a + b.shares, 0);
 	const weightedAvg = (fn: (f: SimulatedFillRecord) => number): number =>
@@ -1045,6 +1463,27 @@ export function summarizeSimulationOutcomes(args: {
 			? (buyFills.reduce((a, b) => a + fn(b) * b.shares, 0) / totalBuyShares) *
 				100
 			: 0;
+
+	const priceBandBreakdown: PriceBandBucketSummary[] = PRICE_BAND_ORDER.map(
+		(band) => {
+			const b = bands.get(band) as {
+				markets: number;
+				filledMarkets: number;
+				totalShares: number;
+				boughtUsd: number;
+				netPnlUsd: number;
+			};
+			return {
+				band,
+				markets: b.markets,
+				filledMarkets: b.filledMarkets,
+				totalShares: Number(b.totalShares.toFixed(2)),
+				boughtUsd: Number(b.boughtUsd.toFixed(2)),
+				netPnlUsd: Number(b.netPnlUsd.toFixed(2)),
+				roiPct: b.boughtUsd > 0 ? (b.netPnlUsd / b.boughtUsd) * 100 : 0,
+			};
+		},
+	);
 
 	const eProcess = args.guardLimits?.eProcess
 		? evaluateSequentialEProcess(callReturns, args.guardLimits.eProcess)
@@ -1078,6 +1517,24 @@ export function summarizeSimulationOutcomes(args: {
 			callBrierDiffs.length > 0 ? computeClusterStats(callBrierDiffs) : null,
 		logLossDelta:
 			callLlDiffs.length > 0 ? computeClusterStats(callLlDiffs) : null,
+		brierDeltaVsLinear25:
+			callBrierVsLin25.length > 0
+				? computeClusterStats(callBrierVsLin25)
+				: null,
+		logLossDeltaVsLinear25:
+			callLlVsLin25.length > 0 ? computeClusterStats(callLlVsLin25) : null,
+		brierLinear25VsMarket:
+			callBrierLin25VsMkt.length > 0
+				? computeClusterStats(callBrierLin25VsMkt)
+				: null,
+		logLossLinear25VsMarket:
+			callLlLin25VsMkt.length > 0
+				? computeClusterStats(callLlLin25VsMkt)
+				: null,
+		guardHaltedMarkets,
+		topicCapHaltedMarkets,
+		longshotGatedMarkets,
+		priceBandBreakdown,
 		eProcess,
 	};
 }
