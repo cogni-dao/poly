@@ -66,6 +66,57 @@ export function sigmoid(x: number): number {
 	return e / (1 + e);
 }
 
+/**
+ * Blend two probabilities in log-odds space: `sigmoid(temperature * (w*logit(pA) + (1-w)*logit(pB)))`.
+ * Propagates `NaN` on any `NaN` input; clamps `weightA` to `[0, 1]` and defaults non-finite
+ * `weightA` to `0.5` and non-finite/non-positive `temperature` to `1`.
+ */
+export function blendLogOddsProbs(
+	probA: number,
+	probB: number,
+	weightA: number,
+	temperature = 1,
+	clipEps = 1e-6,
+): number {
+	if (
+		Number.isNaN(probA) ||
+		Number.isNaN(probB) ||
+		Number.isNaN(weightA) ||
+		Number.isNaN(temperature)
+	) {
+		return Number.NaN;
+	}
+	const w = Number.isFinite(weightA) ? Math.min(1, Math.max(0, weightA)) : 0.5;
+	const temp =
+		Number.isFinite(temperature) && temperature > 0 ? temperature : 1;
+	const z =
+		temp * (w * logit(probA, clipEps) + (1 - w) * logit(probB, clipEps));
+	return clampProb(sigmoid(z));
+}
+
+/**
+ * Convex combination of two strictly positive total variances:
+ * `weightA * varianceA + (1 - weightA) * varianceB`. Returns `null` on invalid inputs.
+ */
+export function blendTotalVariance(
+	varianceA: number,
+	varianceB: number,
+	weightA: number,
+): number | null {
+	if (
+		!Number.isFinite(varianceA) ||
+		!Number.isFinite(varianceB) ||
+		!Number.isFinite(weightA) ||
+		varianceA <= 0 ||
+		varianceB <= 0 ||
+		weightA < 0 ||
+		weightA > 1
+	) {
+		return null;
+	}
+	return weightA * varianceA + (1 - weightA) * varianceB;
+}
+
 /** Standard normal PDF. */
 export function normPdf(x: number): number {
 	if (Number.isNaN(x)) return Number.NaN;

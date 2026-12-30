@@ -13,6 +13,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	blendLogOddsProbs,
+	blendTotalVariance,
 	buildCausalDiurnalVarianceProfile,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
@@ -412,6 +414,36 @@ describe("Closed-form probability, NaN hygiene, SVI BL, Shin devig, and Skellam 
 			expect(lead.pHomeWin + lead.pDraw + lead.pAwayWin).toBeCloseTo(1, 12);
 		}
 		expect(skellamOutcomeProbs(1, 1, 0.5)).toBeNull();
+	});
+
+	it("blends log-odds with NaN/symmetry/temperature invariants and convex total variance", () => {
+		expect(Number.isNaN(blendLogOddsProbs(Number.NaN, 0.5, 0.5))).toBe(true);
+		expect(Number.isNaN(blendLogOddsProbs(0.5, Number.NaN, 0.5))).toBe(true);
+		expect(Number.isNaN(blendLogOddsProbs(0.5, 0.5, Number.NaN))).toBe(true);
+		expect(Number.isNaN(blendLogOddsProbs(0.5, 0.5, 0.5, Number.NaN))).toBe(
+			true,
+		);
+
+		expect(blendLogOddsProbs(0.25, 0.75, 1)).toBeCloseTo(0.25, 6);
+		expect(blendLogOddsProbs(0.25, 0.75, 0)).toBeCloseTo(0.75, 6);
+		const p = blendLogOddsProbs(0.3, 0.8, 0.4, 1);
+		const pComp = blendLogOddsProbs(0.7, 0.2, 0.4, 1);
+		expect(p + pComp).toBeCloseTo(1, 10);
+
+		const sharp = blendLogOddsProbs(0.7, 0.8, 0.5, 1.3);
+		const mid = blendLogOddsProbs(0.7, 0.8, 0.5, 1.0);
+		const flat = blendLogOddsProbs(0.7, 0.8, 0.5, 0.7);
+		expect(sharp).toBeGreaterThan(mid);
+		expect(mid).toBeGreaterThan(flat);
+
+		expect(blendTotalVariance(0.04, 0.09, 0.3)).toBeCloseTo(0.075, 12);
+		expect(blendTotalVariance(0.04, 0.09, 0)).toBeCloseTo(0.09, 12);
+		expect(blendTotalVariance(0.04, 0.09, 1)).toBeCloseTo(0.04, 12);
+		expect(blendTotalVariance(0, 0.09, 0.5)).toBeNull();
+		expect(blendTotalVariance(0.04, -0.01, 0.5)).toBeNull();
+		expect(blendTotalVariance(0.04, 0.09, -0.1)).toBeNull();
+		expect(blendTotalVariance(0.04, 0.09, 1.1)).toBeNull();
+		expect(blendTotalVariance(Number.NaN, 0.09, 0.5)).toBeNull();
 	});
 });
 
@@ -1230,5 +1262,38 @@ describe("Priority 2 sports-pregame-halftime-state model", () => {
 			reason: "invalid_state",
 			detail: "invalid_ot_home_win_prob",
 		});
+
+		// Multi-book shockPredatesQuoteCount checks against maxQuoteObsMs (partial double-counting).
+		const multiBook = evaluateSportsGameStateFairValue({
+			sport: "nba",
+			checkpoint: "pregame",
+			marketKind: "moneyline_home",
+			sharpQuotes: [
+				{
+					bookId: "older-book",
+					homeImpliedProb: 0.6,
+					awayImpliedProb: 0.44,
+					observedAtMs: AS_OF_MS - 60_000,
+				},
+				{
+					bookId: "newer-book",
+					homeImpliedProb: 0.61,
+					awayImpliedProb: 0.43,
+					observedAtMs: AS_OF_MS - 10_000,
+				},
+			],
+			shocks: [
+				{
+					shockId: "between-quotes",
+					deltaLogOdds: -0.25,
+					observedAtMs: AS_OF_MS - 30_000,
+				},
+			],
+			asOfMs: AS_OF_MS,
+		});
+		expect(multiBook.ok).toBe(true);
+		if (multiBook.ok) {
+			expect(multiBook.diagnostics.shockPredatesQuoteCount).toBe(1);
+		}
 	});
 });

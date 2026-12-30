@@ -19,7 +19,7 @@
  * @public
  */
 
-import { clampProb, normInv } from "./math";
+import { blendLogOddsProbs, clampProb, normInv } from "./math";
 
 export type CalibrationSplitName = "DEV" | "VAL" | "HOLDOUT";
 
@@ -663,5 +663,395 @@ export function evaluateNetOfFeeCalibration(
 		},
 		referenceNote:
 			"taker charges exact Polymarket 5dp fd fee + half-spread slip; makerMidReference assumes mid fill with $0 fee and $0 rebate (upper-bound reference, not fill-rate proof).",
+	};
+}
+
+export type BlendFitObjective = "log_loss" | "brier";
+
+export interface PairedEnsembleObservation {
+	readonly eventId: string;
+	readonly marketId: string;
+	readonly eventEndMs: number;
+	readonly probA: number;
+	readonly probB: number | null;
+	readonly marketProb: number;
+	readonly outcome: 0 | 1;
+	readonly feeDescriptor?: VenueFeeDescriptor | null;
+	readonly halfSpreadPenalty?: number;
+}
+
+export interface DevLogOddsBlendFitOptions {
+	readonly objective?: BlendFitObjective;
+	readonly minDevEvents?: number;
+	readonly fitTemperature?: boolean;
+	readonly clipEps?: number;
+	readonly splitRatios?: CalibrationSplitRatios;
+}
+
+export interface DevLogOddsBlendFitResult {
+	readonly weightA: number;
+	readonly temperature: number;
+	readonly objective: BlendFitObjective;
+	readonly devEventsUsed: number;
+	readonly devPairedObsUsed: number;
+	readonly fallbackObsCount: number;
+	readonly usedFallback: boolean;
+	readonly overlapCount: number;
+	readonly devLossModelA: number | null;
+	readonly devLossModelB: number | null;
+	readonly devLossBlended: number | null;
+	readonly observations: readonly CalibrationObservation[];
+}
+
+export interface DevScalarGridCandidate<T> {
+	readonly observation: T;
+	readonly eventId: string;
+	readonly eventEndMs: number;
+	readonly hasSecondary: boolean;
+	readonly outcome: 0 | 1;
+}
+
+export interface DevScalarWeightFitOptions {
+	readonly objective?: BlendFitObjective;
+	readonly minDevEvents?: number;
+	readonly clipEps?: number;
+	readonly splitRatios?: CalibrationSplitRatios;
+}
+
+export interface DevScalarWeightFitResult {
+	readonly weightA: number;
+	readonly objective: BlendFitObjective;
+	readonly devEventsUsed: number;
+	readonly devPairedObsUsed: number;
+	readonly fallbackObsCount: number;
+	readonly usedFallback: boolean;
+	readonly overlapCount: number;
+	readonly devLossWeight1: number | null;
+	readonly devLossWeight0: number | null;
+	readonly devLossBlended: number | null;
+	readonly observations: readonly CalibrationObservation[];
+}
+
+function lossAt(
+	prob: number,
+	outcome: 0 | 1,
+	objective: BlendFitObjective,
+	clipEps: number,
+): number {
+	return objective === "brier"
+		? computeBrierScore(prob, outcome)
+		: computeLogLoss(prob, outcome, clipEps);
+}
+
+/**
+ * Fit log-odds blend weight `weightA in [0, 1]` (and optional temperature) strictly
+ * on chronological event-grouped `DEV` paired observations, then apply the frozen
+ * parameters to `DEV`, `VAL`, and `HOLDOUT` with zero VAL/HOLDOUT look-ahead.
+ */
+export function fitDevLogOddsBlend(
+	observations: readonly PairedEnsembleObservation[],
+	options: DevLogOddsBlendFitOptions = {},
+): DevLogOddsBlendFitResult {
+	const objective: BlendFitObjective =
+		options.objective === "brier" ? "brier" : "log_loss";
+	const rawMinDev = Number.isFinite(options.minDevEvents)
+		? (options.minDevEvents as number)
+		: 20;
+	const minDevEvents = Math.max(1, Math.floor(rawMinDev));
+	const rawClip = Number.isFinite(options.clipEps)
+		? (options.clipEps as number)
+		: 1e-6;
+	const clipEps = Math.min(0.49, Math.max(1e-6, rawClip));
+	const fitTemp = options.fitTemperature === true;
+
+	const splitSeeds: CalibrationObservation[] = observations.map((obs) => ({
+		eventId: obs.eventId,
+		marketId: obs.marketId,
+		eventEndMs: obs.eventEndMs,
+		modelProb: obs.probA,
+		marketProb: obs.marketProb,
+		outcome: obs.outcome,
+	}));
+	const { assigned, overlapCount } = assignChronologicalEventSplits(
+		splitSeeds,
+		options.splitRatios ?? DEFAULT_SPLIT_RATIOS,
+	);
+
+	const devPaired: PairedEnsembleObservation[] = [];
+	const devEventsSet = new Set<string>();
+	for (let i = 0; i < observations.length; i += 1) {
+		const obs = observations[i] as PairedEnsembleObservation;
+		const split = assigned[i]?.split;
+		if (
+			split === "DEV" &&
+			obs.probB !== null &&
+			Number.isFinite(obs.probB) &&
+			Number.isFinite(obs.probA)
+		) {
+			devPaired.push(obs);
+			devEventsSet.add(obs.eventId);
+		}
+	}
+
+	const meanLoss = (w: number, temp: number): number => {
+		if (devPaired.length === 0) return Number.POSITIVE_INFINITY;
+		let sum = 0;
+		for (const obs of devPaired) {
+			const p = blendLogOddsProbs(
+				obs.probA,
+				obs.probB as number,
+				w,
+				temp,
+				clipEps,
+			);
+			sum += lossAt(p, obs.outcome, objective, clipEps);
+		}
+		return sum / devPaired.length;
+	};
+
+	const devLossModelA =
+		devPaired.length > 0
+			? devPaired.reduce(
+					(acc, obs) =>
+						acc + lossAt(obs.probA, obs.outcome, objective, clipEps),
+					0,
+				) / devPaired.length
+			: null;
+	const devLossModelB =
+		devPaired.length > 0
+			? devPaired.reduce(
+					(acc, obs) =>
+						acc + lossAt(obs.probB as number, obs.outcome, objective, clipEps),
+					0,
+				) / devPaired.length
+			: null;
+
+	const devEventsUsed = devEventsSet.size;
+	let weightA = 0.5;
+	let temperature = 1;
+	let usedFallback = false;
+
+	if (devEventsUsed < minDevEvents) {
+		usedFallback = true;
+	} else {
+		let bestW = 0.5;
+		let bestLoss = meanLoss(bestW, 1);
+		for (let i = 0; i <= 20; i += 1) {
+			const w = i / 20;
+			const l = meanLoss(w, 1);
+			if (l < bestLoss - 1e-12) {
+				bestLoss = l;
+				bestW = w;
+			}
+		}
+		const lo = Math.round(Math.max(0, bestW - 0.05) * 100);
+		const hi = Math.round(Math.min(1, bestW + 0.05) * 100);
+		for (let k = lo; k <= hi; k += 1) {
+			const w = k / 100;
+			const l = meanLoss(w, 1);
+			if (l < bestLoss - 1e-12) {
+				bestLoss = l;
+				bestW = w;
+			}
+		}
+		let bestTemp = 1;
+		if (fitTemp) {
+			for (let pass = 0; pass < 2; pass += 1) {
+				for (let t = 70; t <= 130; t += 2) {
+					const temp = t / 100;
+					const l = meanLoss(bestW, temp);
+					if (l < bestLoss - 1e-12) {
+						bestLoss = l;
+						bestTemp = temp;
+					}
+				}
+				for (let k = 0; k <= 100; k += 1) {
+					const w = k / 100;
+					const l = meanLoss(w, bestTemp);
+					if (l < bestLoss - 1e-12) {
+						bestLoss = l;
+						bestW = w;
+					}
+				}
+			}
+		}
+		weightA = Math.round(bestW * 100) / 100;
+		temperature = Math.round(bestTemp * 100) / 100;
+	}
+
+	const devLossBlended =
+		devPaired.length > 0 ? meanLoss(weightA, temperature) : null;
+
+	let fallbackObsCount = 0;
+	const blended: CalibrationObservation[] = observations.map((obs) => {
+		let modelProb: number;
+		if (
+			obs.probB !== null &&
+			Number.isFinite(obs.probB) &&
+			Number.isFinite(obs.probA)
+		) {
+			modelProb = blendLogOddsProbs(
+				obs.probA,
+				obs.probB,
+				weightA,
+				temperature,
+				clipEps,
+			);
+		} else {
+			fallbackObsCount += 1;
+			modelProb = clampProb(obs.probA);
+		}
+		return {
+			eventId: obs.eventId,
+			marketId: obs.marketId,
+			eventEndMs: obs.eventEndMs,
+			modelProb,
+			marketProb: obs.marketProb,
+			outcome: obs.outcome,
+			...(obs.feeDescriptor !== undefined
+				? { feeDescriptor: obs.feeDescriptor }
+				: {}),
+			...(obs.halfSpreadPenalty !== undefined
+				? { halfSpreadPenalty: obs.halfSpreadPenalty }
+				: {}),
+		};
+	});
+
+	return {
+		weightA,
+		temperature,
+		objective,
+		devEventsUsed,
+		devPairedObsUsed: devPaired.length,
+		fallbackObsCount,
+		usedFallback,
+		overlapCount,
+		devLossModelA,
+		devLossModelB,
+		devLossBlended,
+		observations: blended,
+	};
+}
+
+/**
+ * Fit a scalar blend weight `weightA in [0, 1]` strictly on chronological
+ * event-grouped `DEV` paired candidates via coarse-to-fine grid search, then
+ * apply the frozen weight to all candidates across `DEV`, `VAL`, and `HOLDOUT`.
+ */
+export function fitDevScalarWeightBlend<T>(
+	candidates: readonly DevScalarGridCandidate<T>[],
+	evaluateAtWeight: (
+		observation: T,
+		weightA: number,
+	) => CalibrationObservation | null,
+	options: DevScalarWeightFitOptions = {},
+): DevScalarWeightFitResult {
+	const objective: BlendFitObjective =
+		options.objective === "brier" ? "brier" : "log_loss";
+	const rawMinDev = Number.isFinite(options.minDevEvents)
+		? (options.minDevEvents as number)
+		: 20;
+	const minDevEvents = Math.max(1, Math.floor(rawMinDev));
+	const rawClip = Number.isFinite(options.clipEps)
+		? (options.clipEps as number)
+		: 1e-6;
+	const clipEps = Math.min(0.49, Math.max(1e-6, rawClip));
+
+	const splitSeeds: CalibrationObservation[] = candidates.map((cand, idx) => ({
+		eventId: cand.eventId,
+		marketId: `seed-${idx}`,
+		eventEndMs: cand.eventEndMs,
+		modelProb: 0.5,
+		marketProb: 0.5,
+		outcome: cand.outcome,
+	}));
+	const { assigned, overlapCount } = assignChronologicalEventSplits(
+		splitSeeds,
+		options.splitRatios ?? DEFAULT_SPLIT_RATIOS,
+	);
+
+	const devPaired: DevScalarGridCandidate<T>[] = [];
+	const devEventsSet = new Set<string>();
+	for (let i = 0; i < candidates.length; i += 1) {
+		const cand = candidates[i] as DevScalarGridCandidate<T>;
+		if (assigned[i]?.split === "DEV" && cand.hasSecondary) {
+			devPaired.push(cand);
+			devEventsSet.add(cand.eventId);
+		}
+	}
+
+	const meanLossAt = (w: number): number | null => {
+		if (devPaired.length === 0) return null;
+		let sum = 0;
+		let count = 0;
+		for (const cand of devPaired) {
+			const res = evaluateAtWeight(cand.observation, w);
+			if (!res || !Number.isFinite(res.modelProb)) continue;
+			sum += lossAt(res.modelProb, cand.outcome, objective, clipEps);
+			count += 1;
+		}
+		return count > 0 ? sum / count : null;
+	};
+
+	const devLossWeight1 = meanLossAt(1);
+	const devLossWeight0 = meanLossAt(0);
+	const devEventsUsed = devEventsSet.size;
+
+	let weightA = 0.5;
+	let usedFallback = false;
+	if (devEventsUsed < minDevEvents) {
+		usedFallback = true;
+	} else {
+		let bestW = 0.5;
+		let bestLoss = meanLossAt(bestW) ?? Number.POSITIVE_INFINITY;
+		for (let i = 0; i <= 20; i += 1) {
+			const w = i / 20;
+			const l = meanLossAt(w);
+			if (l !== null && l < bestLoss - 1e-12) {
+				bestLoss = l;
+				bestW = w;
+			}
+		}
+		const lo = Math.round(Math.max(0, bestW - 0.05) * 100);
+		const hi = Math.round(Math.min(1, bestW + 0.05) * 100);
+		for (let k = lo; k <= hi; k += 1) {
+			const w = k / 100;
+			const l = meanLossAt(w);
+			if (l !== null && l < bestLoss - 1e-12) {
+				bestLoss = l;
+				bestW = w;
+			}
+		}
+		weightA = Math.round(bestW * 100) / 100;
+	}
+
+	const devLossBlended = meanLossAt(weightA);
+	let fallbackObsCount = 0;
+	const observations: CalibrationObservation[] = [];
+	for (const cand of candidates) {
+		if (cand.hasSecondary) {
+			const res = evaluateAtWeight(cand.observation, weightA);
+			if (res) {
+				observations.push(res);
+				continue;
+			}
+		}
+		fallbackObsCount += 1;
+		const fallbackRes = evaluateAtWeight(cand.observation, 1);
+		if (fallbackRes) observations.push(fallbackRes);
+	}
+
+	return {
+		weightA,
+		objective,
+		devEventsUsed,
+		devPairedObsUsed: devPaired.length,
+		fallbackObsCount,
+		usedFallback,
+		overlapCount,
+		devLossWeight1,
+		devLossWeight0,
+		devLossBlended,
+		observations,
 	};
 }

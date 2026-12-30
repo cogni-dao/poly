@@ -511,7 +511,7 @@ export function evaluateSportsGameStateFairValue(
 			}
 			shockVarLogOdds += shock.sigmaLogOdds * shock.sigmaLogOdds;
 		}
-		if (shock.observedAtMs < minQuoteObsMs) {
+		if (shock.observedAtMs < maxQuoteObsMs) {
 			shockPredatesQuoteCount += 1;
 		}
 		totalShockLogOdds += shock.deltaLogOdds;
