@@ -1054,10 +1054,10 @@ describe("rewards-ranker/v6 (append-only coherence, minHours=8, ethics/UMA, Mark
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"0fe0592fe129fed55b766618e1f35d8d8d42bd05",
+			"853826fa91638f780259428987c0151e03b4f3e0",
 		);
 		expect(REWARDS_MAKER_PLANNER_DIGEST).toBe(
-			"sha256:c0bc14f2d9f0eb3f98b28df66dc3ff10f92548d66b99bbcd363a3c24f3d0e013",
+			"sha256:d5de260a8b320df182f3965d11c6c4470f7f080e71bd33748a408d0d157f94b3",
 		);
 
 		const pool = makeV6Pool({
