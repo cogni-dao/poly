@@ -10300,20 +10300,63 @@ describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434
 				epoch: 1,
 			},
 		};
+		const fillsCursorByArm = new Map<string, number>();
 		const mockClient: CatalogReplayClient = {
 			async advance(untilMs) {
 				curMs = untilMs;
 				const fillsResp: Record<
 					string,
-					{ status: number; cursor: number; events: never[] }
+					{
+						status: number;
+						cursor: number;
+						events: {
+							seq: number;
+							order_id: string;
+							client_order_id: string;
+							token_id: string;
+							side: string;
+							qty: number;
+							notional: number;
+							avg_price: number;
+							fee_usdc: number;
+							maker_rebate_usdc: number;
+							liquidity: string;
+							ts_event_ns: number;
+							status: string;
+						}[];
+					}
 				> = {};
 				const openResp: Record<
 					string,
 					{ status: number; orders: PaperOrderReceipt[] }
 				> = {};
 				for (const aid of ["arm-0", "arm-1", "arm-2"]) {
+					const pf = pendingFills.get(aid) ?? [];
+					let cursor = fillsCursorByArm.get(aid) ?? 0;
+					const events = pf.map((rec) => {
+						cursor += 1;
+						const px = rec.fill_price ?? rec.attributes.price ?? 0;
+						const qty = rec.total_shares ?? 5;
+						return {
+							seq: cursor,
+							order_id: rec.order_id,
+							client_order_id: rec.client_order_id,
+							token_id: String(rec.attributes.tokenId ?? TOK_A),
+							side: String(rec.attributes.side ?? "BUY"),
+							qty,
+							notional: qty * px,
+							avg_price: px,
+							fee_usdc: 0,
+							maker_rebate_usdc: 0,
+							liquidity: "MAKER",
+							ts_event_ns: curMs * 1_000_000,
+							status: "filled",
+						};
+					});
+					fillsCursorByArm.set(aid, cursor);
+					pendingFills.set(aid, []);
 					openResp[aid] = { status: 200, orders: ordersByArm.get(aid) ?? [] };
-					fillsResp[aid] = { status: 200, cursor: 0, events: [] };
+					fillsResp[aid] = { status: 200, cursor, events };
 				}
 				return {
 					now_ns: curMs * 1_000_000,
