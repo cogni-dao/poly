@@ -1,6 +1,6 @@
 ---
 name: swarm-meta-analysis
-description: Run Poly's daily or on-demand outer-loop meta-analysis of the dev-manager and worker swarm across KPIs, scripts/quant/ entropy, Conductor workspaces, cognition DRY rot, due meta bets, and separated Pareto fix dispatch.
+description: Run Poly's daily or on-demand outer-loop meta-analysis of the dev-manager and worker swarm across KPIs, scripts/quant/ entropy, Conductor workspaces, cognition DRY rot, due meta bets, and separated Pareto fix dispatch. Use when auditing swarm syntropy vs entropy, reviewing recent PR bloat or dev-manager effectiveness, or running the daily outer-loop audit.
 ---
 
 # swarm-meta-analysis
