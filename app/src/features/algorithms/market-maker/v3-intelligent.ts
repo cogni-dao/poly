@@ -108,7 +108,9 @@ export const MARKET_MAKER_V3_REASONS = [
 
 export type MarketMakerV3Reason = (typeof MARKET_MAKER_V3_REASONS)[number];
 export type MarketMakerV3AllReason =
-	MarketMakerReason | MarketMakerV3Reason | LogitOscillatorCycleReason;
+	| MarketMakerReason
+	| MarketMakerV3Reason
+	| LogitOscillatorCycleReason;
 
 export const MARKET_MAKER_V3_REASON_CLASSES = Object.freeze({
 	external_fair_missing: "failure",

@@ -946,7 +946,9 @@ export function createHttpCatalogReplayClient(
 }
 
 export type CatalogAlgorithmId =
-	"poly.market-maker.two-sided" | "poly.rewards-maker" | "poly.metar-lock";
+	| "poly.market-maker.two-sided"
+	| "poly.rewards-maker"
+	| "poly.metar-lock";
 
 export interface CatalogArmSpec {
 	readonly spec: string;

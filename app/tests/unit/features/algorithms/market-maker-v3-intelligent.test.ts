@@ -209,7 +209,7 @@ describe("market-maker v3 intelligent planner (task.1791071405)", () => {
 			"fffc2272a650cf86236268a423902737dba1333d",
 		);
 		expect(MARKET_MAKER_REWARDS_PLANNER_DIGEST).toBe(
-			"853826fa91638f780259428987c0151e03b4f3e0",
+			"329e5ab2856a8b9dfd3b3aba9747e23d9f63b9b1",
 		);
 		const expectedV3Digest = computeFlatGitTreeSha1([
 			path.join(ALGO_DIR, "market-maker/planner"),

@@ -35,7 +35,8 @@ export type PricingRegime =
 	| "one_way_blowout";
 
 export type PricingRegimeActionPosture =
-	"freeze_openings" | "allow_if_anchored_or_ev_positive";
+	| "freeze_openings"
+	| "allow_if_anchored_or_ev_positive";
 
 export interface PricingRegimeExternalFair {
 	readonly pHat: number;

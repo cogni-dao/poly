@@ -32,7 +32,7 @@ export const MARKET_MAKER_PLANNER_DIGEST =
  * Verified by `app/tests/unit/features/algorithms/market-maker-rewards-overlay.test.ts`.
  */
 export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
-	"853826fa91638f780259428987c0151e03b4f3e0";
+	"329e5ab2856a8b9dfd3b3aba9747e23d9f63b9b1";
 
 /**
  * Planner digest when `config.engineVersion === "v3"` (`task.1791071405`):
@@ -42,7 +42,7 @@ export const MARKET_MAKER_REWARDS_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_V3_PLANNER_DIGEST =
-	"015790662bc6fa7ba0f0d1e2e3d4c028d42a6866";
+	"e4d421e2f4b12bc0215901283b1a037979940002";
 
 /**
  * Planner digest when `config.engineVersion === "v3"` and
@@ -55,7 +55,7 @@ export const MARKET_MAKER_V3_PLANNER_DIGEST =
  * and `app/tests/meta/algorithm-plugin-contract.test.ts`.
  */
 export const MARKET_MAKER_OSCILLATOR_CYCLE_PLANNER_DIGEST =
-	"b6db8318e839770540292baf8945ffdb335c7412";
+	"a00ca62fc212d315eaf6872275636d7d3ebc7989";
 
 /** Select the active planner digest without changing sports `RN1_V2` identity. */
 export function plannerDigestForPolicy(config: unknown): string {
