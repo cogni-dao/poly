@@ -795,17 +795,21 @@ describe("evaluate-fair-value-models CLI & hosted sandbox compatibility", () => 
 		expect(res.barrierCoverage.selectedPreTouch).toBe(2);
 		expect(res.barrierCoverage.pricedPreTouch).toBe(2);
 		expect(res.horizonBreakdown).toEqual({ dailyEvents: 1, weeklyEvents: 0 });
-		expect(res.trialAccounting.cumulativeTrials).toBe(7);
-		expect(res.approximations).toContain("windowStartMs");
-		expect(res.summaries).toHaveLength(4);
+		expect(res.trialAccounting.cumulativeTrials).toBe(10);
+		expect(res.approximations).toContain("BGK");
+		expect(res.approximations).toContain("Binance 1m");
+		expect(res.summaries).toHaveLength(5);
 		expect(res.summaries[0]?.variant).toBe(
 			"barrier_binance_rv_5m_diurnal_gbm_t3",
 		);
 		expect(res.summaries[1]?.variant).toBe(
 			"barrier_deribit_pit_svi_reflection",
 		);
-		expect(res.summaries[2]?.variant).toBe("barrier_rv_svi_log_odds_ensemble");
-		expect(res.summaries[3]?.variant).toBe("barrier_rv_svi_total_var_ensemble");
+		expect(res.summaries[2]?.variant).toBe("barrier_svi_iv_drifted_t3_bgk");
+		expect(res.summaries[3]?.variant).toBe("barrier_rv_iv_vrp_t3_bgk");
+		expect(res.summaries[4]?.variant).toBe("barrier_rv_iv_drifted_vrp_t3_bgk");
+		expect(res.barrierDiagnostics.fitVrp).toBeDefined();
+		expect(res.barrierDiagnostics.fitDriftedVrp).toBeDefined();
 		expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThanOrEqual(
 			MAX_RESULT_BYTES,
 		);
