@@ -872,4 +872,78 @@ describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071
 			expect(badSiblingRes.error).toBe("patch_outside_allowlist");
 		}
 	});
+
+	it("validates bootContinuityMode, digest omission on reset, and stitched catalogHealth fields (story.5075 Slice 1A)", () => {
+		const omitted = BacktestStartInputSchema.parse({});
+		const reset = BacktestStartInputSchema.parse({
+			bootContinuityMode: "reset",
+		});
+		const stitched = BacktestStartInputSchema.parse({
+			bootContinuityMode: "stitched",
+		});
+		expect(
+			BacktestStartInputSchema.safeParse({ bootContinuityMode: "stitch" })
+				.success,
+		).toBe(false);
+		expect(computeRequestDigest(reset, null)).toBe(
+			computeRequestDigest(omitted, null),
+		);
+		expect(computeRequestDigest(stitched, null)).not.toBe(
+			computeRequestDigest(omitted, null),
+		);
+		const mReset = buildBacktestManifest({
+			runId: "11111111-1111-4111-8111-111111111111",
+			createdAt: "2026-12-30T00:00:00Z",
+			input: reset,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(reset, null),
+		});
+		expect("bootContinuityMode" in mReset).toBe(false);
+		const mStitched = buildBacktestManifest({
+			runId: "11111111-1111-4111-8111-111111111111",
+			createdAt: "2026-12-30T00:00:00Z",
+			input: stitched,
+			patchSha256: null,
+			patchedFiles: [],
+			requestDigest: computeRequestDigest(stitched, null),
+		});
+		expect(mStitched.bootContinuityMode).toBe("stitched");
+
+		const baseHealth = {
+			bootChanges: 1,
+			tapeGaps: 1,
+			feedGapUnknownEvents: 0,
+			readErrors: 0,
+			instrumentUpdates: 4,
+			bookResets: 0,
+			stateLostEvents: 0,
+			accountFaults: 0,
+			placeRefused: 0,
+		};
+		expect(
+			BacktestCatalogHealthSchema.parse({
+				...baseHealth,
+				bootHandoffsSeamless: 3,
+				bootHandoffsGapped: 1,
+				bootGapCanceledOrders: 2,
+			}),
+		).toMatchObject({
+			bootHandoffsSeamless: 3,
+			bootHandoffsGapped: 1,
+			bootGapCanceledOrders: 2,
+		});
+		expect(
+			BacktestCatalogHealthSchema.safeParse({
+				...baseHealth,
+				bootHandoffsSeamless: -1,
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogHealthSchema.safeParse({
+				...baseHealth,
+				bootGapCanceledOrders: 1.5,
+			}).success,
+		).toBe(false);
+	});
 });

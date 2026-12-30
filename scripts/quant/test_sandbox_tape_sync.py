@@ -834,6 +834,33 @@ class TestSandboxTapeSync(unittest.TestCase):
         )
         self.assertEqual(rc_bad, 1)
 
+    def test_sync_selected_roots_returns_skipped_over_budget_roots(self) -> None:
+        now = dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc)
+        mib = 1024 * 1024
+        objs = [
+            {"Key": "preview/b1/data/a.parquet", "Size": 1 * mib, "LastModified": now.isoformat().replace("+00:00", "Z")},
+            {
+                "Key": "preview/too-big/data/h.parquet",
+                "Size": 5 * mib,
+                "LastModified": (now - dt.timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+            },
+        ]
+        sel = sync.select_roots(objs, env_prefix="preview/", boot_id="", since_hours=24, max_roots=10, max_tape_mb=2, now=now)
+        self.assertEqual(sel["skippedOverBudgetRoots"], 1)
+        client = FakeS3Client([], blobs={"preview/b1/data/a.parquet": b"abc"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = sync.sync_selected_roots(
+                client,
+                "tape-bucket",
+                sel,
+                Path(tmp),
+                max_tape_mb=2,
+                max_cache_mb=64,
+                min_free_mb=0,
+                free_mb_fn=lambda _p: 4096,
+            )
+            self.assertEqual(out["skippedOverBudgetRoots"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

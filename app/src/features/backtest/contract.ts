@@ -401,6 +401,12 @@ export const BacktestReplayEngineSchema = z.enum(["legacy", "catalog"]);
 
 export type BacktestReplayEngine = z.infer<typeof BacktestReplayEngineSchema>;
 
+export const BacktestBootContinuityModeSchema = z.enum(["reset", "stitched"]);
+
+export type BacktestBootContinuityMode = z.infer<
+	typeof BacktestBootContinuityModeSchema
+>;
+
 export const BacktestDatasetSplitSchema = z.enum([
 	"dev",
 	"val",
@@ -421,6 +427,24 @@ export const BacktestCatalogHealthSchema = z.object({
 	accountFaults: z.number().int().nonnegative(),
 	placeRefused: z.number().int().nonnegative(),
 	freeBalanceRejects: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(Number.MAX_SAFE_INTEGER)
+		.optional(),
+	bootHandoffsSeamless: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(Number.MAX_SAFE_INTEGER)
+		.optional(),
+	bootHandoffsGapped: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(Number.MAX_SAFE_INTEGER)
+		.optional(),
+	bootGapCanceledOrders: z
 		.number()
 		.int()
 		.nonnegative()
@@ -477,6 +501,7 @@ export const BacktestStartInputSchema = z
 		cycleMs: z.number().int().min(1000).max(60000).default(5000),
 		startingBalanceUsdc: z.number().int().min(100).max(10_000_000).optional(),
 		replayEngine: BacktestReplayEngineSchema.default("catalog"),
+		bootContinuityMode: BacktestBootContinuityModeSchema.optional(),
 		skipParity: z.boolean().default(false),
 		forceParity: z.boolean().default(false),
 		candidatePatch: z.string().min(1).max(MAX_CANDIDATE_PATCH_BYTES).optional(),
@@ -609,6 +634,7 @@ export const BacktestManifestBodySchema = z.object({
 	startingBalanceUsdc: z.number().int().min(100).max(10_000_000).optional(),
 	algorithmId: BacktestAlgorithmIdSchema.optional(),
 	replayEngine: BacktestReplayEngineSchema.default("legacy"),
+	bootContinuityMode: BacktestBootContinuityModeSchema.optional(),
 	skipParity: z.boolean(),
 	forceParity: z.boolean(),
 	datasetId: z.string().regex(DATASET_ID_RE).nullable().optional(),
@@ -1108,6 +1134,9 @@ export function computeRequestDigest(
 				? { algorithmId: input.algorithmId }
 				: {}),
 			replayEngine: input.replayEngine,
+			...(input.bootContinuityMode === "stitched"
+				? { bootContinuityMode: input.bootContinuityMode }
+				: {}),
 			skipParity: input.skipParity,
 			forceParity: input.forceParity,
 			commitSha: input.commitSha ?? null,
@@ -1170,6 +1199,9 @@ export function buildBacktestManifest(params: {
 			? { algorithmId: params.input.algorithmId }
 			: {}),
 		replayEngine: params.input.replayEngine,
+		...(params.input.bootContinuityMode === "stitched"
+			? { bootContinuityMode: params.input.bootContinuityMode }
+			: {}),
 		skipParity: params.input.skipParity,
 		forceParity: params.input.forceParity,
 		...(params.input.datasetId !== undefined

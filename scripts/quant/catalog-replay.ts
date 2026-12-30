@@ -53,6 +53,7 @@ import {
 	type CatalogArmMetarSelectorSummary,
 	type CatalogArmResult,
 	type CatalogArmRewardsSelectorSummary,
+	type CatalogBootMode,
 	type CatalogExecutionModel,
 	type CatalogReplayClient,
 	type CatalogReplayMeta,
@@ -66,6 +67,7 @@ import {
 	DEFAULT_CATALOG_REPLAY_OPTIONS,
 	MAX_CATALOG_LATENCY_MS,
 	mergeCatalogReplayReports,
+	normalizeCatalogBootMode,
 	planEventShards,
 	REPLAY_CHOOSES_NEVER_JUDGES,
 	runCatalogReplay,
@@ -112,6 +114,8 @@ interface Args {
 	rewardsSelector: string | null;
 	metarSelector: string | null;
 	cryptoFairMode: string | null;
+	bootMode: CatalogBootMode;
+	skippedOverBudgetRoots: number;
 }
 
 const COND_HEX_RE = /^0x[0-9a-f]{64}$/;
@@ -211,6 +215,8 @@ export function parseArgs(argv: readonly string[]): Args {
 		rewardsSelector: null,
 		metarSelector: null,
 		cryptoFairMode: null,
+		bootMode: "reset",
+		skippedOverBudgetRoots: 0,
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
@@ -257,7 +263,22 @@ export function parseArgs(argv: readonly string[]): Args {
 		else if (k === "--rewards-selector") a.rewardsSelector = v();
 		else if (k === "--metar-selector") a.metarSelector = v();
 		else if (k === "--crypto-fair-mode") a.cryptoFairMode = v();
-		else throw new Error(`unknown argument ${k}`);
+		else if (k === "--boot-mode") a.bootMode = normalizeCatalogBootMode(v());
+		else if (k === "--skipped-over-budget-roots") {
+			const rawSkipped = v();
+			if (!/^[0-9]+$/.test(rawSkipped)) {
+				throw new Error(
+					`--skipped-over-budget-roots must be a non-negative integer (got "${rawSkipped}")`,
+				);
+			}
+			const parsedSkipped = Number(rawSkipped);
+			if (!Number.isSafeInteger(parsedSkipped)) {
+				throw new Error(
+					`--skipped-over-budget-roots is out of safe integer range: "${rawSkipped}"`,
+				);
+			}
+			a.skippedOverBudgetRoots = parsedSkipped;
+		} else throw new Error(`unknown argument ${k}`);
 	}
 	if (a.jsonOut !== null && a.jsonOut.trim() === "") {
 		throw new Error("--json-out must be a non-empty file path");
@@ -976,6 +997,11 @@ async function main(): Promise<void> {
 	try {
 		const shardSpecs: { url: string; meta: CatalogReplayMeta }[] = [];
 		const extraWarnings: string[] = [...deprecationWarnings];
+		if (args.skippedOverBudgetRoots > 0) {
+			extraWarnings.push(
+				`tape sync skipped ${args.skippedOverBudgetRoots} root(s) due to maxTapeMb budget; replay window is incomplete`,
+			);
+		}
 
 		if (hasSingleUrl) {
 			shardSpecs.push({ url: args.sidecarUrl as string, meta });
@@ -1062,6 +1088,7 @@ async function main(): Promise<void> {
 				const env: NodeJS.ProcessEnv = {
 					...process.env,
 					PAPER_FEED: "catalog",
+					PAPER_CATALOG_BOOT_MODE: args.bootMode,
 					PAPER_CATALOG_ROOTS: args.roots as string,
 					PAPER_CATALOG_STORAGE_OPTIONS: "",
 					PAPER_RECORD_URI: "",
@@ -1189,6 +1216,7 @@ async function main(): Promise<void> {
 						markoutsMs: DEFAULT_CATALOG_REPLAY_OPTIONS.markoutsMs,
 						depthSampleMs: needsDepthCollapse ? 500 : null,
 						algorithmId: args.algorithmId,
+						bootMode: args.bootMode,
 						onProfile: (p) => {
 							shardProfiles.push(p);
 						},
@@ -1229,6 +1257,11 @@ async function main(): Promise<void> {
 		const hasActiveHealthDetails = activeReports.some(
 			(r) => r.healthDetails !== undefined,
 		);
+		const hasActiveStitched = activeReports.some(
+			(r) =>
+				r.health.bootHandoffsSeamless !== undefined ||
+				r.healthDetails?.bootMode === "stitched",
+		);
 		const synthStartMs =
 			activeReports.length > 0
 				? Math.min(...activeReports.map((r) => r.startMs))
@@ -1256,12 +1289,27 @@ async function main(): Promise<void> {
 					accountFaults: 0,
 					placeRefused: 0,
 					freeBalanceRejects: 0,
+					...(hasActiveStitched
+						? {
+								bootHandoffsSeamless: 0,
+								bootHandoffsGapped: 0,
+								bootGapCanceledOrders: 0,
+							}
+						: {}),
 					placeRefusedByReason: {},
 					historyTruncated: false,
 				},
 				...(hasActiveHealthDetails
 					? {
 							healthDetails: {
+								...(hasActiveStitched
+									? {
+											bootMode: "stitched" as const,
+											bootHandoffSeamlessKeys: [],
+											bootHandoffGappedKeys: [],
+											bootGapCanceledOrders: 0,
+										}
+									: {}),
 								bootChangeKeys: [],
 								tapeGapKeys: [],
 								globalReadErrors: [],
@@ -1389,8 +1437,26 @@ async function main(): Promise<void> {
 			typeof report.health.freeBalanceRejects === "number"
 				? `, freeBalanceRejects ${report.health.freeBalanceRejects}`
 				: "";
+		const stitchedParts: string[] = [];
+		if (typeof report.health.bootHandoffsSeamless === "number") {
+			stitchedParts.push(
+				`bootHandoffsSeamless ${report.health.bootHandoffsSeamless}`,
+			);
+		}
+		if (typeof report.health.bootHandoffsGapped === "number") {
+			stitchedParts.push(
+				`bootHandoffsGapped ${report.health.bootHandoffsGapped}`,
+			);
+		}
+		if (typeof report.health.bootGapCanceledOrders === "number") {
+			stitchedParts.push(
+				`bootGapCanceledOrders ${report.health.bootGapCanceledOrders}`,
+			);
+		}
+		const stitchedPart =
+			stitchedParts.length > 0 ? `, ${stitchedParts.join(", ")}` : "";
 		console.log(
-			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused}${fbrPart} ${JSON.stringify(report.health.placeRefusedByReason)}`,
+			`catalog health: bootChanges ${report.health.bootChanges}, tapeGaps ${report.health.tapeGaps}, feedGapUnknownEvents ${report.health.feedGapUnknownEvents}, readErrors ${report.health.readErrors}, instrumentUpdates ${report.health.instrumentUpdates}, bookResets ${report.health.bookResets}, stateLostEvents ${report.health.stateLostEvents}, accountFaults ${report.health.accountFaults}, placeRefused ${report.health.placeRefused}${fbrPart}${stitchedPart} ${JSON.stringify(report.health.placeRefusedByReason)}`,
 		);
 		if (typeof report.health.gammaRefreshOk === "boolean") {
 			console.log(

@@ -3096,6 +3096,158 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 self.assertIn(expected_msg, err_obj["message"], msg=label)
         _ = tsx_bin
 
+    def test_boot_continuity_mode_and_skipped_over_budget_roots_and_health_regex(self) -> None:
+        bash_bin = _find_bash()
+        if not _bash_has_mapfile(bash_bin):
+            self.skipTest(f"{bash_bin} lacks mapfile (bash >= 4 required)")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Invalid bootContinuityMode (including "stitch") must fail closed with invalid_request.
+            bad_bt = tmp / "bad-bt"
+            bad_run = bad_bt / "runs" / "99999999-3333-4333-8333-333333333301"
+            bad_run.mkdir(parents=True)
+            (bad_run / "request.json").write_text(
+                json.dumps({"runId": "99999999-3333-4333-8333-333333333301", "replayEngine": "catalog", "bootContinuityMode": "stitch"})
+            )
+            bad_res = subprocess.run(
+                [bash_bin, str(RUNNER), str(bad_run / "request.json")],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "BACKTEST_ROOT": str(bad_bt),
+                    "BACKTEST_CACHE_DIR": str(tmp / "bad-cache"),
+                    "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                    "POLY_TAPE_S3_BUCKET": "bucket",
+                    "POLY_TAPE_S3_READ_KEY_ID": "k",
+                    "POLY_TAPE_S3_READ_SECRET": "s",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_res.returncode, 1)
+            self.assertEqual(json.loads((bad_run / "status.json").read_text())["errorCode"], "invalid_request")
+
+            # Valid stitched run forwards PAPER_CATALOG_BOOT_MODE, --boot-mode, --skipped-over-budget-roots, and parses stitched health.
+            for mode, skipped, health_line, expected_extra in (
+                (
+                    "stitched",
+                    2,
+                    'catalog health: bootChanges 1, tapeGaps 1, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 4, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0, freeBalanceRejects 0, bootHandoffsSeamless 3, bootHandoffsGapped 1, bootGapCanceledOrders 5 {"post_only":1}',
+                    {"freeBalanceRejects": 0, "bootHandoffsSeamless": 3, "bootHandoffsGapped": 1, "bootGapCanceledOrders": 5, "placeRefusedByReason": {"post_only": 1}},
+                ),
+                (
+                    "reset",
+                    0,
+                    'catalog health: bootChanges 1, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 2, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0, freeBalanceRejects 0 {}',
+                    {"freeBalanceRejects": 0, "placeRefusedByReason": {}},
+                ),
+            ):
+                repo = tmp / f"repo-{mode}"
+                (repo / "scripts" / "quant").mkdir(parents=True)
+                (repo / "app").mkdir(parents=True)
+                (repo / "sidecars" / "paper-trader").mkdir(parents=True)
+                shutil.copy2(RUNNER, repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+                shutil.copy2(RUNNER.parent / "sandbox_patch_guard.py", repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+                (repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+                (repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+                (repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (repo / "scripts" / "quant" / "catalog_replay_meta.py").write_text("# stub\n")
+                (repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
+                (repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+                subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+                cache = tmp / f"cache-{mode}"
+                bt = tmp / f"bt-{mode}"
+                run_dir = bt / "runs" / "99999999-3333-4333-8333-333333333302"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                proc = run_dir / "fake_proc"
+                proc.mkdir(parents=True, exist_ok=True)
+                seen_uv_mode = run_dir / "uv-mode.txt"
+                seen_tsx_args = run_dir / "tsx-args.txt"
+                req_obj = {"runId": "99999999-3333-4333-8333-333333333302", "replayEngine": "catalog", "skipParity": True}
+                if mode == "stitched":
+                    req_obj["bootContinuityMode"] = "stitched"
+                (run_dir / "request.json").write_text(json.dumps(req_obj))
+                (cache / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+                (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+                (cache / "node" / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+                (cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+                uv = run_dir / "fake_uv.py"
+                uv.write_text(
+                    "import http.server, os, sys\n"
+                    f"open({str(seen_uv_mode)!r}, 'w').write(os.environ.get('PAPER_CATALOG_BOOT_MODE', '<unset>'))\n"
+                    "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                    "    def log_message(self, *a): pass\n"
+                    "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+                )
+                py = cache / "venv" / "bin" / "python"
+                py.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                    f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{uv}' \"${{@:3}}\"; fi\n"
+                    "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                    "script=\"$1\"; shift\n"
+                    "case \"$script\" in\n"
+                    f"  *sandbox_tape_sync.py) echo '{{\"roots\":[{{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10,\"skippedOverBudgetRoots\":{skipped}}}' ;;\n"
+                    "  *catalog_replay_meta.py)\n"
+                    "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                    "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[]}' > \"$out\" ;;\n"
+                    "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                    "  *) exit 0 ;;\n"
+                    "esac\n"
+                )
+                py.chmod(0o755)
+                tsx = cache / "node" / "node_modules" / ".bin" / "tsx"
+                tsx.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' \"$@\" > '{seen_tsx_args}'\n"
+                    "out=\"\"; args=(\"$@\"); for ((i=0; i<${#args[@]}; i++)); do if [ \"${args[$i]}\" = \"--json-out\" ]; then out=\"${args[$((i+1))]}\"; fi; done\n"
+                    "printf '{\"schemaVersion\":1,\"arms\":[]}\\n' > \"$out\"\n"
+                    f"echo '{health_line}'\n"
+                )
+                tsx.chmod(0o755)
+                res = subprocess.run(
+                    [bash_bin, str(repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(run_dir / "request.json")],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "BACKTEST_ROOT": str(bt),
+                        "BACKTEST_CACHE_DIR": str(cache),
+                        "BACKTEST_PROC_ROOT": str(proc),
+                        "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                        "POLY_TAPE_S3_BUCKET": "bucket",
+                        "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                        "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"{mode}: {res.stderr}")
+                self.assertEqual(seen_uv_mode.read_text().strip(), mode)
+                tsx_args = seen_tsx_args.read_text().splitlines()
+                if mode == "stitched":
+                    self.assertIn("--boot-mode", tsx_args)
+                    self.assertIn("stitched", tsx_args)
+                    self.assertIn("--skipped-over-budget-roots", tsx_args)
+                    self.assertIn("2", tsx_args)
+                    self.assertIn("skipped 2 root(s)", res.stderr)
+                else:
+                    self.assertNotIn("--boot-mode", tsx_args)
+                    self.assertNotIn("--skipped-over-budget-roots", tsx_args)
+                ch = json.loads((run_dir / "summary.json").read_text())["catalogHealth"]
+                for k, v in expected_extra.items():
+                    self.assertEqual(ch.get(k), v, msg=f"{mode} key {k}: {ch}")
+                if mode == "reset":
+                    self.assertNotIn("bootHandoffsSeamless", ch)
+                    self.assertNotIn("bootHandoffsGapped", ch)
+                    self.assertNotIn("bootGapCanceledOrders", ch)
+
 
 if __name__ == "__main__":
     unittest.main()

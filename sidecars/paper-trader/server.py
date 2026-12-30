@@ -356,6 +356,15 @@ def _catalog_max_accounts_from_environ(environ: Any) -> int:
     return value
 
 
+def _catalog_boot_mode_from_environ(environ: Any) -> str:
+    raw = (environ.get("PAPER_CATALOG_BOOT_MODE") or "").strip()
+    if not raw:
+        return "reset"
+    if raw in ("reset", "stitched"):
+        return raw
+    raise ValueError(f"invalid PAPER_CATALOG_BOOT_MODE: {raw!r} (expected 'reset' or 'stitched')")
+
+
 def _feed_config_from_environ(environ: Any) -> tuple[str, list[str], dict[str, Any]]:
     """`(mode, roots, storage_options)` from env. Fails closed on unknown
     `PAPER_FEED`, empty `PAPER_CATALOG_ROOTS`, or invalid JSON storage options."""
@@ -677,6 +686,7 @@ def create_app(
                 "(catalog latency lives in catalog-replay-lib.ts, bug.5351 Slice 2b)"
             )
         catalog_max_accounts = _catalog_max_accounts_from_environ(os.environ) if is_catalog else None
+        catalog_boot_mode = _catalog_boot_mode_from_environ(os.environ) if is_catalog else "reset"
         replay_lock: Optional[asyncio.Lock] = asyncio.Lock() if is_catalog else None
         the_slate = None
         the_ext_signals: Optional[external_signals_mod.ExternalSignalManager] = None
@@ -691,36 +701,41 @@ def create_app(
                 if not discovered:
                     raise ValueError("PAPER_CATALOG_ROOTS matched no catalog tape roots")
 
-                boot_gen = {"n": 0}
+                on_boot_change_cb: Any = None
+                if catalog_boot_mode == "reset":
+                    boot_gen = {"n": 0}
 
-                def on_boot_change(_old: int, _new: int, _ts: int) -> None:
-                    prev = app.state.venue
-                    if prev is not None:
-                        prev.stop()
-                        for old_acct in prev.accounts.values():
-                            old_acct.engine.dispose()
-                    boot_gen["n"] += 1
-                    fresh = Venue(
-                        the_feed,
-                        the_source,
-                        boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
-                        queue_position=queue_position,
-                        recorder=the_recorder,
-                        max_accounts=catalog_max_accounts,
-                        track_fill_events=True,
-                        catalog_lazy_dispatch=True,
-                        place_latency_ms=0,
-                        cancel_latency_ms=0,
-                        maker_rebate_enabled=maker_rebate_enabled,
-                    )
-                    the_feed.attach(fresh)
-                    app.state.venue = fresh
+                    def on_boot_change(_old: int, _new: int, _ts: int) -> None:
+                        prev = app.state.venue
+                        if prev is not None:
+                            prev.stop()
+                            for old_acct in prev.accounts.values():
+                                old_acct.engine.dispose()
+                        boot_gen["n"] += 1
+                        fresh = Venue(
+                            the_feed,
+                            the_source,
+                            boot_id=_catalog_boot_id(the_feed.active_boot, boot_gen["n"]),
+                            queue_position=queue_position,
+                            recorder=the_recorder,
+                            max_accounts=catalog_max_accounts,
+                            track_fill_events=True,
+                            catalog_lazy_dispatch=True,
+                            place_latency_ms=0,
+                            cancel_latency_ms=0,
+                            maker_rebate_enabled=maker_rebate_enabled,
+                        )
+                        the_feed.attach(fresh)
+                        app.state.venue = fresh
+
+                    on_boot_change_cb = on_boot_change
 
                 the_feed: Any = CatalogFeed(
                     discovered,
                     catalog_opts,
-                    on_boot_change=on_boot_change,
+                    on_boot_change=on_boot_change_cb,
                     conditions=catalog_conditions,
+                    boot_mode=catalog_boot_mode,
                 )
                 the_feed.set_boot_id_fn(lambda: app.state.venue.boot_id if app.state.venue is not None else the_feed.active_boot)
             else:
@@ -1112,6 +1127,10 @@ def create_app(
                 next_boot_ns = the_feed.next_boot_start_ns()
                 if next_boot_ns is not None:
                     out["next_boot_start_ns"] = next_boot_ns
+            if hasattr(the_feed, "drain_gapped_iids"):
+                gapped_iids = the_feed.drain_gapped_iids()
+                if gapped_iids:
+                    out["gapped_iids"] = gapped_iids
             if req.include_state:
                 snap_t0 = time.perf_counter()
                 subscribed, books = _snapshot_books(

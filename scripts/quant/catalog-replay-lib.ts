@@ -472,6 +472,8 @@ export interface CatalogAdvanceResponse {
 	readonly skipped_checkpoint_ms?: readonly number[];
 	readonly next_boot_start_ns?: number;
 	readonly next_boot_start_ns_str?: string;
+	/** Gapped/dropped token InstrumentId strings drained on stitched boot handoffs. */
+	readonly gapped_iids?: readonly string[];
 	/** Deterministic 12-hex boot id from `X-Paper-Boot-Id` header (distinguishes same-root restarts). */
 	readonly paperBootId?: string | null;
 }
@@ -656,8 +658,28 @@ export interface PaperBalanceResponse {
 	readonly balanceMode?: "single" | "sharded_sum";
 }
 
+export type CatalogBootMode = "reset" | "stitched";
+
+export function normalizeCatalogBootMode(
+	raw: string | undefined | null,
+): CatalogBootMode {
+	if (raw === undefined || raw === null || raw === "") {
+		return "reset";
+	}
+	if (raw === "reset" || raw === "stitched") {
+		return raw;
+	}
+	throw new Error(
+		`invalid catalog boot mode "${raw}" (expected "reset" or "stitched")`,
+	);
+}
+
 export interface CatalogReplayHealthDetailsWire {
+	readonly boot_mode?: CatalogBootMode;
 	readonly boot_change_keys: readonly string[];
+	readonly boot_handoff_seamless_keys?: readonly string[];
+	readonly boot_handoff_gapped_keys?: readonly string[];
+	readonly boot_gap_canceled_orders?: number;
 	readonly tape_gap_keys: readonly string[];
 	readonly global_read_errors: readonly string[];
 	readonly shard_read_errors: number;
@@ -1099,6 +1121,8 @@ export interface CatalogReplayOptions {
 	readonly resolveMetarSelector?: (
 		version: string | undefined,
 	) => MetarWeatherRankerVersion | null;
+	/** Cross-boot handoff continuity mode (defaults to `"reset"` for `ABSENT_IS_OLD` parity). */
+	readonly bootMode?: CatalogBootMode;
 }
 
 export const DEFAULT_CATALOG_REPLAY_OPTIONS: CatalogReplayOptions =
@@ -1124,6 +1148,9 @@ export interface CatalogHealthStats {
 	readonly placeRefusedByReason: Readonly<Record<string, number>>;
 	readonly historyTruncated: boolean;
 	readonly freeBalanceRejects?: number;
+	readonly bootHandoffsSeamless?: number;
+	readonly bootHandoffsGapped?: number;
+	readonly bootGapCanceledOrders?: number;
 	readonly gammaRefreshOk?: boolean | null;
 	readonly gammaRefreshErrors?: number;
 }
@@ -1174,7 +1201,11 @@ export interface CatalogArmResult {
 }
 
 export interface CatalogHealthDetails {
+	readonly bootMode?: CatalogBootMode;
 	readonly bootChangeKeys?: readonly string[];
+	readonly bootHandoffSeamlessKeys?: readonly string[];
+	readonly bootHandoffGappedKeys?: readonly string[];
+	readonly bootGapCanceledOrders?: number;
 	readonly tapeGapKeys?: readonly string[];
 	readonly globalReadErrors?: readonly string[];
 	readonly shardReadErrors?: number;
@@ -1932,6 +1963,19 @@ export function mergeCatalogReplayReports(
 	const hasBootKeys = shards.every(
 		(s) => s.healthDetails?.bootChangeKeys !== undefined,
 	);
+	const hasSeamlessKeys = shards.every(
+		(s) => s.healthDetails?.bootHandoffSeamlessKeys !== undefined,
+	);
+	const hasGappedKeys = shards.every(
+		(s) => s.healthDetails?.bootHandoffGappedKeys !== undefined,
+	);
+	const anyStitchedField = shards.some(
+		(s) =>
+			s.healthDetails?.bootMode === "stitched" ||
+			s.health.bootHandoffsSeamless !== undefined ||
+			s.health.bootHandoffsGapped !== undefined ||
+			s.health.bootGapCanceledOrders !== undefined,
+	);
 	const hasGapKeys = shards.every(
 		(s) => s.healthDetails?.tapeGapKeys !== undefined,
 	);
@@ -1941,14 +1985,28 @@ export function mergeCatalogReplayReports(
 			s.healthDetails?.shardReadErrors !== undefined,
 	);
 	const bootKeys = new Set<string>();
+	const seamlessKeys = new Set<string>();
+	const gappedKeys = new Set<string>();
 	const gapKeys = new Set<string>();
 	const globalErrKeys = new Set<string>();
 	let shardReadErrorsSum = 0;
-	if (hasBootKeys || hasGapKeys || hasErrKeys) {
+	if (
+		hasBootKeys ||
+		hasSeamlessKeys ||
+		hasGappedKeys ||
+		hasGapKeys ||
+		hasErrKeys
+	) {
 		for (const sh of shards) {
 			const hd = sh.healthDetails;
 			if (hasBootKeys && hd?.bootChangeKeys) {
 				for (const k of hd.bootChangeKeys) bootKeys.add(k);
+			}
+			if (hasSeamlessKeys && hd?.bootHandoffSeamlessKeys) {
+				for (const k of hd.bootHandoffSeamlessKeys) seamlessKeys.add(k);
+			}
+			if (hasGappedKeys && hd?.bootHandoffGappedKeys) {
+				for (const k of hd.bootHandoffGappedKeys) gappedKeys.add(k);
 			}
 			if (hasGapKeys && hd?.tapeGapKeys) {
 				for (const k of hd.tapeGapKeys) gapKeys.add(k);
@@ -1958,7 +2016,36 @@ export function mergeCatalogReplayReports(
 				shardReadErrorsSum += hd.shardReadErrors ?? 0;
 			}
 		}
+		if (hasSeamlessKeys && hasGappedKeys) {
+			for (const k of gappedKeys) {
+				seamlessKeys.delete(k);
+			}
+		}
 	}
+
+	const stitchedHealthFields: Partial<
+		Pick<
+			CatalogHealthStats,
+			"bootHandoffsSeamless" | "bootHandoffsGapped" | "bootGapCanceledOrders"
+		>
+	> = anyStitchedField
+		? {
+				bootHandoffsSeamless: hasSeamlessKeys
+					? seamlessKeys.size
+					: Math.max(...shards.map((s) => s.health.bootHandoffsSeamless ?? 0)),
+				bootHandoffsGapped: hasGappedKeys
+					? gappedKeys.size
+					: Math.max(...shards.map((s) => s.health.bootHandoffsGapped ?? 0)),
+				bootGapCanceledOrders: shards.reduce(
+					(acc, s) =>
+						acc +
+						(s.healthDetails?.bootGapCanceledOrders ??
+							s.health.bootGapCanceledOrders ??
+							0),
+					0,
+				),
+			}
+		: {};
 
 	const gammaErrVals = shards
 		.map((s) => s.health.gammaRefreshErrors)
@@ -2011,6 +2098,7 @@ export function mergeCatalogReplayReports(
 		accountFaults: shards.reduce((acc, s) => acc + s.health.accountFaults, 0),
 		placeRefused: shards.reduce((acc, s) => acc + s.health.placeRefused, 0),
 		freeBalanceRejects: freeBalanceRejectsSum,
+		...stitchedHealthFields,
 		placeRefusedByReason: sumNumberMaps(
 			shards.map((s) => s.health.placeRefusedByReason),
 		),
@@ -2655,10 +2743,15 @@ export async function runCatalogReplay(
 		}
 	}
 
+	const resolvedBootMode = normalizeCatalogBootMode(options.bootMode);
 	const markets = sortMarkets(meta.markets);
 	const tokenMeta = new Map<
 		string,
 		{ market: CatalogReplayMarketMeta; outcome: string; tapeOutcome?: string }
+	>();
+	const iidLowerToToken = new Map<
+		string,
+		{ readonly tokenId: string; readonly conditionId: string }
 	>();
 	const startByCond = new Map<string, number | null>();
 	const endDateMsByCond = new Map<string, number | null>();
@@ -2679,6 +2772,10 @@ export async function runCatalogReplay(
 				outcome: tok.outcome,
 				...(tok.tapeOutcome ? { tapeOutcome: tok.tapeOutcome } : {}),
 			});
+			iidLowerToToken.set(
+				`${m.conditionId.toLowerCase()}-${tok.tokenId.toLowerCase()}.polymarket`,
+				{ tokenId: tok.tokenId, conditionId: m.conditionId },
+			);
 		}
 	}
 
@@ -2885,6 +2982,7 @@ export async function runCatalogReplay(
 		initialState.paperBootId || initialState.boot_id || null;
 	let bootGen = 0;
 	let bootChanges = 0;
+	let stitchedBootGapsObserved = 0;
 	let tapeGaps = 0;
 	let feedGapUnknownEvents = 0;
 	let readErrors = 0;
@@ -2935,6 +3033,59 @@ export async function runCatalogReplay(
 			}
 		}
 		bootKey = nextBootKey;
+	};
+
+	const handleGappedTokens = (
+		gappedIids: readonly string[] | undefined,
+		tMs: number,
+	): Set<string> => {
+		const gappedTokenIds = new Set<string>();
+		if (!gappedIids || gappedIids.length === 0) {
+			return gappedTokenIds;
+		}
+		stitchedBootGapsObserved += 1;
+		for (const rawIid of gappedIids) {
+			const lower = rawIid.toLowerCase();
+			let entry = iidLowerToToken.get(lower);
+			if (!entry) {
+				const stripped = lower.endsWith(".polymarket")
+					? lower.slice(0, -".polymarket".length)
+					: lower;
+				const sep = stripped.indexOf("-");
+				if (sep > 0 && sep + 1 < stripped.length) {
+					entry = iidLowerToToken.get(`${stripped}.polymarket`);
+				}
+			}
+			if (!entry) continue;
+			const { tokenId, conditionId } = entry;
+			gappedTokenIds.add(tokenId);
+			const hist = historyByToken.get(tokenId);
+			if (hist) hist.length = 0;
+			lastEpochByToken.delete(tokenId);
+			lastTopByToken.delete(tokenId);
+			lastObservedBookSigByToken.delete(tokenId);
+			lastDrainedTradeMsByToken.delete(tokenId);
+			lastObservedTradeKeyByToken.delete(tokenId);
+			featureTracker?.reset(tokenId);
+			const series = midsByToken.get(tokenId);
+			if (
+				series &&
+				series.length > 0 &&
+				series[series.length - 1]?.m !== null
+			) {
+				series.push({ t: tMs, m: null });
+			}
+			const liveHist = liveMinuteHistoryByCond.get(conditionId);
+			if (liveHist) liveHist.length = 0;
+		}
+		if (gappedTokenIds.size > 0) {
+			for (const arm of arms) {
+				arm.ownOrders = arm.ownOrders.filter(
+					(o) => !gappedTokenIds.has(o.tokenId),
+				);
+			}
+		}
+		return gappedTokenIds;
 	};
 
 	const recordFillDelta = (
@@ -4221,6 +4372,7 @@ export async function runCatalogReplay(
 		readonly nowMs: number;
 		readonly scoreThisCycle: boolean;
 		readonly bootChanged: boolean;
+		readonly gappedTokenIds: ReadonlySet<string>;
 	}> => {
 		const prevBootKey = bootKey;
 		const wantL2Band = opts?.wantL2Band === true;
@@ -4319,9 +4471,10 @@ export async function runCatalogReplay(
 			adv.skipped_checkpoint_ms &&
 			adv.skipped_checkpoint_ms.length > 0
 		) {
-			// Synthesize strictly BEFORE recordBooksAt so lastTopByToken still holds the pre-stop price.
+			// Synthesize strictly BEFORE recordBooksAt/handleGappedTokens so lastTopByToken still holds the pre-stop price.
 			synthesizeSkippedCheckpoints(adv.skipped_checkpoint_ms);
 		}
+		const gappedTokenIds = handleGappedTokens(adv.gapped_iids, nowMs);
 		recordBooksAt(adv, snap, booksLower, nowMs);
 		if (opts?.syncArms && !bootChanged) {
 			for (const arm of arms) {
@@ -4333,7 +4486,15 @@ export async function runCatalogReplay(
 				}
 			}
 		}
-		return { adv, snap, booksLower, nowMs, scoreThisCycle, bootChanged };
+		return {
+			adv,
+			snap,
+			booksLower,
+			nowMs,
+			scoreThisCycle,
+			bootChanged,
+			gappedTokenIds,
+		};
 	};
 
 	const buildPlannerContextForMarket = (
@@ -6474,6 +6635,7 @@ export async function runCatalogReplay(
 				nextCycleMs,
 			);
 			let cycleBootChanged = false;
+			const cycleGappedTokenIds = new Set<string>();
 			const maybeAdvanceTo = async (atMs: number): Promise<boolean> => {
 				if (exhausted) {
 					return false;
@@ -6486,6 +6648,9 @@ export async function runCatalogReplay(
 				curSnap = sub.snap;
 				curBooksLower = sub.booksLower;
 				curNowMs = sub.nowMs;
+				for (const tokId of sub.gappedTokenIds) {
+					cycleGappedTokenIds.add(tokId);
+				}
 				if (sub.bootChanged) {
 					cycleBootChanged = true;
 					return false;
@@ -6531,9 +6696,16 @@ export async function runCatalogReplay(
 				}
 				for (const cp of active) {
 					if (cp.arm.faulted || cp.aborted) continue;
+					const intents =
+						cycleGappedTokenIds.size > 0
+							? cp.intents.filter(
+									(item) => !cycleGappedTokenIds.has(item.intent.tokenId),
+								)
+							: cp.intents;
+					if (intents.length === 0) continue;
 					const pRes = await executePlaceItems(
 						cp.arm,
-						cp.intents,
+						intents,
 						curSnap,
 						curBooksLower,
 						curNowMs,
@@ -6558,9 +6730,16 @@ export async function runCatalogReplay(
 				}
 				for (const cp of active) {
 					if (cp.arm.faulted || cp.aborted) continue;
+					const takes =
+						cycleGappedTokenIds.size > 0
+							? cp.takes.filter(
+									(item) => !cycleGappedTokenIds.has(item.take.tokenId),
+								)
+							: cp.takes;
+					if (takes.length === 0) continue;
 					const tRes = await executeTakeItems(
 						cp.arm,
-						cp.takes,
+						takes,
 						cp.racedTakeMarkets,
 						curNowMs,
 					);
@@ -6657,6 +6836,7 @@ export async function runCatalogReplay(
 							frameSub.adv.checkpoint_scanned === true &&
 							frameSub.adv.checkpoint_stopped === false &&
 							!frameSub.bootChanged &&
+							frameSub.gappedTokenIds.size === 0 &&
 							cpTargetMs === nextCycleMs
 						) {
 							prefetchedStep = { targetMs: nextCycleMs, step: frameSub };
@@ -6980,6 +7160,46 @@ export async function runCatalogReplay(
 		}
 	}
 
+	let healthDetails: CatalogHealthDetails | undefined;
+	const hd = client.replayHealth ? await client.replayHealth() : null;
+	if (hd !== null) {
+		healthDetails = {
+			...(hd.boot_mode !== undefined ? { bootMode: hd.boot_mode } : {}),
+			bootChangeKeys: hd.boot_change_keys,
+			...(hd.boot_handoff_seamless_keys !== undefined
+				? { bootHandoffSeamlessKeys: hd.boot_handoff_seamless_keys }
+				: {}),
+			...(hd.boot_handoff_gapped_keys !== undefined
+				? { bootHandoffGappedKeys: hd.boot_handoff_gapped_keys }
+				: {}),
+			...(hd.boot_gap_canceled_orders !== undefined
+				? { bootGapCanceledOrders: hd.boot_gap_canceled_orders }
+				: {}),
+			tapeGapKeys: hd.tape_gap_keys,
+			globalReadErrors: hd.global_read_errors,
+			shardReadErrors: hd.shard_read_errors,
+		};
+	}
+	const effectiveBootMode: CatalogBootMode =
+		hd?.boot_mode === "stitched" || hd?.boot_mode === "reset"
+			? hd.boot_mode
+			: resolvedBootMode;
+	const isStitchedMode = effectiveBootMode === "stitched";
+	const effectiveBootChanges = isStitchedMode
+		? hd !== null
+			? hd.boot_change_keys.length
+			: Math.max(bootChanges, stitchedBootGapsObserved)
+		: bootChanges;
+	const bootHandoffsSeamless = isStitchedMode
+		? (hd?.boot_handoff_seamless_keys?.length ?? 0)
+		: undefined;
+	const bootHandoffsGapped = isStitchedMode
+		? (hd?.boot_handoff_gapped_keys?.length ?? stitchedBootGapsObserved)
+		: undefined;
+	const bootGapCanceledOrders = isStitchedMode
+		? (hd?.boot_gap_canceled_orders ?? 0)
+		: undefined;
+
 	const warnings =
 		isRewardsMaker || isMetarLock
 			? []
@@ -6990,9 +7210,13 @@ export async function runCatalogReplay(
 						a.overrides ?? {},
 					),
 				);
-	if (bootChanges > 0) {
+	if (!isStitchedMode && effectiveBootChanges > 0) {
 		warnings.push(
-			`catalog crossed ${bootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset, fills inside the final sub-cycle before reset cannot be recovered, and finalBalance reflects only the final boot's Venue`,
+			`catalog crossed ${effectiveBootChanges} boot boundary/boundaries: open orders were dropped on each Venue reset, fills inside the final sub-cycle before reset cannot be recovered, and finalBalance reflects only the final boot's Venue`,
+		);
+	} else if (isStitchedMode && (bootHandoffsGapped ?? 0) > 0) {
+		warnings.push(
+			`catalog stitched replay crossed ${bootHandoffsGapped} gapped/restart boot boundary/boundaries: ${bootGapCanceledOrders ?? 0} resting order(s) were canceled to release locked cash while keeping LONG positions and fill history`,
 		);
 	}
 	if (tapeGaps > 0) {
@@ -7401,19 +7625,6 @@ export async function runCatalogReplay(
 		}
 	}
 
-	let healthDetails: CatalogHealthDetails | undefined;
-	if (client.replayHealth) {
-		const hd = await client.replayHealth();
-		if (hd !== null) {
-			healthDetails = {
-				bootChangeKeys: hd.boot_change_keys,
-				tapeGapKeys: hd.tape_gap_keys,
-				globalReadErrors: hd.global_read_errors,
-				shardReadErrors: hd.shard_read_errors,
-			};
-		}
-	}
-
 	const freeBalanceRejects = placeRefusedByReason.insufficient_balance ?? 0;
 	if (freeBalanceRejects > 0) {
 		warnings.push(
@@ -7430,7 +7641,7 @@ export async function runCatalogReplay(
 		cycles,
 		warnings,
 		health: {
-			bootChanges,
+			bootChanges: effectiveBootChanges,
 			tapeGaps,
 			feedGapUnknownEvents,
 			readErrors,
@@ -7440,6 +7651,13 @@ export async function runCatalogReplay(
 			accountFaults,
 			placeRefused,
 			freeBalanceRejects,
+			...(isStitchedMode
+				? {
+						bootHandoffsSeamless,
+						bootHandoffsGapped,
+						bootGapCanceledOrders,
+					}
+				: {}),
 			placeRefusedByReason,
 			historyTruncated: arms.some((a) => a.historyTruncated),
 			...(hasGammaRefresh

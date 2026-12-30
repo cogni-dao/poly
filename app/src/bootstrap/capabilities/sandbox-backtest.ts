@@ -1345,6 +1345,9 @@ export function createSandboxBacktestCapability(
 						heapMb: input.heapMb,
 						cycleMs: input.cycleMs,
 						replayEngine: input.replayEngine,
+						...(input.bootContinuityMode === "stitched"
+							? { bootContinuityMode: input.bootContinuityMode }
+							: {}),
 						skipParity: input.skipParity,
 						forceParity: input.forceParity,
 						commitSha: input.commitSha ?? null,
