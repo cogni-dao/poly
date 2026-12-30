@@ -44,6 +44,7 @@ import {
 export const AWC_METAR_STREAM_KEY = "awc_metar:metar_obs" as const;
 export const KALSHI_ORDERBOOK_STREAM_KEY =
 	"kalshi_orderbook:orderbook_delta" as const;
+export const KALSHI_LIVENESS_ENTITY_KEY = "__ws_liveness__" as const;
 export const BINANCE_SPOT_STREAM_KEY = "binance_spot:spot_ticker" as const;
 export const DERIBIT_OPTIONS_STREAM_KEY =
 	"deribit_options:option_surface" as const;
@@ -504,6 +505,13 @@ export interface KalshiOrderbookPayload {
 	readonly micro_price?: number | null;
 	readonly spread_cents?: number | null;
 	readonly seq?: number | null;
+	readonly sid?: number | null;
+	readonly epoch?: number | null;
+	readonly ws_ms?: number | null;
+	readonly connection_epoch?: number | null;
+	readonly ws_opened_ms?: number | null;
+	readonly active_cids?: readonly string[] | null;
+	readonly reason?: string | null;
 }
 
 /** Compatible with `informed-volatility-mm-design` §1 `FairValueSample`. */
@@ -540,9 +548,140 @@ export interface KalshiOrderbookTimeline
 	peekObservedAtMs(conditionId: string): number | null;
 }
 
+interface KalshiSessionMeta {
+	readonly connectionEpoch: number | null;
+	readonly wsOpenedMs: number | null;
+	readonly sid: number | null;
+}
+
 interface KalshiEntityTimelineState {
 	readonly cursor: ExternalSignalCursor<KalshiOrderbookPayload>;
+	readonly livenessCursor: ExternalSignalCursor<KalshiOrderbookPayload> | null;
+	resyncCursorIdx: number;
 	lastValid: KalshiExternalFairSample | null;
+	lastMeta: KalshiSessionMeta | null;
+}
+
+function strictPosSafeIntOrNull(raw: unknown): number | null {
+	return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+		? raw
+		: null;
+}
+
+function extractKalshiSessionMeta(
+	p: KalshiOrderbookPayload | undefined | null,
+): KalshiSessionMeta {
+	if (!p || typeof p !== "object") {
+		return { connectionEpoch: null, wsOpenedMs: null, sid: null };
+	}
+	return {
+		connectionEpoch: strictPosSafeIntOrNull(p.epoch ?? p.connection_epoch),
+		wsOpenedMs: strictPosSafeIntOrNull(p.ws_ms ?? p.ws_opened_ms),
+		sid: strictPosSafeIntOrNull(p.sid),
+	};
+}
+
+function sessionFieldCompatible(a: number | null, b: number | null): boolean {
+	if (a === null && b === null) return true;
+	if (a === null || b === null) return false;
+	return a === b;
+}
+
+function sessionsCompatible(
+	sampleMeta: KalshiSessionMeta | null,
+	eventMeta: KalshiSessionMeta,
+): boolean {
+	if (sampleMeta === null) return false;
+	return (
+		sessionFieldCompatible(
+			sampleMeta.connectionEpoch,
+			eventMeta.connectionEpoch,
+		) &&
+		sessionFieldCompatible(sampleMeta.wsOpenedMs, eventMeta.wsOpenedMs) &&
+		sessionFieldCompatible(sampleMeta.sid, eventMeta.sid)
+	);
+}
+
+function applyKalshiEvent(
+	state: KalshiEntityTimelineState,
+	conditionKey: string,
+	ev: ExternalSignalEvent<KalshiOrderbookPayload>,
+	isConnectionLiveness: boolean,
+): void {
+	if (!Number.isFinite(ev.atMs)) return;
+	const p = ev.payload;
+	const kind = p && typeof p === "object" ? p.event : undefined;
+	if (kind === "resync" || kind === "book_invalid") {
+		state.lastValid = null;
+		state.lastMeta = null;
+		return;
+	}
+	if (kind === "heartbeat") {
+		if (state.lastValid === null) return;
+		const hbMeta = extractKalshiSessionMeta(p);
+		if (!sessionsCompatible(state.lastMeta, hbMeta)) return;
+		if (isConnectionLiveness) {
+			const activeCids = p?.active_cids;
+			if (!Array.isArray(activeCids)) return;
+			let included = false;
+			for (const rawCid of activeCids) {
+				if (
+					typeof rawCid === "string" &&
+					rawCid.trim().toLowerCase() === conditionKey
+				) {
+					included = true;
+					break;
+				}
+			}
+			if (!included) {
+				if (ev.atMs > state.lastValid.receivedAtMs) {
+					state.lastValid = null;
+					state.lastMeta = null;
+				}
+				return;
+			}
+		}
+		if (
+			ev.atMs > state.lastValid.observedAtMs &&
+			ev.atMs > state.lastValid.receivedAtMs
+		) {
+			state.lastValid = { ...state.lastValid, observedAtMs: ev.atMs };
+		}
+		return;
+	}
+	if (isConnectionLiveness) return;
+	const parsed = parseKalshiOrderbookEvent(ev);
+	if (parsed !== null) {
+		state.lastValid = parsed;
+		state.lastMeta = extractKalshiSessionMeta(p);
+	}
+}
+
+function shouldApplyBookBeforeSameMsLiveness(
+	bookEv: ExternalSignalEvent<KalshiOrderbookPayload>,
+	liveEv: ExternalSignalEvent<KalshiOrderbookPayload>,
+): boolean {
+	const liveKind =
+		liveEv.payload && typeof liveEv.payload === "object"
+			? liveEv.payload.event
+			: undefined;
+	const bookKind =
+		bookEv.payload && typeof bookEv.payload === "object"
+			? bookEv.payload.event
+			: undefined;
+	if (liveKind === "resync") {
+		// Same-session resync runs after bookEv (fail closed); different-session resync runs before a new-session snapshot/delta.
+		if (bookKind === "heartbeat" || bookKind === "book_invalid") return true;
+		return sessionsCompatible(
+			extractKalshiSessionMeta(bookEv.payload),
+			extractKalshiSessionMeta(liveEv.payload),
+		);
+	}
+	if (liveKind === "heartbeat") {
+		// book_invalid runs after same-ms heartbeat (fail closed); snapshot/delta runs before same-ms heartbeat.
+		return bookKind !== "book_invalid";
+	}
+	return true;
 }
 
 function isValidKalshiProb(x: unknown): x is number {
@@ -628,7 +767,9 @@ function parseKalshiOrderbookEvent(
 /**
  * Adapts `kalshi_orderbook:orderbook_delta` markers into point-in-time
  * `KalshiExternalFairSample` snapshots keyed case-insensitively by `conditionId`.
- * Guarantees strict `atMs <= nowMs` monotonicity and never double-inverts prices.
+ * Guarantees strict `atMs <= nowMs` monotonicity, never double-inverts prices,
+ * and consumes bounded `__ws_liveness__` heartbeat/resync markers when present
+ * (`ABSENT_IS_OLD` for legacy tapes lacking heartbeats).
  */
 export function createKalshiOrderbookTimeline(
 	externalSignals: ExternalSignalMap | undefined | null,
@@ -642,12 +783,18 @@ export function createKalshiOrderbookTimeline(
 		string,
 		ExternalSignalEvent<KalshiOrderbookPayload>[]
 	>();
+	const livenessEvents: ExternalSignalEvent<KalshiOrderbookPayload>[] = [];
+	const livenessLower = KALSHI_LIVENESS_ENTITY_KEY.toLowerCase();
 
 	if (stream) {
 		for (const [rawConditionId, events] of Object.entries(stream)) {
 			if (!Array.isArray(events) || events.length === 0) continue;
 			const conditionKey = rawConditionId.trim().toLowerCase();
 			if (!conditionKey) continue;
+			if (conditionKey === livenessLower) {
+				livenessEvents.push(...events);
+				continue;
+			}
 			const existing = buckets.get(conditionKey);
 			if (existing) {
 				existing.push(...events);
@@ -657,25 +804,32 @@ export function createKalshiOrderbookTimeline(
 		}
 	}
 
+	sortEventsIfNeeded(livenessEvents);
+	const resyncEventTimes: number[] = [];
+	for (const ev of livenessEvents) {
+		if (
+			Number.isFinite(ev.atMs) &&
+			ev.payload &&
+			typeof ev.payload === "object" &&
+			ev.payload.event === "resync"
+		) {
+			resyncEventTimes.push(ev.atMs);
+		}
+	}
+
 	const byCondition = new Map<string, KalshiEntityTimelineState>();
 	for (const [conditionKey, events] of buckets) {
 		// Sort defensively only when duplicate differently-cased keys merged or out-of-order.
-		let sorted = true;
-		for (let i = 1; i < events.length; i += 1) {
-			if (
-				(events[i] as ExternalSignalEvent<KalshiOrderbookPayload>).atMs <
-				(events[i - 1] as ExternalSignalEvent<KalshiOrderbookPayload>).atMs
-			) {
-				sorted = false;
-				break;
-			}
-		}
-		if (!sorted) {
-			events.sort((a, b) => a.atMs - b.atMs);
-		}
+		sortEventsIfNeeded(events);
 		byCondition.set(conditionKey, {
 			cursor: createExternalSignalCursor(events),
+			livenessCursor:
+				livenessEvents.length > 0
+					? createExternalSignalCursor(livenessEvents)
+					: null,
+			resyncCursorIdx: 0,
 			lastValid: null,
+			lastMeta: null,
 		});
 	}
 
@@ -684,14 +838,64 @@ export function createKalshiOrderbookTimeline(
 		hasEvents: byCondition.size > 0,
 		at(conditionId: string, nowMs: number): KalshiExternalFairSample | null {
 			if (typeof conditionId !== "string") return null;
-			const state = byCondition.get(conditionId.trim().toLowerCase());
+			const conditionKey = conditionId.trim().toLowerCase();
+			const state = byCondition.get(conditionKey);
 			if (!state) return null;
 
-			const fresh = state.cursor.drainUntil(nowMs);
-			for (const ev of fresh) {
-				const parsed = parseKalshiOrderbookEvent(ev);
-				if (parsed !== null) {
-					state.lastValid = parsed;
+			while (
+				state.resyncCursorIdx < resyncEventTimes.length &&
+				(resyncEventTimes[state.resyncCursorIdx] as number) <= nowMs
+			) {
+				state.resyncCursorIdx += 1;
+			}
+
+			const freshBook = state.cursor.drainUntil(nowMs);
+			const freshLive = state.livenessCursor
+				? state.livenessCursor.drainUntil(nowMs)
+				: [];
+			if (freshLive.length === 0) {
+				for (const ev of freshBook) {
+					applyKalshiEvent(state, conditionKey, ev, false);
+				}
+			} else {
+				let bi = 0;
+				let li = 0;
+				while (bi < freshBook.length && li < freshLive.length) {
+					const bookEv = freshBook[
+						bi
+					] as ExternalSignalEvent<KalshiOrderbookPayload>;
+					const liveEv = freshLive[
+						li
+					] as ExternalSignalEvent<KalshiOrderbookPayload>;
+					if (
+						bookEv.atMs < liveEv.atMs ||
+						(bookEv.atMs === liveEv.atMs &&
+							shouldApplyBookBeforeSameMsLiveness(bookEv, liveEv))
+					) {
+						applyKalshiEvent(state, conditionKey, bookEv, false);
+						bi += 1;
+					} else {
+						applyKalshiEvent(state, conditionKey, liveEv, true);
+						li += 1;
+					}
+				}
+				while (bi < freshBook.length) {
+					applyKalshiEvent(
+						state,
+						conditionKey,
+						freshBook[bi] as ExternalSignalEvent<KalshiOrderbookPayload>,
+						false,
+					);
+					bi += 1;
+				}
+				while (li < freshLive.length) {
+					applyKalshiEvent(
+						state,
+						conditionKey,
+						freshLive[li] as ExternalSignalEvent<KalshiOrderbookPayload>,
+						true,
+					);
+					li += 1;
 				}
 			}
 			return state.lastValid;
@@ -699,7 +903,15 @@ export function createKalshiOrderbookTimeline(
 		nextEventAtMs(conditionId: string): number | null {
 			if (typeof conditionId !== "string") return null;
 			const state = byCondition.get(conditionId.trim().toLowerCase());
-			return state ? state.cursor.nextEventAtMs() : null;
+			if (!state) return null;
+			const nextBook = state.cursor.nextEventAtMs();
+			const nextResync =
+				state.resyncCursorIdx < resyncEventTimes.length
+					? (resyncEventTimes[state.resyncCursorIdx] as number)
+					: null;
+			if (nextBook === null) return nextResync;
+			if (nextResync === null) return nextBook;
+			return Math.min(nextBook, nextResync);
 		},
 		peekObservedAtMs(conditionId: string): number | null {
 			if (typeof conditionId !== "string") return null;

@@ -18,6 +18,7 @@ import {
 	createMetarObsTimeline,
 	createMetarWeatherTimeline,
 	DERIBIT_OPTIONS_STREAM_KEY,
+	KALSHI_LIVENESS_ENTITY_KEY,
 	KALSHI_ORDERBOOK_STREAM_KEY,
 } from "../../../../scripts/quant/external-signals";
 import { resolveRewardsMakerReplayConfig } from "../../../../scripts/quant/replay-config";
@@ -584,6 +585,256 @@ describe("external-signals Kalshi orderbook timeline", () => {
 		expect(s3?.observedAtMs).toBe(3_000);
 		expect(s3?.receivedAtMs).toBe(3_000);
 		expect(s3?.sigmaModel).toBeNull();
+	});
+
+	it("consumes __ws_liveness__ 2s heartbeats strictly on matching session and active_cids without fabricating or hiding gaps", () => {
+		const OTHER_COND = `0x${"22".repeat(32)}`;
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[KALSHI_LIVENESS_ENTITY_KEY]: [
+					// Heartbeat before any snapshot must NEVER fabricate a sample.
+					{
+						atMs: 500,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+							active_cids: [LOWER_COND],
+						},
+					},
+					// Matching 2s quiet-book heartbeat refreshes observedAtMs only.
+					{
+						atMs: 3_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+							active_cids: [MIXED_COND],
+						},
+					},
+					// Mismatched epoch/sid/ws_ms must freeze observedAtMs.
+					{
+						atMs: 5_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 2,
+							ws_ms: 100,
+							sid: 7,
+							active_cids: [LOWER_COND],
+						},
+					},
+					{
+						atMs: 5_500,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 8,
+							active_cids: [LOWER_COND],
+						},
+					},
+					// Matching session missing this condition_id invalidates to null (UNKNOWN_REFUSES).
+					{
+						atMs: 6_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+							active_cids: [OTHER_COND],
+						},
+					},
+					// Resync invalidates immediately and is surfaced by nextEventAtMs.
+					{
+						atMs: 8_000,
+						obsTimeMs: null,
+						payload: {
+							event: "resync",
+							reason: "seq_gap",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+						},
+					},
+				],
+				[LOWER_COND]: [
+					{
+						atMs: 1_000,
+						obsTimeMs: 950,
+						payload: {
+							event: "snapshot",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+							micro_price: 0.465,
+							seq: 1,
+						},
+					},
+					{
+						atMs: 7_000,
+						obsTimeMs: 6_950,
+						payload: {
+							event: "snapshot",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 7,
+							micro_price: 0.48,
+							seq: 10,
+						},
+					},
+				],
+			},
+		});
+
+		expect(timeline.hasEvents).toBe(true);
+		expect(timeline.at(LOWER_COND, 600)).toBeNull();
+		// nextEventAtMs returns next book snapshot (1_000), skipping quiet heartbeat (3_000).
+		expect(timeline.nextEventAtMs(LOWER_COND)).toBe(1_000);
+
+		const snap = timeline.at(LOWER_COND, 1_000);
+		expect(snap?.pStar).toBe(0.465);
+		expect(snap?.observedAtMs).toBe(950);
+		expect(snap?.receivedAtMs).toBe(1_000);
+		// Quiet heartbeat at 3_000 is skipped by nextEventAtMs (jumps to next book event 7_000).
+		expect(timeline.nextEventAtMs(LOWER_COND)).toBe(7_000);
+
+		const refreshed = timeline.at(LOWER_COND, 3_000);
+		expect(refreshed?.pStar).toBe(0.465);
+		expect(refreshed?.receivedAtMs).toBe(1_000);
+		expect(refreshed?.observedAtMs).toBe(3_000);
+
+		// Epoch & sid mismatches freeze observedAtMs at 3_000.
+		expect(timeline.at(LOWER_COND, 5_600)?.observedAtMs).toBe(3_000);
+
+		// Market omitted from active_cids on matching session clears to null.
+		expect(timeline.at(LOWER_COND, 6_000)).toBeNull();
+
+		// Fresh snapshot restores; nextEventAtMs surfaces resync at 8_000.
+		expect(timeline.at(LOWER_COND, 7_000)?.pStar).toBe(0.48);
+		expect(timeline.nextEventAtMs(LOWER_COND)).toBe(8_000);
+		expect(timeline.at(LOWER_COND, 8_000)).toBeNull();
+	});
+
+	it("handles same-ms tie-breaks, book_invalid, per-market heartbeats, and liveness-only streams", () => {
+		const livenessOnly = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[KALSHI_LIVENESS_ENTITY_KEY]: [
+					{
+						atMs: 1_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 1,
+							active_cids: [LOWER_COND],
+						},
+					},
+				],
+			},
+		});
+		expect(livenessOnly.hasEvents).toBe(false);
+		expect(livenessOnly.at(LOWER_COND, 2_000)).toBeNull();
+
+		const timeline = createKalshiOrderbookTimeline({
+			[KALSHI_ORDERBOOK_STREAM_KEY]: {
+				[KALSHI_LIVENESS_ENTITY_KEY]: [
+					// Same-ms resync for session 1 MUST invalidate session-1 snapshot at 1_000.
+					{
+						atMs: 1_000,
+						obsTimeMs: null,
+						payload: {
+							event: "resync",
+							reason: "seq_gap",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 1,
+						},
+					},
+					// Same-ms resync for session 1 MUST run BEFORE new session-2 snapshot at 2_000.
+					{
+						atMs: 2_000,
+						obsTimeMs: null,
+						payload: {
+							event: "resync",
+							reason: "disconnect",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 1,
+						},
+					},
+					// Same-ms heartbeat for session 2 runs BEFORE book_invalid at 5_000 (fail closed).
+					{
+						atMs: 5_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							epoch: 2,
+							ws_ms: 150,
+							sid: 2,
+							active_cids: [LOWER_COND],
+						},
+					},
+				],
+				[LOWER_COND]: [
+					{
+						atMs: 1_000,
+						obsTimeMs: 990,
+						payload: {
+							event: "snapshot",
+							epoch: 1,
+							ws_ms: 100,
+							sid: 1,
+							micro_price: 0.45,
+						},
+					},
+					{
+						atMs: 2_000,
+						obsTimeMs: 1_990,
+						payload: {
+							event: "snapshot",
+							epoch: 2,
+							ws_ms: 150,
+							sid: 2,
+							micro_price: 0.55,
+						},
+					},
+					// Per-market heartbeat accepts legacy connection_epoch/ws_opened_ms aliases on matching session.
+					{
+						atMs: 4_000,
+						obsTimeMs: null,
+						payload: {
+							event: "heartbeat",
+							connection_epoch: 2,
+							ws_opened_ms: 150,
+							sid: 2,
+						},
+					},
+					{
+						atMs: 5_000,
+						obsTimeMs: null,
+						payload: {
+							event: "book_invalid",
+							epoch: 2,
+							ws_ms: 150,
+							sid: 2,
+						},
+					},
+				],
+			},
+		});
+
+		expect(timeline.at(LOWER_COND, 1_000)).toBeNull();
+		expect(timeline.at(LOWER_COND, 2_000)?.pStar).toBe(0.55);
+		expect(timeline.at(LOWER_COND, 4_000)?.observedAtMs).toBe(4_000);
+		expect(timeline.at(LOWER_COND, 5_000)).toBeNull();
 	});
 });
 

@@ -540,6 +540,14 @@ def test_ws_protocol_unmapped_seq_gap_rate_limit_and_pressure(rsa_keypair: tuple
         assert ws.sent[1]["cmd"] == "update_subscription"
         assert ws.sent[1]["params"]["action"] == "add_markets"
         assert ws.sent[1]["params"]["market_tickers"] == [match2.kalshi_ticker]
+        # Ack add_markets so subsequent update_subscription commands are unblocked.
+        assert (
+            await src.handle_frame(
+                json.dumps({"type": "ok", "id": ws.sent[1]["id"], "sid": 7}),
+                ws=ws,
+            )
+            == "ok"
+        )
 
         # Unmapped ticker ignored cleanly.
         assert (
@@ -621,14 +629,22 @@ def test_ws_protocol_unmapped_seq_gap_rate_limit_and_pressure(rsa_keypair: tuple
         assert ws.sent[-1]["params"]["action"] == "delete_markets"
         assert ws.sent[-1]["params"]["market_tickers"] == [match.kalshi_ticker]
 
-        # Sequence gap clears books and triggers resync.
+        # Sequence gap clears books, emits resync marker, and initiates in-place unsubscribe.
+        clock["pressure"] = False
+        emitted_before_gap = len(emitted)
         action = await src.handle_frame(
             json.dumps({"type": "orderbook_delta", "sid": 7, "seq": 9, "msg": {"market_ticker": match2.kalshi_ticker, "clock": 1006, "side": "yes", "price_dollars": "0.5000", "delta_fp": "10.00"}}),
             ws=ws,
         )
-        assert action == "resync"
+        assert action == "ok"
         assert src.status()["seq_gaps"] == 1
+        assert src.status()["in_place_resyncs"] == 1
+        assert src.status()["resyncing"] is True
         assert src._books == {}
+        assert ws.sent[-1]["cmd"] == "unsubscribe"
+        assert ws.sent[-1]["params"]["sids"] == [7]
+        assert len(emitted) == emitted_before_gap
+        # Note: `match` was already cleared while pressure=True; re-seed book_invalid/resync tests below cover resync marker emission.
 
     asyncio.run(scenario())
 
@@ -1020,10 +1036,26 @@ def test_reconcile_subscriptions_lock_failure_rollback_and_ws_error_class(
         await asyncio.gather(t_ack, t_add)
 
         add_cmds = [s for s in ws.sent if s["cmd"] == "update_subscription"]
-        assert len(add_cmds) == 2
-        assert all(c["params"]["sid"] == 9 for c in add_cmds)
+        # Strictly serialized: T3 waits until "ok" ack arrives for T2.
+        assert len(add_cmds) == 1
+        assert add_cmds[0]["params"]["sid"] == 9
         assert add_cmds[0]["params"]["market_tickers"] == ["T2"]
+        assert src._subscribed_tickers == {"T1"}
+
+        await src.handle_frame(
+            json.dumps({"type": "ok", "id": add_cmds[0]["id"], "sid": 9}),
+            ws=ws,
+        )
+        add_cmds = [s for s in ws.sent if s["cmd"] == "update_subscription"]
+        assert len(add_cmds) == 2
+        assert add_cmds[1]["params"]["sid"] == 9
         assert add_cmds[1]["params"]["market_tickers"] == ["T3"]
+        assert src._subscribed_tickers == {"T1", "T2"}
+
+        await src.handle_frame(
+            json.dumps({"type": "ok", "id": add_cmds[1]["id"], "sid": 9}),
+            ws=ws,
+        )
         assert src._subscribed_tickers == {"T1", "T2", "T3"}
 
     asyncio.run(scenario())
@@ -1250,8 +1282,12 @@ def test_ok_control_frame_advances_seq_only_on_active_sid_continuity(
                 ),
                 ws=ws,
             )
-        assert res == "resync"
+        assert res == "ok"
         assert src.status()["seq_gaps"] == 1
+        assert src.status()["in_place_resyncs"] == 1
+        assert src.status()["resyncing"] is True
+        assert ws.sent[-1]["cmd"] == "unsubscribe"
+        assert ws.sent[-1]["params"]["sids"] == [7]
         assert any(
             getattr(r, "frame_type", None) == "orderbook_delta"
             and getattr(r, "sid", None) == 7
@@ -1259,5 +1295,431 @@ def test_ok_control_frame_advances_seq_only_on_active_sid_continuity(
             and getattr(r, "got_seq", None) == 16
             for r in caplog.records
         )
+
+    asyncio.run(scenario())
+
+
+def test_serialized_update_subscription_cooldowns_and_ack_timeout(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    priv, _ = rsa_keypair
+    clock = {"mono": 100.0, "wall_ms": 1798507000000}
+    m1 = ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+    m2 = ko.KalshiSportsMatch(COND_NFL_SP, "T2", "KXNFLSPREAD", "EV2", "nfl", "spreads", False)
+    m3 = ko.KalshiSportsMatch(COND_NFL_TO, "T3", "KXNFLTOTAL", "EV3", "nfl", "totals", False)
+    m4 = ko.KalshiSportsMatch(COND_CFB_ML, "T4", "KXNCAAFGAME", "EV4", "cfb", "moneyline", False)
+    ws = _FakeWs()
+
+    async def scenario() -> None:
+        src = ko.KalshiOrderbookSignalSource(
+            api_key="k-test",
+            private_key=priv,
+            enabled=True,
+            update_ack_timeout_s=5.0,
+            update_error_cooldown_s=5.0,
+            resync_fallback_timeout_s=2.0,
+            wall_ms=lambda: clock["wall_ms"],
+            mono=lambda: clock["mono"],
+        )
+        src._ws = ws
+        await src._apply_matches({"T1": m1, "T2": m2})
+        await src.handle_frame(
+            json.dumps({"type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 5}}),
+            ws=ws,
+        )
+
+        # Both add (T3) and delete (T1) pending: only add_markets sent until ok/error ack.
+        await src._apply_matches({"T2": m2, "T3": m3})
+        assert len(ws.sent) == 2
+        assert ws.sent[1]["cmd"] == "update_subscription"
+        assert ws.sent[1]["params"] == {"sid": 5, "action": "add_markets", "market_tickers": ["T3"]}
+        assert src.status()["pending_update"] == "add_markets"
+        assert src._subscribed_tickers == {"T1", "T2"}
+
+        # Duplicate reconcile while pending sends nothing extra.
+        await src._apply_matches({"T2": m2, "T3": m3})
+        assert len(ws.sent) == 2
+
+        # Error ack on add_markets cools down T3 for 5s and immediately unblocks delete_markets (T1).
+        await src.handle_frame(
+            json.dumps({"type": "error", "id": ws.sent[1]["id"], "msg": {"code": 12}}),
+            ws=ws,
+        )
+        assert ws.sent[2]["params"] == {"sid": 5, "action": "delete_markets", "market_tickers": ["T1"]}
+        assert src._subscribed_tickers == {"T1", "T2"}
+
+        # Error ack on delete_markets cools down T1 without retrying in a tight loop.
+        await src.handle_frame(
+            json.dumps({"type": "error", "id": ws.sent[2]["id"], "msg": {"code": 12}}),
+            ws=ws,
+        )
+        assert len(ws.sent) == 3
+        await src._apply_matches({"T2": m2, "T3": m3})
+        assert len(ws.sent) == 3
+
+        # After 5s cooldown expires, add_markets T3 retries; T4 waits behind it.
+        clock["mono"] += 5.1
+        await src._apply_matches({"T2": m2, "T3": m3, "T4": m4})
+        assert ws.sent[3]["params"] == {"sid": 5, "action": "add_markets", "market_tickers": ["T3", "T4"]}
+        assert src._subscribed_tickers == {"T1", "T2"}
+
+        # 5s ack timeout triggers in-place resync (unsubscribe on active sid).
+        clock["mono"] += 5.0
+        assert await src.check_timers(ws) == "ok"
+        assert src.status()["update_timeouts"] == 1
+        assert src.status()["in_place_resyncs"] == 1
+        assert src.status()["resyncing"] is True
+        assert ws.sent[4] == {"id": ws.sent[4]["id"], "cmd": "unsubscribe", "params": {"sids": [5]}}
+
+        # 2s unsubscribed fallback timeout escalates to socket close ("resync").
+        clock["mono"] += 2.0
+        assert await src.check_timers(ws) == "resync"
+
+    asyncio.run(scenario())
+
+
+def test_in_place_resync_buffered_frames_error_fallback_and_storm_escalation(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    priv, _ = rsa_keypair
+    clock = {"mono": 10.0, "wall_ms": 1798507000000}
+    emitted: list[ExternalSignalRecord] = []
+    match = ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+
+    async def scenario() -> None:
+        src = ko.KalshiOrderbookSignalSource(
+            api_key="k-test",
+            private_key=priv,
+            enabled=True,
+            resync_fallback_timeout_s=2.0,
+            seq_gap_escalation_count=3,
+            seq_gap_escalation_window_s=30.0,
+            wall_ms=lambda: clock["wall_ms"],
+            mono=lambda: clock["mono"],
+        )
+        src._emit = lambda rec: (emitted.append(rec), True)[1]
+        ws = _FakeWs()
+        src._ws = ws
+        await src._apply_matches({"T1": match})
+        await src.handle_frame(json.dumps({"type": "subscribed", "channel": "orderbook_delta", "sid": 9}), ws=ws)
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 9,
+                    "seq": 1,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.50", "10"]], "no_dollars_fp": [["0.48", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+        assert len(emitted) == 1
+
+        # Gap #1: fails closed, emits resync marker, sends unsubscribe, ignores buffered frames.
+        clock["wall_ms"] += 100
+        res1 = await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_delta",
+                    "sid": 9,
+                    "seq": 3,
+                    "msg": {"market_ticker": "T1", "side": "yes", "price_dollars": "0.51", "delta_fp": "5"},
+                }
+            ),
+            ws=ws,
+        )
+        assert res1 == "ok"
+        assert emitted[-1].entity_key == ko.KALSHI_LIVENESS_ENTITY_KEY
+        assert emitted[-1].payload["event"] == "resync"
+        assert emitted[-1].payload["reason"] == "seq_gap"
+        assert emitted[-1].payload["sid"] == 9
+        unsub_id = ws.sent[-1]["id"]
+        assert ws.sent[-1]["cmd"] == "unsubscribe"
+
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_snapshot",
+                        "sid": 9,
+                        "seq": 1,
+                        "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.60", "10"]], "no_dollars_fp": [["0.38", "10"]]},
+                    }
+                ),
+                ws=ws,
+            )
+            == "ignored"
+        )
+        assert len(emitted) == 2
+
+        # unsubscribed ack re-subscribes on the same socket.
+        assert await src.handle_frame(json.dumps({"type": "unsubscribed", "id": unsub_id, "sid": 9}), ws=ws) == "ok"
+        assert ws.sent[-1]["cmd"] == "subscribe"
+        await src.handle_frame(json.dumps({"type": "subscribed", "channel": "orderbook_delta", "sid": 10}), ws=ws)
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 10,
+                    "seq": 1,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.52", "10"]], "no_dollars_fp": [["0.46", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+        assert len(emitted) == 3
+
+        # Gap #2 within 30s still resyncs in-place; error ack on unsubscribe forces immediate teardown.
+        clock["mono"] += 2.0
+        clock["wall_ms"] += 2_000
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_delta",
+                        "sid": 10,
+                        "seq": 4,
+                        "msg": {"market_ticker": "T1", "side": "yes", "price_dollars": "0.53", "delta_fp": "1"},
+                    }
+                ),
+                ws=ws,
+            )
+            == "ok"
+        )
+        unsub_id2 = ws.sent[-1]["id"]
+        assert await src.handle_frame(json.dumps({"type": "error", "id": unsub_id2, "msg": {"code": 7}}), ws=ws) == "resync"
+
+        # Simulate reconnect (reset_ws_state keeps storm window); gap #3 within 30s escalates straight to "resync".
+        src._reset_ws_state()
+        src._ws = ws
+        await src.handle_frame(json.dumps({"type": "subscribed", "channel": "orderbook_delta", "sid": 11}), ws=ws)
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 11,
+                    "seq": 1,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.52", "10"]], "no_dollars_fp": [["0.46", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+        clock["mono"] += 2.0
+        clock["wall_ms"] += 2_000
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_delta",
+                        "sid": 11,
+                        "seq": 5,
+                        "msg": {"market_ticker": "T1", "side": "yes", "price_dollars": "0.53", "delta_fp": "1"},
+                    }
+                ),
+                ws=ws,
+            )
+            == "resync"
+        )
+
+        # stop() clears storm window so restarted session tries in-place resync again.
+        await src.stop()
+        src._stopped = False
+        src._ws = ws
+        await src._apply_matches({"T1": match})
+        await src.handle_frame(json.dumps({"type": "subscribed", "channel": "orderbook_delta", "sid": 12}), ws=ws)
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 12,
+                    "seq": 1,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.52", "10"]], "no_dollars_fp": [["0.46", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+        clock["mono"] += 2.0
+        clock["wall_ms"] += 2_000
+        assert (
+            await src.handle_frame(
+                json.dumps(
+                    {
+                        "type": "orderbook_delta",
+                        "sid": 12,
+                        "seq": 4,
+                        "msg": {"market_ticker": "T1", "side": "yes", "price_dollars": "0.53", "delta_fp": "1"},
+                    }
+                ),
+                ws=ws,
+            )
+            == "ok"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_liveness_backpressure_book_invalid_and_pong_timeout(
+    rsa_keypair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    priv, _ = rsa_keypair
+    clock = {"mono": 50.0, "wall_ms": 1798507000000, "pressure": False}
+    emitted: list[ExternalSignalRecord] = []
+    match1 = ko.KalshiSportsMatch(COND_NFL_ML, "T1", "KXNFLGAME", "EV1", "nfl", "moneyline", False)
+    match2 = ko.KalshiSportsMatch(COND_NFL_SP, "T2", "KXNFLSPREAD", "EV2", "nfl", "spreads", False)
+
+    async def scenario() -> None:
+        src = ko.KalshiOrderbookSignalSource(
+            api_key="k-test",
+            private_key=priv,
+            enabled=True,
+            heartbeat_interval_s=2.0,
+            keepalive_interval_s=0.1,
+            pong_timeout_s=0.1,
+            global_rate_per_s=1.0,
+            global_burst=2.0,
+            wall_ms=lambda: clock["wall_ms"],
+            mono=lambda: clock["mono"],
+        )
+        src._emit = lambda rec: (emitted.append(rec), True)[1]
+        src._is_under_pressure = lambda: clock["pressure"]
+        ws = _FakeWs()
+        src._ws = ws
+        await src._apply_matches({"T1": match1, "T2": match2})
+
+        # No sid / no snapshot -> pong emits 0 heartbeats.
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 0
+        await src.handle_frame(json.dumps({"type": "subscribed", "channel": "orderbook_delta", "sid": 21}), ws=ws)
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 0
+
+        # Snapshot only T1 (T2 remains un-snapshotted).
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 21,
+                    "seq": 1,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.48", "10"]], "no_dollars_fp": [["0.50", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+        assert len(emitted) == 1
+        assert emitted[0].payload["epoch"] == 1
+        assert emitted[0].payload["sid"] == 21
+        assert emitted[0].payload["ws_ms"] == 1798507000000
+
+        # First pong emits connection-level heartbeat listing ONLY T1's condition_id.
+        clock["wall_ms"] += 2_000
+        clock["mono"] += 2.0
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 1
+        hb = emitted[-1]
+        assert hb.entity_key == ko.KALSHI_LIVENESS_ENTITY_KEY
+        assert hb.obs_time_ms is None
+        assert hb.payload == {
+            "event": "heartbeat",
+            "epoch": 1,
+            "ws_ms": 1798507000000,
+            "sid": 21,
+            "seq": 1,
+            "active_cids": [COND_NFL_ML],
+        }
+        assert src.status()["heartbeats_emitted"] == 1
+
+        # Spacing < 2.0s suppressed.
+        clock["mono"] += 1.0
+        clock["wall_ms"] += 1_000
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 0
+
+        # Backpressure suppresses heartbeat emission while keeping _last_live_mono fresh.
+        clock["mono"] += 2.0
+        clock["wall_ms"] += 2_000
+        clock["pressure"] = True
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 0
+        assert src.status()["dropped_pressure"] == 1
+        assert src._last_live_mono == clock["mono"]
+        clock["pressure"] = False
+
+        # Valid -> crossed book emits book_invalid once and clears active_cids so pong emits 0.
+        clock["mono"] += 1.0
+        clock["wall_ms"] += 1_000
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_delta",
+                    "sid": 21,
+                    "seq": 2,
+                    "msg": {"market_ticker": "T1", "side": "no", "price_dollars": "0.55", "delta_fp": "5"},
+                }
+            ),
+            ws=ws,
+        )
+        assert emitted[-1].payload["event"] == "book_invalid"
+        assert emitted[-1].entity_key == COND_NFL_ML
+        clock["mono"] += 3.0
+        clock["wall_ms"] += 3_000
+        assert src.on_pong(ws=ws, receipt_time_ms=clock["wall_ms"]) == 0
+
+        # Verify bounded payload size for 25-condition heartbeat marker.
+        hb25 = ExternalSignalRecord(
+            provider=ko.KALSHI_PROVIDER,
+            signal_type=ko.KALSHI_SIGNAL_TYPE,
+            entity_key=ko.KALSHI_LIVENESS_ENTITY_KEY,
+            obs_time_ms=None,
+            receipt_time_ms=1798507010000,
+            dedupe_key=f"{ko.KALSHI_LIVENESS_ENTITY_KEY}:hb:e1:s21:t1798507010000",
+            payload={
+                "event": "heartbeat",
+                "epoch": 1,
+                "ws_ms": 1798507000000,
+                "sid": 21,
+                "seq": 99999,
+                "active_cids": [f"0x{i:064x}" for i in range(25)],
+            },
+            condition_id="",
+        )
+        assert _row_nbytes(TABLE_MARKERS, {"detail": hb25.to_marker_detail()}) <= 2_200
+
+        # Re-seed T1 and exercise real _ping_loop round-trip pong + pong_timeout teardown.
+        await src.handle_frame(
+            json.dumps(
+                {
+                    "type": "orderbook_snapshot",
+                    "sid": 21,
+                    "seq": 3,
+                    "msg": {"market_ticker": "T1", "yes_dollars_fp": [["0.48", "10"]], "no_dollars_fp": [["0.50", "10"]]},
+                }
+            ),
+            ws=ws,
+        )
+
+        class _PingWs:
+            def __init__(self) -> None:
+                self.pings = 0
+                self.closed = False
+                self.hang_next = False
+
+            async def ping(self) -> asyncio.Future[float]:
+                self.pings += 1
+                fut: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+                if not self.hang_next:
+                    self.hang_next = True
+                    fut.set_result(0.0)
+                return fut
+
+            async def close(self) -> None:
+                self.closed = True
+
+        ping_ws = _PingWs()
+        src._stopped = False
+        src._ws = ping_ws
+        src._last_heartbeat_mono = None
+        await src._ping_loop(ping_ws)
+        assert ping_ws.pings == 2
+        assert ping_ws.closed is True
+        assert src.status()["heartbeats_emitted"] == 2
+        assert src.status()["pong_timeouts"] == 1
+        assert emitted[-1].entity_key == ko.KALSHI_LIVENESS_ENTITY_KEY
+        assert emitted[-1].payload["event"] == "resync"
+        assert emitted[-1].payload["reason"] == "pong_timeout"
 
     asyncio.run(scenario())
