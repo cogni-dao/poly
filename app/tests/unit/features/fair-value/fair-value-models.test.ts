@@ -13,19 +13,26 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	aggregateKlinesToHourlyRv,
 	blendLogOddsProbs,
 	blendTotalVariance,
 	buildCausalDiurnalVarianceProfile,
 	computeDiurnalVarianceFraction,
 	computeDiurnalVarianceMultiplier,
+	computeRealizedVolFromHourlyRv,
+	createCryptoRvSviEnsembleEvaluator,
 	cryptoDistributionFairValueModel,
+	DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+	DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
 	digitalAboveProb,
 	digitalBucketProb,
 	evaluateCryptoDistributionFairValue,
+	evaluateCryptoRvSviTotalVarEnsemble,
 	evaluateNegRiskParityFairValue,
 	evaluateSportsGameStateFairValue,
 	evaluateWeatherMetarDistributionFairValue,
 	FAIR_VALUE_MODEL_REGISTRY,
+	fitRawSviSlice,
 	integrateDiurnalVarianceHours,
 	logit,
 	negriskParityFairValueModel,
@@ -421,6 +428,9 @@ describe("Closed-form probability, NaN hygiene, SVI BL, Shin devig, and Skellam 
 		expect(Number.isNaN(blendLogOddsProbs(0.5, Number.NaN, 0.5))).toBe(true);
 		expect(Number.isNaN(blendLogOddsProbs(0.5, 0.5, Number.NaN))).toBe(true);
 		expect(Number.isNaN(blendLogOddsProbs(0.5, 0.5, 0.5, Number.NaN))).toBe(
+			true,
+		);
+		expect(Number.isNaN(blendLogOddsProbs(0.5, 0.5, 0.5, 1, Number.NaN))).toBe(
 			true,
 		);
 
@@ -1295,5 +1305,222 @@ describe("Priority 2 sports-pregame-halftime-state model", () => {
 		if (multiBook.ok) {
 			expect(multiBook.diagnostics.shockPredatesQuoteCount).toBe(1);
 		}
+	});
+});
+
+describe("Shared SVI fitter, hourly RV helpers, and rv_svi_total_var_ensemble", () => {
+	it("computes exact bracketing parity, single-upper fallback, symmetry, and fail-closed refusals", () => {
+		const barMs = 5 * 60_000;
+		const asOfMs = Math.floor(AS_OF_MS / HOUR_MS) * HOUR_MS;
+		const expiryAtMs = asOfMs + 36 * HOUR_MS;
+		const klines = Array.from({ length: 48 * 12 }, (_, i) => {
+			const openMs = asOfMs - (48 * 12 - i) * barMs;
+			const closeMs = openMs + barMs - 1;
+			const close = 90_000 + (i % 2 === 0 ? 110 : -90) + (i % 12) * 5;
+			return { openMs, closeMs, close };
+		});
+		const hourlyRv = aggregateKlinesToHourlyRv(klines);
+		expect(hourlyRv.length).toBeGreaterThanOrEqual(48);
+		const sigma24h = computeRealizedVolFromHourlyRv(hourlyRv.slice(-24));
+		const sigma7d = computeRealizedVolFromHourlyRv(hourlyRv.slice(-168));
+		expect(sigma24h).not.toBeNull();
+		expect(sigma7d).not.toBeNull();
+		expect(computeRealizedVolFromHourlyRv(hourlyRv.slice(-5))).toBeNull();
+
+		const msPerYear = 365 * DAY_MS;
+		const lowerExp = asOfMs + 24 * HOUR_MS;
+		const upperExp = asOfMs + 72 * HOUR_MS;
+		const makePoints = (tYears: number, baseIv: number) =>
+			[82_000, 86_000, 88_000, 90_000, 92_000, 94_000, 98_000].map((k) => {
+				const lm = Math.log(k / 90_000);
+				const iv = baseIv + Math.abs(lm) * 0.5;
+				return { strike: k, iv, k: lm, w: iv * iv * tYears };
+			});
+		const lowPts = makePoints((lowerExp - asOfMs) / msPerYear, 0.55);
+		const upPts = makePoints((upperExp - asOfMs) / msPerYear, 0.6);
+		expect(fitRawSviSlice(lowPts.slice(0, 4), 1 / 365)).toBeNull();
+		const lowFit = fitRawSviSlice(lowPts, (lowerExp - asOfMs) / msPerYear);
+		const upFit = fitRawSviSlice(upPts, (upperExp - asOfMs) / msPerYear);
+		expect(lowFit).not.toBeNull();
+		expect(upFit).not.toBeNull();
+		if (!lowFit || !upFit) return;
+
+		const sviSlices = [
+			{
+				expiryMs: lowerExp,
+				forward: 90_000,
+				observedAtMs: asOfMs - 1_000,
+				tYears: (lowerExp - asOfMs) / msPerYear,
+				svi: lowFit.params,
+			},
+			{
+				expiryMs: upperExp,
+				forward: 90_000,
+				observedAtMs: asOfMs - 1_000,
+				tYears: (upperExp - asOfMs) / msPerYear,
+				svi: upFit.params,
+			},
+		];
+		const baseState = {
+			direction: "above" as const,
+			strike: 91_000,
+			spot: 90_500,
+			spotObservedAtMs: asOfMs - 1_000,
+			hourlyRv,
+			rvObservedAtMs: asOfMs - 1_000,
+			sviSlices,
+			expiryAtMs,
+			asOfMs,
+		};
+
+		const above = evaluateCryptoRvSviTotalVarEnsemble(baseState);
+		const below = evaluateCryptoRvSviTotalVarEnsemble({
+			...baseState,
+			direction: "below",
+		});
+		const inverted = evaluateCryptoRvSviTotalVarEnsemble({
+			...baseState,
+			inverted: true,
+		});
+		expect(above.ok && below.ok && inverted.ok).toBe(true);
+		if (!above.ok || !below.ok || !inverted.ok) return;
+		expect(above.sourceId).toBe("fair_value:crypto_rv_svi_total_var_ensemble");
+		expect(above.diagnostics.sviPath).toBe("bracketed_interp");
+		expect(above.diagnostics.rvWeight).toBe(
+			DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
+		);
+		expect(above.pStar + below.pStar).toBeCloseTo(1, 12);
+		expect(above.pStar + inverted.pStar).toBeCloseTo(1, 12);
+
+		// Manual formula parity (< 1e-12).
+		const prof = buildCausalDiurnalVarianceProfile(
+			hourlyRv.map((h) => ({
+				hourStartMs: h.hourStartMs,
+				variance: h.rvSumSq,
+			})),
+			asOfMs,
+		);
+		const rvW = above.diagnostics.rvW as number;
+		const sviW = above.diagnostics.sviW as number;
+		const wBlend = blendTotalVariance(
+			rvW,
+			sviW,
+			DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_WEIGHT,
+		) as number;
+		const rawT = (expiryAtMs - asOfMs) / msPerYear;
+		const refEst = evaluateCryptoDistributionFairValue(
+			{
+				contractKind: "digital_above",
+				direction: "above",
+				strike: 91_000,
+				spot: 90_500,
+				spotObservedAtMs: asOfMs - 1_000,
+				sigmaShortAnn: Math.sqrt(wBlend / rawT),
+				sigmaLongAnn: Math.sqrt(wBlend / rawT),
+				sigmaObservedAtMs: asOfMs - 1_000,
+				expiryAtMs,
+				asOfMs,
+				diurnalVarianceMultiplier: 1,
+			},
+			DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+		);
+		expect(refEst.ok).toBe(true);
+		if (refEst.ok) {
+			expect(Math.abs(above.pStar - refEst.pStar)).toBeLessThan(1e-12);
+		}
+		expect(prof.weekdayWeights).toHaveLength(24);
+
+		// Single-upper diurnal-scaled fallback when lower expiry absent.
+		const single = evaluateCryptoRvSviTotalVarEnsemble({
+			...baseState,
+			sviSlices: [sviSlices[1] as (typeof sviSlices)[number]],
+		});
+		expect(single.ok).toBe(true);
+		if (single.ok) {
+			expect(single.diagnostics.sviPath).toBe("single_diurnal_scaled");
+		}
+
+		// Evaluator adapter helper parity.
+		const evaluator = createCryptoRvSviEnsembleEvaluator();
+		const sviCache = evaluator.prepareSurface(
+			[
+				{
+					expiryMs: lowerExp,
+					forward: 90_000,
+					observedAtMs: asOfMs - 1_000,
+					points: lowPts.map((p) => ({ strike: p.strike, iv: p.iv })),
+				},
+				{
+					expiryMs: upperExp,
+					forward: 90_000,
+					observedAtMs: asOfMs - 1_000,
+					points: upPts.map((p) => ({ strike: p.strike, iv: p.iv })),
+				},
+			],
+			asOfMs,
+		);
+		const rvCache = evaluator.prepareRv(klines, asOfMs);
+		expect(sviCache).not.toBeNull();
+		expect(rvCache).not.toBeNull();
+		if (sviCache && rvCache) {
+			const pEval = evaluator.evaluate({
+				strike: 91_000,
+				direction: "above",
+				inverted: false,
+				expiryAtMs,
+				spot: 90_500,
+				spotObservedAtMs: asOfMs - 1_000,
+				rvCache,
+				rvObservedAtMs: asOfMs - 1_000,
+				sviCache,
+				asOfMs,
+				maxSpotAgeMs: 60_000,
+				maxRvAgeMs: 1_800_000,
+				maxSviAgeMs: 180_000,
+			});
+			expect(pEval).not.toBeNull();
+			expect(Math.abs((pEval as number) - above.pStar)).toBeLessThan(1e-12);
+		}
+
+		// Fail-closed refusals.
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({ ...baseState, sviSlices: [] }),
+		).toMatchObject({ ok: false, reason: "insufficient_history" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({
+				...baseState,
+				sviSlices: sviSlices.map((s) => ({
+					...s,
+					observedAtMs: asOfMs - 300_000,
+				})),
+			}),
+		).toMatchObject({ ok: false, reason: "stale_observation" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({
+				...baseState,
+				sviSlices: sviSlices.map((s) => ({
+					...s,
+					observedAtMs: asOfMs + 500,
+				})),
+			}),
+		).toMatchObject({ ok: false, reason: "future_observation_leak" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({
+				...baseState,
+				hourlyRv: hourlyRv.slice(-8),
+			}),
+		).toMatchObject({ ok: false, reason: "insufficient_history" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble({
+				...baseState,
+				rvObservedAtMs: asOfMs - 2_000_000,
+			}),
+		).toMatchObject({ ok: false, reason: "stale_observation" });
+		expect(
+			evaluateCryptoRvSviTotalVarEnsemble(baseState, {
+				...DEFAULT_CRYPTO_RV_SVI_ENSEMBLE_PARAMS,
+				rvWeight: 1.5,
+			}),
+		).toMatchObject({ ok: false, reason: "invalid_params" });
 	});
 });

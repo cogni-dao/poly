@@ -82,7 +82,8 @@ export function blendLogOddsProbs(
 		Number.isNaN(probA) ||
 		Number.isNaN(probB) ||
 		Number.isNaN(weightA) ||
-		Number.isNaN(temperature)
+		Number.isNaN(temperature) ||
+		Number.isNaN(clipEps)
 	) {
 		return Number.NaN;
 	}
@@ -980,4 +981,214 @@ export function skellamOutcomeProbs(
 		pDraw: draw / total,
 		pAwayWin: away / total,
 	};
+}
+
+export interface SviFitPoint {
+	readonly k: number;
+	readonly w: number;
+}
+
+export interface SviSliceFitResult {
+	readonly params: SviSliceParams;
+	readonly rmseW: number;
+	readonly rmseVol: number;
+	readonly durrlemanPassRate: number;
+}
+
+/**
+ * Fit a raw SVI total-variance slice `(a, b, rho, m, sigma)` to observed `(k, w)`
+ * points via multi-start coordinate descent subject to Lee (2004) wing bound
+ * `b*(1+|rho|) <= 2`, positive vertex variance `wMin > 0`, and Durrleman penalty.
+ */
+export function fitRawSviSlice(
+	points: readonly SviFitPoint[],
+	tYears: number,
+): SviSliceFitResult | null {
+	if (points.length < 5 || !Number.isFinite(tYears) || tYears <= 0) return null;
+	const meanW = points.reduce((acc, p) => acc + p.w, 0) / points.length;
+	if (!Number.isFinite(meanW) || meanW <= 0) return null;
+
+	const isValid = (p: SviSliceParams): boolean => {
+		if (
+			p.b < 0 ||
+			Math.abs(p.rho) >= 0.99 ||
+			p.sigma <= 0.005 ||
+			p.b * (1 + Math.abs(p.rho)) > 2
+		) {
+			return false;
+		}
+		const wMin = sviVertexMinVariance(p);
+		if (!Number.isFinite(wMin) || wMin <= 0) return false;
+		return true;
+	};
+
+	const loss = (p: SviSliceParams): number => {
+		if (!isValid(p)) return Number.POSITIVE_INFINITY;
+		let sse = 0;
+		for (const pt of points) {
+			const dk = pt.k - p.m;
+			const pred =
+				p.a + p.b * (p.rho * dk + Math.sqrt(dk * dk + p.sigma * p.sigma));
+			const err = pred - pt.w;
+			sse += err * err;
+			const g = sviDurrlemanG(pt.k, p);
+			if (!Number.isFinite(g) || g < 0) sse += 0.01;
+		}
+		return sse / points.length;
+	};
+
+	const initSigma = 0.15;
+	const initB = Math.min(0.5, meanW / 0.5);
+	let best: SviSliceParams = {
+		a: Math.max(1e-6, meanW - initB * initSigma),
+		b: initB,
+		rho: -0.1,
+		m: 0,
+		sigma: initSigma,
+	};
+	let bestLoss = loss(best);
+
+	const starts: SviSliceParams[] = [
+		best,
+		{ a: 0.5 * meanW, b: Math.min(0.3, meanW), rho: -0.3, m: 0, sigma: 0.2 },
+		{ a: 0.5 * meanW, b: Math.min(0.3, meanW), rho: 0.15, m: 0, sigma: 0.1 },
+	];
+	for (const s of starts) {
+		const l = loss(s);
+		if (l < bestLoss) {
+			best = s;
+			bestLoss = l;
+		}
+	}
+
+	const steps = [
+		{ a: 0.2 * meanW, b: 0.15, rho: 0.2, m: 0.1, sigma: 0.08 },
+		{ a: 0.05 * meanW, b: 0.04, rho: 0.05, m: 0.03, sigma: 0.02 },
+		{ a: 0.01 * meanW, b: 0.01, rho: 0.01, m: 0.008, sigma: 0.005 },
+	];
+	const keys = ["a", "b", "rho", "m", "sigma"] as const;
+	for (const step of steps) {
+		for (let iter = 0; iter < 8; iter += 1) {
+			let improved = false;
+			for (const key of keys) {
+				const delta = step[key];
+				for (const sign of [-1, 1]) {
+					const cand: SviSliceParams = {
+						...best,
+						[key]: best[key] + sign * delta,
+					};
+					const l = loss(cand);
+					if (l < bestLoss - 1e-14) {
+						best = cand;
+						bestLoss = l;
+						improved = true;
+					}
+				}
+			}
+			if (!improved) break;
+		}
+	}
+	if (!Number.isFinite(bestLoss)) return null;
+
+	let passCount = 0;
+	let sseClean = 0;
+	let sseVol = 0;
+	for (const pt of points) {
+		const dk = pt.k - best.m;
+		const pred =
+			best.a +
+			best.b * (best.rho * dk + Math.sqrt(dk * dk + best.sigma * best.sigma));
+		sseClean += (pred - pt.w) ** 2;
+		const obsIv = Math.sqrt(Math.max(0, pt.w) / Math.max(1e-9, tYears));
+		const predIv = Math.sqrt(Math.max(0, pred) / Math.max(1e-9, tYears));
+		sseVol += (predIv - obsIv) ** 2;
+		const g = sviDurrlemanG(pt.k, best);
+		if (Number.isFinite(g) && g >= 0) passCount += 1;
+	}
+	return {
+		params: best,
+		rmseW: Math.sqrt(sseClean / points.length),
+		rmseVol: Math.sqrt(sseVol / points.length),
+		durrlemanPassRate: passCount / points.length,
+	};
+}
+
+export interface CryptoKlineBar {
+	readonly openMs: number;
+	readonly closeMs: number;
+	readonly close: number;
+}
+
+export interface HourlyRealizedVarianceBar {
+	readonly hourStartMs: number;
+	readonly closeMs: number;
+	readonly close: number;
+	readonly rvSumSq: number;
+	readonly barCount: number;
+}
+
+/**
+ * Aggregate ordered spot kline bars into UTC hourly realized-variance buckets
+ * using squared log returns (`sum(ln(close_t / close_{t-1})^2)`), skipping gaps
+ * wider than 2 hours.
+ */
+export function aggregateKlinesToHourlyRv(
+	bars: readonly CryptoKlineBar[],
+): HourlyRealizedVarianceBar[] {
+	if (bars.length < 2) return [];
+	const byHour = new Map<
+		number,
+		{ closeMs: number; close: number; rvSumSq: number; barCount: number }
+	>();
+	for (let i = 1; i < bars.length; i += 1) {
+		const prev = bars[i - 1] as CryptoKlineBar;
+		const cur = bars[i] as CryptoKlineBar;
+		if (prev.close <= 0 || cur.close <= 0) continue;
+		if (
+			cur.closeMs <= prev.closeMs ||
+			cur.closeMs - prev.closeMs > 2 * HOUR_MS_MATH
+		) {
+			continue;
+		}
+		const lr = Math.log(cur.close / prev.close);
+		if (!Number.isFinite(lr)) continue;
+		const anchorMs =
+			Number.isFinite(cur.openMs) && cur.openMs >= 0
+				? cur.openMs
+				: cur.closeMs - 1;
+		const hourStartMs = Math.floor(anchorMs / HOUR_MS_MATH) * HOUR_MS_MATH;
+		const existing = byHour.get(hourStartMs);
+		if (!existing) {
+			byHour.set(hourStartMs, {
+				closeMs: cur.closeMs,
+				close: cur.close,
+				rvSumSq: lr * lr,
+				barCount: 1,
+			});
+		} else {
+			existing.rvSumSq += lr * lr;
+			existing.barCount += 1;
+			if (cur.closeMs >= existing.closeMs) {
+				existing.closeMs = cur.closeMs;
+				existing.close = cur.close;
+			}
+		}
+	}
+	return [...byHour.entries()]
+		.sort((a, b) => a[0] - b[0])
+		.map(([hourStartMs, v]) => ({ hourStartMs, ...v }));
+}
+
+/**
+ * Compute annualized realized volatility from hourly realized-variance buckets.
+ * Requires at least 10 hourly buckets; returns `null` otherwise.
+ */
+export function computeRealizedVolFromHourlyRv(
+	hours: readonly HourlyRealizedVarianceBar[],
+): number | null {
+	if (hours.length < 10) return null;
+	let sumSq = 0;
+	for (const h of hours) sumSq += h.rvSumSq;
+	const ann = Math.sqrt((sumSq / hours.length) * 365 * 24);
+	return Number.isFinite(ann) && ann > 0 ? ann : null;
 }

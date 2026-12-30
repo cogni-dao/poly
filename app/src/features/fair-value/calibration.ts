@@ -975,8 +975,11 @@ export function fitDevScalarWeightBlend<T>(
 	for (let i = 0; i < candidates.length; i += 1) {
 		const cand = candidates[i] as DevScalarGridCandidate<T>;
 		if (assigned[i]?.split === "DEV" && cand.hasSecondary) {
-			devPaired.push(cand);
-			devEventsSet.add(cand.eventId);
+			const probe = evaluateAtWeight(cand.observation, 0.5);
+			if (probe !== null && Number.isFinite(probe.modelProb)) {
+				devPaired.push(cand);
+				devEventsSet.add(cand.eventId);
+			}
 		}
 	}
 
