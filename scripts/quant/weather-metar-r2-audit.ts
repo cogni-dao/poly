@@ -3735,8 +3735,13 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-	main().catch((err) => {
-		console.error(err instanceof Error ? err.message : String(err));
-		process.exit(1);
-	});
+	main()
+		.then(() => {
+			// Ensure Node 22 undici keep-alive sockets do not stall container exit after result.json is written.
+			process.stdout.write("", () => process.exit(0));
+		})
+		.catch((err) => {
+			console.error(err instanceof Error ? err.message : String(err));
+			process.exit(1);
+		});
 }
