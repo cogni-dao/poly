@@ -15,6 +15,7 @@ import {
 	floorToTick,
 	HARD_UPPER_TAIL_BAN_PRICE,
 	joinMetarDailyLowInput,
+	METAR_DAILY_LOW_CODE_VERSION,
 	METAR_DAILY_LOW_REASONS,
 	METAR_LOCK_ALL_REASON_CLASSES,
 	METAR_LOCK_REASON_CLASSES,
@@ -869,11 +870,32 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 		expect(lowDec.reason).toBe("lock_quote_placed");
 
 		const highOnLow = metarLockDefinition.decide(
-			makeBaseInput({ contractKind: "daily_high" }),
+			makeBaseInput({
+				contractKind: "daily_high",
+				openOrders: [
+					{
+						orderId: "ord-low-1",
+						tokenId: "yes-low-1",
+						side: "BUY",
+						price: 0.9,
+						shares: 5,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
 			DEFAULT_METAR_DAILY_LOW_CONFIG,
 		);
 		expect(highOnLow.status).toBe("blocked");
 		expect(highOnLow.reason).toBe("contract_mode_mismatch");
+		expect(highOnLow.cancellations).toEqual([
+			{
+				order_id: "ord-low-1",
+				reason: "contract_mode_mismatch",
+				condition_id:
+					"0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+				token_id: "yes-low-1",
+			},
+		]);
 
 		const lowOnHigh = metarLockDefinition.decide(
 			makeBaseInput({
@@ -931,6 +953,7 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 				detail: "recool_cancel",
 			},
 		});
+		expect(recoolTrace?.engineVersion).toBe(METAR_DAILY_LOW_CODE_VERSION);
 		expect(recoolTrace?.summary.configAvailable).toBe(true);
 		expect(recoolTrace?.summary.activeReasonClass).toBe("acting");
 

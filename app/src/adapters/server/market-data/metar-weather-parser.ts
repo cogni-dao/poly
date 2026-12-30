@@ -270,6 +270,7 @@ export interface WeatherLocalDayWindow {
 	readonly icao: string;
 	readonly dayStartUtcMs: number;
 	readonly dayEndUtcMs: number;
+	readonly temperatureMode?: "daily_high" | "daily_low" | undefined;
 }
 
 export interface WeatherMarketSpec extends WeatherLocalDayWindow {
@@ -1266,7 +1267,9 @@ export function extractDayMetarObservations(args: {
 	readonly dayEndUtcMs: number;
 	readonly fixedCadenceMinutes?: ReadonlySet<number> | null | undefined;
 	readonly maxCount?: number | undefined;
+	readonly temperatureMode?: "daily_high" | "daily_low" | undefined;
 }): readonly MetarRawObservation[] {
+	const isDailyLow = args.temperatureMode === "daily_low";
 	const maxCount = Math.max(
 		1,
 		Math.floor(args.maxCount ?? DEFAULT_MAX_METAR_OBS_COUNT),
@@ -1293,7 +1296,7 @@ export function extractDayMetarObservations(args: {
 		const tempC = tenthsC / 10;
 		const key = `${obsAtMs}:${isSpeci ? 1 : 0}`;
 		const prev = deduped.get(key);
-		if (!prev || tempC < prev.tempC) {
+		if (!prev || (isDailyLow ? tempC > prev.tempC : tempC < prev.tempC)) {
 			deduped.set(key, { obsAtMs, tempC: tempC === 0 ? 0 : tempC, isSpeci });
 		}
 	}
@@ -1301,7 +1304,7 @@ export function extractDayMetarObservations(args: {
 		(a, b) =>
 			a.obsAtMs - b.obsAtMs ||
 			Number(a.isSpeci) - Number(b.isSpeci) ||
-			a.tempC - b.tempC,
+			(isDailyLow ? b.tempC - a.tempC : a.tempC - b.tempC),
 	);
 	return sorted.length > maxCount
 		? sorted.slice(sorted.length - maxCount)

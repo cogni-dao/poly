@@ -131,7 +131,8 @@ function cacheKey(spec: WeatherMarketSpec): string {
 }
 
 function obsCacheKey(window: WeatherLocalDayWindow): string {
-	return `obs:${window.icao}:${window.dayStartUtcMs}:${window.dayEndUtcMs}`;
+	const modeSuffix = window.temperatureMode === "daily_low" ? ":daily_low" : "";
+	return `obs:${window.icao}:${window.dayStartUtcMs}:${window.dayEndUtcMs}${modeSuffix}`;
 }
 
 function digestObservations(obs: readonly MetarRawObservation[]): string {
@@ -444,6 +445,9 @@ export function createMetarWeatherFeed(args: {
 					...(cadenceMinutes !== undefined
 						? { fixedCadenceMinutes: cadenceMinutes }
 						: {}),
+					...(obsSub.window.temperatureMode !== undefined
+						? { temperatureMode: obsSub.window.temperatureMode }
+						: {}),
 				});
 				obsReceiptAtMsMap.set(obsSub.key, atMs);
 				if (src) obsSourceMap.set(obsSub.key, src);
@@ -638,7 +642,7 @@ export function createMetarWeatherFeed(args: {
 			};
 			obsSubs.add(entry);
 			ensureTimer();
-			if (!knownIcaos.has(window.icao)) {
+			if (!knownIcaos.has(window.icao) || !obsListMap.has(entry.key)) {
 				knownIcaos.add(window.icao);
 				scheduleImmediatePoll();
 			}

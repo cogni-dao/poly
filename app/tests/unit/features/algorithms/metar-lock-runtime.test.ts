@@ -35,6 +35,7 @@ import {
 	type MetarLockFactsFeed,
 	type MetarLockMarketFacts,
 	type MetarLockSlotCandidate,
+	startMetarLockControlRuntime,
 	startMetarLockLane,
 } from "@/features/algorithms/metar-lock/runtime";
 import {
@@ -1944,5 +1945,143 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			status: "invalid_input",
 			code: "diagnostic_cross_requires_paper_venue",
 		});
+	});
+
+	it("writes METAR_LOCK_POST_TROUGH_PLANNER_DIGEST for daily_low and METAR_LOCK_PLANNER_DIGEST for daily_high in control-runtime observations (story.5076 B2b)", async () => {
+		const dailyLowPolicy = {
+			market: {
+				kind: "metar_weather_ranked_universe" as const,
+				version: METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+			},
+			maxMarkets: 4,
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			risk: {
+				nightLossStopUsd: 30,
+				lossBudgetUsd: 100,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 25,
+				maxEventCostUsd: 40,
+			},
+		};
+		const dailyHighPolicy = makePolicy({
+			market: {
+				kind: "metar_weather_ranked_universe",
+				version: METAR_WEATHER_RANKER_VERSION,
+			},
+		});
+		const sqlWrites: string[] = [];
+		const emitted: Array<Record<string, unknown>> = [];
+		const nowIso = new Date(BASE_NOW_MS).toISOString();
+		const rows = [
+			{
+				billing_account_id: "acct-low",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 3,
+				enabled_revision: 3,
+				config: dailyLowPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+			{
+				billing_account_id: "acct-high",
+				environment: "preview",
+				algorithm_id: METAR_LOCK_ALGORITHM_ID,
+				desired_enabled: 1,
+				revision: 7,
+				enabled_revision: 7,
+				config: dailyHighPolicy,
+				risk_start: nowIso,
+				updated_at: nowIso,
+			},
+		];
+		const control = startMetarLockControlRuntime({
+			db: {
+				execute: vi.fn(async (q: unknown) => {
+					sqlWrites.push(JSON.stringify(q));
+					return [];
+				}),
+			} as never,
+			readDb: {
+				$client: vi.fn(async () => rows),
+			} as never,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: IMPL_REV,
+			current: () => true,
+			ledger: {} as never,
+			recoveryModes: async () => ["paper"],
+			inferRealizedFillSource: () => "paper_order_receipt",
+			supportsTradeLookup: () => false,
+			supportsSimulatorLost: () => true,
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({
+					status: "cancelled" as const,
+				}),
+				getOrder: async () => ({ status: "not_found" as const }),
+			}),
+			bootLane: async () => ({ stop: async () => {} }),
+			emit: (fields) => {
+				emitted.push(fields);
+			},
+			intervalMs: 60_000,
+			orphanSweepIntervalMs: 60_000,
+			now: () => BASE_NOW_MS,
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(
+					emitted.some(
+						(e) =>
+							e.billing_account_id === "acct-low" &&
+							e.stop_status === "ENABLED",
+					),
+				).toBe(true);
+				expect(
+					emitted.some(
+						(e) =>
+							e.billing_account_id === "acct-high" &&
+							e.stop_status === "ENABLED",
+					),
+				).toBe(true);
+			});
+
+			const lowEmit = emitted.find(
+				(e) =>
+					e.billing_account_id === "acct-low" && e.stop_status === "ENABLED",
+			);
+			const highEmit = emitted.find(
+				(e) =>
+					e.billing_account_id === "acct-high" && e.stop_status === "ENABLED",
+			);
+			expect(lowEmit?.planner_digest).toBe(
+				METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
+			);
+			expect(lowEmit?.planner_digest).toBe(
+				"sha256:b0f4341582908d550ba1775b59a57b98f22a9b45944b632277976cf50f82694e",
+			);
+			expect(highEmit?.planner_digest).toBe(METAR_LOCK_PLANNER_DIGEST);
+			expect(highEmit?.planner_digest).toBe(
+				"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
+			);
+
+			expect(
+				sqlWrites.some(
+					(s) =>
+						s.includes("acct-low") &&
+						s.includes(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST),
+				),
+			).toBe(true);
+			expect(
+				sqlWrites.some(
+					(s) =>
+						s.includes("acct-high") && s.includes(METAR_LOCK_PLANNER_DIGEST),
+				),
+			).toBe(true);
+		} finally {
+			await control.stop();
+		}
 	});
 });

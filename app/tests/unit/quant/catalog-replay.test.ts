@@ -67,6 +67,7 @@ import {
 	POLY_MAKER_REWARDS_CONFIG,
 	RN1_V2_AT_BB_REFERENCE_CONFIG,
 	RN1_V2_REFERENCE_CONFIG,
+	resolveMetarDailyLowReplayConfig,
 	resolveMetarLockReplayConfig,
 	resolveReplayConfig,
 	resolveRewardsMakerReplayConfig,
@@ -8946,6 +8947,286 @@ describe("poly.metar-lock catalog replay & config (task.1791071430)", () => {
 		expect(
 			arm.result.refusedByReason["non_daily_high_weather_market:ambiguous"],
 		).toBeGreaterThanOrEqual(1);
+	});
+
+	it("replays DAILY_LOW with max duplicate dedup, gates ZGSZ/MMMX, excludes daily_high, stays maker_only, and rejects mismatched selector (story.5076 B2a)", async () => {
+		const lowTroughMs = Date.parse("2026-12-26T08:50:00Z"); // 09:50 CET
+		const lowWarmMs = Date.parse("2026-12-26T10:50:00Z"); // 11:50 CET (2h later, >= 9 local)
+		const morningStartMs = Date.parse("2026-12-26T10:55:00Z");
+		const morningEndMs = morningStartMs + 5_000;
+		const lowLimcCond = `0x${"c".repeat(64)}`;
+		const highLimcCond = `0x${"d".repeat(64)}`;
+		const lowZgszCond = `0x${"e".repeat(64)}`;
+		const lowMmmxCond = `0x${"f".repeat(64)}`;
+
+		const makeMorningMeta = (opts: Parameters<typeof makeWeatherMeta>[0]) => {
+			const base = makeWeatherMeta(opts);
+			return {
+				...base,
+				rewardsParamChanges: base.rewardsParamChanges.map((ch) => ({
+					...ch,
+					atMs: morningStartMs - 60_000,
+				})),
+			};
+		};
+
+		const meta: CatalogReplayMeta = {
+			startMs: morningStartMs,
+			endMs: morningEndMs,
+			externalSignals: {
+				[AWC_METAR_STREAM_KEY]: {
+					LIMC: [
+						{
+							atMs: lowTroughMs + 30_000,
+							obsTimeMs: lowTroughMs,
+							payload: {
+								icao_id: "LIMC",
+								metar_type: "METAR",
+								temp_c: 0,
+								raw_ob: "LIMC 260850Z 00/M01 Q1020",
+							},
+						},
+						{
+							// Duplicate same-obsAtMs routine obs: daily_low max dedup must keep 1°C (not 0°C),
+							// otherwise the 1°C bracket would falsely trigger low_eliminated_no.
+							atMs: lowTroughMs + 35_000,
+							obsTimeMs: lowTroughMs,
+							payload: {
+								icao_id: "LIMC",
+								metar_type: "METAR",
+								temp_c: 1,
+								raw_ob: "LIMC 260850Z 01/M01 Q1020",
+							},
+						},
+						{
+							atMs: lowWarmMs + 30_000,
+							obsTimeMs: lowWarmMs,
+							payload: {
+								icao_id: "LIMC",
+								metar_type: "METAR",
+								temp_c: 2.5,
+								raw_ob: "LIMC 261050Z 03/M01 RMK T00251010",
+							},
+						},
+					],
+					ZGSZ: [
+						{
+							atMs: lowTroughMs + 30_000,
+							obsTimeMs: lowTroughMs,
+							payload: {
+								icao_id: "ZGSZ",
+								metar_type: "METAR",
+								temp_c: 10,
+								raw_ob: "ZGSZ 260850Z 10/06 Q1020",
+							},
+						},
+						{
+							atMs: lowWarmMs + 30_000,
+							obsTimeMs: lowWarmMs,
+							payload: {
+								icao_id: "ZGSZ",
+								metar_type: "METAR",
+								temp_c: 12,
+								raw_ob: "ZGSZ 261050Z 12/06 Q1020",
+							},
+						},
+					],
+					MMMX: [
+						{
+							atMs: lowTroughMs + 30_000,
+							obsTimeMs: lowTroughMs,
+							payload: {
+								icao_id: "MMMX",
+								metar_type: "METAR",
+								temp_c: 10,
+								raw_ob: "MMMX 260850Z 10/06 A3020",
+							},
+						},
+						{
+							atMs: lowWarmMs + 30_000,
+							obsTimeMs: lowWarmMs,
+							payload: {
+								icao_id: "MMMX",
+								metar_type: "METAR",
+								temp_c: 12,
+								raw_ob: "MMMX 261050Z 12/06 A3020",
+							},
+						},
+					],
+				},
+			},
+			markets: [
+				makeMorningMeta({
+					conditionId: lowLimcCond,
+					yesTok: "8001",
+					noTok: "8002",
+					icao: "LIMC",
+					eventSlug: "lowest-temperature-in-milan-on-december-26-2026",
+					groupItemTitle: "1°C",
+					question: "Will the lowest temperature in Milan be 1°C?",
+				}),
+				makeMorningMeta({
+					conditionId: highLimcCond,
+					yesTok: "8003",
+					noTok: "8004",
+					icao: "LIMC",
+					eventSlug: "highest-temperature-in-milan-on-december-26-2026",
+					groupItemTitle: "6°C",
+					question: "Will the highest temperature in Milan be 6°C?",
+				}),
+				makeMorningMeta({
+					conditionId: lowZgszCond,
+					yesTok: "8005",
+					noTok: "8006",
+					icao: "ZGSZ",
+					eventSlug: "lowest-temperature-in-shenzhen-on-december-26-2026",
+					groupItemTitle: "10°C",
+					question: "Will the lowest temperature in Shenzhen be 10°C?",
+				}),
+				makeMorningMeta({
+					conditionId: lowMmmxCond,
+					yesTok: "8007",
+					noTok: "8008",
+					icao: "MMMX",
+					eventSlug: "lowest-temperature-in-mexico-city-on-december-26-2026",
+					groupItemTitle: "10°C",
+					question: "Will the lowest temperature in Mexico City be 10°C?",
+				}),
+			],
+		};
+
+		const books = {
+			[`${lowLimcCond}-8001.POLYMARKET`]: {
+				bid: 0.9,
+				ask: 0.94,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${lowLimcCond}-8002.POLYMARKET`]: {
+				bid: 0.06,
+				ask: 0.1,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${highLimcCond}-8003.POLYMARKET`]: {
+				bid: 0.9,
+				ask: 0.94,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${highLimcCond}-8004.POLYMARKET`]: {
+				bid: 0.06,
+				ask: 0.1,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${lowZgszCond}-8005.POLYMARKET`]: {
+				bid: 0.9,
+				ask: 0.94,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${lowZgszCond}-8006.POLYMARKET`]: {
+				bid: 0.06,
+				ask: 0.1,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${lowMmmxCond}-8007.POLYMARKET`]: {
+				bid: 0.9,
+				ask: 0.94,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+			[`${lowMmmxCond}-8008.POLYMARKET`]: {
+				bid: 0.06,
+				ask: 0.1,
+				bid_size: 50,
+				ask_size: 50,
+				epoch: 1,
+			},
+		};
+
+		const dlCfg = resolveMetarDailyLowReplayConfig("DAILY_LOW");
+		const { client, unusedPlanner, placedMaker, placedTaker } =
+			makeFakeMetarClient({
+				startMs: morningStartMs,
+				endMs: morningEndMs,
+				books,
+			});
+		const rep = await runCatalogReplay(
+			client,
+			meta,
+			[
+				{
+					spec: "DAILY_LOW",
+					hash: dlCfg.hash,
+					config: dlCfg.config,
+					metarSelector: dlCfg.metarSelector,
+				},
+			],
+			unusedPlanner,
+			{
+				...DEFAULT_CATALOG_REPLAY_OPTIONS,
+				algorithmId: "poly.metar-lock",
+				cycleMs: 5_000,
+				placeLatencyMs: 0,
+				cancelLatencyMs: 0,
+				frameCheckMs: 0,
+			},
+		);
+
+		expect(placedTaker).toHaveLength(0);
+		expect(placedMaker).toHaveLength(1);
+		// Proves max dedup kept 1°C (triggering winner YES on token 8001), not 0°C (eliminated NO on 8002).
+		expect(placedMaker[0]?.token_id).toBe("8001");
+		const arm = rep.arms[0] as NonNullable<(typeof rep.arms)[number]>;
+		expect(arm.metarSelector?.version).toBe("metar-weather-ranker/daily-low");
+		expect(arm.metarSelector?.uniqueAdmittedMarkets).toBe(1);
+		expect(
+			arm.metarSelector?.excludedByReason.gated_icao,
+		).toBeGreaterThanOrEqual(2);
+		expect(
+			arm.result.refusedByReason["non_daily_low_weather_market:daily_high"],
+		).toBeGreaterThanOrEqual(1);
+
+		const badClient = makeFakeMetarClient({
+			startMs: morningStartMs,
+			endMs: morningEndMs,
+			books,
+		});
+		await expect(
+			runCatalogReplay(
+				badClient.client,
+				meta,
+				[
+					{
+						spec: "DAILY_LOW",
+						hash: dlCfg.hash,
+						config: dlCfg.config,
+						metarSelector: { versionId: "metar-weather-ranker/v1" },
+					},
+				],
+				badClient.unusedPlanner,
+				{
+					...DEFAULT_CATALOG_REPLAY_OPTIONS,
+					algorithmId: "poly.metar-lock",
+					cycleMs: 5_000,
+					placeLatencyMs: 0,
+					cancelLatencyMs: 0,
+					frameCheckMs: 0,
+				},
+			),
+		).rejects.toThrow(
+			/requires metarSelector="metar-weather-ranker\/daily-low"/,
+		);
 	});
 
 	it("enforces yesBook && noBook parity, keeps cancel-first working, and splits book/obs invalid_input sub-reasons (bug.5373)", async () => {

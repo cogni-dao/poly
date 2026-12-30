@@ -13,6 +13,7 @@
 import type { LoggerPort } from "@cogni/poly-market-provider";
 import { describe, expect, it, vi } from "vitest";
 import { createMetarWeatherFeed } from "@/adapters/server/market-data/metar-weather-feed";
+import { extractDayMetarObservations } from "@/adapters/server/market-data/metar-weather-parser";
 
 function makeLogger(): LoggerPort {
 	return {
@@ -274,6 +275,86 @@ describe("createMetarWeatherFeed TGFTP fallback & telemetry (task.1791071426)", 
 		});
 		expect(sub.current()).toBeNull();
 		sub.stop();
+		feed.close();
+	});
+
+	it("isolates daily_low vs daily_high obsCacheKey and uses conservative max dedup on duplicate obsAtMs (story.5076 B1)", async () => {
+		const dupObsSec = Math.floor(Date.parse("2026-12-29T08:50:00Z") / 1_000);
+		const recs = [
+			{
+				icaoId: "LIMC",
+				obsTime: dupObsSec,
+				temp: 1,
+				metarType: "METAR",
+			},
+			{
+				icaoId: "LIMC",
+				obsTime: dupObsSec,
+				temp: 3,
+				metarType: "METAR",
+			},
+		];
+		expect(
+			extractDayMetarObservations({
+				records: recs,
+				dayStartUtcMs: DAY_START,
+				dayEndUtcMs: DAY_END,
+				fixedCadenceMinutes: new Set([50]),
+			}),
+		).toEqual([{ obsAtMs: dupObsSec * 1_000, tempC: 1, isSpeci: false }]);
+		expect(
+			extractDayMetarObservations({
+				records: recs,
+				dayStartUtcMs: DAY_START,
+				dayEndUtcMs: DAY_END,
+				fixedCadenceMinutes: new Set([50]),
+				temperatureMode: "daily_low",
+			}),
+		).toEqual([{ obsAtMs: dupObsSec * 1_000, tempC: 3, isSpeci: false }]);
+
+		const logger = makeLogger();
+		let fetchCount = 0;
+		const feed = createMetarWeatherFeed({
+			logger,
+			pollMs: 600_000,
+			registerCoalesceMs: 0,
+			tgftpBaseUrl: null,
+			now: () => NOW,
+			fetchFn: async () => {
+				fetchCount += 1;
+				return new Response(JSON.stringify(recs), { status: 200 });
+			},
+		});
+		const highSub = feed.registerObservations(
+			{
+				icao: "LIMC",
+				dayStartUtcMs: DAY_START,
+				dayEndUtcMs: DAY_END,
+			},
+			() => {},
+		);
+		await vi.waitFor(() => {
+			expect(highSub.current()?.metarObs[0]?.tempC).toBe(1);
+		});
+		expect(fetchCount).toBe(1);
+
+		// Joining an already-polled airport with daily_low must populate its own :daily_low cache key immediately.
+		const lowSub = feed.registerObservations(
+			{
+				icao: "LIMC",
+				dayStartUtcMs: DAY_START,
+				dayEndUtcMs: DAY_END,
+				temperatureMode: "daily_low",
+			},
+			() => {},
+		);
+		await vi.waitFor(() => {
+			expect(lowSub.current()?.metarObs[0]?.tempC).toBe(3);
+		});
+		expect(fetchCount).toBeGreaterThanOrEqual(2);
+		expect(highSub.current()?.metarObs[0]?.tempC).toBe(1);
+		lowSub.stop();
+		highSub.stop();
 		feed.close();
 	});
 });

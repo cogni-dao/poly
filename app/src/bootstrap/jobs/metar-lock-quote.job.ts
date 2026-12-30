@@ -316,6 +316,9 @@ export function createMetarLockSources(args: {
 					icao: init.stationIcao,
 					dayStartUtcMs: init.dayStartUtcMs,
 					dayEndUtcMs: init.dayEndUtcMs,
+					...(init.contractKind === "daily_low"
+						? { temperatureMode: "daily_low" as const }
+						: {}),
 				},
 				(observedAtMs) => notify(observedAtMs),
 			);

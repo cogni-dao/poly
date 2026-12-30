@@ -174,16 +174,30 @@ function metarLockDecision(
 			limit_price: order.limitPrice,
 			position_branch: order.positionBranch,
 		}));
+		const cancellations =
+			plan.status === "blocked" &&
+			plan.reason === "contract_mode_mismatch" &&
+			plan.cancellations.length === 0 &&
+			input.openOrders.length > 0
+				? [...input.openOrders]
+						.sort((a, b) => compareOrderIds(a.orderId, b.orderId))
+						.map((order) => ({
+							order_id: order.orderId,
+							reason: "contract_mode_mismatch",
+							condition_id: input.conditionId,
+							token_id: order.tokenId,
+						}))
+				: plan.cancellations.map((c) => ({
+						order_id: c.orderId,
+						reason: c.reason,
+						condition_id: input.conditionId,
+						token_id: c.tokenId,
+					}));
 		return {
 			status: plan.status,
 			reason: plan.reason,
 			orders,
-			cancellations: plan.cancellations.map((c) => ({
-				order_id: c.orderId,
-				reason: c.reason,
-				condition_id: input.conditionId,
-				token_id: c.tokenId,
-			})),
+			cancellations,
 			diagnostics: plan.diagnostics,
 		};
 	}

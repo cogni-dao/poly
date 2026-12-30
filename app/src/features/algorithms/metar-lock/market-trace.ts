@@ -33,7 +33,10 @@ import type {
 	AlgorithmTraceReasonClass,
 } from "../market-trace-types";
 import { METAR_LOCK_CODE_VERSION, type MetarLockConfig } from "./planner/plan";
-import type { MetarDailyLowConfig } from "./post-trough";
+import {
+	METAR_DAILY_LOW_CODE_VERSION,
+	type MetarDailyLowConfig,
+} from "./post-trough";
 import { METAR_LOCK_ALL_REASON_CLASSES } from "./reason-classes";
 
 type TraceMetarLockConfig =
@@ -345,7 +348,10 @@ export function projectMetarLockTrace(
 		algorithmId: input.algorithmId,
 		algorithmVersionId: input.algorithmVersionId,
 		configHash: input.configHash,
-		engineVersion: METAR_LOCK_CODE_VERSION,
+		engineVersion:
+			config?.temperatureMode === "daily_low"
+				? METAR_DAILY_LOW_CODE_VERSION
+				: METAR_LOCK_CODE_VERSION,
 		exitMechanism: "hold_to_settlement",
 		conditionId: input.conditionId.toLowerCase(),
 		marketTitle: input.marketTitle,
