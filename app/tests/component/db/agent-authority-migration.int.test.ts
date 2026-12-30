@@ -247,12 +247,13 @@ describe("migration 0092: agent authority tables", () => {
 					cmd: "SELECT",
 				},
 			]);
-			// No credentials, payer or org tables (they join in later PRs). The two legacy grant tables stay until the CONTRACT migration (0093 is expand-only).
+			// agent_credentials joined in migration 0146 (task.1791071437). No payer or org tables yet. The two legacy grant tables stay until CONTRACT.
 			expect(
 				await service`SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'agent\\_%' ORDER BY 1`,
 			).toEqual([
 				{ tablename: "agent_access_requests" },
 				{ tablename: "agent_capability_grants" },
+				{ tablename: "agent_credentials" },
 				{ tablename: "agent_principals" },
 				{ tablename: "agent_roles" },
 			]);

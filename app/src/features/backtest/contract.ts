@@ -1230,7 +1230,7 @@ export const LIVE_ORDERS_REPLAY_NOTE =
 
 const SECRET_PATTERNS: readonly RegExp[] = [
 	/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})\b/g,
-	/\bcogni_ag_sk_v1_[A-Za-z0-9_-]{12,}\b/g,
+	/\bcogni_ag_sk_v[12]_[A-Za-z0-9_-]{12,}\b/g,
 	/\bAKIA[0-9A-Z]{16}\b/g,
 	/["']?(?:POLY_TAPE_S3_(?:READ|WRITE)_(?:KEY_ID|SECRET)|SANDBOX_EXECD_TOKEN|EXECD_ACCESS_TOKEN|NODE_AI_OPERATOR_KEY|GH_TOKEN|GITHUB_TOKEN|COGNI_NODE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|X-EXECD-ACCESS-TOKEN)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
 	/Bearer\s+[A-Za-z0-9._-]{16,}/gi,

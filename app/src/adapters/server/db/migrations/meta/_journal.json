@@ -1016,6 +1016,13 @@
       "when": 1798662363114,
       "tag": "0145_fills_exposure_window_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 146,
+      "version": "7",
+      "when": 1798667664238,
+      "tag": "0146_agent_credentials",
+      "breakpoints": true
     }
   ]
 }
