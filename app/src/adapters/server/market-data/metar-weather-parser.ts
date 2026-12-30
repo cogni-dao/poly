@@ -244,6 +244,18 @@ export interface WeatherMarketSpec extends WeatherLocalDayWindow {
 	readonly bracketMaxInclusive: number;
 }
 
+export interface MetarBracketBounds {
+	readonly unit: WeatherTempUnit;
+	readonly minInclusive: number | null;
+	readonly maxInclusive: number | null;
+}
+
+export interface MetarRawObservation {
+	readonly obsAtMs: number;
+	readonly tempC: number;
+	readonly isSpeci: boolean;
+}
+
 export interface RawMetarRecord {
 	readonly icaoId?: string | null;
 	readonly obsTime?: number | null;
@@ -290,6 +302,10 @@ const TO_RANGE_RE =
 const STRICT_BELOW_RE = /\b(?:below|under)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const INCLUSIVE_BELOW_RE =
 	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:below|less|lower))\b/i;
+const INCLUSIVE_ABOVE_RE =
+	/(-?\d+)\s*°?\s*([CF])\s*(?:or\s+(?:higher|above|more)|\+)|\bat\s+least\s+(-?\d+)\s*°?\s*([CF])\b/i;
+const STRICT_ABOVE_RE =
+	/\b(?:above|over|higher\s+than)\s+(-?\d+)\s*°?\s*([CF])\b/i;
 const STANDALONE_TEMP_RE =
 	/^\s*(-?\d+)\s*°?\s*([CF])\s*$|(?:\bbe\s+)(-?\d+)\s*°?\s*([CF])\b/i;
 
@@ -358,6 +374,122 @@ function parseBracketUpperBound(
 	}
 
 	return null;
+}
+
+/**
+ * Parses full Polymarket daily-temperature bracket bounds including exact
+ * single-degree, inclusive ranges, below/or-below, and top-tail (`or higher`,
+ * `or above`, `or more`, `+`) markets for `poly.metar-lock`.
+ */
+export function parseMetarBracketBounds(
+	rawText: string,
+): MetarBracketBounds | null {
+	const text = normalizeMinus(rawText).trim();
+	if (!text) return null;
+
+	const betweenMatch = BETWEEN_RANGE_RE.exec(text);
+	if (betweenMatch) {
+		const low = Number(betweenMatch[1]);
+		const unit1 = betweenMatch[2]?.toUpperCase() as WeatherTempUnit | undefined;
+		const high = Number(betweenMatch[3]);
+		const unit2 = betweenMatch[4]?.toUpperCase() as WeatherTempUnit;
+		if (unit1 && unit1 !== unit2) return null;
+		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
+			return null;
+		}
+		return { unit: unit2, minInclusive: low, maxInclusive: high };
+	}
+
+	const toMatch = TO_RANGE_RE.exec(text);
+	if (toMatch) {
+		const low = Number(toMatch[1]);
+		const unit1 = toMatch[2]?.toUpperCase() as WeatherTempUnit | undefined;
+		const high = Number(toMatch[3]);
+		const unit2 = toMatch[4]?.toUpperCase() as WeatherTempUnit;
+		if (unit1 && unit1 !== unit2) return null;
+		if (!Number.isFinite(low) || !Number.isFinite(high) || low > high) {
+			return null;
+		}
+		return { unit: unit2, minInclusive: low, maxInclusive: high };
+	}
+
+	const strictBelow = STRICT_BELOW_RE.exec(text);
+	if (strictBelow) {
+		const val = Number(strictBelow[1]);
+		const unit = strictBelow[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return { unit, minInclusive: null, maxInclusive: val - 1 };
+	}
+
+	const inclusiveBelow = INCLUSIVE_BELOW_RE.exec(text);
+	if (inclusiveBelow) {
+		const val = Number(inclusiveBelow[1]);
+		const unit = inclusiveBelow[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return { unit, minInclusive: null, maxInclusive: val };
+	}
+
+	const inclusiveAbove = INCLUSIVE_ABOVE_RE.exec(text);
+	if (inclusiveAbove) {
+		const rawVal = inclusiveAbove[1] ?? inclusiveAbove[3];
+		const rawUnit = (inclusiveAbove[2] ?? inclusiveAbove[4])?.toUpperCase() as
+			| WeatherTempUnit
+			| undefined;
+		const val = Number(rawVal);
+		if (!Number.isFinite(val) || !rawUnit) return null;
+		return { unit: rawUnit, minInclusive: val, maxInclusive: null };
+	}
+
+	const strictAbove = STRICT_ABOVE_RE.exec(text);
+	if (strictAbove) {
+		const val = Number(strictAbove[1]);
+		const unit = strictAbove[2]?.toUpperCase() as WeatherTempUnit;
+		if (!Number.isFinite(val)) return null;
+		return { unit, minInclusive: val + 1, maxInclusive: null };
+	}
+
+	const standalone = STANDALONE_TEMP_RE.exec(text);
+	if (standalone) {
+		const rawVal = standalone[1] ?? standalone[3];
+		const rawUnit = (standalone[2] ?? standalone[4])?.toUpperCase() as
+			| WeatherTempUnit
+			| undefined;
+		const val = Number(rawVal);
+		if (!Number.isFinite(val) || !rawUnit) return null;
+		return { unit: rawUnit, minInclusive: val, maxInclusive: val };
+	}
+
+	return null;
+}
+
+/**
+ * Pure station afternoon UTC offset (minutes) sampled at `dayEndUtcMs - 1h`
+ * (23:00 local, after morning DST transitions). Returns `null` for unverified
+ * ICAOs or invalid inputs (fail closed).
+ */
+export function computeStationAfternoonUtcOffsetMin(
+	icao: string,
+	dayEndUtcMs: number,
+): number | null {
+	if (!Number.isFinite(dayEndUtcMs)) return null;
+	const timeZone = getVerifiedIcaoTimezone(icao);
+	if (!timeZone) return null;
+	const sampleUtcMs = dayEndUtcMs - 3_600_000;
+	const parts = getLocalDateParts(sampleUtcMs, timeZone);
+	if (!parts) return null;
+	const asUtc = Date.UTC(
+		parts.year,
+		parts.month - 1,
+		parts.day,
+		parts.hour,
+		parts.minute,
+		parts.second,
+	);
+	const offsetMin = Math.round((asUtc - sampleUtcMs) / 60_000);
+	if (!Number.isInteger(offsetMin) || offsetMin < -720 || offsetMin > 840) {
+		return null;
+	}
+	return offsetMin === 0 ? 0 : offsetMin;
 }
 
 function isAviationWeatherMetarUrl(
@@ -763,4 +895,95 @@ export function computeRoutineMetarHigh(args: {
 	readonly unit: WeatherTempUnit;
 }): number | null {
 	return computeRoutineMetarSnapshot(args)?.observedHigh ?? null;
+}
+
+function parseMetarTenthsCAllowSpeci(obs: RawMetarRecord): number | null {
+	const rawOb = obs.rawOb ?? "";
+	if (rawOb) {
+		const rmkIdx = rawOb.search(RMK_SPLIT_RE);
+		const body = rmkIdx >= 0 ? rawOb.slice(0, rmkIdx) : rawOb;
+		const rmk = rmkIdx >= 0 ? rawOb.slice(rmkIdx) : "";
+		if (rmk) {
+			const tMatch = HOURLY_T_GROUP_RE.exec(rmk);
+			if (tMatch) {
+				const sign = tMatch[1] === "1" ? -1 : 1;
+				const mag = Number(tMatch[2]);
+				if (Number.isFinite(mag)) {
+					const val = sign * mag;
+					return val === 0 ? 0 : val;
+				}
+			}
+		}
+		const bodyMatch = BODY_TEMP_GROUP_RE.exec(body);
+		if (bodyMatch?.[1]) {
+			const tok = bodyMatch[1];
+			const neg = tok.startsWith("M");
+			const mag = Number(neg ? tok.slice(1) : tok);
+			if (Number.isFinite(mag)) {
+				const wholeC = neg ? -mag : mag;
+				return wholeC === 0 ? 0 : wholeC * 10;
+			}
+		}
+		return null;
+	}
+	if (typeof obs.temp === "number" && Number.isFinite(obs.temp)) {
+		const tenths = Math.round(obs.temp * 10);
+		return tenths === 0 ? 0 : tenths;
+	}
+	return null;
+}
+
+const DEFAULT_MAX_METAR_OBS_COUNT = 256;
+
+/**
+ * Extracts bounded chronological raw observations (both routine and `SPECI`)
+ * inside `[dayStartUtcMs, dayEndUtcMs)` for `poly.metar-lock`. Off-cadence
+ * records on fixed-cadence stations are tagged `isSpeci: true`.
+ */
+export function extractDayMetarObservations(args: {
+	readonly records: readonly RawMetarRecord[];
+	readonly dayStartUtcMs: number;
+	readonly dayEndUtcMs: number;
+	readonly fixedCadenceMinutes?: ReadonlySet<number> | null | undefined;
+	readonly maxCount?: number | undefined;
+}): readonly MetarRawObservation[] {
+	const maxCount = Math.max(
+		1,
+		Math.floor(args.maxCount ?? DEFAULT_MAX_METAR_OBS_COUNT),
+	);
+	const dominant =
+		args.fixedCadenceMinutes !== undefined
+			? args.fixedCadenceMinutes
+			: detectFixedCadenceMinutes(
+					args.records.filter((rec) => !isExplicitSpeci(rec)),
+				);
+	const deduped = new Map<string, MetarRawObservation>();
+	for (const rec of args.records) {
+		if (typeof rec.obsTime !== "number" || !Number.isFinite(rec.obsTime)) {
+			continue;
+		}
+		if (rec.obsTime <= 0) continue;
+		const obsAtMs = rec.obsTime * 1_000;
+		if (obsAtMs < args.dayStartUtcMs || obsAtMs >= args.dayEndUtcMs) continue;
+		const tenthsC = parseMetarTenthsCAllowSpeci(rec);
+		if (tenthsC === null) continue;
+		const isSpeci =
+			isExplicitSpeci(rec) ||
+			(dominant !== null && !dominant.has(utcMinuteOfObsTime(rec.obsTime)));
+		const tempC = tenthsC / 10;
+		const key = `${obsAtMs}:${isSpeci ? 1 : 0}`;
+		const prev = deduped.get(key);
+		if (!prev || tempC < prev.tempC) {
+			deduped.set(key, { obsAtMs, tempC: tempC === 0 ? 0 : tempC, isSpeci });
+		}
+	}
+	const sorted = [...deduped.values()].sort(
+		(a, b) =>
+			a.obsAtMs - b.obsAtMs ||
+			Number(a.isSpeci) - Number(b.isSpeci) ||
+			a.tempC - b.tempC,
+	);
+	return sorted.length > maxCount
+		? sorted.slice(sorted.length - maxCount)
+		: sorted;
 }

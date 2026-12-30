@@ -180,7 +180,9 @@ export type LedgerCancelReason =
 	/** task.1791071063: late-settle bid whose market closed, resolved or changed winner, or the job stopped. */
 	| "late_settle_ineligible"
 	/** task.1791071063: the venue dropped a late-settle bid at market close (no fill). */
-	| "late_settle_venue_closed";
+	| "late_settle_venue_closed"
+	/** story.5073: orphan recovery cancelled an order whose market left the active metar-lock lane. */
+	| "metar_lock_orphan_swept";
 
 /**
  * Algorithm family whose quote session owns and cancels its own resting
@@ -190,16 +192,19 @@ export type LedgerCancelReason =
  */
 export const SELF_MANAGED_QUOTE_ALGORITHM_ID = "poly.market-maker.two-sided";
 export const REWARDS_MAKER_QUOTE_ALGORITHM_ID = "poly.rewards-maker";
+export const METAR_LOCK_QUOTE_ALGORITHM_ID = "poly.metar-lock";
 export const SELF_MANAGED_QUOTE_ALGORITHM_IDS = [
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 	REWARDS_MAKER_QUOTE_ALGORITHM_ID,
+	METAR_LOCK_QUOTE_ALGORITHM_ID,
 ] as const;
 export function isSelfManagedQuoteAlgorithmId(
 	id: string | null | undefined,
 ): id is (typeof SELF_MANAGED_QUOTE_ALGORITHM_IDS)[number] {
 	return (
 		id === SELF_MANAGED_QUOTE_ALGORITHM_ID ||
-		id === REWARDS_MAKER_QUOTE_ALGORITHM_ID
+		id === REWARDS_MAKER_QUOTE_ALGORITHM_ID ||
+		id === METAR_LOCK_QUOTE_ALGORITHM_ID
 	);
 }
 export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
@@ -217,6 +222,8 @@ export const ALLOWED_QUOTE_POSITION_BRANCHES = new Set([
 	"market_maker_take",
 	"market_maker_unwind",
 	"rewards_maker",
+	"metar_lock_maker",
+	"metar_lock_diagnostic_cross",
 ]);
 
 /**

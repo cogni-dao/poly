@@ -3839,6 +3839,365 @@ function createContainer(): Container {
 				);
 			}
 		})();
+		// poly.metar-lock control runtime (story.5073). Leader only, sibling to
+		// rewards-maker with isolated paper-only diagnostic_cross enforcement at
+		// the composition root (zero NO_ENV_FORK violations inside algorithms/).
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			try {
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return;
+				const [
+					metarRuntimeModule,
+					metarJobModule,
+					metarScannerModule,
+					selectorsModule,
+					guardModule,
+					gammaModule,
+					paperModule,
+					contractsModule,
+					rewardsIncomeModule,
+				] = await Promise.all([
+					import("@/features/algorithms/metar-lock/runtime"),
+					import("@/bootstrap/jobs/metar-lock-quote.job"),
+					import("@/bootstrap/metar-weather-scanner"),
+					import("@/features/algorithms/selectors"),
+					import("@/features/assignment-guards"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/features/paper-accounts"),
+					import("@cogni/poly-node-contracts"),
+					import("@/bootstrap/assignment-rewards-income"),
+				]);
+				if (!current()) return;
+				const scanner = metarScannerModule.getMetarWeatherScannerService();
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const providerLog =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				const metarControl = metarRuntimeModule.startMetarLockControlRuntime({
+					db: serviceDb,
+					readDb: getServiceReadDb(),
+					environment: deployEnvironment,
+					leaderEpoch: epoch,
+					buildSha: revision,
+					current,
+					leaderSession: () => _jobLeaderSession?.() ?? null,
+					ledger: orderLedger,
+					recoveryModes: async (account) => {
+						const venue = await executionVenueResolver(account).catch(
+							() => null,
+						);
+						return venue
+							? [venue, venue === "live" ? "paper" : "live"]
+							: ["live", "paper"];
+					},
+					readOpenOrdersForMode: (account, mode, exec) => {
+						if (mode === "live") {
+							return (async () =>
+								(
+									await (
+										await import("@/bootstrap/poly-venue-open-orders")
+									).readVenueOpenOrders(account)
+								).orders.map((o) => ({ orderId: o.orderId })))();
+						}
+						return exec.listOpenOrders ? exec.listOpenOrders() : null;
+					},
+					inferRealizedFillSource: (mode, receipt) => {
+						const fillSource = receipt.attributes?.realizedFillSource;
+						if (
+							fillSource === "clob_associated_trades" ||
+							fillSource === "paper_order_receipt"
+						) {
+							return fillSource;
+						}
+						return mode === "paper" && fillSource === undefined
+							? "paper_order_receipt"
+							: undefined;
+					},
+					supportsTradeLookup: (mode, exec) =>
+						mode === "live" &&
+						typeof exec.getOrderFillsFromTrades === "function",
+					supportsSimulatorLost: (mode) => mode === "paper",
+					executor: (account, venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							account,
+							venue,
+						),
+					emit: (fields, message) => log.info(fields, message),
+					emitWarn: (fields, message) => log.warn(fields, message),
+					bootLane: async (control, helpers) => {
+						const parsedPolicy =
+							contractsModule.MetarLockControlPolicySchema.safeParse(
+								control.config,
+							);
+						if (!parsedPolicy.success) return undefined;
+						const policy = parsedPolicy.data;
+						if (
+							policy.market.kind === "metar_weather_ranked_universe" &&
+							!selectorsModule.resolveMetarWeatherRankerVersion(
+								policy.market.version,
+							)
+						) {
+							return undefined;
+						}
+						const { billingAccountId } = control;
+						const laneVenue = await executionVenueResolver(
+							billingAccountId,
+						).catch(() => null);
+						if (!current() || !laneVenue) return undefined;
+						const isDiagnosticCross =
+							policy.config.executionMode === "diagnostic_cross";
+						if (
+							isDiagnosticCross &&
+							(deployEnvironment === "production" || laneVenue !== "paper")
+						) {
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+									billing_account_id: billingAccountId,
+									environment: deployEnvironment,
+									lane_venue: laneVenue,
+									revision: control.revision,
+									phase: "diagnostic_cross_refused",
+								},
+								"metar-lock diagnostic_cross refused outside non-production paper venue",
+							);
+							return undefined;
+						}
+						const allowDiagnosticCross =
+							isDiagnosticCross &&
+							deployEnvironment !== "production" &&
+							laneVenue === "paper";
+						const createdByUserId =
+							await paperModule.createPaperTenantUserResolver({
+								db: serviceDb as unknown as Parameters<
+									typeof paperModule.createPaperTenantUserResolver
+								>[0]["db"],
+								kind:
+									laneVenue === "live"
+										? paperModule.LIVE_CONNECTION_KIND
+										: "paper",
+							})(billingAccountId);
+						if (!current() || !createdByUserId) return undefined;
+						const sources = metarJobModule.createMetarLockSources({
+							logger: providerLog,
+						});
+						let executor: Awaited<
+							ReturnType<
+								typeof polyTradeExecutorFactory.getPolyTradeExecutorForVenue
+							>
+						>;
+						try {
+							executor =
+								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									laneVenue,
+								);
+						} catch (error) {
+							await sources.close().catch(() => {});
+							throw error;
+						}
+						if (!current()) {
+							await sources.close().catch(() => {});
+							return undefined;
+						}
+						const decisionWriter = processSingleton(
+							DECISION_BATCH_WRITER_KEY,
+							() =>
+								createDecisionBatchWriter({
+									flush: (rows) => orderLedger.writeDecisionBatch(rows),
+									logger: providerLog,
+								}),
+						);
+						_decisionWriter = decisionWriter;
+						const guardLimits = {
+							...policy.risk,
+							startMs: control.riskStart.getTime(),
+						};
+						const guard = guardModule.createAssignmentRiskGuard({
+							limits: guardLimits,
+							read: guardModule.createAssignmentRiskReader({
+								limits: guardLimits,
+								algorithmId: contractsModule.METAR_LOCK_ALGORITHM_ID,
+								...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
+									sql: serviceDb.$client,
+									billingAccountId,
+									walletAddress: executor.funderAddress,
+									logger: providerLog,
+								}),
+								exposureWindows: (args) =>
+									orderLedger.readMakerAlgorithmExposureWindows
+										? orderLedger.readMakerAlgorithmExposureWindows({
+												billing_account_id: billingAccountId,
+												created_by_user_id: createdByUserId,
+												...args,
+											})
+										: orderLedger
+												.forTenant({
+													billing_account_id: billingAccountId,
+													created_by_user_id: createdByUserId,
+												})
+												.algorithmExposureWindows(args),
+								readMarks: (conditionIds) => gamma.readMarkets(conditionIds),
+							}),
+						});
+						const assignmentId = `metar-lock:${deployEnvironment}`;
+						const laneHandle = metarRuntimeModule.startMetarLockLane({
+							billingAccountId,
+							assignmentId,
+							policy,
+							guard,
+							isCurrent: () => current() && helpers.isEnabled(),
+							logger: providerLog,
+							onSlate: helpers.reportSlate,
+							getCandidates: async ({ version, held, liveSlots, limit }) => {
+								const out = await scanner.getCandidates({
+									version,
+									held,
+									liveSlots,
+									limit,
+								});
+								if (!out.ok) return null;
+								return {
+									selectorVersion: out.snapshot.selectorVersion,
+									scanComplete: out.snapshot.scanComplete,
+									candidates: out.snapshot.candidates.map((c) => ({
+										conditionId: c.item.conditionId,
+										rank: c.rank,
+										score: c.score,
+										eventId: c.item.eventId,
+										eventSlug: c.item.eventSlug,
+										stationIcao: c.item.stationIcao,
+										stationUtcOffsetMin: c.item.stationUtcOffsetMin,
+										bracketLabel: c.item.bracketLabel,
+										unit: c.item.unit,
+										bracketMinInclusive: c.item.bracketMinInclusive,
+										bracketMaxInclusive: c.item.bracketMaxInclusive,
+										yesTokenId: c.item.yesTokenId,
+										noTokenId: c.item.noTokenId,
+										tickSize: c.item.tickSize,
+										minOrderShares: c.item.minOrderShares,
+										dayStartUtcMs: c.item.dayStartUtcMs,
+										dayEndUtcMs: c.item.dayEndUtcMs,
+										liquidityUsd: c.item.liquidityUsd,
+										spreadCents: c.item.spreadCents,
+										question: c.item.question,
+										resolutionSource: c.item.resolutionSource,
+										pendingReview: c.item.pendingReview,
+									})),
+								};
+							},
+							startSlot: async ({ candidate }) => {
+								const facts = sources.createFeed({
+									conditionId: candidate.conditionId,
+									eventId: candidate.eventId,
+									eventSlug: candidate.eventSlug,
+									bracketLabel: candidate.bracketLabel,
+									unit: candidate.unit,
+									bracketMinInclusive: candidate.bracketMinInclusive,
+									bracketMaxInclusive: candidate.bracketMaxInclusive,
+									yesTokenId: candidate.yesTokenId,
+									noTokenId: candidate.noTokenId,
+									stationIcao: candidate.stationIcao,
+									stationUtcOffsetMin: candidate.stationUtcOffsetMin,
+									dayStartUtcMs: candidate.dayStartUtcMs,
+									dayEndUtcMs: candidate.dayEndUtcMs,
+									pendingReview: candidate.pendingReview,
+									initialTickSize: candidate.tickSize,
+									initialMinOrderShares: candidate.minOrderShares,
+								});
+								const cancelOrders = executor.cancelOrdersWithOutcome;
+								const readTrades = executor.getOrderFillsFromTrades;
+								const slotJob = metarJobModule.startMetarLockQuoteJob({
+									assignment: {
+										assignmentId,
+										billingAccountId,
+										createdByUserId,
+										conditionId: candidate.conditionId,
+										yesTokenId: candidate.yesTokenId,
+										noTokenId: candidate.noTokenId,
+										config: policy.config,
+									},
+									facts,
+									ledger: orderLedger,
+									decisionWriter,
+									allowDiagnosticCross,
+									venue: {
+										placeOrder: (intent, dispatchFence) => {
+											if (
+												!allowDiagnosticCross &&
+												(intent.attributes?.light_leg_take === true ||
+													intent.attributes?.placement === "market_fok")
+											) {
+												return Promise.reject(
+													new Error("metar_lock_diagnostic_cross_disallowed"),
+												);
+											}
+											return executor.placeIntent(
+												{
+													...intent,
+													attributes: {
+														...intent.attributes,
+														control_revision: control.revision,
+													},
+												},
+												() =>
+													current() &&
+													helpers.isEnabled() &&
+													(dispatchFence?.() ?? true),
+											);
+										},
+										cancelOrder: (orderId) =>
+											executor.cancelOrderWithOutcome(orderId),
+										...(cancelOrders
+											? {
+													cancelOrders: (orderIds) => cancelOrders(orderIds),
+												}
+											: {}),
+										getOrder: (orderId) => executor.getOrder(orderId),
+										...(readTrades
+											? {
+													getOrderFillsFromTrades: (orderId, query) =>
+														readTrades(orderId, query),
+												}
+											: {}),
+									},
+									executionMode: laneVenue,
+									implementationRevision: revision,
+									logger: providerLog,
+								});
+								return {
+									stop: (mode) => slotJob.stop(mode),
+								};
+							},
+						});
+						return {
+							activeConditionIds: () => laneHandle.activeConditionIds(),
+							hasInitialPollCompleted: () =>
+								laneHandle.hasInitialPollCompleted(),
+							stop: async (mode) => {
+								await laneHandle.stop(mode);
+								await sources.close();
+							},
+						};
+					},
+				});
+				_marketMakerQuoteStops.push(() => metarControl.stop("handover"));
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+						phase: "boot_failed",
+						error_code: err instanceof Error ? err.name : "unknown",
+					},
+					"metar-lock control runtime boot failed — continuing without it",
+				);
+			}
+		})();
 		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

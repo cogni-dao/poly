@@ -343,6 +343,7 @@ export function deriveMetarLockState(
 ): MetarLockDerivedState {
 	const canonicalObs = input.metarObs
 		.slice()
+		// Same-obsAtMs SPECI + routine tie-break: sort SPECI last so latestAny stays SPECI (fail-safe speci_ignored).
 		.sort(
 			(a, b) =>
 				a.obsAtMs - b.obsAtMs ||
@@ -623,7 +624,9 @@ export function planMetarLockOrders(args: {
 	if (
 		!Number.isFinite(input.nowMs) ||
 		!Number.isFinite(input.dayEndUtcMs) ||
-		!Number.isFinite(input.stationUtcOffsetMin)
+		!Number.isInteger(input.stationUtcOffsetMin) ||
+		input.stationUtcOffsetMin < -720 ||
+		input.stationUtcOffsetMin > 840
 	) {
 		return skipPlan("blocked", "invalid_input", "none", {
 			detail: "invalid_clock_or_offset",
@@ -643,6 +646,12 @@ export function planMetarLockOrders(args: {
 	) {
 		return skipPlan("blocked", "invalid_input", "none", {
 			detail: "invalid_metar_obs",
+		});
+	}
+
+	if (input.metarObs.some((obs) => obs.obsAtMs > input.nowMs)) {
+		return skipPlan("blocked", "stale_metar_fact", "none", {
+			detail: "future_metar_obs",
 		});
 	}
 
@@ -688,11 +697,6 @@ export function planMetarLockOrders(args: {
 	}
 
 	// Freshness gates (safety constants, zero user config knobs).
-	if (input.metarObs.some((obs) => obs.obsAtMs > input.nowMs)) {
-		return skipPlan("blocked", "stale_metar_fact", "none", {
-			detail: "future_metar_obs",
-		});
-	}
 	if (derived.latestRoutineObsAtMs !== null) {
 		const metarAgeSec = (input.nowMs - derived.latestRoutineObsAtMs) / 1_000;
 		if (
@@ -844,6 +848,18 @@ export function planMetarLockOrders(args: {
 				{ limitPrice },
 			);
 		}
+		if (limitPrice < config.minEntryPrice - EPS) {
+			return skipPlan(
+				"skipped",
+				"price_below_crowd_floor",
+				derived.signalKind,
+				{
+					targetSide: derived.targetSide,
+					limitPrice,
+					minEntryPrice: config.minEntryPrice,
+				},
+			);
+		}
 		if (limitPrice >= targetBook.bestAsk - EPS) {
 			return skipPlan("skipped", "would_cross_book", derived.signalKind, {
 				limitPrice,
@@ -867,6 +883,18 @@ export function planMetarLockOrders(args: {
 				"price_banned_upper_tail",
 				derived.signalKind,
 				{ limitPrice },
+			);
+		}
+		if (limitPrice < config.minEntryPrice - EPS) {
+			return skipPlan(
+				"skipped",
+				"price_below_crowd_floor",
+				derived.signalKind,
+				{
+					targetSide: derived.targetSide,
+					limitPrice,
+					minEntryPrice: config.minEntryPrice,
+				},
 			);
 		}
 	}

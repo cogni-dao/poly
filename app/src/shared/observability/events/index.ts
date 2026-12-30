@@ -397,6 +397,9 @@ export const EVENT_NAMES = {
 	// MM-A Liquidity Rewards post-only maker runtime (task.1791071339).
 	POLY_REWARDS_MAKER_CONTROL: "poly.rewards_maker.control",
 	POLY_REWARDS_MAKER_SLATE: "poly.rewards_maker.slate",
+	// METAR post-observation lock runtime (story.5073).
+	POLY_METAR_LOCK_CONTROL: "poly.metar_lock.control",
+	POLY_METAR_LOCK_SLATE: "poly.metar_lock.slate",
 	// Server-computed live-vs-backtest accuracy calibration (task.1791071375).
 	POLY_BACKTEST_CALIBRATION_COMPUTED: "poly.backtest.calibration.computed",
 	// P3a PR 2 (task.1791071372): confirmed poly_merge_jobs FIFO cap-release guard warnings.
