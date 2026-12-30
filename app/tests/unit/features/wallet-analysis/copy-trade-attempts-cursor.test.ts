@@ -585,6 +585,8 @@ describe("attempt tape bounds", () => {
       baseRow({ attempt_id: "11111111-1111-4111-8111-111111111201", decided_at: "2026-10-05T12:00:00.000Z", fill_id: "f:1", correlation_id: "corr-buy" }),
       // 2: 2-leg quote, 1 SELL filled (tok-no @ 0.60) -> markout SELL +10c when mid=0.50
       baseRow({ attempt_id: "11111111-1111-4111-8111-111111111202", decided_at: "2026-10-05T12:00:00.000Z", fill_id: "f:2", correlation_id: "corr-sell" }),
+      // 2b: 2-leg quote, 1 SELL filled (tok-no @ 0.50) -> markout SELL 0 (no -0) when mid=0.50
+      baseRow({ attempt_id: "11111111-1111-4111-8111-111111111208", decided_at: "2026-10-05T12:00:00.000Z", fill_id: "f:2b", correlation_id: "corr-sell-flat" }),
       // 3: no filled leg
       baseRow({ attempt_id: "11111111-1111-4111-8111-111111111203", decided_at: "2026-10-05T12:00:00.000Z", fill_id: "f:3", correlation_id: "corr-nofill", outcome: "skipped" }),
       // 4: multi-token fill ambiguous
@@ -636,7 +638,8 @@ describe("attempt tape bounds", () => {
         });
         return [
           makeAgg("corr-buy", {}),
-          makeAgg("corr-sell", { filled_token_id: "tok-no", filled_side: "SELL", filled_notional_usdc: "5.0" }),
+          makeAgg("corr-sell", { filled_token_id: "tok-no", filled_side: "SELL", filled_notional_usdc: "6.0" }),
+          makeAgg("corr-sell-flat", { filled_token_id: "tok-no", filled_side: "SELL", filled_notional_usdc: "5.0" }),
           makeAgg("corr-multi", { filled_token_count: 2 }),
           makeAgg("corr-horizon", { filled_at: "2026-10-05T12:09:30.000Z" }),
           makeAgg("corr-expired", {}),
@@ -678,6 +681,14 @@ describe("attempt tape bounds", () => {
           },
           {
             attempt_id: "11111111-1111-4111-8111-111111111202",
+            decided_at: "2026-10-05T12:02:05.000Z",
+            input_snapshot_id: snapId,
+            snapshot_present: true,
+            best_bid: 0.49,
+            best_ask: 0.51,
+          },
+          {
+            attempt_id: "11111111-1111-4111-8111-111111111208",
             decided_at: "2026-10-05T12:02:05.000Z",
             input_snapshot_id: snapId,
             snapshot_present: true,
@@ -743,12 +754,20 @@ describe("attempt tape bounds", () => {
     expect(sell?.markout_60s).toMatchObject({
       availability: "available",
       side: "SELL",
+      fill_price: 0.6,
+      mid_60s: 0.5,
+      markout_cents: 10,
+    });
+    const sellFlat = byId.get("11111111-1111-4111-8111-111111111208");
+    expect(sellFlat?.markout_60s).toMatchObject({
+      availability: "available",
+      side: "SELL",
       fill_price: 0.5,
       mid_60s: 0.5,
       markout_cents: 0,
     });
-    if (sell?.markout_60s?.availability === "available") {
-      expect(Object.is(sell.markout_60s.markout_cents, 0)).toBe(true);
+    if (sellFlat?.markout_60s?.availability === "available") {
+      expect(Object.is(sellFlat.markout_60s.markout_cents, 0)).toBe(true);
     }
 
     expect(byId.get("11111111-1111-4111-8111-111111111203")?.markout_60s).toEqual({ availability: "unavailable", reason: "no_filled_leg" });

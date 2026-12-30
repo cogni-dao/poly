@@ -636,7 +636,7 @@ describe("copy-trade attempt tape query plan", () => {
             market_id: marketId,
             condition_id: cidM60,
             run_facts: {
-              tokens: [{ rawBestBid: 0.495, rawBestAsk: 0.505 }],
+              tokens: [{ rawBestBid: 0.496, rawBestAsk: 0.508 }],
             },
           },
         },
@@ -838,8 +838,8 @@ describe("copy-trade attempt tape query plan", () => {
         horizon_sec: 60,
         side: "BUY",
         fill_price: 0.45,
-        mid_60s: 0.5,
-        markout_cents: 5,
+        mid_60s: 0.502,
+        markout_cents: 5.2,
         observed_at: "2026-10-16T11:01:10.000Z",
         source: "decision_book_top",
       });
