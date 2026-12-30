@@ -306,6 +306,168 @@ describe("Kalshi normalizer & WS v2 wire protocol", () => {
 		client.stop();
 		vi.useRealTimers();
 	});
+
+	it("sends RFC 6455 pings every 2s on orderbook_delta, binds .on('pong'), tracks getLiveness(), and terminates on missed pong", () => {
+		vi.useFakeTimers();
+		let nowMs = 1_798_265_000_000;
+		class FakeNodeWs extends FakeWs {
+			pings = 0;
+			terminated = 0;
+			private readonly pongHandlers: (() => void)[] = [];
+
+			ping(): void {
+				this.pings += 1;
+			}
+
+			terminate(): void {
+				this.terminated += 1;
+				this.readyState = 3;
+				this.emit("close", { code: 1006 });
+			}
+
+			on(event: "pong", listener: () => void): void {
+				if (event === "pong") this.pongHandlers.push(listener);
+			}
+
+			emitPong(): void {
+				for (const h of this.pongHandlers) h();
+			}
+		}
+
+		const sockets: FakeNodeWs[] = [];
+		const states: { state: string; errorCode: string | null }[] = [];
+		const client = new KalshiWsClient({
+			apiKey: "key-test-123",
+			apiSecret: TEST_RSA_PEM,
+			channel: "orderbook_delta",
+			now: () => nowMs,
+			random: () => 0,
+			webSocketFactory: () => {
+				const ws = new FakeNodeWs();
+				sockets.push(ws);
+				return ws;
+			},
+			onStateChange: (ev) => {
+				states.push({ state: ev.state, errorCode: ev.errorCode });
+			},
+		});
+
+		client.start();
+		client.subscribeTickers(["KXNFLGAME-TEST"]);
+		const ws1 = sockets[0];
+		if (!ws1) throw new Error("expected socket 1");
+		ws1.emit("open");
+		// Not live until subscribed ack assigns sid.
+		expect(client.getLiveness()).toBeNull();
+
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 7 },
+			}),
+		});
+		expect(client.getLiveness()).toEqual({
+			connectionEpoch: 1,
+			lastLiveAtMs: nowMs,
+		});
+
+		// Quiet slate: RFC 6455 ping fires at 2_000 ms; pong advances lastLiveAtMs and resets idle timer.
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.pings).toBe(1);
+		nowMs += 150;
+		ws1.emitPong();
+		expect(client.getLiveness()).toEqual({
+			connectionEpoch: 1,
+			lastLiveAtMs: nowMs,
+		});
+
+		// seq_gap resync clears liveness until resubscribed.
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_snapshot",
+				sid: 7,
+				seq: 1,
+				msg: { market_ticker: "KXNFLGAME-TEST" },
+			}),
+		});
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "orderbook_delta",
+				sid: 7,
+				seq: 5,
+				msg: { market_ticker: "KXNFLGAME-TEST" },
+			}),
+		});
+		expect(client.getLiveness()).toBeNull();
+
+		// Unsubscribed + re-subscribed restores liveness on same epoch.
+		ws1.emit("message", {
+			data: JSON.stringify({ type: "unsubscribed", sid: 7 }),
+		});
+		ws1.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 8 },
+			}),
+		});
+		expect(client.getLiveness()?.connectionEpoch).toBe(1);
+
+		// Missed pong forces terminate() (no 30s close hang) and clears liveness.
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.pings).toBe(2);
+		nowMs += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(ws1.terminated).toBe(1);
+		expect(client.getLiveness()).toBeNull();
+		expect(states.some((s) => s.errorCode === "pong_timeout")).toBe(true);
+
+		// Reconnect increments connectionEpoch.
+		vi.advanceTimersByTime(1_000);
+		const ws2 = sockets[1];
+		if (!ws2) throw new Error("expected socket 2");
+		ws2.emit("open");
+		ws2.emit("message", {
+			data: JSON.stringify({
+				type: "subscribed",
+				msg: { channel: "orderbook_delta", sid: 9 },
+			}),
+		});
+		expect(client.getLiveness()?.connectionEpoch).toBe(2);
+		client.stop();
+		vi.useRealTimers();
+	});
+
+	it("preserves 20s keepalive default on ticker channel", () => {
+		vi.useFakeTimers();
+		let pings = 0;
+		class FakeTickerWs extends FakeWs {
+			ping(): void {
+				pings += 1;
+			}
+			on(_event: "pong", _listener: () => void): void {}
+		}
+		let sock: FakeTickerWs | null = null;
+		const client = new KalshiWsClient({
+			apiKey: "key-test-123",
+			apiSecret: TEST_RSA_PEM,
+			channel: "ticker",
+			webSocketFactory: () => {
+				sock = new FakeTickerWs();
+				return sock;
+			},
+		});
+		client.start();
+		client.subscribeTickers(["KXNBAGAME-TEST"]);
+		sock?.emit("open");
+		vi.advanceTimersByTime(19_000);
+		expect(pings).toBe(0);
+		vi.advanceTimersByTime(1_000);
+		expect(pings).toBe(1);
+		client.stop();
+		vi.useRealTimers();
+	});
 });
 
 describe("deterministic fail-closed Kalshi matcher", () => {

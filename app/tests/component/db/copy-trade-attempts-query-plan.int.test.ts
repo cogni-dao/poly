@@ -46,6 +46,7 @@ import { getAppDb, withTenantScope } from "@/adapters/server/db/client";
 import {
   copyTradeAttemptsSelect,
   getRecentAttemptsForAccount,
+  markout60sLookupQuery,
 } from "@/features/wallet-analysis/server/copy-trade-attempts-read";
 import { billingAccounts, polyCopyTradeDecisions, polyCopyTradeFills, users } from "@/shared/db/schema";
 
@@ -531,5 +532,33 @@ describe("copy-trade attempt tape query plan", () => {
         .delete(polyMarketMetadata)
         .where(inArray(polyMarketMetadata.conditionId, [cidOne, cidTwo]));
     }
+  }, 60_000);
+
+  it("seeks the algorithm tape index for batched markout_60s lookup with no decisions Seq Scan", async () => {
+    const query = markout60sLookupQuery(
+      targetAccountId,
+      [
+        {
+          attemptId: randomUUID(),
+          algorithmId: "poly.market-maker.two-sided",
+          mode: "paper",
+          marketId: `prediction-market:polymarket:0x${"f1".repeat(32)}`,
+          tokenId: "1001",
+          side: "BUY",
+          fillPrice: 0.48,
+          t60Iso: "2025-01-01T00:01:00.000Z",
+          t180Iso: "2025-01-01T00:03:00.000Z",
+        },
+      ],
+      CAPTURED_AT,
+    );
+    const document = readExplainDocument(await explain(query));
+    const nodes = flattenPlan(document.Plan);
+    expect(
+      nodes.find((node) => node["Index Name"] === ALGO_TAPE_INDEX),
+    ).toBeDefined();
+    expect(hasDecisionsSeqScan(nodes)).toBe(false);
+    expect(largestSortRows(nodes)).toBeLessThan(LARGE_SORT_ROWS);
+    expect(document["Execution Time"]).toBeLessThan(PLAN_EXECUTION_BUDGET_MS);
   }, 60_000);
 });

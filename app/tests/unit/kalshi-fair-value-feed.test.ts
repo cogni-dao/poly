@@ -6,6 +6,7 @@ import {
 	type KalshiEventMarket,
 	type KalshiOrderbookFrame,
 	KalshiRateLimitError,
+	type KalshiWsLiveness,
 	type KalshiWsResyncReason,
 	type KalshiWsStateEvent,
 } from "@cogni/poly-market-provider/adapters/kalshi";
@@ -21,6 +22,7 @@ import {
 	createMarketMakerFactsFeed,
 	type MarketMakerExternalFairMarketInfo,
 } from "@/features/algorithms/market-maker/runtime";
+import { polyKalshiWsPongTimeoutsTotal } from "@/shared/observability/server/metrics";
 
 const GAME_START_MS = Date.parse("2026-12-28T20:00:00Z");
 const EXPIRY_MS = Date.parse("2026-12-29T00:00:00Z");
@@ -89,6 +91,7 @@ function makeFakeWs() {
 	let state: VenueStreamState = "disabled";
 	let started = 0;
 	let stopped = 0;
+	let liveness: KalshiWsLiveness | null = null;
 	const subscribedHistory: string[][] = [];
 	let onFrame: ((frame: KalshiOrderbookFrame) => void) | null = null;
 	let onResync: ((reason: KalshiWsResyncReason) => void) | null = null;
@@ -104,6 +107,7 @@ function makeFakeWs() {
 		onState = callbacks.onStateChange;
 		return {
 			getState: () => state,
+			getLiveness: () => liveness,
 			subscribeTickers: (tickers) => {
 				subscribedHistory.push([...tickers]);
 			},
@@ -139,6 +143,10 @@ function makeFakeWs() {
 		subscribedHistory,
 		emitFrame: (frame: KalshiOrderbookFrame) => onFrame?.(frame),
 		emitResync: (reason: KalshiWsResyncReason) => onResync?.(reason),
+		emitState: (ev: KalshiWsStateEvent) => onState?.(ev),
+		setLiveness: (next: KalshiWsLiveness | null) => {
+			liveness = next;
+		},
 	};
 }
 
@@ -481,5 +489,80 @@ describe("KalshiFairValueFeed", () => {
 		expect(resolved).not.toBeNull();
 		expect(resolved?.engineVersion).toBe("v3");
 		expect(MarketMakerConfigSchema.safeParse(resolved).success).toBe(true);
+	});
+
+	it("advances observedAtMs from server-proven getLiveness() on matching epoch without waking, freezes on disconnect/epoch mismatch, and counts pong_timeout", async () => {
+		let wallMs = 1_700_000_100_000;
+		const logger = makeFakeLogger();
+		const ws = makeFakeWs();
+		const feed = createKalshiFairValueFeed({
+			logger,
+			adapter: { listSeriesEvents: async () => [KALSHI_BUF] },
+			wsClientFactory: ws.factory,
+			registerCoalesceMs: 0,
+			now: () => wallMs,
+		});
+
+		const wakes: number[] = [];
+		const sub = feed.register(NFL_MARKET.conditionId, NFL_MARKET, (ts) =>
+			wakes.push(ts),
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		ws.setLiveness({ connectionEpoch: 1, lastLiveAtMs: wallMs });
+		ws.emitFrame({
+			type: "orderbook_snapshot",
+			marketTicker: KALSHI_BUF.ticker,
+			sid: 1,
+			seq: 1,
+			msg: {
+				market_ticker: KALSHI_BUF.ticker,
+				yes_dollars_fp: [["0.4800", "10.00"]],
+				no_dollars_fp: [["0.4600", "30.00"]],
+			},
+			rawFrame: {},
+			receiptTimeMs: wallMs,
+			connectionEpoch: 1,
+		});
+		expect(wakes).toEqual([1_700_000_100_000]);
+
+		// Quiet book with live pong on same epoch: observedAtMs advances without waking.
+		wallMs = 1_700_000_112_000;
+		ws.setLiveness({ connectionEpoch: 1, lastLiveAtMs: 1_700_000_111_500 });
+		expect(sub.current()?.observedAtMs).toBe(1_700_000_111_500);
+		expect(wakes).toHaveLength(1);
+
+		// Epoch mismatch freezes observedAtMs at lastBookChangeAtMs (never uses now()).
+		ws.setLiveness({ connectionEpoch: 2, lastLiveAtMs: wallMs });
+		expect(sub.current()?.observedAtMs).toBe(1_700_000_100_000);
+
+		// Disconnect / null liveness freezes observedAtMs and logs bounded ages on pong_timeout.
+		ws.setLiveness(null);
+		expect(sub.current()?.observedAtMs).toBe(1_700_000_100_000);
+
+		const beforeMetric = await polyKalshiWsPongTimeoutsTotal.get();
+		const beforeVal =
+			beforeMetric.values.find((v) => v.labels.channel === "orderbook_delta")
+				?.value ?? 0;
+		ws.emitState({
+			state: "reconnecting",
+			tickerCount: 1,
+			reconnectAttempt: 1,
+			errorCode: "pong_timeout",
+		});
+		const afterMetric = await polyKalshiWsPongTimeoutsTotal.get();
+		const afterVal =
+			afterMetric.values.find((v) => v.labels.channel === "orderbook_delta")
+				?.value ?? 0;
+		expect(afterVal).toBe(beforeVal + 1);
+		expect(logger.infoLines[logger.infoLines.length - 1]).toMatchObject({
+			error_code: "pong_timeout",
+			liveness_age_ms: null,
+			book_change_age_ms: 12_000,
+		});
+
+		sub.stop();
+		feed.close();
 	});
 });

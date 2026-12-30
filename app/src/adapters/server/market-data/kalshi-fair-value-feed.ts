@@ -16,8 +16,11 @@
  *     `{ pStar, sigmaModel: null, observedAtMs, sourceId: "kalshi_orderbook:orderbook_delta" }`
  *     and fails closed to `null` on pre-snapshot, crossed, zero-size, `seq_gap`,
  *     disconnect, or unmap. Zero thresholds or staleness policies.
- *   - WALL_CLOCK_OBSERVED_AT: stamps `observedAtMs` with pod receipt wall-clock
- *     `now()` only; never fabricates from exchange `ts` or re-stamps quiet books.
+ *   - TRANSPORT_LIVENESS_SEPARATION: stores `lastBookChangeAtMs` separately
+ *     from socket liveness; `current()` advances `observedAtMs` to
+ *     `liveness.lastLiveAtMs` only when `KalshiWsClient.getLiveness()` proves
+ *     a valid frame or RFC 6455 `pong` on the same `connectionEpoch` — never
+ *     fabricates from exchange `ts` or `now()`.
  *   - ZERO_MS_PUSH: no `500 ms` emit throttle; pushes synchronously on initial
  *     snapshot, BBO tick change, `|ΔmicroPrice| >= 5e-4`, or valid -> `null`.
  *   - ZERO_SECRET_LOGS: emits state, ticker_count, reconnect_attempt, error_code,
@@ -43,6 +46,7 @@ import {
 	KalshiRateLimitError,
 	type KalshiSd1sMatch,
 	KalshiWsClient,
+	type KalshiWsLiveness,
 	type KalshiWsResyncReason,
 	type KalshiWsStateEvent,
 	matchPolymarketToKalshiSd1s,
@@ -56,6 +60,7 @@ import type {
 	MarketMakerExternalFairSubscription,
 } from "@/features/algorithms/market-maker/runtime";
 import { EVENT_NAMES } from "@/shared/observability/events";
+import { polyKalshiWsPongTimeoutsTotal } from "@/shared/observability/server/metrics";
 import type { KalshiStreamLogger } from "./kalshi-volatility-stream";
 
 export const KALSHI_ORDERBOOK_SOURCE_ID = "kalshi_orderbook:orderbook_delta";
@@ -70,6 +75,7 @@ const ORDERBOOK_WS_MAX_BACKOFF_MS = 60_000;
 
 export interface KalshiFairValueWsClientLike {
 	getState(): VenueStreamState;
+	getLiveness?(): KalshiWsLiveness | null;
 	subscribeTickers(tickers: readonly string[]): void;
 	start(): void;
 	stop(): void;
@@ -117,6 +123,14 @@ interface LastEmit {
 	readonly microTicks: number;
 }
 
+interface StoredFairValueFact {
+	readonly pStar: number;
+	readonly sigmaModel: null;
+	readonly lastBookChangeAtMs: number;
+	readonly connectionEpoch: number | null;
+	readonly sourceId: string;
+}
+
 function noopSubscription(): MarketMakerExternalFairSubscription {
 	return {
 		current: () => null,
@@ -160,9 +174,36 @@ export function createKalshiFairValueFeed(
 
 	let currentState: VenueStreamState = "disabled";
 	let closed = false;
+	let wsClientRef: KalshiFairValueWsClientLike | null = null;
+	const latestFactsByCid = new Map<string, StoredFairValueFact>();
+
+	function ageDiagnostics(): {
+		readonly liveness_age_ms: number | null;
+		readonly book_change_age_ms: number | null;
+	} {
+		const atMs = now();
+		const liveness = wsClientRef?.getLiveness?.() ?? null;
+		const livenessAgeMs =
+			liveness !== null ? Math.max(0, atMs - liveness.lastLiveAtMs) : null;
+		let minBookAgeMs: number | null = null;
+		for (const fact of latestFactsByCid.values()) {
+			const ageMs = Math.max(0, atMs - fact.lastBookChangeAtMs);
+			if (minBookAgeMs === null || ageMs < minBookAgeMs) {
+				minBookAgeMs = ageMs;
+			}
+		}
+		return {
+			liveness_age_ms: livenessAgeMs,
+			book_change_age_ms: minBookAgeMs,
+		};
+	}
 
 	function logState(event: KalshiWsStateEvent): void {
 		currentState = event.state;
+		if (event.errorCode === "pong_timeout") {
+			polyKalshiWsPongTimeoutsTotal.inc({ channel: "orderbook_delta" });
+		}
+		const ages = wsClientRef ? ageDiagnostics() : null;
 		config.logger.info(
 			{
 				event: stateEventName,
@@ -181,6 +222,7 @@ export function createKalshiFairValueFeed(
 				...(event.updateInFlight !== undefined
 					? { update_in_flight: event.updateInFlight }
 					: {}),
+				...(ages !== null ? ages : {}),
 			},
 			stateEventName,
 		);
@@ -207,7 +249,6 @@ export function createKalshiFairValueFeed(
 	let matchesByCid = new Map<string, KalshiSd1sMatch>();
 	const books = new Map<string, KalshiOrderbookBook>();
 	const lastEmit = new Map<string, LastEmit>();
-	const latestFactsByCid = new Map<string, MarketMakerExternalFairFact>();
 
 	let reconciling = false;
 	let pendingReconcile = false;
@@ -284,16 +325,21 @@ export function createKalshiFairValueFeed(
 			}
 		}
 
-		// Pod receipt wall-clock only — never exchange ts, never re-stamped on quiet ticks.
-		const observedAtMs = now();
+		// Pod receipt wall-clock only — never exchange ts; pong liveness applied at read time.
+		const lastBookChangeAtMs = now();
+		const connectionEpoch =
+			frame.connectionEpoch ??
+			wsClientRef?.getLiveness?.()?.connectionEpoch ??
+			null;
 		lastEmit.set(frame.marketTicker, { bidTicks, askTicks, microTicks });
 		latestFactsByCid.set(match.conditionId, {
 			pStar: top.microPrice,
 			sigmaModel: null,
-			observedAtMs,
+			lastBookChangeAtMs,
+			connectionEpoch,
 			sourceId: KALSHI_ORDERBOOK_SOURCE_ID,
 		});
-		notifyCondition(match.conditionId, observedAtMs);
+		notifyCondition(match.conditionId, lastBookChangeAtMs);
 	}
 
 	const adapter: Pick<KalshiAdapter, "listSeriesEvents"> =
@@ -320,6 +366,7 @@ export function createKalshiFairValueFeed(
 				onResync: handleResync,
 				onStateChange: (ev) => logState(ev),
 			});
+	wsClientRef = wsClient;
 
 	function clearTimers(): void {
 		if (coalesceTimer !== null) {
@@ -654,9 +701,24 @@ export function createKalshiFairValueFeed(
 			}
 
 			return {
-				current() {
+				current(): MarketMakerExternalFairFact | null {
 					if (entry.stopped || closed) return null;
-					return latestFactsByCid.get(conditionId) ?? null;
+					const stored = latestFactsByCid.get(conditionId);
+					if (!stored) return null;
+					const liveness = wsClient.getLiveness?.() ?? null;
+					const observedAtMs =
+						liveness !== null &&
+						stored.connectionEpoch !== null &&
+						liveness.connectionEpoch === stored.connectionEpoch &&
+						liveness.lastLiveAtMs > stored.lastBookChangeAtMs
+							? liveness.lastLiveAtMs
+							: stored.lastBookChangeAtMs;
+					return {
+						pStar: stored.pStar,
+						sigmaModel: stored.sigmaModel,
+						observedAtMs,
+						sourceId: stored.sourceId,
+					};
 				},
 				stop() {
 					if (entry.stopped) return;
