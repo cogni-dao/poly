@@ -3988,6 +3988,579 @@ describe("bidDepthWithin2c catalog replay parity (task.1791071306)", () => {
 	});
 });
 
+describe("sidecar-synced MERGE parity (task.1791071433)", () => {
+	const COND = `0x${"55".repeat(32)}`;
+	const TOK_Y = "5501";
+	const TOK_N = "5502";
+	const t0 = Date.parse("2026-12-27T14:00:00Z");
+
+	const mkMeta = (endedAtMs: number | null = null): CatalogReplayMeta => ({
+		startMs: t0,
+		endMs: t0 + 90_000,
+		markets: [
+			{
+				conditionId: COND,
+				eventSlug: "evt-sidecar-merge",
+				marketSlug: "mkt-sidecar-merge",
+				question: "Sidecar merge?",
+				gameStartTime: new Date(t0 - 60_000).toISOString(),
+				endDateIso: new Date(t0 + 3_600_000).toISOString(),
+				endedAtMs,
+				tickSize: 0.01,
+				minOrderShares: 5,
+				minOrderUsdc: 1,
+				winnerTokenId: null,
+				tokens: [
+					{ tokenId: TOK_Y, outcome: "Yes", tapeOutcome: "Yes" },
+					{ tokenId: TOK_N, outcome: "No", tapeOutcome: "No" },
+				],
+				acceptingOrders: true,
+				closed: false,
+			},
+		],
+	});
+
+	const mkSidecarClient = (opts: {
+		openSellShares?: number;
+		mergeStatus?: number;
+		mergeDetail?: unknown;
+		startingBalance?: number;
+		useBatch?: boolean;
+	}) => {
+		const startBal = opts.startingBalance ?? 1_000;
+		let cash = startBal;
+		let step = 0;
+		let curMs = t0;
+		const directMerges: unknown[] = [];
+		const batchMerges: unknown[] = [];
+		const plannedCalls: number[] = [];
+
+		const handleMerge = (req: {
+			market_id: string;
+			shares?: number;
+			gas_usd?: number;
+		}) => {
+			const status = opts.mergeStatus ?? 200;
+			if (status !== 200) {
+				return { status, detail: opts.mergeDetail ?? "refused" };
+			}
+			const shares = req.shares ?? 0;
+			const gas = req.gas_usd ?? 0;
+			cash += shares - gas;
+			return {
+				status: 200,
+				body: {
+					merge_id: "merge-1",
+					bootId: "boot-m",
+					condition_id: COND,
+					token_ids: [TOK_Y, TOK_N],
+					merged_shares: shares,
+					proceeds_usdc: shares,
+					gas_usd: gas,
+					recycled_usdc: shares - gas,
+					remaining_yes_shares: 0,
+					remaining_no_shares: 0,
+					balance: {
+						cash,
+						free: cash,
+						locked: 0,
+						starting_balance: startBal,
+					},
+				},
+			};
+		};
+
+		const client: CatalogReplayClient = {
+			async state() {
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-m",
+					exhausted: false,
+					subscribed: [
+						`${COND}-${TOK_Y}.POLYMARKET`,
+						`${COND}-${TOK_N}.POLYMARKET`,
+					],
+					books: {},
+				};
+			},
+			async advance(untilMs, advOpts) {
+				curMs = untilMs;
+				step += 1;
+				const fills =
+					step === 2
+						? [
+								{
+									seq: 1,
+									order_id: "o-y",
+									client_order_id: "c-y",
+									token_id: TOK_Y,
+									side: "BUY",
+									qty: 20,
+									notional: 9.0,
+									avg_price: 0.45,
+									fee_usdc: 0,
+									maker_rebate_usdc: 0,
+									liquidity: "MAKER",
+									ts_event_ns: curMs * 1_000_000,
+									status: "filled",
+								},
+								{
+									seq: 2,
+									order_id: "o-n",
+									client_order_id: "c-n",
+									token_id: TOK_N,
+									side: "BUY",
+									qty: 20,
+									notional: 10.4,
+									avg_price: 0.52,
+									fee_usdc: 0,
+									maker_rebate_usdc: 0,
+									liquidity: "MAKER",
+									ts_event_ns: curMs * 1_000_000,
+									status: "filled",
+								},
+							]
+						: [];
+				if (step === 2) cash -= 19.4;
+				const openOrders =
+					opts.openSellShares && opts.openSellShares > 0 && step >= 2
+						? [
+								{
+									order_id: "o-sell-open",
+									client_order_id: "c-sell-open",
+									status: "open",
+									filled_size_usdc: 0,
+									submitted_at: new Date(curMs).toISOString(),
+									bootId: "boot-m",
+									attributes: {
+										tokenId: TOK_Y,
+										price: 0.9,
+										originalSize: opts.openSellShares,
+										sizeMatched: 0,
+										side: "SELL",
+										outcome: "Yes",
+									},
+								},
+							]
+						: [];
+				return {
+					now_ns: curMs * 1_000_000,
+					now_ns_str: `${curMs}000000`,
+					boot_id: "boot-m",
+					exhausted: false,
+					instrument_updates: 0,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_Y}.POLYMARKET`,
+						`${COND}-${TOK_N}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_Y}.POLYMARKET`]: {
+							bid: 0.45,
+							ask: 0.47,
+							bid_size: 50,
+							ask_size: 50,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_N}.POLYMARKET`]: {
+							bid: 0.53,
+							ask: 0.55,
+							bid_size: 50,
+							ask_size: 50,
+							epoch: 1,
+						},
+					},
+					open_orders: Object.fromEntries(
+						(advOpts?.openOrdersAccounts ?? []).map((acct) => [
+							acct,
+							{ status: 200, orders: openOrders },
+						]),
+					),
+					fills: Object.fromEntries(
+						(advOpts?.openOrdersAccounts ?? []).map((acct) => [
+							acct,
+							{ status: 200, cursor: step >= 2 ? 2 : 0, events: fills },
+						]),
+					),
+				};
+			},
+			async mergePositions(req) {
+				directMerges.push(req);
+				const out = handleMerge(req);
+				if (out.status !== 200 || !out.body) {
+					throw new CatalogHttpError(out.status, out.detail);
+				}
+				return out.body;
+			},
+			...(opts.useBatch !== false
+				? {
+						async commandsBatch(cmds) {
+							return {
+								boot_id: "boot-m",
+								results: cmds.map((c, index) => {
+									if (c.op === "merge_positions") {
+										batchMerges.push(c.request);
+										const out = handleMerge(c.request);
+										return out.status === 200
+											? {
+													index,
+													op: c.op,
+													status: 200,
+													boot_id: "boot-m",
+													body: out.body,
+												}
+											: {
+													index,
+													op: c.op,
+													status: out.status,
+													boot_id: "boot-m",
+													detail: out.detail,
+												};
+									}
+									return {
+										index,
+										op: c.op,
+										status: 200,
+										boot_id: "boot-m",
+										body: {
+											order_id: `o-${index}`,
+											client_order_id:
+												c.op === "place_maker" ? c.request.client_order_id : "",
+											status: "open",
+											filled_size_usdc: 0,
+											submitted_at: new Date(curMs).toISOString(),
+											bootId: "boot-m",
+											attributes:
+												c.op === "place_maker"
+													? {
+															tokenId: c.request.token_id,
+															price: c.request.limit_price,
+															originalSize:
+																c.request.size_usdc / c.request.limit_price,
+															sizeMatched: 0,
+															side: "BUY",
+															outcome: c.request.outcome,
+														}
+													: {},
+										},
+									};
+								}),
+							};
+						},
+					}
+				: {}),
+			async placeMaker(req) {
+				return {
+					order_id: "o-pm",
+					client_order_id: req.client_order_id,
+					status: "open",
+					filled_size_usdc: 0,
+					submitted_at: new Date(curMs).toISOString(),
+					bootId: "boot-m",
+					attributes: {
+						tokenId: req.token_id,
+						price: req.limit_price,
+						originalSize: req.size_usdc / req.limit_price,
+						sizeMatched: 0,
+						side: "BUY",
+						outcome: req.outcome,
+					},
+				};
+			},
+			async cancel() {
+				return true;
+			},
+			async orders() {
+				return [];
+			},
+			async history() {
+				if (step < 2) return [];
+				return [
+					{
+						order_id: "o-y",
+						client_order_id: "c-y",
+						token_id: TOK_Y,
+						side: "BUY",
+						shares: 20,
+						amount_usd: 9.0,
+						avg_price: 0.45,
+						fees_usdc: 0,
+						maker_rebate_usdc: 0,
+						liquidity: ["MAKER"],
+					},
+					{
+						order_id: "o-n",
+						client_order_id: "c-n",
+						token_id: TOK_N,
+						side: "BUY",
+						shares: 20,
+						amount_usd: 10.4,
+						avg_price: 0.52,
+						fees_usdc: 0,
+						maker_rebate_usdc: 0,
+						liquidity: ["MAKER"],
+					},
+				];
+			},
+			async balance() {
+				return {
+					cash,
+					free: cash,
+					locked: 0,
+					starting_balance: startBal,
+				};
+			},
+		};
+		return {
+			client,
+			directMerges,
+			batchMerges,
+			plannedCalls,
+			getCash: () => cash,
+		};
+	};
+
+	const mkSeedPlanner = (plannedCalls: number[]) => {
+		let call = 0;
+		return {
+			plan: () => {
+				call += 1;
+				plannedCalls.push(call);
+				if (call === 1) {
+					return {
+						status: "quoted" as const,
+						reason: "quoted" as const,
+						detail: null,
+						intents: [
+							{
+								tokenId: TOK_Y,
+								outcome: "Yes",
+								level: 0,
+								limitPrice: 0.45,
+								shares: 20,
+								sizeUsdc: 9.0,
+							},
+						],
+						quotes: [],
+						takes: [],
+						cancels: [],
+						diagnostics: {
+							fairA: 0.46,
+							hedgeCapBound: false,
+							hedgeLotsUnknown: false,
+						},
+					};
+				}
+				return {
+					status: "refused" as const,
+					reason: "no_game" as const,
+					detail: null,
+					intents: [],
+					quotes: [],
+					takes: [],
+					cancels: [],
+					diagnostics: {
+						fairA: null,
+						hedgeCapBound: false,
+						hedgeLotsUnknown: false,
+					},
+				};
+			},
+			gameStateKey: () => "sports",
+		};
+	};
+
+	const arm = resolveReplayConfig("RN1_V2");
+
+	it("dispatches direct and batched mergePositions and updates bankroll balance", async () => {
+		const direct = mkSidecarClient({ startingBalance: 25 });
+		const directRep = await runCatalogReplay(
+			direct.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(direct.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 25,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				useBatchedIpc: false,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(direct.directMerges).toHaveLength(1);
+		expect(direct.batchMerges).toHaveLength(0);
+		expect(directRep.arms[0]?.simulatedMergesCount).toBe(1);
+		expect(directRep.arms[0]?.simulatedMergedPairs).toBeCloseTo(20, 6);
+		expect(direct.getCash()).toBeCloseTo(25 - 19.4 + 20 - 0.01, 6);
+
+		const batched = mkSidecarClient({ startingBalance: 25 });
+		const batchedRep = await runCatalogReplay(
+			batched.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(batched.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 25,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				useBatchedIpc: true,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(batched.directMerges).toHaveLength(0);
+		expect(batched.batchMerges).toHaveLength(1);
+		expect(batchedRep.arms[0]?.simulatedMergesCount).toBe(1);
+		expect(batched.getCash()).toBeCloseTo(25 - 19.4 + 20 - 0.01, 6);
+	});
+
+	it("caps mergeable shares by open SELL reservations and skips ended markets", async () => {
+		const reserved = mkSidecarClient({ openSellShares: 12 });
+		const reservedRep = await runCatalogReplay(
+			reserved.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(reserved.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(reserved.batchMerges).toHaveLength(1);
+		expect((reserved.batchMerges[0] as { shares: number }).shares).toBeCloseTo(
+			8,
+			6,
+		);
+		expect(reservedRep.arms[0]?.simulatedMergedPairs).toBeCloseTo(8, 6);
+
+		const ended = mkSidecarClient({});
+		const endedRep = await runCatalogReplay(
+			ended.client,
+			mkMeta(t0 + 10_000),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(ended.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(ended.batchMerges).toHaveLength(0);
+		expect(endedRep.arms[0]?.simulatedMergesCount).toBe(0);
+	});
+
+	it("handles 422 without retiring lots, 410 resets cursor/orders and skips planning, 503 faults arm", async () => {
+		const r422 = mkSidecarClient({
+			mergeStatus: 422,
+			mergeDetail: "insufficient_matched_shares",
+		});
+		const rep422 = await runCatalogReplay(
+			r422.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(r422.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(rep422.arms[0]?.simulatedMergesCount).toBe(0);
+		expect(
+			rep422.arms[0]?.result.markets[0]?.held.reduce((s, h) => s + h.shares, 0),
+		).toBeCloseTo(40, 6);
+
+		const r410 = mkSidecarClient({
+			mergeStatus: 410,
+			mergeDetail: "simulator_state_lost",
+		});
+		const rep410 = await runCatalogReplay(
+			r410.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(r410.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(rep410.health.stateLostEvents).toBeGreaterThanOrEqual(1);
+		expect(rep410.arms[0]?.simulatedMergesCount).toBe(0);
+		// Cycle 1 planned once; cycle 2 hit 410 and skipped planning.
+		expect(r410.plannedCalls.length).toBeLessThanOrEqual(2);
+
+		const r503 = mkSidecarClient({
+			mergeStatus: 503,
+			mergeDetail: "paper_account_faulted",
+		});
+		const rep503 = await runCatalogReplay(
+			r503.client,
+			mkMeta(),
+			[{ spec: "RN1_V2", config: arm.config, hash: arm.hash }],
+			mkSeedPlanner(r503.plannedCalls),
+			{
+				cycleMs: 30_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				depthSampleMs: null,
+				mergeSim: {
+					enabled: true,
+					minMergeShares: 5,
+					safetyBufferShares: 0,
+					gasUsdPerMerge: 0.01,
+				},
+			},
+		);
+		expect(rep503.health.accountFaults).toBe(1);
+		expect(rep503.arms[0]?.simulatedMergesCount).toBe(0);
+		expect(r503.plannedCalls).toEqual([1]);
+	});
+});
+
 describe("poly-maker semver profiles & rewards-ranker selector replay (task.1791071398)", () => {
 	it("resolves canonical poly-maker-* profiles identically to deprecated RN1_V2* aliases and validates rewardsSelector in both resolvers", () => {
 		const pairs: Array<[string, string, string, unknown]> = [

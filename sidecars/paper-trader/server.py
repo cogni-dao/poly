@@ -106,6 +106,8 @@ _UPSTREAM_ID_SHAPE = re.compile(r"[0-9]+")
 EVENT_PLACE_COMPLETE = "adapter.paper_sidecar.place_order.complete"
 EVENT_PLACE_ERROR = "adapter.paper_sidecar.place_order.error"
 EVENT_CANCEL_COMPLETE = "adapter.paper_sidecar.cancel_order.complete"
+EVENT_MERGE_COMPLETE = "adapter.paper_sidecar.merge_positions.complete"
+EVENT_MERGE_ERROR = "adapter.paper_sidecar.merge_positions.error"
 EVENT_SIMULATOR_STATE_LOST = "adapter.paper_sidecar.simulator_state_lost"
 EVENT_SIDECAR_STARTED = "adapter.paper_sidecar.started"
 
@@ -251,8 +253,48 @@ class ReplayPlaceTakerFokCommand(BaseModel):
     request: PlaceOrderRequest
 
 
+class MergePositionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    action_deadline_at_ms: Optional[StrictInt] = Field(None, gt=0)
+    starting_balance_usdc: float = Field(..., gt=0, allow_inf_nan=False)
+    market_id: str = Field(..., min_length=1)
+    shares: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
+    min_merge_shares: float = Field(0.01, gt=0, allow_inf_nan=False)
+    safety_buffer_shares: float = Field(0.0, ge=0, allow_inf_nan=False)
+    gas_usd: float = Field(0.0, ge=0, allow_inf_nan=False)
+    attributes: Optional[dict[str, Any]] = None
+
+    @field_validator(
+        "starting_balance_usdc",
+        "shares",
+        "min_merge_shares",
+        "safety_buffer_shares",
+        "gas_usd",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_float(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("must be a finite number, not a boolean")
+        return v
+
+
+class ReplayMergePositionsCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["merge_positions"]
+    request: MergePositionsRequest
+
+
 ReplayCommandItem = Annotated[
-    Union[ReplayCancelCommand, ReplayPlaceMakerCommand, ReplayPlaceTakerFokCommand],
+    Union[
+        ReplayCancelCommand,
+        ReplayPlaceMakerCommand,
+        ReplayPlaceTakerFokCommand,
+        ReplayMergePositionsCommand,
+    ],
     Field(discriminator="op"),
 ]
 
@@ -281,6 +323,7 @@ _CATALOG_ALLOWED_ROUTES = frozenset({
     ("GET", "/replay/health"),
     ("POST", "/place-maker-order-v1"),
     ("POST", "/place-taker-fok-v1"),
+    ("POST", "/merge-positions-v1"),
     ("GET", "/orders"),
     ("GET", "/history"),
     ("GET", "/balance"),
@@ -383,7 +426,7 @@ def _deadline(at_ms: Optional[int], default_seconds: float) -> ActionDeadline:
 # ─── Identity mapping ───────────────────────────────────────────────────────
 
 
-def _condition_of(req: PlaceOrderRequest) -> str:
+def _condition_of(req: Union[PlaceOrderRequest, MergePositionsRequest]) -> str:
     """Cogni `market_id` is `prediction-market:polymarket:<conditionId>`."""
     if req.market_id.startswith(MARKET_ID_PREFIX):
         condition = req.market_id[len(MARKET_ID_PREFIX):]
@@ -1373,6 +1416,62 @@ def create_app(
             raise HTTPException(status_code=422, detail=ERROR_TAKER_REFUSED)
         return await place(req, TAKER)
 
+    async def _merge_unlocked(req: MergePositionsRequest) -> dict[str, Any]:
+        """Burn matched YES+NO pairs for $1.00 pUSD - gas without acquiring `_replay_guard()`."""
+        deadline = _deadline(req.action_deadline_at_ms, DEFAULT_ACTION_SECONDS)
+        venue = venue_of()
+        try:
+            account = account_of(venue, req.account_id, req.starting_balance_usdc)
+            condition = _condition_of(req)
+            market = await venue.market(condition, deadline)
+            if app.state.feed_mode != "catalog":
+                await venue.settle(deadline)
+            deadline.remaining()
+            if account.faulted is not None:
+                raise VenueError(503, "paper_account_faulted")
+            receipt = account.merge_positions(
+                market=market,
+                shares=req.shares,
+                min_merge_shares=req.min_merge_shares,
+                safety_buffer_shares=req.safety_buffer_shares,
+                gas_usd=req.gas_usd,
+                now_ns=venue.feed.now_ns(),
+            )
+        except TimeoutError:
+            log.info(
+                "merge_positions expired",
+                extra={"event": EVENT_MERGE_ERROR, "errorCode": ERROR_ACTION_EXPIRED, "market_id": req.market_id},
+            )
+            raise HTTPException(status_code=504, detail=ERROR_ACTION_EXPIRED)
+        except VenueError as exc:
+            log.info(
+                "merge_positions refused",
+                extra={
+                    "event": EVENT_MERGE_ERROR,
+                    "errorCode": exc.detail,
+                    "reason": exc.reason,
+                    "market_id": req.market_id,
+                },
+            )
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        log.info(
+            "merge_positions complete",
+            extra={
+                "event": EVENT_MERGE_COMPLETE,
+                "merge_id": receipt["merge_id"],
+                "condition_id": receipt["condition_id"],
+                "merged_shares": receipt["merged_shares"],
+                "gas_usd": receipt["gas_usd"],
+                "recycled_usdc": receipt["recycled_usdc"],
+            },
+        )
+        return receipt
+
+    @app.post("/merge-positions-v1")
+    async def merge_positions(req: MergePositionsRequest) -> dict[str, Any]:
+        async with _replay_guard():
+            return await _merge_unlocked(req)
+
     async def settled(venue: Venue, at_ms: Optional[int]) -> None:
         """Reads and cancels see every event received before them."""
         try:
@@ -1543,6 +1642,28 @@ def create_app(
                                 {
                                     "index": idx,
                                     "op": "place_taker_fok",
+                                    "status": exc.status_code,
+                                    "boot_id": _active_boot_id(),
+                                    "detail": exc.detail,
+                                }
+                            )
+                    elif isinstance(cmd, ReplayMergePositionsCommand):
+                        try:
+                            receipt = await _merge_unlocked(cmd.request)
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "merge_positions",
+                                    "status": 200,
+                                    "boot_id": _active_boot_id(),
+                                    "body": receipt,
+                                }
+                            )
+                        except HTTPException as exc:
+                            results.append(
+                                {
+                                    "index": idx,
+                                    "op": "merge_positions",
                                     "status": exc.status_code,
                                     "boot_id": _active_boot_id(),
                                     "detail": exc.detail,

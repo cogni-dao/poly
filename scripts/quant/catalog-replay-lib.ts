@@ -475,14 +475,18 @@ export type CatalogBatchCommand =
 	| {
 			readonly op: "place_taker_fok";
 			readonly request: PlaceTakerFokRequest;
+	  }
+	| {
+			readonly op: "merge_positions";
+			readonly request: MergePositionsRequest;
 	  };
 
 export interface CatalogBatchCommandResult {
 	readonly index: number;
-	readonly op: "cancel" | "place_maker" | "place_taker_fok";
+	readonly op: "cancel" | "place_maker" | "place_taker_fok" | "merge_positions";
 	readonly status: number;
 	readonly boot_id: string;
-	readonly body?: PaperOrderReceipt;
+	readonly body?: PaperOrderReceipt | PaperMergeReceipt;
 	readonly detail?: unknown;
 }
 
@@ -568,6 +572,32 @@ export interface PlaceTakerFokRequest {
 	};
 }
 
+export interface MergePositionsRequest {
+	readonly account_id: string;
+	readonly starting_balance_usdc: number;
+	readonly market_id: string;
+	readonly shares?: number;
+	readonly min_merge_shares?: number;
+	readonly safety_buffer_shares?: number;
+	readonly gas_usd?: number;
+	readonly action_deadline_at_ms?: number;
+	readonly attributes?: Readonly<Record<string, unknown>>;
+}
+
+export interface PaperMergeReceipt {
+	readonly merge_id: string;
+	readonly bootId?: string;
+	readonly condition_id: string;
+	readonly token_ids: readonly string[];
+	readonly merged_shares: number;
+	readonly proceeds_usdc: number;
+	readonly gas_usd: number;
+	readonly recycled_usdc: number;
+	readonly remaining_yes_shares: number;
+	readonly remaining_no_shares: number;
+	readonly balance?: PaperBalanceResponse;
+}
+
 export interface PaperOrderReceipt {
 	readonly order_id: string;
 	readonly client_order_id: string;
@@ -629,6 +659,7 @@ export interface CatalogReplayClient {
 	): Promise<CatalogStateResponse>;
 	placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt>;
 	placeTakerFok?(req: PlaceTakerFokRequest): Promise<PaperOrderReceipt>;
+	mergePositions?(req: MergePositionsRequest): Promise<PaperMergeReceipt>;
 	cancel(accountId: string, orderId: string): Promise<boolean>;
 	orders(accountId: string): Promise<PaperOrderReceipt[]>;
 	history(accountId: string, limit: number): Promise<PaperHistoryRow[]>;
@@ -857,6 +888,19 @@ export function createHttpCatalogReplayClient(
 		async placeTakerFok(req: PlaceTakerFokRequest): Promise<PaperOrderReceipt> {
 			const { body } = await requestJson<PaperOrderReceipt>(
 				"/place-taker-fok-v1",
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(req),
+				},
+			);
+			return body;
+		},
+		async mergePositions(
+			req: MergePositionsRequest,
+		): Promise<PaperMergeReceipt> {
+			const { body } = await requestJson<PaperMergeReceipt>(
+				"/merge-positions-v1",
 				{
 					method: "POST",
 					headers: { "content-type": "application/json" },
@@ -4419,7 +4463,7 @@ export async function runCatalogReplay(
 			: Number.NaN;
 	};
 
-	const runMergeSimAndRewardsScore = (
+	const runMergeSimAndRewardsScore = async (
 		arm: ArmState,
 		hasRewardsBand: boolean,
 		snap: CatalogStateResponse,
@@ -4427,22 +4471,30 @@ export async function runCatalogReplay(
 		nowMs: number,
 		scoreThisCycle: boolean,
 		ordersByCond?: Map<string, TrackedOrder[]>,
-	): void => {
-		// Opt-in Arm 3 TS-only slot-cap recycling simulation (task.1791071372).
+	): Promise<{ skipPlanning: boolean }> => {
+		let skipPlanning = false;
+		// Opt-in YES+NO MERGE capital-recycling parity (task.1791071372, task.1791071433).
 		if (mergeSim) {
-			for (const m of markets) {
-				const yesH = arm.holdings.get(m.tokens[0].tokenId);
-				const noH = arm.holdings.get(m.tokens[1].tokenId);
-				if (!yesH || !noH) continue;
-				if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
-					continue;
-				const matched = Math.min(yesH.shares, noH.shares);
-				const mergeable =
-					Math.floor((matched - mergeSim.safetyBufferShares) * 100) / 100;
-				if (!(mergeable >= mergeSim.minMergeShares)) continue;
+			const reservedSellByToken = new Map<string, number>();
+			for (const o of arm.ownOrders) {
+				if (o.side === "SELL" && o.shares > 0 && Number.isFinite(o.shares)) {
+					reservedSellByToken.set(
+						o.tokenId,
+						(reservedSellByToken.get(o.tokenId) ?? 0) + o.shares,
+					);
+				}
+			}
 
-				const yesRet = retireMergedLotsFifo(yesH.lots, mergeable);
-				const noRet = retireMergedLotsFifo(noH.lots, mergeable);
+			const applyMergeTotals = (
+				conditionId: string,
+				yesH: HoldingState,
+				noH: HoldingState,
+				mergedShares: number,
+				proceedsUsdc: number,
+				gasUsdc: number,
+			): void => {
+				const yesRet = retireMergedLotsFifo(yesH.lots, mergedShares);
+				const noRet = retireMergedLotsFifo(noH.lots, mergedShares);
 				const applyRet = (h: HoldingState, remaining: typeof yesH.lots) => {
 					h.lots = remaining;
 					const nextShares = remaining.reduce((s, l) => s + l.shares, 0);
@@ -4454,7 +4506,7 @@ export async function runCatalogReplay(
 				applyRet(yesH, yesRet.remaining);
 				applyRet(noH, noRet.remaining);
 
-				const prev = arm.mergesByMarket.get(m.conditionId) ?? {
+				const prev = arm.mergesByMarket.get(conditionId) ?? {
 					count: 0,
 					mergedPairs: 0,
 					proceedsUsdc: 0,
@@ -4462,12 +4514,178 @@ export async function runCatalogReplay(
 					gasUsdc: 0,
 				};
 				prev.count += 1;
-				prev.mergedPairs += mergeable;
-				prev.proceedsUsdc += mergeable * 1.0;
+				prev.mergedPairs += mergedShares;
+				prev.proceedsUsdc += proceedsUsdc;
 				prev.costRetiredUsdc += yesRet.retiredCostUsdc + noRet.retiredCostUsdc;
-				prev.gasUsdc += mergeSim.gasUsdPerMerge;
-				arm.mergesByMarket.set(m.conditionId, prev);
+				prev.gasUsdc += gasUsdc;
+				arm.mergesByMarket.set(conditionId, prev);
+			};
+
+			const candidates: {
+				readonly market: CatalogReplayMarketMeta;
+				readonly yesH: HoldingState;
+				readonly noH: HoldingState;
+				readonly mergeable: number;
+				readonly req: MergePositionsRequest;
+			}[] = [];
+			for (const m of markets) {
+				if (
+					m.endedAtMs != null &&
+					Number.isFinite(m.endedAtMs) &&
+					nowMs >= m.endedAtMs
+				) {
+					continue;
+				}
+				const yesH = arm.holdings.get(m.tokens[0].tokenId);
+				const noH = arm.holdings.get(m.tokens[1].tokenId);
+				if (!yesH || !noH) continue;
+				if (!isMergeLotsIntegrityOk(yesH) || !isMergeLotsIntegrityOk(noH))
+					continue;
+				const availYes = Math.max(
+					0,
+					yesH.shares - (reservedSellByToken.get(m.tokens[0].tokenId) ?? 0),
+				);
+				const availNo = Math.max(
+					0,
+					noH.shares - (reservedSellByToken.get(m.tokens[1].tokenId) ?? 0),
+				);
+				const matched = Math.min(availYes, availNo);
+				const mergeable =
+					Math.floor((matched - mergeSim.safetyBufferShares) * 100 + 1e-9) /
+					100;
+				if (!(mergeable >= mergeSim.minMergeShares)) continue;
+				if (mergeSim.gasUsdPerMerge > mergeable) continue;
+				candidates.push({
+					market: m,
+					yesH,
+					noH,
+					mergeable,
+					req: {
+						account_id: arm.accountId,
+						starting_balance_usdc: options.startingBalanceUsdc,
+						market_id: `prediction-market:polymarket:${m.conditionId}`,
+						shares: mergeable,
+						min_merge_shares: mergeSim.minMergeShares,
+						safety_buffer_shares: mergeSim.safetyBufferShares,
+						gas_usd: mergeSim.gasUsdPerMerge,
+					},
+				});
 			}
+
+			const useSidecarMerge = typeof client.mergePositions === "function";
+			if (!useSidecarMerge) {
+				// Pure-TS fallback when client does not implement mergePositions (legacy mocks).
+				for (const cand of candidates) {
+					applyMergeTotals(
+						cand.market.conditionId,
+						cand.yesH,
+						cand.noH,
+						cand.mergeable,
+						cand.mergeable * 1.0,
+						mergeSim.gasUsdPerMerge,
+					);
+				}
+			} else if (candidates.length > 0) {
+				const isValidMergeReceipt = (
+					rec: PaperMergeReceipt | undefined,
+				): rec is PaperMergeReceipt =>
+					rec !== undefined &&
+					typeof rec.merged_shares === "number" &&
+					Number.isFinite(rec.merged_shares) &&
+					rec.merged_shares > 0 &&
+					typeof rec.proceeds_usdc === "number" &&
+					Number.isFinite(rec.proceeds_usdc) &&
+					typeof rec.gas_usd === "number" &&
+					Number.isFinite(rec.gas_usd);
+
+				const handleMergeOk = (
+					cand: (typeof candidates)[number],
+					rec: PaperMergeReceipt | undefined,
+				): boolean => {
+					if (!isValidMergeReceipt(rec)) {
+						throw new CatalogHttpError(502, "invalid_merge_receipt");
+					}
+					if (rec.bootId && rec.bootId !== bootKey) {
+						handleBootTransition(rec.bootId, nowMs);
+						skipPlanning = true;
+						return false;
+					}
+					arm.hasInteracted = true;
+					applyMergeTotals(
+						cand.market.conditionId,
+						cand.yesH,
+						cand.noH,
+						rec.merged_shares,
+						rec.proceeds_usdc,
+						rec.gas_usd,
+					);
+					return true;
+				};
+
+				const handleMergeError = (status: number, detail: unknown): boolean => {
+					if (status === 422) {
+						return true;
+					}
+					if (status === 410) {
+						stateLostEvents += 1;
+						arm.ownOrders = [];
+						arm.gapUnknown = false;
+						arm.fillCursor = 0;
+						skipPlanning = true;
+						return false;
+					}
+					if (
+						status === 503 &&
+						detailCode(new CatalogHttpError(503, detail)) ===
+							"paper_account_faulted"
+					) {
+						arm.faulted = true;
+						accountFaults += 1;
+						arm.ownOrders = [];
+						skipPlanning = true;
+						return false;
+					}
+					throw new CatalogHttpError(status, detail);
+				};
+
+				if (useBatched && typeof client.commandsBatch === "function") {
+					const results = await sendCommandsChunked(
+						candidates.map((cand) => ({
+							op: "merge_positions" as const,
+							request: cand.req,
+						})),
+					);
+					for (const r of results) {
+						const cand = candidates[r.index] as (typeof candidates)[number];
+						if (r.status === 200) {
+							if (!handleMergeOk(cand, r.body as PaperMergeReceipt | undefined))
+								break;
+						} else if (!handleMergeError(r.status, r.detail)) {
+							break;
+						}
+					}
+				} else {
+					const mergeFn = client.mergePositions as NonNullable<
+						CatalogReplayClient["mergePositions"]
+					>;
+					for (const cand of candidates) {
+						try {
+							const receipt = await mergeFn(cand.req);
+							if (!handleMergeOk(cand, receipt)) break;
+						} catch (err) {
+							if (err instanceof CatalogHttpError) {
+								if (!handleMergeError(err.status, err.detail)) break;
+							} else {
+								throw err;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (skipPlanning) {
+			return { skipPlanning: true };
 		}
 
 		// Score orders resting into the UTC-minute boundary AFTER sync and BEFORE placing new orders.
@@ -4506,6 +4724,7 @@ export async function runCatalogReplay(
 				if (scoreRes.scoring) arm.scoringMinutes += 1;
 			}
 		}
+		return { skipPlanning: false };
 	};
 
 	const planMarketForArm = (
@@ -5256,7 +5475,7 @@ export async function runCatalogReplay(
 				if (r.status !== 200 || !r.body) {
 					throw new CatalogHttpError(r.status, r.detail);
 				}
-				if (!applyPlaceReceipt(metaItem, r.body)) break;
+				if (!applyPlaceReceipt(metaItem, r.body as PaperOrderReceipt)) break;
 			}
 		} else {
 			for (const metaItem of prepared) {
@@ -5388,17 +5607,19 @@ export async function runCatalogReplay(
 				if (r0.status !== 200 || !r0.body) {
 					throw new CatalogHttpError(r0.status, r0.detail);
 				}
-				if (r0.body.bootId && r0.body.bootId !== bootKey) {
-					handleBootTransition(r0.body.bootId, arrivalNowMs);
+				const takeReceipt = r0.body as PaperOrderReceipt;
+				if (takeReceipt.bootId && takeReceipt.bootId !== bootKey) {
+					handleBootTransition(takeReceipt.bootId, arrivalNowMs);
 					sawBootLost = true;
 					sawBootChange = true;
 					break;
 				}
-				recordTakerReceiptFeePatch(arm, r0.body, takerFeeRate);
+				recordTakerReceiptFeePatch(arm, takeReceipt, takerFeeRate);
 				if (
 					isMetarLock &&
-					Number(r0.body.total_shares ?? r0.body.attributes.sizeMatched ?? 0) >
-						EPS
+					Number(
+						takeReceipt.total_shares ?? takeReceipt.attributes.sizeMatched ?? 0,
+					) > EPS
 				) {
 					arm.metarEnteredMarkets.add(m.conditionId);
 				}
@@ -5808,7 +6029,7 @@ export async function runCatalogReplay(
 					evaluateMetarSelectorForArm(arm, curSnap, curBooksLower, nowMs);
 				}
 				const armOrdersByCond = groupOwnOrdersByMarket(arm);
-				runMergeSimAndRewardsScore(
+				const mergeRes = await runMergeSimAndRewardsScore(
 					arm,
 					hasRewardsBand,
 					curSnap,
@@ -5817,6 +6038,7 @@ export async function runCatalogReplay(
 					scoreThisCycle,
 					armOrdersByCond,
 				);
+				if (mergeRes.skipPlanning || arm.faulted) continue;
 
 				const pendingCancels: {
 					orderId: string;
@@ -5977,7 +6199,7 @@ export async function runCatalogReplay(
 				const hasRewardsBand = armRewardsFlags[armIdx] === true;
 				if (arm.faulted || arm.gapUnknown) continue;
 				const armOrdersByCond = groupOwnOrdersByMarket(arm);
-				runMergeSimAndRewardsScore(
+				const mergeRes = await runMergeSimAndRewardsScore(
 					arm,
 					hasRewardsBand,
 					curSnap,
@@ -5986,6 +6208,7 @@ export async function runCatalogReplay(
 					scoreThisCycle,
 					armOrdersByCond,
 				);
+				if (mergeRes.skipPlanning || arm.faulted) continue;
 				const cp = {
 					arm,
 					hasRewardsBand,

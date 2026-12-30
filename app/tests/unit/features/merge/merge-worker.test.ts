@@ -17,8 +17,10 @@
  */
 
 import {
+	PARENT_COLLECTION_ID_ZERO,
 	POLYGON_CONDITIONAL_TOKENS,
 	POLYGON_NEG_RISK_ADAPTER,
+	POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
 	POLYGON_POLYMARKET_BINARY_MODULE,
 	POLYGON_POLYMARKET_COMBINATORIAL_MODULE,
 	POLYGON_POLYMARKET_NEG_RISK_MODULE,
@@ -27,9 +29,13 @@ import {
 	POLYGON_PUSD,
 	POLYGON_USDC_E,
 	polymarketCtfEventsAbi,
+	polymarketCtfMergeAbi,
+	polymarketNegRiskAdapterAbi,
+	polymarketRouterMergeAbi,
 } from "@cogni/poly-market-provider/adapters/polymarket";
 import {
 	type Account,
+	decodeFunctionData,
 	encodeAbiParameters,
 	encodeEventTopics,
 	type Log,
@@ -42,6 +48,7 @@ import {
 } from "viem";
 import { describe, expect, it, vi } from "vitest";
 
+import { buildDepositWalletMergeCall } from "@/bootstrap/poly-trader-wallet";
 import type { MergeJob } from "@/core";
 import {
 	type AccountMergePolicy,
@@ -117,6 +124,7 @@ function makeHarness(options: {
 	allowPmV2?: boolean;
 	getAccountPolicy?: () => Promise<AccountMergePolicy>;
 	routerApproved?: boolean;
+	negRiskAdapterApproved?: boolean | Error;
 	isResolved?: boolean;
 	yesBalance?: bigint;
 	noBalance?: bigint;
@@ -151,6 +159,15 @@ function makeHarness(options: {
 			args: readonly unknown[];
 		}) => {
 			if (args.functionName === "isApprovedForAll") {
+				if (
+					args.address.toLowerCase() ===
+					POLYGON_CONDITIONAL_TOKENS.toLowerCase()
+				) {
+					if (options.negRiskAdapterApproved instanceof Error) {
+						throw options.negRiskAdapterApproved;
+					}
+					return options.negRiskAdapterApproved ?? true;
+				}
 				return options.routerApproved ?? true;
 			}
 			if (args.functionName === "payoutDenominator") {
@@ -313,6 +330,7 @@ describe("MergeWorker", () => {
 			job: makeJob({
 				protocol: "ctf",
 				flavor: "ctf-standard",
+				collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
 				conditionId: CTF_CID,
 				yesPositionId: CTF_YES_ID,
 				noPositionId: CTF_NO_ID,
@@ -320,6 +338,11 @@ describe("MergeWorker", () => {
 			useDepositWallet: false,
 		});
 		await hStd.worker.tick();
+		expect(
+			hStd.readContract.mock.calls.some(
+				(c) => c[0].functionName === "isApprovedForAll",
+			),
+		).toBe(false);
 		expect(hStd.writeContract).toHaveBeenCalledWith(
 			expect.objectContaining({
 				address: POLYGON_CONDITIONAL_TOKENS,
@@ -331,18 +354,112 @@ describe("MergeWorker", () => {
 			job: makeJob({
 				protocol: "ctf",
 				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
 				conditionId: CTF_CID,
 				yesPositionId: CTF_YES_ID,
 				noPositionId: CTF_NO_ID,
 			}),
+			negRiskAdapterApproved: true,
 			useDepositWallet: false,
 		});
 		await hNeg.worker.tick();
+		expect(
+			hNeg.readContract.mock.calls.some(
+				(c) =>
+					c[0].functionName === "isApprovedForAll" &&
+					c[0].address === POLYGON_CONDITIONAL_TOKENS &&
+					c[0].args[1] === POLYGON_NEG_RISK_ADAPTER,
+			),
+		).toBe(true);
 		expect(hNeg.writeContract).toHaveBeenCalledWith(
 			expect.objectContaining({
 				address: POLYGON_NEG_RISK_ADAPTER,
 				functionName: "mergePositions",
 				args: [CTF_CID, 25_100_000n],
+			}),
+		);
+	});
+
+	it("skips ctf-neg-risk when NegRiskAdapter approval is missing or read throws", async () => {
+		const hUnapproved = makeHarness({
+			job: makeJob({
+				protocol: "ctf",
+				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
+				conditionId: CTF_CID,
+				yesPositionId: CTF_YES_ID,
+				noPositionId: CTF_NO_ID,
+			}),
+			negRiskAdapterApproved: false,
+			useDepositWallet: false,
+		});
+		await hUnapproved.worker.tick();
+		expect(hUnapproved.writeContract).not.toHaveBeenCalled();
+		expect(hUnapproved.mergeJobs.markSkipped).toHaveBeenCalledWith({
+			jobId: "job-1",
+			reason: "adapter_approval_missing",
+		});
+
+		const hReadErr = makeHarness({
+			job: makeJob({
+				protocol: "ctf",
+				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
+				conditionId: CTF_CID,
+				yesPositionId: CTF_YES_ID,
+				noPositionId: CTF_NO_ID,
+			}),
+			negRiskAdapterApproved: new Error("rpc timeout"),
+			useDepositWallet: false,
+		});
+		await hReadErr.worker.tick();
+		expect(hReadErr.writeContract).not.toHaveBeenCalled();
+		expect(hReadErr.mergeJobs.markSkipped).toHaveBeenCalledWith({
+			jobId: "job-1",
+			reason: "adapter_approval_missing",
+		});
+	});
+
+	it("abandons malformed collateral before broadcast on both Deposit Wallet and EOA paths", async () => {
+		const hEoaBad = makeHarness({
+			job: makeJob({
+				protocol: "ctf",
+				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_PUSD.toLowerCase() as `0x${string}`,
+				conditionId: CTF_CID,
+				yesPositionId: CTF_YES_ID,
+				noPositionId: CTF_NO_ID,
+			}),
+			negRiskAdapterApproved: true,
+			useDepositWallet: false,
+		});
+		await hEoaBad.worker.tick();
+		expect(hEoaBad.writeContract).not.toHaveBeenCalled();
+		expect(hEoaBad.mergeJobs.markAbandoned).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: "job-1",
+				errorClass: "malformed",
+			}),
+		);
+
+		const hDepositBad = makeHarness({
+			job: makeJob({
+				protocol: "ctf",
+				flavor: "ctf-neg-risk",
+				collateralToken: POLYGON_PUSD.toLowerCase() as `0x${string}`,
+				conditionId: CTF_CID,
+				yesPositionId: CTF_YES_ID,
+				noPositionId: CTF_NO_ID,
+			}),
+			negRiskAdapterApproved: true,
+			useDepositWallet: true,
+		});
+		await hDepositBad.worker.tick();
+		expect(hDepositBad.mergePosition).not.toHaveBeenCalled();
+		expect(hDepositBad.mergeJobs.markAbandoned).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: "job-1",
+				errorClass: "malformed",
 			}),
 		);
 	});
@@ -887,8 +1004,12 @@ function makePmV2MergeLogs(args: {
 function makePositionsMergeLog(args: {
 	address: `0x${string}`;
 	stakeholder: `0x${string}`;
+	collateralToken?: `0x${string}`;
+	parentCollectionId?: `0x${string}`;
 	conditionId: `0x${string}`;
+	partition?: readonly bigint[];
 	amount: bigint;
+	removed?: boolean;
 }): Log {
 	return {
 		address: args.address,
@@ -897,24 +1018,176 @@ function makePositionsMergeLog(args: {
 			eventName: "PositionsMerge",
 			args: {
 				stakeholder: args.stakeholder,
-				parentCollectionId: `0x${"00".repeat(32)}`,
+				parentCollectionId:
+					args.parentCollectionId ?? PARENT_COLLECTION_ID_ZERO,
 				conditionId: args.conditionId,
 			},
 		}),
 		data: encodeAbiParameters(
 			parseAbiParameters("address, uint256[], uint256"),
-			[POLYGON_PUSD, [1n, 2n], args.amount],
+			[
+				args.collateralToken ?? POLYGON_USDC_E,
+				args.partition ? [...args.partition] : [1n, 2n],
+				args.amount,
+			],
 		),
+		removed: args.removed ?? false,
 	} as Log;
+}
+
+function makeNegRiskPositionsMergeLog(args: {
+	address?: `0x${string}`;
+	stakeholder: `0x${string}`;
+	conditionId: `0x${string}`;
+	amount: bigint;
+	removed?: boolean;
+}): Log {
+	return {
+		address: args.address ?? POLYGON_NEG_RISK_ADAPTER,
+		topics: encodeEventTopics({
+			abi: polymarketNegRiskAdapterAbi,
+			eventName: "PositionsMerge",
+			args: {
+				stakeholder: args.stakeholder,
+				conditionId: args.conditionId,
+			},
+		}),
+		data: encodeAbiParameters(parseAbiParameters("uint256"), [args.amount]),
+		removed: args.removed ?? false,
+	} as Log;
+}
+
+/** Exact 5-proof `NegRiskAdapter.mergePositions` log sequence (Polygon block 99930716). */
+function makeCtfNegRiskMergeLogs(args: {
+	conditionId: `0x${string}`;
+	yesId: bigint;
+	noId: bigint;
+	funder: `0x${string}`;
+	amount: bigint;
+	useSingle?: boolean;
+}): Log[] {
+	const hop1 = args.useSingle
+		? [
+				makeTransferSingleLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: args.funder,
+					to: POLYGON_NEG_RISK_ADAPTER,
+					id: args.yesId,
+					value: args.amount,
+				}),
+				makeTransferSingleLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: args.funder,
+					to: POLYGON_NEG_RISK_ADAPTER,
+					id: args.noId,
+					value: args.amount,
+				}),
+			]
+		: [
+				makeTransferBatchLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: args.funder,
+					to: POLYGON_NEG_RISK_ADAPTER,
+					ids: [args.yesId, args.noId],
+					values: [args.amount, args.amount],
+				}),
+			];
+	const hop2 = args.useSingle
+		? [
+				makeTransferSingleLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: POLYGON_NEG_RISK_ADAPTER,
+					to: zeroAddress,
+					id: args.yesId,
+					value: args.amount,
+				}),
+				makeTransferSingleLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: POLYGON_NEG_RISK_ADAPTER,
+					to: zeroAddress,
+					id: args.noId,
+					value: args.amount,
+				}),
+			]
+		: [
+				makeTransferBatchLog({
+					address: POLYGON_CONDITIONAL_TOKENS,
+					operator: POLYGON_NEG_RISK_ADAPTER,
+					from: POLYGON_NEG_RISK_ADAPTER,
+					to: zeroAddress,
+					ids: [args.yesId, args.noId],
+					values: [args.amount, args.amount],
+				}),
+			];
+	return [
+		...hop1,
+		...hop2,
+		makePositionsMergeLog({
+			address: POLYGON_CONDITIONAL_TOKENS,
+			stakeholder: POLYGON_NEG_RISK_ADAPTER,
+			collateralToken: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+			parentCollectionId: PARENT_COLLECTION_ID_ZERO,
+			conditionId: args.conditionId,
+			partition: [1n, 2n],
+			amount: args.amount,
+		}),
+		makeErc20TransferLog({
+			address: POLYGON_USDC_E,
+			from: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+			to: args.funder,
+			value: args.amount,
+		}),
+		makeNegRiskPositionsMergeLog({
+			stakeholder: args.funder,
+			conditionId: args.conditionId,
+			amount: args.amount,
+		}),
+	];
+}
+
+function makeCtfStandardMergeLogs(args: {
+	conditionId: `0x${string}`;
+	collateralToken?: `0x${string}`;
+	yesId: bigint;
+	noId: bigint;
+	funder: `0x${string}`;
+	amount: bigint;
+}): Log[] {
+	return [
+		makeTransferBatchLog({
+			address: POLYGON_CONDITIONAL_TOKENS,
+			operator: args.funder,
+			from: args.funder,
+			to: zeroAddress,
+			ids: [args.yesId, args.noId],
+			values: [args.amount, args.amount],
+		}),
+		makePositionsMergeLog({
+			address: POLYGON_CONDITIONAL_TOKENS,
+			stakeholder: args.funder,
+			collateralToken: args.collateralToken ?? POLYGON_USDC_E,
+			parentCollectionId: PARENT_COLLECTION_ID_ZERO,
+			conditionId: args.conditionId,
+			partition: [1n, 2n],
+			amount: args.amount,
+		}),
+	];
 }
 
 describe("observeReceiptBurn", () => {
 	const ctfStdJob = makeJob({
 		protocol: "ctf",
 		flavor: "ctf-standard",
+		collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
 		conditionId: CTF_CID,
 		yesPositionId: CTF_YES_ID,
 		noPositionId: CTF_NO_ID,
+		mergeAmountAtomic: "20000000",
 	});
 	const ctfNegJob = makeJob({
 		...ctfStdJob,
@@ -1383,87 +1656,592 @@ describe("observeReceiptBurn", () => {
 		}
 	});
 
-	it("validates CTF PositionsMerge contract, conditionId, and stakeholder (incl. neg-risk adapter)", () => {
+	it("validates hardened ctf-standard PositionsMerge and burn proofs", () => {
+		const amount = 20_000_000n;
+		const validStdLogs = makeCtfStandardMergeLogs({
+			conditionId: CTF_CID,
+			yesId: BigInt(CTF_YES_ID),
+			noId: BigInt(CTF_NO_ID),
+			funder: FUNDER,
+			amount,
+		});
+		expect(observeReceiptBurn(asReceipt(validStdLogs), ctfStdJob)).toBe(true);
+
+		// Missing burn log
 		expect(
-			observeReceiptBurn(
-				asReceipt([
-					makePositionsMergeLog({
-						address: POLYGON_CONDITIONAL_TOKENS,
-						stakeholder: FUNDER,
-						conditionId: CTF_CID,
-						amount: 20n,
-					}),
-				]),
-				ctfStdJob,
-			),
-		).toBe(true);
+			observeReceiptBurn(asReceipt([validStdLogs[1] as Log]), ctfStdJob),
+		).toBe(false);
 		// Wrong contract
 		expect(
 			observeReceiptBurn(
 				asReceipt([
+					validStdLogs[0] as Log,
 					makePositionsMergeLog({
 						address: POLYGON_NEG_RISK_ADAPTER,
 						stakeholder: FUNDER,
 						conditionId: CTF_CID,
-						amount: 20n,
+						amount,
 					}),
 				]),
 				ctfStdJob,
 			),
 		).toBe(false);
-		// Wrong conditionId
+		// Wrong conditionId / stakeholder / collateral / parentCollectionId / partition / amount / removed
 		expect(
 			observeReceiptBurn(
 				asReceipt([
+					validStdLogs[0] as Log,
 					makePositionsMergeLog({
 						address: POLYGON_CONDITIONAL_TOKENS,
 						stakeholder: FUNDER,
 						conditionId: PM_V2_CID,
-						amount: 20n,
+						amount,
 					}),
 				]),
 				ctfStdJob,
 			),
 		).toBe(false);
-		// Wrong stakeholder
 		expect(
 			observeReceiptBurn(
 				asReceipt([
+					validStdLogs[0] as Log,
 					makePositionsMergeLog({
 						address: POLYGON_CONDITIONAL_TOKENS,
 						stakeholder: OTHER_FUNDER,
 						conditionId: CTF_CID,
-						amount: 20n,
+						amount,
 					}),
 				]),
 				ctfStdJob,
 			),
 		).toBe(false);
-		// Neg-risk adapter stakeholder requires matching outgoing funder transfer
-		const adapterMerge = makePositionsMergeLog({
-			address: POLYGON_CONDITIONAL_TOKENS,
-			stakeholder: POLYGON_NEG_RISK_ADAPTER,
-			conditionId: CTF_CID,
-			amount: 20n,
-		});
-		expect(observeReceiptBurn(asReceipt([adapterMerge]), ctfNegJob)).toBe(
-			false,
-		);
 		expect(
 			observeReceiptBurn(
 				asReceipt([
-					adapterMerge,
-					makeTransferBatchLog({
+					validStdLogs[0] as Log,
+					makePositionsMergeLog({
 						address: POLYGON_CONDITIONAL_TOKENS,
-						from: FUNDER,
-						to: POLYGON_NEG_RISK_ADAPTER,
-						ids: [BigInt(CTF_YES_ID), BigInt(CTF_NO_ID)],
-						values: [20n, 20n],
+						stakeholder: FUNDER,
+						collateralToken: POLYGON_PUSD,
+						conditionId: CTF_CID,
+						amount,
 					}),
 				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					validStdLogs[0] as Log,
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						parentCollectionId: `0x${"01".repeat(32)}`,
+						conditionId: CTF_CID,
+						amount,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					validStdLogs[0] as Log,
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						conditionId: CTF_CID,
+						partition: [1n, 3n],
+						amount,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					validStdLogs[0] as Log,
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						conditionId: CTF_CID,
+						amount: amount - 1n,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt([
+					validStdLogs[0] as Log,
+					makePositionsMergeLog({
+						address: POLYGON_CONDITIONAL_TOKENS,
+						stakeholder: FUNDER,
+						conditionId: CTF_CID,
+						amount,
+						removed: true,
+					}),
+				]),
+				ctfStdJob,
+			),
+		).toBe(false);
+	});
+
+	it("accepts full 5-proof ctf-neg-risk receipts (TransferBatch & TransferSingle) and rejects all spoofs/omissions", () => {
+		const amount = 20_000_000n;
+		const validBatch = makeCtfNegRiskMergeLogs({
+			conditionId: CTF_CID,
+			yesId: BigInt(CTF_YES_ID),
+			noId: BigInt(CTF_NO_ID),
+			funder: FUNDER,
+			amount,
+		});
+		const validSingle = makeCtfNegRiskMergeLogs({
+			conditionId: CTF_CID,
+			yesId: BigInt(CTF_YES_ID),
+			noId: BigInt(CTF_NO_ID),
+			funder: FUNDER,
+			amount,
+			useSingle: true,
+		});
+		expect(observeReceiptBurn(asReceipt(validBatch), ctfNegJob)).toBe(true);
+		expect(observeReceiptBurn(asReceipt(validSingle), ctfNegJob)).toBe(true);
+
+		// Indices in validBatch: 0=hop1, 1=hop2, 2=ctfPositionsMerge(wcol), 3=usdcUnwrap, 4=adapterPositionsMerge
+		const replaceAt = (index: number, replacement: Log): Log[] =>
+			validBatch.map((log, i) => (i === index ? replacement : log));
+		const removeAt = (index: number): Log[] =>
+			validBatch.filter((_, i) => i !== index);
+		const markRemoved = (index: number): Log[] =>
+			validBatch.map((log, i) =>
+				i === index ? ({ ...log, removed: true } as Log) : log,
+			);
+
+		// Missing each of the 5 proofs individually
+		for (const idx of [0, 1, 2, 3, 4]) {
+			expect(observeReceiptBurn(asReceipt(removeAt(idx)), ctfNegJob)).toBe(
+				false,
+			);
+		}
+		// Any proof with removed=true
+		for (const idx of [0, 1, 2, 3, 4]) {
+			expect(observeReceiptBurn(asReceipt(markRemoved(idx)), ctfNegJob)).toBe(
+				false,
+			);
+		}
+		// Direct CTF funder-stakeholder spoof (no adapter unwrap)
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					makeCtfStandardMergeLogs({
+						conditionId: CTF_CID,
+						yesId: BigInt(CTF_YES_ID),
+						noId: BigInt(CTF_NO_ID),
+						funder: FUNDER,
+						amount,
+					}),
+				),
 				ctfNegJob,
 			),
-		).toBe(true);
+		).toBe(false);
+		// Wrong collateralToken in CTF PositionsMerge (USDC.e instead of wcol)
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makePositionsMergeLog({
+							address: POLYGON_CONDITIONAL_TOKENS,
+							stakeholder: POLYGON_NEG_RISK_ADAPTER,
+							collateralToken: POLYGON_USDC_E,
+							conditionId: CTF_CID,
+							amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		// Non-zero parentCollectionId or non-binary partition
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makePositionsMergeLog({
+							address: POLYGON_CONDITIONAL_TOKENS,
+							stakeholder: POLYGON_NEG_RISK_ADAPTER,
+							collateralToken: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+							parentCollectionId: `0x${"02".repeat(32)}`,
+							conditionId: CTF_CID,
+							amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						2,
+						makePositionsMergeLog({
+							address: POLYGON_CONDITIONAL_TOKENS,
+							stakeholder: POLYGON_NEG_RISK_ADAPTER,
+							collateralToken: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+							conditionId: CTF_CID,
+							partition: [2n, 1n],
+							amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		// Wrong operator on hop 1 / hop 2
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						0,
+						makeTransferBatchLog({
+							address: POLYGON_CONDITIONAL_TOKENS,
+							operator: OTHER_FUNDER,
+							from: FUNDER,
+							to: POLYGON_NEG_RISK_ADAPTER,
+							ids: [BigInt(CTF_YES_ID), BigInt(CTF_NO_ID)],
+							values: [amount, amount],
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						1,
+						makeTransferBatchLog({
+							address: POLYGON_CONDITIONAL_TOKENS,
+							operator: OTHER_FUNDER,
+							from: POLYGON_NEG_RISK_ADAPTER,
+							to: zeroAddress,
+							ids: [BigInt(CTF_YES_ID), BigInt(CTF_NO_ID)],
+							values: [amount, amount],
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		// Wrong ERC-20 unwrap token (pUSD instead of USDC.e), wrong from/to, mismatched amount
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						3,
+						makeErc20TransferLog({
+							address: POLYGON_PUSD,
+							from: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+							to: FUNDER,
+							value: amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						3,
+						makeErc20TransferLog({
+							address: POLYGON_USDC_E,
+							from: OTHER_FUNDER,
+							to: FUNDER,
+							value: amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						3,
+						makeErc20TransferLog({
+							address: POLYGON_USDC_E,
+							from: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+							to: OTHER_FUNDER,
+							value: amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						3,
+						makeErc20TransferLog({
+							address: POLYGON_USDC_E,
+							from: POLYGON_NEG_RISK_WRAPPED_COLLATERAL,
+							to: FUNDER,
+							value: amount - 1n,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		// Wrong NegRiskAdapter.PositionsMerge stakeholder / amount
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						4,
+						makeNegRiskPositionsMergeLog({
+							stakeholder: OTHER_FUNDER,
+							conditionId: CTF_CID,
+							amount,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+		expect(
+			observeReceiptBurn(
+				asReceipt(
+					replaceAt(
+						4,
+						makeNegRiskPositionsMergeLog({
+							stakeholder: FUNDER,
+							conditionId: CTF_CID,
+							amount: amount - 1n,
+						}),
+					),
+				),
+				ctfNegJob,
+			),
+		).toBe(false);
+	});
+});
+
+describe("buildDepositWalletMergeCall (task.1791071433)", () => {
+	const baseCtf: MergeDispatchInput = {
+		protocol: "ctf",
+		flavor: "ctf-neg-risk",
+		conditionId: CTF_CID,
+		collateralToken: POLYGON_USDC_E,
+		amountAtomic: 25_100_000n,
+		expectedFunderAddress: FUNDER,
+	};
+
+	it("encodes 5-arg mergePositions (0x9e7212ad) with USDC.e, zero parent, [1,2] partition", () => {
+		const negCall = buildDepositWalletMergeCall(baseCtf);
+		expect(negCall.to.toLowerCase()).toBe(
+			POLYGON_NEG_RISK_ADAPTER.toLowerCase(),
+		);
+		expect(negCall.data.slice(0, 10)).toBe("0x9e7212ad");
+		expect(
+			decodeFunctionData({
+				abi: polymarketCtfMergeAbi,
+				data: negCall.data,
+			}),
+		).toEqual({
+			functionName: "mergePositions",
+			args: [
+				POLYGON_USDC_E,
+				PARENT_COLLECTION_ID_ZERO,
+				CTF_CID,
+				[1n, 2n],
+				25_100_000n,
+			],
+		});
+
+		const stdCall = buildDepositWalletMergeCall({
+			...baseCtf,
+			flavor: "ctf-standard",
+		});
+		expect(stdCall.to.toLowerCase()).toBe(
+			POLYGON_CONDITIONAL_TOKENS.toLowerCase(),
+		);
+		expect(stdCall.data.slice(0, 10)).toBe("0x9e7212ad");
+	});
+
+	it("encodes pm_v2 Router.merge (0x5b63685e) and rejects mismatched collateral/amount/condition", () => {
+		const v2Call = buildDepositWalletMergeCall({
+			protocol: "pm_v2",
+			flavor: "pm-v2-router",
+			conditionId: PM_V2_CID,
+			collateralToken: POLYGON_PUSD,
+			amountAtomic: 20_000_000n,
+			expectedFunderAddress: FUNDER,
+		});
+		expect(v2Call.to.toLowerCase()).toBe(
+			POLYGON_POLYMARKET_ROUTER.toLowerCase(),
+		);
+		expect(v2Call.data.slice(0, 10)).toBe("0x5b63685e");
+		expect(
+			decodeFunctionData({
+				abi: polymarketRouterMergeAbi,
+				data: v2Call.data,
+			}),
+		).toEqual({
+			functionName: "merge",
+			args: [PM_V2_CID.slice(0, 64), 20_000_000n],
+		});
+
+		// Reject pUSD on CTF (prevents UnexpectedCollateralToken revert)
+		expect(() =>
+			buildDepositWalletMergeCall({
+				...baseCtf,
+				collateralToken: POLYGON_PUSD,
+			}),
+		).toThrow(/collateralToken/i);
+		// Reject USDC.e on pm_v2
+		expect(() =>
+			buildDepositWalletMergeCall({
+				protocol: "pm_v2",
+				flavor: "pm-v2-router",
+				conditionId: PM_V2_CID,
+				collateralToken: POLYGON_USDC_E,
+				amountAtomic: 20_000_000n,
+				expectedFunderAddress: FUNDER,
+			}),
+		).toThrow(/collateralToken/i);
+		// Reject zero/negative amount and malformed conditionId
+		expect(() =>
+			buildDepositWalletMergeCall({ ...baseCtf, amountAtomic: 0n }),
+		).toThrow(/amountAtomic/i);
+		expect(() =>
+			buildDepositWalletMergeCall({
+				...baseCtf,
+				conditionId: "0x1234" as `0x${string}`,
+			}),
+		).toThrow(/conditionId/i);
+		// Reject non-bytes31 pm_v2 conditionId
+		expect(() =>
+			buildDepositWalletMergeCall({
+				protocol: "pm_v2",
+				flavor: "pm-v2-router",
+				conditionId: CTF_CID,
+				collateralToken: POLYGON_PUSD,
+				amountAtomic: 20_000_000n,
+				expectedFunderAddress: FUNDER,
+			}),
+		).toThrow(/bytes31/i);
+	});
+});
+
+describe("MergeWorker ctf-neg-risk off -> dry_run -> live -> off lifecycle (task.1791071433)", () => {
+	it("transitions safely with zero RPC in off, zero broadcast in dry_run, 5-proof confirm in live, and reaper drain after rollback", async () => {
+		let policy: AccountMergePolicy = {
+			mergeMode: "off",
+			allowPmV2: true,
+			minMergeShares: 5,
+		};
+		const job = makeJob({
+			protocol: "ctf",
+			flavor: "ctf-neg-risk",
+			collateralToken: POLYGON_USDC_E.toLowerCase() as `0x${string}`,
+			conditionId: CTF_CID,
+			yesPositionId: CTF_YES_ID,
+			noPositionId: CTF_NO_ID,
+			mergeAmountAtomic: "20000000",
+			expectedUsdcAtomic: "20000000",
+		});
+		const negLogs = makeCtfNegRiskMergeLogs({
+			conditionId: CTF_CID,
+			yesId: BigInt(CTF_YES_ID),
+			noId: BigInt(CTF_NO_ID),
+			funder: FUNDER,
+			amount: 20_000_000n,
+		});
+		const h = makeHarness({
+			job,
+			yesBalance: 20_100_000n,
+			noBalance: 25_000_000n,
+			negRiskAdapterApproved: true,
+			hasSubmitted: false,
+			getAccountPolicy: async () => policy,
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: negLogs,
+			} as unknown as TransactionReceipt,
+		});
+
+		// 1. off: zero claim, zero RPC, zero broadcast
+		await h.worker.tick();
+		expect(h.mergeJobs.claimNextPending).not.toHaveBeenCalled();
+		expect(h.readContract).not.toHaveBeenCalled();
+		expect(h.mergePosition).not.toHaveBeenCalled();
+
+		// 2. dry_run: evaluates ctf-neg-risk, zero broadcast
+		policy = { mergeMode: "dry_run", allowPmV2: true, minMergeShares: 5 };
+		await h.worker.tick();
+		expect(h.mergePosition).not.toHaveBeenCalled();
+		expect(h.mergeJobs.markSkipped).toHaveBeenCalledWith({
+			jobId: "job-1",
+			reason: "dry_run:merge:ctf-neg-risk:20000000",
+		});
+
+		// 3. live: broadcasts and records burnObserved=true on 5-proof receipt
+		policy = { mergeMode: "live", allowPmV2: true, minMergeShares: 5 };
+		await h.worker.tick();
+		expect(h.mergePosition).toHaveBeenCalledWith({
+			protocol: "ctf",
+			flavor: "ctf-neg-risk",
+			conditionId: CTF_CID,
+			collateralToken: POLYGON_USDC_E.toLowerCase(),
+			amountAtomic: 20_000_000n,
+			expectedFunderAddress: FUNDER,
+		});
+		expect(h.mergeJobs.markSubmitted).toHaveBeenCalledWith(
+			expect.objectContaining({
+				receiptBurnObserved: true,
+				mergeAmountAtomic: "20000000",
+			}),
+		);
+
+		// 4. Rollback to off still drains already-submitted job at finality N=5
+		policy = { mergeMode: "off", allowPmV2: true, minMergeShares: 5 };
+		const hReap = makeHarness({
+			job: null,
+			reaperCandidates: [
+				makeJob({
+					...job,
+					status: "submitted",
+					submittedAtBlock: 100n,
+					txHashes: [`0x${"ef".repeat(32)}`],
+				}),
+			],
+			getAccountPolicy: async () => policy,
+			receipt: {
+				blockNumber: 100n,
+				status: "success",
+				logs: negLogs,
+			} as unknown as TransactionReceipt,
+		});
+		await hReap.worker.tick();
+		expect(hReap.mergeJobs.claimNextPending).not.toHaveBeenCalled();
+		expect(hReap.mergeJobs.markConfirmed).toHaveBeenCalledWith({
+			jobId: "job-1",
+			lastError: null,
+		});
 	});
 });
 
@@ -1475,7 +2253,10 @@ describe("MergeWorker dynamic per-account policy (task.1791071379)", () => {
 			minMergeShares: 5,
 		};
 		const h = makeHarness({
-			job: makeJob({ mergeAmountAtomic: "6000000", expectedUsdcAtomic: "6000000" }),
+			job: makeJob({
+				mergeAmountAtomic: "6000000",
+				expectedUsdcAtomic: "6000000",
+			}),
 			yesBalance: 6_200_000n,
 			noBalance: 6_500_000n,
 			hasSubmitted: false,
