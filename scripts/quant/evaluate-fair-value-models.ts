@@ -610,8 +610,10 @@ async function fetchTextWithRetry(
 	fetchImpl: typeof fetch,
 	onError: () => void,
 	timeoutMs = 25_000,
+	maxAttempts = 4,
 ): Promise<string | null> {
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+	const backoffs = [1_000, 2_500, 5_000];
+	for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
 		try {
 			const res = await fetchImpl(url, {
 				headers: {
@@ -621,15 +623,18 @@ async function fetchTextWithRetry(
 				signal: AbortSignal.timeout(timeoutMs),
 			});
 			if (res.ok) return await res.text();
-			if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-				await sleep(800);
+			if (
+				(res.status === 429 || res.status >= 500) &&
+				attempt < maxAttempts - 1
+			) {
+				await sleep(backoffs[attempt] ?? 5_000);
 				continue;
 			}
 			onError();
 			return null;
 		} catch {
-			if (attempt === 0) {
-				await sleep(800);
+			if (attempt < maxAttempts - 1) {
+				await sleep(backoffs[attempt] ?? 5_000);
 				continue;
 			}
 			onError();
@@ -1364,9 +1369,13 @@ interface SviFitPoint {
 	readonly w: number;
 }
 
-function fitRawSviSlice(points: readonly SviFitPoint[]): {
+function fitRawSviSlice(
+	points: readonly SviFitPoint[],
+	tYears: number,
+): {
 	readonly params: SviSliceParams;
 	readonly rmseW: number;
+	readonly rmseVol: number;
 	readonly durrlemanPassRate: number;
 } | null {
 	if (points.length < 5) return null;
@@ -1457,18 +1466,23 @@ function fitRawSviSlice(points: readonly SviFitPoint[]): {
 
 	let passCount = 0;
 	let sseClean = 0;
+	let sseVol = 0;
 	for (const pt of points) {
 		const dk = pt.k - best.m;
 		const pred =
 			best.a +
 			best.b * (best.rho * dk + Math.sqrt(dk * dk + best.sigma * best.sigma));
 		sseClean += (pred - pt.w) ** 2;
+		const obsIv = Math.sqrt(Math.max(0, pt.w) / Math.max(1e-9, tYears));
+		const predIv = Math.sqrt(Math.max(0, pred) / Math.max(1e-9, tYears));
+		sseVol += (predIv - obsIv) ** 2;
 		const g = sviDurrlemanG(pt.k, best);
 		if (Number.isFinite(g) && g >= 0) passCount += 1;
 	}
 	return {
 		params: best,
 		rmseW: Math.sqrt(sseClean / points.length),
+		rmseVol: Math.sqrt(sseVol / points.length),
 		durrlemanPassRate: passCount / points.length,
 	};
 }
@@ -1500,6 +1514,7 @@ export async function runCryptoDeribitSviLive(
 		forward: number;
 		svi: SviSliceParams;
 		rmseW: number;
+		rmseVol: number;
 		durrlemanPassRate: number;
 	}
 
@@ -1548,15 +1563,17 @@ export async function runCryptoDeribitSviLive(
 			byExp.set(expiryMs, bucket);
 		}
 		for (const [expiryMs, data] of byExp.entries()) {
-			const fit = fitRawSviSlice(data.pts);
+			const tYears = (expiryMs - nowMs) / (365 * DAY_MS);
+			const fit = fitRawSviSlice(data.pts, tYears);
 			if (!fit) continue;
 			fitted.push({
 				currency,
 				expiryMs,
-				tYears: (expiryMs - nowMs) / (365 * DAY_MS),
+				tYears,
 				forward: data.forward,
 				svi: fit.params,
 				rmseW: fit.rmseW,
+				rmseVol: fit.rmseVol,
 				durrlemanPassRate: fit.durrlemanPassRate,
 			});
 		}
@@ -1574,7 +1591,7 @@ export async function runCryptoDeribitSviLive(
 	let sumRmseVol = 0;
 	for (const f of fitted) {
 		sumPass += f.durrlemanPassRate;
-		sumRmseVol += Math.sqrt(f.rmseW / Math.max(1e-6, f.tYears));
+		sumRmseVol += f.rmseVol;
 	}
 
 	for (const sid of seriesIds) {
@@ -2084,15 +2101,24 @@ export async function runWeatherLiveOos(
 	readonly matchedMarkets: number;
 	readonly uniqueStations: number;
 	readonly httpErrors: number;
+	readonly errorsBySource: Readonly<Record<string, number>>;
 	readonly priceTiers: PriceTierCounts;
 	readonly summaries: readonly CompactCalibrationSummary[];
 }> {
 	const fetchImpl = deps.fetchImpl ?? fetch;
 	const nowMs = deps.nowMs ?? Date.now();
 	const nowSec = Math.floor(nowMs / 1000);
+	const errorsBySource: Record<string, number> = {
+		gamma: 0,
+		awc: 0,
+		iem: 0,
+		openMeteo: 0,
+		dataApi: 0,
+	};
 	let httpErrors = 0;
-	const recordErr = () => {
+	const recordSourceErr = (src: keyof typeof errorsBySource) => () => {
 		httpErrors += 1;
+		errorsBySource[src] = (errorsBySource[src] ?? 0) + 1;
 	};
 	const priceTiers: PriceTierCounts = {
 		bucket300: 0,
@@ -2121,12 +2147,16 @@ export async function runWeatherLiveOos(
 	const weatherEvents: ParsedWeatherEvent[] = [];
 	const seenEventIds = new Set<string>();
 	let scannedEvents = 0;
-	for (let page = 0; page < 25 && weatherEvents.length < maxEvents; page += 1) {
+	for (let page = 0; page < 35 && weatherEvents.length < maxEvents; page += 1) {
 		const offset = page * 50;
 		const url =
 			`${GAMMA_API}/events?closed=true&tag_slug=weather&limit=50` +
 			`&offset=${offset}&order=closedTime&ascending=false`;
-		const raw = await fetchJsonWithRetry(url, fetchImpl, recordErr);
+		const raw = await fetchJsonWithRetry(
+			url,
+			fetchImpl,
+			recordSourceErr("gamma"),
+		);
 		const arr = Array.isArray(raw) ? raw : [];
 		if (arr.length === 0) break;
 		for (const item of arr) {
@@ -2251,7 +2281,7 @@ export async function runWeatherLiveOos(
 		const raw = await fetchJsonWithRetry(
 			`${AWC_STATION_API}?ids=${encodeURIComponent(chunk.join(","))}&format=json`,
 			fetchImpl,
-			recordErr,
+			recordSourceErr("awc"),
 		);
 		const list = Array.isArray(raw) ? raw : [];
 		for (const row of list) {
@@ -2265,11 +2295,13 @@ export async function runWeatherLiveOos(
 		}
 	}
 
-	// Fetch IEM ASOS METAR histories once per unique ICAO (concurrency 3).
+	// Fetch IEM ASOS METAR histories sequentially with pacing/backoff to avoid resets;
+	// fallback to aviationweather.gov JSON METAR (~15d history) if IEM fails.
 	const metarByIcao = new Map<string, ParsedMetarObs[]>();
-	await mapLimit(uniqueIcaos, 3, async (icao) => {
+	await mapLimit(uniqueIcaos, 1, async (icao, idx) => {
 		const range = stationRanges.get(icao);
 		if (!range) return;
+		if (idx > 0) await sleep(350);
 		const isUs = /^K[A-Z]{3}$/.test(icao);
 		const stn = isUs ? icao.slice(1) : icao;
 		const start = new Date(range.minMs - DAY_MS);
@@ -2282,24 +2314,74 @@ export async function runWeatherLiveOos(
 			`&year1=${start.getUTCFullYear()}&month1=${start.getUTCMonth() + 1}&day1=${start.getUTCDate()}` +
 			`&year2=${end.getUTCFullYear()}&month2=${end.getUTCMonth() + 1}&day2=${end.getUTCDate()}` +
 			`&tz=Etc%2FUTC&format=onlycomma&latlon=no&elev=no&missing=M&trace=T&direct=no${reportTypes}`;
-		const csv = await fetchTextWithRetry(url, fetchImpl, recordErr);
-		if (!csv) return;
-		const parsed = parseIemCsvRows(csv);
-		metarByIcao.set(icao, isUs ? parsed : filterRoutineCadence(parsed));
+		const csv = await fetchTextWithRetry(
+			url,
+			fetchImpl,
+			recordSourceErr("iem"),
+			25_000,
+			3,
+		);
+		if (csv) {
+			const parsed = parseIemCsvRows(csv);
+			if (parsed.length > 0) {
+				metarByIcao.set(icao, isUs ? parsed : filterRoutineCadence(parsed));
+				return;
+			}
+		}
+		const hours = Math.min(
+			360,
+			Math.max(48, Math.ceil((nowMs - range.minMs) / HOUR_MS) + 24),
+		);
+		const awcRaw = await fetchJsonWithRetry(
+			`https://aviationweather.gov/api/data/metar?ids=${encodeURIComponent(icao)}&format=json&hours=${hours}`,
+			fetchImpl,
+			recordSourceErr("awc"),
+			20_000,
+		);
+		if (Array.isArray(awcRaw)) {
+			const fb: ParsedMetarObs[] = [];
+			for (const row of awcRaw) {
+				if (!row || typeof row !== "object") continue;
+				const rec = row as Record<string, unknown>;
+				const obsTime = rec.obsTime;
+				const temp = rec.temp;
+				const rawOb = String(rec.rawOb ?? "");
+				const metarType = String(rec.metarType ?? "");
+				if (
+					typeof obsTime !== "number" ||
+					!Number.isFinite(obsTime) ||
+					typeof temp !== "number" ||
+					!Number.isFinite(temp)
+				) {
+					continue;
+				}
+				const isSpeci =
+					metarType.trim().toUpperCase() === "SPECI" ||
+					/^\s*SPECI\b/i.test(rawOb);
+				fb.push({ obsAtMs: obsTime * 1000, tempC: temp, isSpeci });
+			}
+			if (fb.length > 0) {
+				metarByIcao.set(icao, isUs ? fb : filterRoutineCadence(fb));
+			}
+		}
 	});
 
-	// Fetch Open-Meteo strictly causal previous_day1 hourly forecasts (concurrency 3, paced).
+	// Fetch Open-Meteo strictly causal previous_day1 hourly forecasts (concurrency 2, paced).
 	const forecastDailyMaxC = new Map<string, Map<string, number>>();
-	await mapLimit(uniqueIcaos, 3, async (icao) => {
+	await mapLimit(uniqueIcaos, 2, async (icao) => {
 		const range = stationRanges.get(icao);
 		const ll = coords.get(icao);
 		if (!range || !ll) return;
-		await sleep(150);
+		await sleep(200);
 		const url =
 			`${OPEN_METEO_PREV_RUNS_API}?latitude=${ll.lat}&longitude=${ll.lon}` +
 			`&start_date=${range.startDate}&end_date=${range.endDate}` +
 			`&hourly=temperature_2m_previous_day1&timezone=${encodeURIComponent(range.timeZone)}`;
-		const raw = (await fetchJsonWithRetry(url, fetchImpl, recordErr)) as {
+		const raw = (await fetchJsonWithRetry(
+			url,
+			fetchImpl,
+			recordSourceErr("openMeteo"),
+		)) as {
 			hourly?: { time?: unknown[]; temperature_2m_previous_day1?: unknown[] };
 		} | null;
 		const times = Array.isArray(raw?.hourly?.time) ? raw.hourly.time : [];
@@ -2383,7 +2465,7 @@ export async function runWeatherLiveOos(
 			asOfSec,
 			nowSec,
 			fetchImpl,
-			recordErr,
+			recordSourceErr("dataApi"),
 			priceTiers,
 		);
 		return { item, pt };
@@ -2458,6 +2540,7 @@ export async function runWeatherLiveOos(
 		matchedMarkets: metarOnlyObs.length,
 		uniqueStations: uniqueIcaos.length,
 		httpErrors,
+		errorsBySource,
 		priceTiers,
 		summaries: [
 			compactReport(
