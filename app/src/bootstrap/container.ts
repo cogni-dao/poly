@@ -75,7 +75,9 @@ import type { ScheduleControlPort } from "@cogni/scheduler-core";
 import type { ScheduleRunReader } from "@cogni/scheduling";
 import { PostgresScheduleRunReader } from "@cogni/scheduling/adapters/postgres";
 import {
+	type CompiledWorkItemRankPolicy,
 	createWorkItemWriters,
+	resolveWorkItemRankPolicy,
 	type WorkItemArtifactDeps,
 	type WorkItemCommandPort,
 	type WorkItemQueryPort,
@@ -297,6 +299,7 @@ import type {
 	GraphRunRepository,
 	ScheduleUserPort,
 } from "@/ports/server";
+import { nodeExtensions } from "@/node-extensions";
 import type { WorkItemsDoltgresPort } from "@/ports/work-items-doltgres.port";
 import {
 	getDaoTreasuryAddress,
@@ -392,6 +395,8 @@ export interface Container {
 	doltgresWorkItems: WorkItemsDoltgresPort;
 	/** Review and validation artifacts of work items (task.0028, bug.5077): the item store and the insert-only artifact store. Undefined when DOLTGRES_URL is unset. */
 	workItemArtifacts: WorkItemArtifactDeps | undefined;
+	/** Compiled active work-item ranking policy (`nodeExtensions.workItemRankPolicy`, defaulting to 6-axis WSJF). */
+	readonly workItemRankPolicy: CompiledWorkItemRankPolicy;
 	/** Run event streaming — publish/subscribe via Redis Streams */
 	runStream: RunStreamPort;
 	/** Node-level event streaming — undefined when REDIS_URL not set */
@@ -1035,6 +1040,11 @@ function createContainer(): Container {
 			pretty: env.NODE_ENV === "development",
 		},
 		"container initialized",
+	);
+
+	// Fail closed at boot if the declared ranking policy is invalid.
+	const workItemRankPolicy = resolveWorkItemRankPolicy(
+		nodeExtensions.workItemRankPolicy,
 	);
 
 	// Initialize PostHog product analytics (required — env validated at boot)
@@ -4583,6 +4593,7 @@ function createContainer(): Container {
 				// node's unauthenticated GitHub read, and an inbox's head and merge state locally on the knowledge pool.
 				prFacts: createPrFactsPort(createGithubReadVcsCapability()),
 				inboxes: createDoltgresInboxStates(doltClient),
+				rankPolicy: workItemRankPolicy,
 				...(prRepos.repos.length ? { prRepos: prRepos.repos } : {}),
 				// bug.5077: the story needs_validation gate accepts a build artifact only from this hub's own origin.
 				...(env.APP_BASE_URL
@@ -4814,6 +4825,7 @@ function createContainer(): Container {
 		links: createCitationLinksPort(() => knowledgeStorePort),
 		log: (event) => log.warn(event, "work.items.envelope_degraded"),
 		backlogWriter: workItemWriters.backlogWriter,
+		rankPolicy: workItemRankPolicy,
 	});
 
 	// ACTING_PRINCIPAL_FOR_WRITES (task.0133): a tool never builds an attribution; the host binds the run's at each call.
@@ -5041,6 +5053,7 @@ function createContainer(): Container {
 		workItemCommand,
 		doltgresWorkItems: workItemAdapter,
 		workItemArtifacts,
+		workItemRankPolicy,
 		runStream,
 		nodeStream,
 		get webhookRegistrations() {

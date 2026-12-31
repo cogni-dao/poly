@@ -145,6 +145,8 @@ export const EVENT_NAMES = {
 	// The single-item read (story.0085): one terminal event per GET from the package route core; ids, parts and codes only. The names repeat WORK_ITEM_READ_EVENTS.
 	WORK_ITEMS_GET_SUCCESS: "work.items.get_success",
 	WORK_ITEMS_GET_REFUSED: "work.items.get_refused",
+	// Active work-item ranking policy inspection (`GET /api/v1/work/rank-policy`, task.1791071445): one terminal event per GET. The name repeats WORK_RANK_POLICY_EVENTS.getSuccess.
+	WORK_RANK_POLICY_GET_SUCCESS: "work.rank_policy.get_success",
 	// Work-item PR repo pin at boot (task.0122): unset or malformed leaves it unpinned; entries that are not owner/repo are ignored. Once at boot, never per request.
 	ADAPTER_WORK_ITEMS_PR_REPO_UNPINNED: "adapter.work_items.pr_repo_unpinned",
 	ADAPTER_WORK_ITEMS_PR_REPO_IGNORED: "adapter.work_items.pr_repo_ignored",

@@ -244,7 +244,9 @@ export async function listWorkItems(
 			...(input.cursor && { cursor: input.cursor }),
 		});
 		return {
-			items: result.items.map(toDto),
+			items: result.items.map((item) =>
+				toDto(item, container.workItemRankPolicy),
+			),
 			pageInfo: result.pageInfo,
 			...(result.nextCursor && { nextCursor: result.nextCursor }),
 		};
@@ -362,7 +364,12 @@ export async function getWorkItem(
 	const container = getContainer();
 	try {
 		const item = await container.doltgresWorkItems.get(toWorkItemId(id));
-		return item ? await withItemEnvelope(toDto(item), options) : null;
+		return item
+			? await withItemEnvelope(
+					toDto(item, container.workItemRankPolicy),
+					options,
+				)
+			: null;
 	} catch (error) {
 		rethrowBackendError(error);
 	}
@@ -379,7 +386,7 @@ export async function createWorkItem(
 			toWorkItemsCreateInput({ ...input, scores: input.scores ?? undefined }),
 			attribution,
 		);
-		return await withMoveReadings(toDto(item));
+		return await withMoveReadings(toDto(item, container.workItemRankPolicy));
 	} catch (error) {
 		rethrowBackendError(error);
 	}
@@ -395,7 +402,7 @@ export async function patchWorkItem(
 			toWorkItemsPatchInput(input),
 			attribution,
 		);
-		return await withMoveReadings(toDto(item));
+		return await withMoveReadings(toDto(item, container.workItemRankPolicy));
 	} catch (error) {
 		if ((error as Error)?.message === `Work item not found: ${input.id}`) {
 			throw new WorkItemNotFoundError(input.id);

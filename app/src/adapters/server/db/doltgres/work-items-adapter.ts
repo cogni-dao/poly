@@ -46,8 +46,10 @@ export function createPolyWorkItemStore(
   logger?: DoltgresWorkItemAdapterOptions["logger"],
   options: Options = {},
 ): PolyWorkItemStore {
+  const { rankPolicy, ...restOptions } = options;
   const content = new DoltgresWorkItemAdapter(sql, {
-    ...options,
+    ...restOptions,
+    ...(rankPolicy !== undefined ? { rankPolicy } : {}),
     idFloor: 5000,
     writerLockProtocol: "bridge",
     ...(logger ? { logger } : {}),
