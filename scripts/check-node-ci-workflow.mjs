@@ -328,12 +328,75 @@ function stripShellComments(run) {
     .join("\n");
 }
 
+function maskShellQuotes(text) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+        out += " ";
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        const next = text[i + 1];
+        if (next !== undefined) {
+          out += " ";
+          out += next === "\n" ? "\n" : " ";
+          i += 1;
+        } else {
+          out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+        out += " ";
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next !== undefined) {
+        out += next === "\n" ? "\n" : "  ";
+        i += 1;
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += " ";
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function hasFailClosedIfBlock(run, conditionPattern) {
   const ifBlocks = [...run.matchAll(/\bif\b([\s\S]*?)\bthen\b([\s\S]*?)\bfi\b/g)];
   for (const [, cond, body] of ifBlocks) {
-    if (/\bif\b|\belse\b|\belif\b/.test(body) || cond.includes("&&")) continue;
+    const maskedBody = maskShellQuotes(body);
+    if (/\bif\b|\belse\b|\belif\b/.test(maskedBody) || /&&|\|\|/.test(maskedBody) || cond.includes("&&")) {
+      continue;
+    }
     if (!conditionPattern.test(cond)) continue;
-    if (/(?:^|[;\n])\s*exit\s+[1-9][0-9]*\s*(?:$|[;\n])/m.test(body)) {
+    if (/(?:^|[;\n])\s*exit\s+[1-9][0-9]*\s*(?:$|[;\n])/m.test(maskedBody)) {
       return true;
     }
   }
@@ -344,8 +407,9 @@ function stepChecksDepResult(step, dep) {
   if (!step || typeof step.run !== "string") return false;
   if (Object.hasOwn(step, "if") || Object.hasOwn(step, "continue-on-error")) return false;
   const cleaned = stripShellComments(step.run);
-  if (/\|\|\s*true\b/.test(cleaned)) return false;
-  if (/(?:^|[;\n])\s*exit(?:\s+0)?\s*(?:$|[;\n])/m.test(cleaned)) return false;
+  const maskedCleaned = maskShellQuotes(cleaned);
+  if (/\|\|\s*true\b/.test(maskedCleaned)) return false;
+  if (/(?:^|[;\n&|{}()])\s*exit(?:\s+0+\b|\s*(?:$|[;\n&|{}()]))/m.test(maskedCleaned)) return false;
   const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const directPattern = new RegExp(
     `["']?\\$\\{\\{\\s*needs\\.${escapedDep}\\.result\\s*\\}\\}["']?\\s*!=\\s*["']?success["']?`

@@ -646,6 +646,39 @@ const CASES = [
     expectExit: 1,
     expectMatch: /gate must not invoke node-ci directly/,
   },
+  {
+    name: "exit 0 && echo skip before unit gate check must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_SHARD_RESULT" != "success" ]; then',
+      '          exit 0 && echo skip\n          if [ "$UNIT_SHARD_RESULT" != "success" ]; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.unit-shard\.result/,
+  },
+  {
+    name: 'quoted echo "would; exit 1;" in component-doltgres branch must fail',
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "would; exit 1;"'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
+  {
+    name: "multiline quoted exit 1 in component-doltgres branch must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "would\n            exit 1\n            "'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
 ];
 
 let failed = 0;
