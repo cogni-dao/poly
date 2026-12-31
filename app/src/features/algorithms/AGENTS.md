@@ -13,7 +13,7 @@ Plugin home for every Poly trading algorithm family (`market-maker/`, `late-sett
 
 ## Pointers
 
-- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert) (component split) and [poly-quant-expert](https://poly.cognidao.org/knowledge/poly-quant-expert) (quant vocabulary, entry indicators, build/condition principles, evaluation metrics). Design and review artifacts record the review rows they name. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one, plus wiring.
+- **Required gate:** any design, implement or review here runs [poly-algorithm-principles-expert](https://poly.cognidao.org/knowledge/poly-algorithm-principles-expert) (component split) and [poly-quant-expert](https://poly.cognidao.org/knowledge/poly-quant-expert) (quant vocabulary, entry indicators, build/condition principles, evaluation metrics). Design and review artifacts record the review rows and quant pillars/invariants they name. Algorithm, market selector and assignment guard are separate components; a change lives in exactly one, plus wiring.
 - [Poly algorithm contract](https://poly.cognidao.org/knowledge/poly-algorithm-contract)
 - Sibling layers: [../trading/AGENTS.md](../trading/AGENTS.md), [../capability-plane/AGENTS.md](../capability-plane/AGENTS.md)
 

@@ -1,6 +1,6 @@
 ---
 name: poly-algo-experiments
-description: Choose or compare Poly algorithm variants for profit: picking a genuine experiment, defining a library preset, pre-registering a comparison, or judging hosted arms.
+description: "Choose or compare Poly algorithm variants for profit: picking a genuine experiment, defining a library preset, pre-registering a comparison, or judging hosted arms."
 ---
 
 # poly-algo-experiments

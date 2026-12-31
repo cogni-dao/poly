@@ -1,6 +1,6 @@
 ---
 name: poly-quant-expert
-description: Unified Tier-1 Poly quant craft owner: 5-pillar living math vocabulary & code-parity map, algo-building and condition-selection principles, fill forensics, outside-in research synthesis, and periodic quant-craft research scans.
+description: "Unified Tier-1 Poly quant craft owner: 5-pillar living math vocabulary & code-parity map, probability models, backtest metrics, algo-building and condition-selection principles, fill forensics, outside-in research synthesis, and periodic quant-craft research scans."
 ---
 
 # poly-quant-expert
