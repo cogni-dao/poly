@@ -602,6 +602,50 @@ const CASES = [
     expectExit: 1,
     expectMatch: /must pin the same commit SHA/,
   },
+  {
+    name: "commented-out # exit 1 in component-doltgres branch must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            # exit 1'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
+  {
+    name: "early exit 0 before unit gate check must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_SHARD_RESULT" != "success" ]; then',
+      '          exit 0\n          if [ "$UNIT_SHARD_RESULT" != "success" ]; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.unit-shard\.result/,
+  },
+  {
+    name: "nested if false; then exit 1; fi in component-doltgres branch must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            if false; then exit 1; fi'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
+  {
+    name: "stray node-ci action inside unit gate job must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "      - name: Require every unit shard to succeed\n",
+      "      - uses: cogni-dao/node-template/.github/actions/node-ci@main\n      - name: Require every unit shard to succeed\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate must not invoke node-ci directly/,
+  },
 ];
 
 let failed = 0;

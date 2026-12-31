@@ -305,16 +305,35 @@ function isCompleteShardPartition(shards) {
   return seen.size === total;
 }
 
+function stripShellComments(run) {
+  return run
+    .split("\n")
+    .map((line) => {
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === "\\" && !inSingle) {
+          i += 1;
+          continue;
+        }
+        if (ch === "'" && !inDouble) inSingle = !inSingle;
+        else if (ch === '"' && !inSingle) inDouble = !inDouble;
+        else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .join("\n");
+}
+
 function hasFailClosedIfBlock(run, conditionPattern) {
   const ifBlocks = [...run.matchAll(/\bif\b([\s\S]*?)\bthen\b([\s\S]*?)\bfi\b/g)];
   for (const [, cond, body] of ifBlocks) {
-    if (/\belse\b|\belif\b/.test(body) || cond.includes("&&")) continue;
+    if (/\bif\b|\belse\b|\belif\b/.test(body) || cond.includes("&&")) continue;
     if (!conditionPattern.test(cond)) continue;
-    if (
-      /\bexit\s+[1-9][0-9]*\b/.test(body) &&
-      !/\bexit\s+0\b/.test(body) &&
-      !/\|\|\s*true\b/.test(body)
-    ) {
+    if (/(?:^|[;\n])\s*exit\s+[1-9][0-9]*\s*(?:$|[;\n])/m.test(body)) {
       return true;
     }
   }
@@ -324,18 +343,19 @@ function hasFailClosedIfBlock(run, conditionPattern) {
 function stepChecksDepResult(step, dep) {
   if (!step || typeof step.run !== "string") return false;
   if (Object.hasOwn(step, "if") || Object.hasOwn(step, "continue-on-error")) return false;
-  const run = step.run;
-  if (/\|\|\s*true\b/.test(run)) return false;
+  const cleaned = stripShellComments(step.run);
+  if (/\|\|\s*true\b/.test(cleaned)) return false;
+  if (/(?:^|[;\n])\s*exit(?:\s+0)?\s*(?:$|[;\n])/m.test(cleaned)) return false;
   const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const directPattern = new RegExp(
     `["']?\\$\\{\\{\\s*needs\\.${escapedDep}\\.result\\s*\\}\\}["']?\\s*!=\\s*["']?success["']?`
   );
-  if (hasFailClosedIfBlock(run, directPattern)) return true;
+  if (hasFailClosedIfBlock(cleaned, directPattern)) return true;
   const envExpr = `\${{ needs.${dep}.result }}`;
   for (const [key, value] of Object.entries(step.env ?? {})) {
     if (String(value ?? "").replace(/\s+/g, " ").trim() !== envExpr) continue;
     const envPattern = new RegExp(`["']?\\$${key}["']?\\s*!=\\s*["']?success["']?`);
-    if (hasFailClosedIfBlock(run, envPattern)) return true;
+    if (hasFailClosedIfBlock(cleaned, envPattern)) return true;
   }
   return false;
 }
@@ -446,6 +466,9 @@ function validateShardedGateJob(lane, job) {
   }
   if (job?.strategy?.matrix !== undefined) {
     fail(CI_WORKFLOW_PATH, `jobs.${lane} must not use strategy.matrix directly`);
+  }
+  if (jobActionSteps(job).length > 0) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must not invoke node-ci directly`);
   }
   const condition = Object.hasOwn(job, "if") ? String(job.if).replace(/\s+/g, " ").trim() : "";
   if (condition !== "always()") {
