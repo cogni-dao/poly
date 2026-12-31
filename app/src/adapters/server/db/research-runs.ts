@@ -71,6 +71,7 @@ const RESERVED_SUMMARY_KEYS = new Set([
 	"_summaryTruncated",
 	"_length",
 ]);
+const EXCLUDED_SUMMARY_KEYS = new Set(["args", "stdoutTail", "stderrTail"]);
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface ResearchRunRowInput {
@@ -284,9 +285,8 @@ export function sanitizeJsonForPg(value: unknown, depth = 0): unknown {
 	if (typeof value === "object") {
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(value)) {
-			if (FORBIDDEN_JSON_KEYS.has(k)) continue;
 			const safeKey = stripPgUnsafeChars(k);
-			if (safeKey.length === 0) continue;
+			if (safeKey.length === 0 || FORBIDDEN_JSON_KEYS.has(safeKey)) continue;
 			out[safeKey] = sanitizeJsonForPg(v, depth + 1);
 		}
 		return out;
@@ -364,18 +364,30 @@ export function extractCompactResearchSummary(
 		};
 	}
 
-	const keys = Object.keys(scrubbed).filter(
-		(k) => !FORBIDDEN_JSON_KEYS.has(k) && !RESERVED_SUMMARY_KEYS.has(k),
-	);
-	const topKeys = keys
+	const sanitizeKey = (k: string): string =>
+		stripPgUnsafeChars(
+			sliceCodePoints(stripControlChars(k), MAX_SUMMARY_KEY_CODEPOINTS),
+		);
+	const sanitizedEntries: Array<readonly [string, unknown]> = [];
+	const seenKeys = new Set<string>();
+	for (const [rawKey, rawVal] of Object.entries(scrubbed)) {
+		const safeKey = sanitizeKey(rawKey);
+		if (
+			safeKey.length === 0 ||
+			FORBIDDEN_JSON_KEYS.has(safeKey) ||
+			RESERVED_SUMMARY_KEYS.has(safeKey) ||
+			EXCLUDED_SUMMARY_KEYS.has(safeKey) ||
+			seenKeys.has(safeKey)
+		) {
+			continue;
+		}
+		seenKeys.add(safeKey);
+		sanitizedEntries.push([safeKey, rawVal]);
+	}
+	const topKeys = sanitizedEntries
 		.slice(0, MAX_SUMMARY_TOP_KEYS)
-		.map((k) =>
-			stripPgUnsafeChars(
-				sliceCodePoints(stripControlChars(k), MAX_SUMMARY_KEY_CODEPOINTS),
-			),
-		)
-		.filter((k) => k.length > 0);
-	let truncated = keys.length > MAX_SUMMARY_TOP_KEYS;
+		.map(([k]) => k);
+	let truncated = sanitizedEntries.length > MAX_SUMMARY_TOP_KEYS;
 
 	const base: Record<string, unknown> = {};
 	const withReserved = (
@@ -388,34 +400,30 @@ export function extractCompactResearchSummary(
 		_summaryTruncated: isTruncated,
 	});
 
-	for (const key of keys) {
-		const val = scrubbed[key];
-		const safeKey = stripPgUnsafeChars(
-			sliceCodePoints(stripControlChars(key), MAX_SUMMARY_KEY_CODEPOINTS),
-		);
-		if (safeKey.length === 0) continue;
-
+	for (const [safeKey, val] of sanitizedEntries) {
 		let entryVal: unknown;
-		if (key === "summary" && isPlainObject(val)) {
+		if (safeKey === "summary" && isPlainObject(val)) {
 			const sub: Record<string, unknown> = {};
 			for (const [sk, sv] of Object.entries(val)) {
-				if (FORBIDDEN_JSON_KEYS.has(sk)) continue;
+				const safeSubKey = sanitizeKey(sk);
+				if (
+					safeSubKey.length === 0 ||
+					FORBIDDEN_JSON_KEYS.has(safeSubKey) ||
+					EXCLUDED_SUMMARY_KEYS.has(safeSubKey)
+				) {
+					continue;
+				}
 				const scalar = sanitizeSummaryScalar(sv);
 				if (scalar !== undefined) {
-					const safeSubKey = stripPgUnsafeChars(
-						sliceCodePoints(stripControlChars(sk), MAX_SUMMARY_KEY_CODEPOINTS),
-					);
-					if (safeSubKey.length > 0) {
-						if (
-							Buffer.byteLength(
-								JSON.stringify({ ...sub, [safeSubKey]: scalar }),
-								"utf8",
-							) <= 3_000
-						) {
-							sub[safeSubKey] = scalar;
-						} else {
-							truncated = true;
-						}
+					if (
+						Buffer.byteLength(
+							JSON.stringify({ ...sub, [safeSubKey]: scalar }),
+							"utf8",
+						) <= 3_000
+					) {
+						sub[safeSubKey] = scalar;
+					} else {
+						truncated = true;
 					}
 				} else {
 					truncated = true;

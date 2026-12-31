@@ -28,6 +28,8 @@ import {
 	ResearchStartInputSchema,
 	ResearchStartResponseSchema,
 } from "@/features/backtest/research-contract";
+import { failureFields } from "@/shared/observability/db-error-fields";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -117,10 +119,12 @@ export const GET = wrapRouteHandlerWithLogging(
 				...(vertical !== undefined ? { vertical } : {}),
 			});
 		} catch (err) {
+			const fields = failureFields(err);
 			ctx.log.warn(
 				{
-					event: "poly.research.history_db_unavailable",
-					error: err instanceof Error ? err.message : "unknown_error",
+					event: EVENT_NAMES.POLY_RESEARCH_PERSIST_FAILED,
+					stage: "history_list",
+					error_code: fields.errorCode ?? fields.errorName,
 				},
 				"falling back to sandbox-only research run list",
 			);

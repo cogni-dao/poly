@@ -26,6 +26,8 @@ import {
 	projectResearchResultPath,
 	ResearchStatusResponseSchema,
 } from "@/features/backtest/research-contract";
+import { failureFields } from "@/shared/observability/db-error-fields";
+import { EVENT_NAMES } from "@/shared/observability/events";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -136,11 +138,13 @@ export const GET = wrapRouteHandlerWithLogging<{
 						);
 					}
 				} catch (err) {
+					const fields = failureFields(err);
 					ctx.log.warn(
 						{
-							event: "poly.research.evicted_db_unavailable",
+							event: EVENT_NAMES.POLY_RESEARCH_PERSIST_FAILED,
+							stage: "evicted_read",
 							runId: runIdParsed.data,
-							error: err instanceof Error ? err.message : String(err),
+							error_code: fields.errorCode ?? fields.errorName,
 						},
 						"Persisted research lookup unavailable; falling back to sandbox 404",
 					);

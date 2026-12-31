@@ -170,6 +170,7 @@ describe("research-runs sanitization & compaction", () => {
 		}
 		const cleaned = sanitizeJsonForPg({
 			"bad\u0000key": "hi\uD800!",
+			"\u0000__proto__": { polluted: true },
 			nan: Number.NaN,
 			inf: Number.POSITIVE_INFINITY,
 			ninf: Number.NEGATIVE_INFINITY,
@@ -234,7 +235,12 @@ describe("research-runs sanitization & compaction", () => {
 			_summaryTruncated: false,
 		});
 
-		const wideSummary: Record<string, unknown> = {};
+		const wideSummary: Record<string, unknown> = {
+			args: "sub-secret",
+			stdoutTail: "sub-raw",
+			stderrTail: "sub-raw",
+			"\nconstructor": "evil",
+		};
 		for (let i = 0; i < 60; i += 1) {
 			wideSummary[`k${i}`] = "v".repeat(120);
 		}
@@ -242,8 +248,10 @@ describe("research-runs sanitization & compaction", () => {
 			_resultType: "spoofed",
 			_topKeys: ["spoof"],
 			_summaryTruncated: false,
+			"\n__proto__": "evil",
+			"\u0000constructor": "evil",
 			verdict: "PASS",
-			args: ["secret"],
+			args: "secret",
 			stdoutTail: "raw",
 			stderrTail: "raw",
 			nestedArr: [1, 2],
@@ -254,12 +262,26 @@ describe("research-runs sanitization & compaction", () => {
 		expect(obj._summaryTruncated).toBe(true);
 		expect(Array.isArray(obj._topKeys)).toBe(true);
 		expect(obj._topKeys).not.toContain("_resultType");
+		expect(obj._topKeys).not.toContain("args");
+		expect(obj._topKeys).not.toContain("stdoutTail");
+		expect(obj._topKeys).not.toContain("stderrTail");
+		expect(obj._topKeys).not.toContain("__proto__");
+		expect(obj._topKeys).not.toContain("constructor");
+		expect(obj).not.toHaveProperty("args");
+		expect(obj).not.toHaveProperty("stdoutTail");
+		expect(obj).not.toHaveProperty("stderrTail");
+		expect(Object.hasOwn(obj, "__proto__")).toBe(false);
+		expect(Object.hasOwn(obj, "constructor")).toBe(false);
 		expect(obj.verdict).toBe("PASS");
 		expect(Buffer.byteLength(JSON.stringify(obj), "utf8")).toBeLessThanOrEqual(
 			6_000,
 		);
 		const summarySub = obj.summary as Record<string, unknown>;
 		expect(Object.keys(summarySub).length).toBeGreaterThan(0);
+		expect(summarySub).not.toHaveProperty("args");
+		expect(summarySub).not.toHaveProperty("stdoutTail");
+		expect(summarySub).not.toHaveProperty("stderrTail");
+		expect(Object.hasOwn(summarySub, "constructor")).toBe(false);
 		expect(
 			Buffer.byteLength(JSON.stringify(summarySub), "utf8"),
 		).toBeLessThanOrEqual(3_000);
