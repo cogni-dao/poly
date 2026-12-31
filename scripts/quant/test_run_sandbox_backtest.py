@@ -3099,6 +3099,153 @@ class TestRunSandboxBacktest(unittest.TestCase):
                     self.assertEqual(summary["catalogArms"][0]["frameCancelsSent"], 4)
                     self.assertEqual(summary["catalogArms"][0]["frameCancelsRaced"], 1)
 
+    def test_catalog_quant_metrics_and_cscv_pbo_allowlist(self) -> None:
+        bash_bin = shutil.which("bash")
+        jq_bin = shutil.which("jq")
+        py_bin = shutil.which("python3")
+        if bash_bin is None or jq_bin is None or py_bin is None:
+            self.skipTest("bash, jq, or python3 unavailable")
+        valid_qm = {
+            "eventCount": 8,
+            "orderUsed": "settled_at_ms",
+            "sharpePerEvent": 0.5,
+            "deflatedSharpe": {"dsr": 0.62, "sr": 0.5, "sr0": 0.25, "skew": -0.2, "kurt": 2.9},
+            "sortinoPerEvent": 0.8,
+            "maxDrawdownUsdc": 2.5,
+            "calmarRatio": 3.0,
+            "profitFactor": 2.1,
+            "quarterKellyFraction": 0.1,
+            "fiveTermMarkoutCents": {
+                "n": 8,
+                "t1HalfSpreadCents": 1.0,
+                "t2IncentivesCents": 0.0,
+                "t3InstantToxicityCents": 0.5,
+                "t4MacroDriftCents": 49.0,
+                "t5FeesSlipCents": -0.2,
+                "m60Cents": 1.5,
+                "netPerShareCents": 50.3,
+                "maxIdentityErrorCents": 1e-12,
+            },
+        }
+        valid_pbo = {"pbo": 0.0, "nBlocks": 8, "nCombos": 70, "nStrategies": 2, "medianOosLogit": 1.2}
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for case, pbo_in, qm_in, expect_arms_null, expect_pbo in (
+                ("valid", valid_pbo, valid_qm, False, valid_pbo),
+                ("bad_pbo_ignored", {"pbo": 0.5, "nBlocks": 7, "nCombos": 0, "nStrategies": 2, "medianOosLogit": None}, None, False, None),
+                ("bad_qm_rejects", valid_pbo, {**valid_qm, "quarterKellyFraction": 0.9}, True, None),
+            ):
+                repo = tmp / f"repo-{case}"
+                (repo / "scripts" / "quant").mkdir(parents=True)
+                (repo / "app").mkdir(parents=True)
+                (repo / "sidecars" / "paper-trader").mkdir(parents=True)
+                shutil.copy2(RUNNER, repo / "scripts" / "quant" / "run-sandbox-backtest.sh")
+                shutil.copy2(RUNNER.parent / "sandbox_patch_guard.py", repo / "scripts" / "quant" / "sandbox_patch_guard.py")
+                (repo / "app" / "package.json").write_text('{"dependencies":{"zod":"^4.1.12"}}')
+                (repo / "package.json").write_text('{"devDependencies":{"tsx":"^4.20.6"}}')
+                (repo / "sidecars" / "paper-trader" / "replay_tape.py").write_text("# stub\n")
+                (repo / "scripts" / "quant" / "catalog_replay_meta.py").write_text("# stub\n")
+                (repo / "scripts" / "quant" / "catalog-replay.ts").write_text("// stub\n")
+                (repo / "scripts" / "quant" / "planner-replay.ts").write_text("// stub\n")
+                subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+                cache = tmp / f"cache-{case}"
+                bt = tmp / f"bt-{case}"
+                run_dir = bt / "runs" / "88888888-3333-4333-8333-333333333388"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                proc = run_dir / "fake_proc"
+                proc.mkdir(parents=True, exist_ok=True)
+                (run_dir / "request.json").write_text(json.dumps({"runId": "88888888-3333-4333-8333-333333333388", "replayEngine": "catalog", "skipParity": True}))
+                (cache / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+                (cache / "venv" / ".deps-nautilus-1.231.0-v2").write_text("")
+                (cache / "node" / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+                (cache / "node" / ".deps-zod-4.1.12-tsx-4.20.6-v1").write_text("")
+                uv = run_dir / "fake_uv.py"
+                uv.write_text(
+                    "import http.server, sys\n"
+                    "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        self.send_response(200 if self.path == '/readyz' else 404); self.end_headers(); self.wfile.write(b'ok')\n"
+                    "    def log_message(self, *a): pass\n"
+                    "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+                )
+                py = cache / "venv" / "bin" / "python"
+                py.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then echo 1.231.0; exit 0; fi\n"
+                    f"if [ \"${{1:-}}\" = \"-m\" ] && [ \"${{2:-}}\" = \"uvicorn\" ]; then exec '{sys.executable}' '{uv}' \"${{@:3}}\"; fi\n"
+                    "if [ \"${1:-}\" = \"-I\" ]; then shift; fi\n"
+                    "script=\"$1\"; shift\n"
+                    "case \"$script\" in\n"
+                    "  *sandbox_tape_sync.py) echo '{\"roots\":[{\"root\":\"preview/b1\",\"bootId\":\"b1\",\"path\":\"/t/b1\",\"manifestDigest\":\"d1\",\"objects\":1,\"bytes\":10,\"newest\":\"2026-12-24T00:00:00Z\"}],\"selectedBytes\":10,\"selectedObjects\":1,\"reusedObjects\":0,\"downloadedObjects\":1,\"evictedRoots\":0,\"cacheBytes\":10}' ;;\n"
+                    "  *catalog_replay_meta.py)\n"
+                    "    out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                    "    printf '{\"startMs\":1,\"endMs\":2,\"markets\":[]}' > \"$out\" ;;\n"
+                    "  *sandbox_backtest_cache.py) echo '{\"status\":\"skipped_requested\",\"bootsToRun\":[],\"cacheHits\":0,\"bootsChecked\":1}' ;;\n"
+                    "  *) exit 0 ;;\n"
+                    "esac\n"
+                )
+                py.chmod(0o755)
+                payload = json.dumps({
+                    "schemaVersion": 1,
+                    "cscvPbo": pbo_in,
+                    "arms": [{
+                        "spec": "R",
+                        "hash": "h0",
+                        "fillsCount": 0,
+                        "marketsWithFills": 0,
+                        "settledMarkets": 0,
+                        "totalMarkets": 0,
+                        "unsettledMarkets": 0,
+                        "settledNetUsdc": 0,
+                        "markout60sMeanCents": None,
+                        "markout300sMeanCents": None,
+                        "feesUsdc": 0,
+                        "makerRebateUsdc": 0,
+                        "quantMetrics": qm_in,
+                    }],
+                })
+                tsx = cache / "node" / "node_modules" / ".bin" / "tsx"
+                tsx.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "out=\"\"; args=(\"$@\"); for ((i=0; i<${#args[@]}; i++)); do if [ \"${args[$i]}\" = \"--json-out\" ]; then out=\"${args[$((i+1))]}\"; fi; done\n"
+                    f"cat <<'EOF' > \"$out\"\n{payload}\nEOF\n"
+                    "echo 'catalog health: bootChanges 0, tapeGaps 0, feedGapUnknownEvents 0, readErrors 0, instrumentUpdates 0, bookResets 0, stateLostEvents 0, accountFaults 0, placeRefused 0 {}'\n"
+                )
+                tsx.chmod(0o755)
+                res = subprocess.run(
+                    [bash_bin, str(repo / "scripts" / "quant" / "run-sandbox-backtest.sh"), str(run_dir / "request.json")],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "BACKTEST_ROOT": str(bt),
+                        "BACKTEST_CACHE_DIR": str(cache),
+                        "BACKTEST_PROC_ROOT": str(proc),
+                        "POLY_TAPE_S3_ENDPOINT": "https://example.invalid",
+                        "POLY_TAPE_S3_BUCKET": "bucket",
+                        "POLY_TAPE_S3_READ_KEY_ID": "secret-key",
+                        "POLY_TAPE_S3_READ_SECRET": "secret-val",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"{case}: {res.stderr}")
+                summary = json.loads((run_dir / "summary.json").read_text())
+                if expect_pbo is None:
+                    self.assertNotIn("cscvPbo", summary, msg=case)
+                else:
+                    self.assertEqual(summary.get("cscvPbo"), expect_pbo, msg=case)
+                if expect_arms_null:
+                    self.assertIsNone(summary.get("catalogArms"), msg=case)
+                    self.assertIn("invalid_arm_quant_metrics", res.stderr, msg=case)
+                elif case == "valid":
+                    self.assertEqual(summary["catalogArms"][0]["quantMetrics"], valid_qm)
+
     def test_sandbox_bundle_candidate_market_features_boundaries(self) -> None:
         node_bin = shutil.which("node")
         tsx_bin = shutil.which("tsx")

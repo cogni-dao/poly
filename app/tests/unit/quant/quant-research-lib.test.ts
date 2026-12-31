@@ -123,6 +123,13 @@ describe("scripts/quant/lib/stats", () => {
 			skew: null,
 			kurt: null,
 		});
+		expect(deflatedSharpeRatio([0.2, 0.2, 0.2, 0.2, 0.2], 2)).toEqual({
+			dsr: null,
+			sr: null,
+			sr0: null,
+			skew: null,
+			kurt: null,
+		});
 
 		const stratA = Array.from({ length: 16 }, () => 0.1);
 		const stratB = Array.from({ length: 16 }, () => -0.1);
@@ -355,6 +362,14 @@ describe("scripts/quant/lib/sim-fills", () => {
 				readFileSync(path.join(REPO_ROOT, "scripts/quant/lib", f)),
 			);
 		}
+		const featuresBtDir = path.join(repo, "app/src/features/backtest");
+		mkdirSync(featuresBtDir, { recursive: true });
+		writeFileSync(
+			path.join(featuresBtDir, "quant-metrics.ts"),
+			readFileSync(
+				path.join(REPO_ROOT, "app/src/features/backtest/quant-metrics.ts"),
+			),
+		);
 		writeFileSync(
 			path.join(repo, "scripts/quant/__inline_research__.ts"),
 			`import { writeFileSync } from "node:fs";

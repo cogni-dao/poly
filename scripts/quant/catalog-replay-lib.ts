@@ -88,6 +88,13 @@ import {
 	selectRewardsSeedsAtVersion,
 } from "../../app/src/features/algorithms/selectors";
 import {
+	computeCscvPbo,
+	computeEventQuantMetrics,
+	type FiveTermMarkoutFillInput,
+	type PboResult,
+	type QuantEvaluationMetrics,
+} from "../../app/src/features/backtest/quant-metrics";
+import {
 	createStreamingFeatureEngine,
 	type StreamingBookObservation,
 	type StreamingExternalFairObservation,
@@ -1223,6 +1230,8 @@ export interface CatalogArmResult {
 	/** Optional sub-cycle eager frame-cancel telemetry (omitted when zero). */
 	readonly frameCancelsSent?: number;
 	readonly frameCancelsRaced?: number;
+	/** Standardized event-grouped quant metrics (task.1791071450). */
+	readonly quantMetrics?: QuantEvaluationMetrics | null;
 }
 
 export interface CatalogHealthDetails {
@@ -1246,6 +1255,8 @@ export interface CatalogReplayReport {
 	readonly healthDetails?: CatalogHealthDetails;
 	readonly shardStartingBalanceUsdc?: number;
 	readonly executionModel?: CatalogExecutionModel;
+	/** Run-level cross-arm CSCV Probability of Backtest Overfitting (task.1791071450). */
+	readonly cscvPbo?: PboResult | null;
 	readonly arms: readonly CatalogArmResult[];
 }
 
@@ -1530,6 +1541,92 @@ export function computeShardStartingBalanceUsdc(args: {
 		);
 	}
 	return mine / 100;
+}
+
+function attachCatalogQuantMetrics(arms: readonly CatalogArmResult[]): {
+	readonly arms: CatalogArmResult[];
+	readonly cscvPbo: PboResult | null;
+} {
+	const trials = Math.max(1, arms.length);
+	const settledByArm: Map<string, EventNet>[] = [];
+	const updatedArms = arms.map((arm) => {
+		const fullySettled = arm.eventNets.filter(
+			(ev) =>
+				ev.markets > 0 &&
+				ev.settledMarkets === ev.markets &&
+				Number.isFinite(ev.net),
+		);
+		const evMap = new Map<string, EventNet>();
+		for (const ev of fullySettled) evMap.set(ev.eventSlug, ev);
+		settledByArm.push(evMap);
+
+		const marketByCond = new Map<string, CatalogMarketResult>();
+		for (const m of arm.result.markets) {
+			marketByCond.set(m.conditionId.toLowerCase(), m);
+		}
+		const fillInputs: FiveTermMarkoutFillInput[] = arm.result.fills.map((f) => {
+			const m = marketByCond.get(f.conditionId.toLowerCase());
+			const settlementOutcome: 0 | 1 | null =
+				m?.settled && m.winnerTokenId !== null
+					? f.tokenId === m.winnerTokenId
+						? 1
+						: 0
+					: null;
+			const side: 1 | -1 | null =
+				f.side === "BUY" ? 1 : f.side === "SELL" ? -1 : null;
+			return {
+				side,
+				midAtDecision: f.midAtDecision ?? null,
+				fillPrice: f.price,
+				midAt60s: f.midAt60s ?? null,
+				settlementOutcome,
+				feePerShare: f.feePerShare ?? null,
+			};
+		});
+
+		const quantMetrics = computeEventQuantMetrics({
+			events: fullySettled.map((ev) => ({
+				eventKey: ev.eventSlug,
+				netUsdc: ev.net,
+				costUsdc: ev.costUsdc ?? null,
+				settledAtMs: ev.endedAtMs ?? null,
+			})),
+			trialCount: trials,
+			fills: fillInputs,
+		});
+		return { ...arm, quantMetrics };
+	});
+
+	let cscvPbo: PboResult | null = null;
+	if (updatedArms.length >= 2 && settledByArm.length >= 2) {
+		const firstMap = settledByArm[0] as Map<string, EventNet>;
+		const commonSlugs = [...firstMap.keys()].filter((slug) =>
+			settledByArm.every((mp) => mp.has(slug)),
+		);
+		if (commonSlugs.length >= 8) {
+			const allTimestamped = commonSlugs.every((slug) =>
+				settledByArm.every((mp) => {
+					const ts = mp.get(slug)?.endedAtMs;
+					return typeof ts === "number" && Number.isFinite(ts);
+				}),
+			);
+			const orderedSlugs = [...commonSlugs].sort((a, b) => {
+				if (allTimestamped) {
+					const ta = firstMap.get(a)?.endedAtMs as number;
+					const tb = firstMap.get(b)?.endedAtMs as number;
+					if (ta !== tb) return ta - tb;
+				}
+				return cmpStr(a, b);
+			});
+			const matrix = settledByArm.map((mp) =>
+				orderedSlugs.map((slug) => (mp.get(slug) as EventNet).net),
+			);
+			const res = computeCscvPbo(matrix, 8);
+			cscvPbo = res.pbo === null ? null : res;
+		}
+	}
+
+	return { arms: updatedArms, cscvPbo };
 }
 
 export function mergeCatalogReplayReports(
@@ -2132,6 +2229,7 @@ export function mergeCatalogReplayReports(
 		...(gammaRefreshErrors !== undefined ? { gammaRefreshErrors } : {}),
 	};
 
+	const withQuant = attachCatalogQuantMetrics(mergedArms);
 	return {
 		banner: REPLAY_CHOOSES_NEVER_JUDGES,
 		startMs: Math.min(...shards.map((s) => s.startMs)),
@@ -2141,7 +2239,8 @@ export function mergeCatalogReplayReports(
 		health,
 		shardStartingBalanceUsdc: totalStartBal,
 		...(mergedExecutionModel ? { executionModel: mergedExecutionModel } : {}),
-		arms: mergedArms,
+		cscvPbo: withQuant.cscvPbo,
+		arms: withQuant.arms,
 	};
 }
 
@@ -2186,6 +2285,8 @@ interface RawFill {
 	shares: number;
 	queueAheadAtPlacement: number;
 	side?: "BUY" | "SELL";
+	midAtDecision?: number | null;
+	feePerShare?: number | null;
 }
 
 interface MarketMergeTotals {
@@ -2998,6 +3099,7 @@ export async function runCatalogReplay(
 	const featureTracker: CatalogStreamingFeatureTracker | null =
 		needsStreamingFeatures ? createCatalogStreamingFeatureTracker() : null;
 	const placementQueueByOrder = new Map<string, number>();
+	const placementMidByOrder = new Map<string, number | null>();
 	const prof = {
 		advanceCalls: 0,
 		advanceHttpMs: 0,
@@ -3220,6 +3322,7 @@ export async function runCatalogReplay(
 				}
 				// Do NOT bump arm.lastFillAt on SELL fills (keeps BUY filled-leg pause scoped to BUYs).
 				const fillPx = addAmount > 0 ? addAmount / addShares : fallbackPrice;
+				const feePerShare = Number.isFinite(dFees) ? dFees / addShares : null;
 				arm.fills.push({
 					t: tMs,
 					conditionId: info.market.conditionId,
@@ -3228,6 +3331,8 @@ export async function runCatalogReplay(
 					shares: addShares,
 					queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
 					side: "SELL",
+					midAtDecision: placementMidByOrder.get(k) ?? null,
+					feePerShare,
 				});
 			}
 		} else {
@@ -3243,6 +3348,7 @@ export async function runCatalogReplay(
 					arm.takerFillsCount += 1;
 				}
 				const fillPx = addAmount > 0 ? addAmount / addShares : fallbackPrice;
+				const feePerShare = Number.isFinite(dFees) ? dFees / addShares : null;
 				arm.fills.push({
 					t: tMs,
 					conditionId: info.market.conditionId,
@@ -3250,6 +3356,9 @@ export async function runCatalogReplay(
 					price: fillPx,
 					shares: addShares,
 					queueAheadAtPlacement: placementQueueByOrder.get(k) ?? Number.NaN,
+					side: "BUY",
+					midAtDecision: placementMidByOrder.get(k) ?? null,
+					feePerShare,
 				});
 			}
 		}
@@ -4747,6 +4856,7 @@ export async function runCatalogReplay(
 		const ok = `${genPrefix}:${receipt.order_id}`;
 		arm.takerOrders.add(ok);
 		placementQueueByOrder.set(ok, Number.NaN);
+		placementMidByOrder.set(ok, null);
 		const filledShares = Number(
 			receipt.total_shares ?? receipt.attributes.sizeMatched ?? 0,
 		);
@@ -4802,6 +4912,22 @@ export async function runCatalogReplay(
 			);
 		}
 		return side;
+	};
+
+	const computeBookMid = (
+		tokBook: CatalogBookSnapshot | undefined,
+	): number | null => {
+		if (
+			!tokBook ||
+			tokBook.bid === null ||
+			tokBook.ask === null ||
+			!Number.isFinite(tokBook.bid) ||
+			!Number.isFinite(tokBook.ask) ||
+			tokBook.bid >= tokBook.ask
+		) {
+			return null;
+		}
+		return (tokBook.bid + tokBook.ask) / 2;
 	};
 
 	const computeQueueAtPlacement = (
@@ -5793,6 +5919,7 @@ export async function runCatalogReplay(
 			limitPrice: number;
 			shares: number;
 			queueAtPlacement: number;
+			midAtDecision: number | null;
 			fairAtPlacement: number | null;
 			gameKey: string;
 			req: PlaceMakerRequest;
@@ -5816,6 +5943,7 @@ export async function runCatalogReplay(
 				side,
 				item.intent.limitPrice,
 			);
+			const midAtDecision = computeBookMid(tokBook);
 			const outcome =
 				tokenMeta.get(item.intent.tokenId)?.tapeOutcome ||
 				item.intent.outcome ||
@@ -5828,6 +5956,7 @@ export async function runCatalogReplay(
 				limitPrice: item.intent.limitPrice,
 				shares: item.intent.shares,
 				queueAtPlacement,
+				midAtDecision,
 				fairAtPlacement:
 					item.fairA === null
 						? null
@@ -5870,6 +5999,10 @@ export async function runCatalogReplay(
 			placementQueueByOrder.set(
 				`${genPrefix}:${receipt.order_id}`,
 				metaItem.queueAtPlacement,
+			);
+			placementMidByOrder.set(
+				`${genPrefix}:${receipt.order_id}`,
+				metaItem.midAtDecision,
 			);
 			if (receipt.status === "open" || receipt.status === "partial") {
 				const orig = Number(receipt.attributes.originalSize ?? metaItem.shares);
@@ -7372,26 +7505,39 @@ export async function runCatalogReplay(
 	}
 
 	const armResults: CatalogArmResult[] = arms.map((arm) => {
-		const filled: ReplayFill[] = arm.fills.map((f) => ({
-			t: f.t,
-			conditionId: f.conditionId,
-			tokenId: f.tokenId,
-			price: f.price,
-			shares: f.shares,
-			queueAheadAtPlacement: f.queueAheadAtPlacement,
-			markoutCents: options.markoutsMs.map((h) => {
-				if (f.t + h > lastNowMs) return null;
-				const hit = lastAtOrBefore(
-					midsByToken.get(f.tokenId) as { t: number; m: number | null }[],
-					f.t + h,
-				);
-				return hit === null || hit.m === null
-					? null
-					: f.side === "SELL"
-						? 100 * (f.price - hit.m)
-						: 100 * (hit.m - f.price);
-			}),
-		}));
+		const filled: ReplayFill[] = arm.fills.map((f) => {
+			const hit60 =
+				f.t + 60_000 <= lastNowMs
+					? lastAtOrBefore(
+							midsByToken.get(f.tokenId) as { t: number; m: number | null }[],
+							f.t + 60_000,
+						)
+					: null;
+			return {
+				t: f.t,
+				conditionId: f.conditionId,
+				tokenId: f.tokenId,
+				price: f.price,
+				shares: f.shares,
+				queueAheadAtPlacement: f.queueAheadAtPlacement,
+				...(f.side ? { side: f.side } : {}),
+				midAtDecision: f.midAtDecision ?? null,
+				midAt60s: hit60 === null || hit60.m === null ? null : hit60.m,
+				feePerShare: f.feePerShare ?? null,
+				markoutCents: options.markoutsMs.map((h) => {
+					if (f.t + h > lastNowMs) return null;
+					const hit = lastAtOrBefore(
+						midsByToken.get(f.tokenId) as { t: number; m: number | null }[],
+						f.t + h,
+					);
+					return hit === null || hit.m === null
+						? null
+						: f.side === "SELL"
+							? 100 * (f.price - hit.m)
+							: 100 * (hit.m - f.price);
+				}),
+			};
+		});
 
 		const idx60 = options.markoutsMs.indexOf(60_000);
 		const idx300 = options.markoutsMs.indexOf(300_000);
@@ -7532,19 +7678,36 @@ export async function runCatalogReplay(
 		};
 
 		// Group per-event nets using planner-replay-lib's eventNet().
-		const byEvent = new Map<string, MarketResult[]>();
+		const byEvent = new Map<
+			string,
+			{ mrs: MarketResult[]; metas: CatalogReplayMarketMeta[] }
+		>();
 		for (let i = 0; i < markets.length; i++) {
-			const slug = (markets[i] as CatalogReplayMarketMeta).eventSlug;
+			const metaM = markets[i] as CatalogReplayMarketMeta;
+			const slug = metaM.eventSlug;
 			const mr = marketResults[i] as MarketResult;
-			const list = byEvent.get(slug) ?? [];
-			list.push(mr);
-			byEvent.set(slug, list);
+			const entry = byEvent.get(slug) ?? { mrs: [], metas: [] };
+			entry.mrs.push(mr);
+			entry.metas.push(metaM);
+			byEvent.set(slug, entry);
 		}
 		const eventNets: EventNet[] = [...byEvent.entries()]
 			.sort(([a], [b]) => cmpStr(a, b))
-			.map(([eventSlug, mrs]) =>
-				eventNet(eventSlug, { ...result, markets: mrs }),
-			);
+			.map(([eventSlug, entry]) => {
+				const base = eventNet(eventSlug, { ...result, markets: entry.mrs });
+				const allSettledWithEnd =
+					entry.mrs.length > 0 &&
+					entry.mrs.every(
+						(mr, idx) =>
+							mr.settled &&
+							typeof entry.metas[idx]?.endedAtMs === "number" &&
+							Number.isFinite(entry.metas[idx]?.endedAtMs),
+					);
+				const endedAtMs = allSettledWithEnd
+					? Math.max(...entry.metas.map((m) => m.endedAtMs as number))
+					: null;
+				return { ...base, endedAtMs };
+			});
 
 		let rewardsFields: Partial<
 			Pick<
@@ -7757,6 +7920,7 @@ export async function runCatalogReplay(
 
 	options.onProfile?.({ ...prof });
 
+	const withQuant = attachCatalogQuantMetrics(armResults);
 	return {
 		banner: REPLAY_CHOOSES_NEVER_JUDGES,
 		startMs,
@@ -7793,6 +7957,7 @@ export async function runCatalogReplay(
 		...(healthDetails ? { healthDetails } : {}),
 		shardStartingBalanceUsdc: options.startingBalanceUsdc,
 		executionModel,
-		arms: armResults,
+		cscvPbo: withQuant.cscvPbo,
+		arms: withQuant.arms,
 	};
 }

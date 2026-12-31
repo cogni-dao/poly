@@ -430,6 +430,10 @@ export interface ReplayFill {
 	readonly queueAheadAtPlacement: number;
 	/** cents per share, mid at t+h minus fill price; null when undefined */
 	readonly markoutCents: readonly (number | null)[];
+	readonly side?: "BUY" | "SELL";
+	readonly midAtDecision?: number | null;
+	readonly midAt60s?: number | null;
+	readonly feePerShare?: number | null;
 }
 
 export interface MarketResult {
@@ -1031,6 +1035,8 @@ export interface EventNet {
 	readonly net: number;
 	readonly settledMarkets: number;
 	readonly markets: number;
+	readonly costUsdc?: number | null;
+	readonly endedAtMs?: number | null;
 }
 
 export function eventNet(eventSlug: string, r: ReplayResult): EventNet {
@@ -1040,6 +1046,7 @@ export function eventNet(eventSlug: string, r: ReplayResult): EventNet {
 		settledMarkets: r.markets.filter((m) => m.settled).length,
 		markets: r.markets.length,
 		fills: r.markets.reduce((a, m) => a + m.fills, 0),
+		costUsdc: r.markets.reduce((a, m) => a + m.costUsdc, 0),
 	};
 }
 

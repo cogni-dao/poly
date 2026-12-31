@@ -946,4 +946,109 @@ describe("replayEngine and catalogHealth contract (task.1791071270, task.1791071
 			}).success,
 		).toBe(false);
 	});
+
+	it("accepts additive quantMetrics on arm summary, cscvPbo on summary only, and legacy payloads", () => {
+		const validQm = {
+			eventCount: 10,
+			orderUsed: "settled_at_ms" as const,
+			sharpePerEvent: 0.42,
+			deflatedSharpe: { dsr: 0.71, sr: 0.42, sr0: 0.2, skew: -0.3, kurt: 2.8 },
+			sortinoPerEvent: 0.65,
+			maxDrawdownUsdc: 3.5,
+			calmarRatio: 2.1,
+			profitFactor: 1.9,
+			quarterKellyFraction: 0.12,
+			fiveTermMarkoutCents: {
+				n: 4,
+				t1HalfSpreadCents: 1.0,
+				t2IncentivesCents: 0,
+				t3InstantToxicityCents: -0.5,
+				t4MacroDriftCents: 2.5,
+				t5FeesSlipCents: -0.1,
+				m60Cents: 0.5,
+				netPerShareCents: 2.9,
+				maxIdentityErrorCents: 1e-12,
+			},
+		};
+		const baseArm = {
+			spec: "R",
+			hash: "a".repeat(64),
+			fillsCount: 4,
+			marketsWithFills: 2,
+			settledMarkets: 2,
+			totalMarkets: 2,
+			settledNetUsdc: 5,
+			unsettledMarkets: 0,
+			markout60sMeanCents: 0.5,
+			markout300sMeanCents: null,
+			feesUsdc: 0.1,
+			makerRebateUsdc: 0,
+		};
+		expect(
+			BacktestCatalogArmSummarySchema.parse({
+				...baseArm,
+				quantMetrics: validQm,
+			}).quantMetrics,
+		).toEqual(validQm);
+		expect(
+			BacktestCatalogArmSummarySchema.parse(baseArm).quantMetrics,
+		).toBeUndefined();
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...baseArm,
+				quantMetrics: { ...validQm, quarterKellyFraction: 0.5 },
+			}).success,
+		).toBe(false);
+		expect(
+			BacktestCatalogArmSummarySchema.safeParse({
+				...baseArm,
+				quantMetrics: { ...validQm, maxDrawdownUsdc: -1 },
+			}).success,
+		).toBe(false);
+
+		const baseSummary = {
+			runId: "11111111-1111-4111-8111-111111111111",
+			status: "done" as const,
+			commitSha: "a".repeat(40),
+			envPrefix: "prod",
+			bootId: "b1",
+			sinceHours: 24,
+			config: "R",
+			versus: "R,spread=2",
+			heapMb: 1024,
+			waveMb: 128,
+			waves: 1,
+			maxWaveBytes: 100,
+			convertPeakKb: 100,
+			replayPeakKb: 100,
+			parityPeakKb: 100,
+			parityExit: 0,
+			parity: null,
+			tapeBytes: 100,
+			tapeObjects: 1,
+			roots: [],
+			plannerSummary: [],
+			durationSeconds: 10,
+			startedAt: "2026-12-30T00:00:00Z",
+			finishedAt: "2026-12-30T00:00:10Z",
+		};
+		expect(BacktestSummarySchema.parse(baseSummary).cscvPbo).toBeUndefined();
+		const validPbo = {
+			pbo: 0.25,
+			nBlocks: 8,
+			nCombos: 70,
+			nStrategies: 2,
+			medianOosLogit: 0.4,
+		};
+		expect(
+			BacktestSummarySchema.parse({ ...baseSummary, cscvPbo: validPbo })
+				.cscvPbo,
+		).toEqual(validPbo);
+		expect(
+			BacktestSummarySchema.safeParse({
+				...baseSummary,
+				cscvPbo: { ...validPbo, nBlocks: 7 },
+			}).success,
+		).toBe(false);
+	});
 });

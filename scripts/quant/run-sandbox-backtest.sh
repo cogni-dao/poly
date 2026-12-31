@@ -103,6 +103,7 @@ CATALOG_HEALTH_JSON="null"
 SIDECAR_PEAK_KB="null"
 CATALOG_ARMS_FILE="${WORK_DIR}/catalog-arms.json"
 CATALOG_EXEC_MODEL_FILE="${WORK_DIR}/catalog-execution-model.json"
+CATALOG_CSCV_PBO_FILE="${WORK_DIR}/catalog-cscv-pbo.json"
 CATALOG_DETAIL_GZ="${RUN_DIR}/catalog-detail.json.gz"
 CATALOG_FILLS_GZ="${RUN_DIR}/catalog-fills.json.gz"
 SKIP_GAMMA_REFRESH="${BACKTEST_SKIP_GAMMA_REFRESH:-0}"
@@ -1914,7 +1915,7 @@ MAX_REASON_KEYS = 64
 MAX_REASON_KEY_LEN = 64
 ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:", "external_fair_stale:")
 FORBIDDEN_REASON_KEYS = ("__proto__", "constructor", "prototype")
-path, detail_out, fills_out, exec_model_out = sys.argv[1:5]
+path, detail_out, fills_out, exec_model_out, cscv_pbo_out = sys.argv[1:6]
 def write_exec_model(val):
     try:
         with open(exec_model_out, "w", encoding="utf-8") as fh:
@@ -1922,6 +1923,105 @@ def write_exec_model(val):
             fh.write("\n")
     except Exception:
         pass
+def write_cscv_pbo(val):
+    try:
+        with open(cscv_pbo_out, "w", encoding="utf-8") as fh:
+            json.dump(val, fh)
+            fh.write("\n")
+    except Exception:
+        pass
+def parse_opt_fin(d, key, lo=None, hi=None):
+    if key not in d or d[key] is None:
+        return (True, None)
+    v = fin(d[key])
+    if v is None:
+        return (False, None)
+    if lo is not None and v < lo:
+        return (False, None)
+    if hi is not None and v > hi:
+        return (False, None)
+    return (True, v)
+def parse_cscv_pbo(raw):
+    if not isinstance(raw, dict):
+        return None
+    ok_pbo, pbo = parse_opt_fin(raw, "pbo", 0.0, 1.0)
+    nb = raw.get("nBlocks")
+    nc = nn_int(raw.get("nCombos"))
+    ns = nn_int(raw.get("nStrategies"))
+    ok_med, med = parse_opt_fin(raw, "medianOosLogit")
+    if (
+        not ok_pbo or not ok_med
+        or isinstance(nb, bool) or not isinstance(nb, int) or nb < 4 or nb > 16 or nb % 2 != 0
+        or nc is None or ns is None
+    ):
+        return None
+    return {
+        "pbo": pbo,
+        "nBlocks": nb,
+        "nCombos": nc,
+        "nStrategies": ns,
+        "medianOosLogit": med,
+    }
+def parse_quant_metrics(raw):
+    if not isinstance(raw, dict):
+        return (False, None)
+    ec = nn_int(raw.get("eventCount"))
+    ou = raw.get("orderUsed")
+    dsr_raw = raw.get("deflatedSharpe")
+    if ec is None or ou not in ("settled_at_ms", "event_key") or not isinstance(dsr_raw, dict):
+        return (False, None)
+    ok_sh, sh = parse_opt_fin(raw, "sharpePerEvent")
+    ok_so, so = parse_opt_fin(raw, "sortinoPerEvent")
+    ok_md, md = parse_opt_fin(raw, "maxDrawdownUsdc", 0.0, None)
+    ok_ca, ca = parse_opt_fin(raw, "calmarRatio")
+    ok_pf, pf = parse_opt_fin(raw, "profitFactor", 0.0, None)
+    ok_qk, qk = parse_opt_fin(raw, "quarterKellyFraction", 0.0, 0.25)
+    ok_dsr, dsr = parse_opt_fin(dsr_raw, "dsr", 0.0, 1.0)
+    ok_sr, sr = parse_opt_fin(dsr_raw, "sr")
+    ok_sr0, sr0 = parse_opt_fin(dsr_raw, "sr0")
+    ok_sk, sk = parse_opt_fin(dsr_raw, "skew")
+    ok_ku, ku = parse_opt_fin(dsr_raw, "kurt")
+    if not all((ok_sh, ok_so, ok_md, ok_ca, ok_pf, ok_qk, ok_dsr, ok_sr, ok_sr0, ok_sk, ok_ku)):
+        return (False, None)
+    ftm_raw = raw.get("fiveTermMarkoutCents")
+    ftm_clean = None
+    if ftm_raw is not None:
+        if not isinstance(ftm_raw, dict):
+            return (False, None)
+        fn = nn_int(ftm_raw.get("n"))
+        ft1 = fin(ftm_raw.get("t1HalfSpreadCents"))
+        ft2 = fin(ftm_raw.get("t2IncentivesCents"))
+        ft3 = fin(ftm_raw.get("t3InstantToxicityCents"))
+        ft4 = fin(ftm_raw.get("t4MacroDriftCents"))
+        ft5 = fin(ftm_raw.get("t5FeesSlipCents"))
+        fm60 = fin(ftm_raw.get("m60Cents"))
+        fnet = fin(ftm_raw.get("netPerShareCents"))
+        ferr = fin(ftm_raw.get("maxIdentityErrorCents"))
+        if fn is None or fn < 1 or any(x is None for x in (ft1, ft2, ft3, ft4, ft5, fm60, fnet, ferr)) or ferr < 0:
+            return (False, None)
+        ftm_clean = {
+            "n": fn,
+            "t1HalfSpreadCents": ft1,
+            "t2IncentivesCents": ft2,
+            "t3InstantToxicityCents": ft3,
+            "t4MacroDriftCents": ft4,
+            "t5FeesSlipCents": ft5,
+            "m60Cents": fm60,
+            "netPerShareCents": fnet,
+            "maxIdentityErrorCents": ferr,
+        }
+    return (True, {
+        "eventCount": ec,
+        "orderUsed": ou,
+        "sharpePerEvent": sh,
+        "deflatedSharpe": {"dsr": dsr, "sr": sr, "sr0": sr0, "skew": sk, "kurt": ku},
+        "sortinoPerEvent": so,
+        "maxDrawdownUsdc": md,
+        "calmarRatio": ca,
+        "profitFactor": pf,
+        "quarterKellyFraction": qk,
+        "fiveTermMarkoutCents": ftm_clean,
+    })
 def reject_catalog(reason):
     sys.stderr.write(f"[backtest] WARNING: catalogArms rejected ({reason})\n")
     print("null")
@@ -1969,6 +2069,7 @@ def write_gz_atomic(target, obj):
             pass
         raise
 write_exec_model(None)
+write_cscv_pbo(None)
 try:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
@@ -2010,6 +2111,7 @@ try:
                 "cancelLatencyMs": cl,
                 "frameCheckMs": fc,
             }
+    cscv_pbo = parse_cscv_pbo(data.get("cscvPbo"))
     if len(data["arms"]) > MAX_ARMS:
         reject_catalog("arms_limit_exceeded")
     out = []
@@ -2063,6 +2165,14 @@ try:
                     if cf is None:
                         reject_catalog("invalid_arm_optional_float")
                     entry[opt_fk] = cf
+        if "quantMetrics" in arm:
+            if arm["quantMetrics"] is None:
+                entry["quantMetrics"] = None
+            else:
+                qm_ok, qm_clean = parse_quant_metrics(arm["quantMetrics"])
+                if not qm_ok:
+                    reject_catalog("invalid_arm_quant_metrics")
+                entry["quantMetrics"] = qm_clean
         if "refusedByReason" in arm and arm["refusedByReason"] is not None:
             raw_reasons = arm["refusedByReason"]
             if not isinstance(raw_reasons, dict):
@@ -2228,15 +2338,18 @@ try:
         except Exception:
             pass
     write_exec_model(exec_model)
+    write_cscv_pbo(cscv_pbo)
     print(json.dumps(out))
 except Exception:
     write_exec_model(None)
+    write_cscv_pbo(None)
     sys.stderr.write("[backtest] WARNING: catalogArms rejected (parse_error)\n")
     print("null")
-' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" "$CATALOG_EXEC_MODEL_FILE" > "$CATALOG_ARMS_FILE"
+' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" "$CATALOG_EXEC_MODEL_FILE" "$CATALOG_CSCV_PBO_FILE" > "$CATALOG_ARMS_FILE"
   else
     printf 'null\n' > "$CATALOG_ARMS_FILE"
     printf 'null\n' > "$CATALOG_EXEC_MODEL_FILE"
+    printf 'null\n' > "$CATALOG_CSCV_PBO_FILE"
   fi
 
   CATALOG_HEALTH_JSON="$(python3 -I -c '
@@ -2410,6 +2523,9 @@ fi
 if [ ! -f "$CATALOG_EXEC_MODEL_FILE" ]; then
   printf 'null\n' > "$CATALOG_EXEC_MODEL_FILE"
 fi
+if [ ! -f "$CATALOG_CSCV_PBO_FILE" ]; then
+  printf 'null\n' > "$CATALOG_CSCV_PBO_FILE"
+fi
 tmp_summary="$(mktemp "${SUMMARY_FILE}.XXXXXX.tmp")"
 jq -nc \
   --arg runId "$RUN_ID" \
@@ -2427,6 +2543,7 @@ jq -nc \
   --argjson sidecarPeakKb "$SIDECAR_PEAK_KB" \
   --slurpfile catalogArms "$CATALOG_ARMS_FILE" \
   --slurpfile executionModel "$CATALOG_EXEC_MODEL_FILE" \
+  --slurpfile cscvPbo "$CATALOG_CSCV_PBO_FILE" \
   --argjson rewardsParamSourceCounts "$REWARDS_PARAM_SOURCE_COUNTS_JSON" \
   --argjson externalSignalCounts "$EXTERNAL_SIGNAL_COUNTS_JSON" \
   --argjson waves "$waves" \
@@ -2494,7 +2611,7 @@ jq -nc \
     replaySeconds: $replaySeconds,
     startedAt: $startedAt,
     finishedAt: $finishedAt
-  } + (if ($executionModel[0] // null) != null then {executionModel: $executionModel[0]} else {} end) + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end) + (if $externalSignalCounts != null then {externalSignalCounts: $externalSignalCounts} else {} end)' > "$tmp_summary"
+  } + (if ($executionModel[0] // null) != null then {executionModel: $executionModel[0]} else {} end) + (if ($cscvPbo[0] // null) != null then {cscvPbo: $cscvPbo[0]} else {} end) + (if $rewardsParamSourceCounts != null then {rewardsParamSourceCounts: $rewardsParamSourceCounts} else {} end) + (if $externalSignalCounts != null then {externalSignalCounts: $externalSignalCounts} else {} end)' > "$tmp_summary"
 mv "$tmp_summary" "$SUMMARY_FILE"
 
 write_status "done" "done"
