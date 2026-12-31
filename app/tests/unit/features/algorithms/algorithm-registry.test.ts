@@ -26,6 +26,7 @@ import { planTwoSidedQuotes } from "@/features/algorithms/market-maker/planner/p
 import { marketMakerDecisionDetail } from "@/features/algorithms/market-maker/runtime";
 import { DEFAULT_METAR_LOCK_CONFIG } from "@/features/algorithms/metar-lock";
 import { DEFAULT_REWARDS_MAKER_CONFIG } from "@/features/algorithms/rewards-maker";
+import { DEFAULT_WEATHER_PARITY_CONFIG } from "@/features/algorithms/weather-parity";
 
 const CLIENT_ORDER_ID = `0x${"1".repeat(64)}`;
 const IMPLEMENTATION_REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -109,10 +110,62 @@ function metarLockInput() {
 	};
 }
 
+function weatherParityInput() {
+	return {
+		conditionId: "condition-wp-1",
+		eventId: "event-wp-1",
+		eventSlug: "highest-temperature-in-austin-on-december-31-2026",
+		bracketLabel: "72-73°F",
+		stationIcao: "KAUS",
+		temperatureMode: "daily_high" as const,
+		unit: "F" as const,
+		bracketMinInclusive: 72,
+		bracketMaxInclusive: 73,
+		yesTokenId: "yes-wp-1",
+		noTokenId: "no-wp-1",
+		tickSize: 0.01,
+		minOrderShares: 5,
+		dayStartUtcMs: NOW - 3_600_000,
+		dayEndUtcMs: NOW + 20 * 3_600_000,
+		preLockEndUtcMs: NOW + 8 * 3_600_000,
+		referenceLadder: {
+			stationIcao: "KAUS",
+			temperatureMode: "daily_high" as const,
+			localDateIso: "2026-12-31",
+			unit: "F" as const,
+			brackets: [
+				{ lo: null, hi: 69, mid: 0.1, halfSpread: 0.01 },
+				{ lo: 70, hi: 71, mid: 0.25, halfSpread: 0.01 },
+				{ lo: 72, hi: 73, mid: 0.35, halfSpread: 0.01 },
+				{ lo: 74, hi: 75, mid: 0.2, halfSpread: 0.01 },
+				{ lo: 76, hi: null, mid: 0.1, halfSpread: 0.01 },
+			],
+			observedAtMs: NOW - 10_000,
+			receiptAtMs: NOW - 5_000,
+		},
+		heldTokenId: null,
+		heldShares: 0,
+		yesShares: 0,
+		noShares: 0,
+		nowMs: NOW,
+		acceptingOrders: true,
+		umaDisputed: false,
+		pendingReview: false,
+		yesBook: { bestBid: 0.25, bestAsk: 0.27 },
+		noBook: { bestBid: 0.73, bestAsk: 0.75 },
+		yesBookObservedAtMs: NOW - 1_000,
+		noBookObservedAtMs: NOW - 1_000,
+		openOrders: [],
+		firstEntryFilledAtMs: null,
+		slotCapacityUsd: 100,
+	};
+}
+
 function familyConfig(id: PolyAlgorithmId) {
 	if (id === "poly.market-maker.two-sided") return DEFAULT_MARKET_MAKER_CONFIG;
 	if (id === "poly.rewards-maker") return DEFAULT_REWARDS_MAKER_CONFIG;
 	if (id === "poly.metar-lock") return DEFAULT_METAR_LOCK_CONFIG;
+	if (id === "poly.weather-parity") return DEFAULT_WEATHER_PARITY_CONFIG;
 	return lateSettleConfig();
 }
 
@@ -126,12 +179,14 @@ function evaluate(id: PolyAlgorithmId) {
 					? rewardsMakerInput()
 					: id === "poly.metar-lock"
 						? metarLockInput()
-						: {
-								nowMs: NOW,
-								candidates: [],
-								committedCashUsdc: 0,
-								tailHistory: { entered: 0, toZero: 0 },
-							},
+						: id === "poly.weather-parity"
+							? weatherParityInput()
+							: {
+									nowMs: NOW,
+									candidates: [],
+									committedCashUsdc: 0,
+									tailHistory: { entered: 0, toZero: 0 },
+								},
 		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
@@ -160,6 +215,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		expect(registry).toContain('from "./late-settle/definition"');
 		expect(registry).toContain('from "./rewards-maker/definition"');
 		expect(registry).toContain('from "./metar-lock/definition"');
+		expect(registry).toContain('from "./weather-parity/definition"');
 		expect(registry).not.toContain("copy-trade");
 		expect(registry).not.toMatch(
 			/from ["'](?:@\/)?(?:adapters|bootstrap|app|features\/trading)/,
@@ -169,12 +225,13 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the four current families once", () => {
+	it("registers exactly the five current families once", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
 			"market-maker",
 			"metar-lock",
 			"rewards-maker",
+			"weather-parity",
 		]);
 		expect(Object.keys(ALGORITHM_PLUGINS).sort()).toEqual(
 			[...ALGORITHM_FAMILY_IDS].sort(),
@@ -184,6 +241,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 			"poly.market-maker.two-sided",
 			"poly.metar-lock",
 			"poly.rewards-maker",
+			"poly.weather-parity",
 		]);
 		expect(Object.keys(ALGORITHM_DEFINITIONS).sort()).toEqual(
 			[...POLY_ALGORITHM_IDS].sort(),

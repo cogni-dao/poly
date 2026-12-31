@@ -46,3 +46,9 @@ export {
 	metarLockPlugin,
 } from "./metar-lock";
 export * from "./registry";
+export {
+	DEFAULT_WEATHER_PARITY_CONFIG,
+	WEATHER_PARITY_CONTROL,
+	weatherParityDefinition,
+	weatherParityPlugin,
+} from "./weather-parity";

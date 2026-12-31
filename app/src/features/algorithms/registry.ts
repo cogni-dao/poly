@@ -48,6 +48,10 @@ import {
 	rewardsMakerDefinition,
 	rewardsMakerPlugin,
 } from "./rewards-maker/definition";
+import {
+	weatherParityDefinition,
+	weatherParityPlugin,
+} from "./weather-parity/definition";
 
 export * from "./contract";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
@@ -60,12 +64,17 @@ export {
 	RewardsMakerConfigSchema,
 	RewardsMakerInputSchema,
 } from "./rewards-maker/definition";
+export {
+	WeatherParityConfigSchema,
+	WeatherParityInputSchema,
+} from "./weather-parity/definition";
 
 export const ALGORITHM_PLUGINS = Object.freeze({
 	"market-maker": marketMakerPlugin,
 	"late-settle": lateSettlePlugin,
 	"rewards-maker": rewardsMakerPlugin,
 	"metar-lock": metarLockPlugin,
+	"weather-parity": weatherParityPlugin,
 } as const satisfies Record<AlgorithmFamilyId, AlgorithmPlugin>);
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
@@ -74,6 +83,8 @@ export const ALGORITHM_DEFINITIONS = Object.freeze({
 		marketMakerDefinition as RegisteredAlgorithmDefinition,
 	"poly.rewards-maker": rewardsMakerDefinition as RegisteredAlgorithmDefinition,
 	"poly.metar-lock": metarLockDefinition as RegisteredAlgorithmDefinition,
+	"poly.weather-parity":
+		weatherParityDefinition as RegisteredAlgorithmDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function getAlgorithmPlugin(

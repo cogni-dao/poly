@@ -18,3 +18,4 @@ export * from "./market-ranker";
 export * from "./metar-weather-ranker";
 export * from "./rewards-ranker";
 export * from "./volatility-ranker";
+export * from "./weather-parity-ranker";
