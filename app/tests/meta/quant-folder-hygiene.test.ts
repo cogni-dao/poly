@@ -9,7 +9,7 @@
  * Scope: Source-level conformance across `scripts/quant/` and `app/src/adapters/server/market-data/`.
  * Invariants:
  *   - `NO_NEW_TOP_LEVEL_QUANT_FILES`: top-level files in `scripts/quant/` are frozen to `ALLOWED_TOP_LEVEL_FILES`.
- *   - `ONLY_LIB_SUBDIR`: `scripts/quant/lib/` is the sole subdirectory; each file is `<= 1,200 LOC`, relative imports only, no probe-name prefixes.
+ *   - `ONLY_LIB_SUBDIR`: `scripts/quant/lib/` is the sole subdirectory; each file is `<= 1,200 LOC`, relative `./` (or `../../../app/src/features/`) imports only, no probe-name prefixes.
  *   - `MARKET_DATA_WIRE_OR_DELETE`: every module in `app/src/adapters/server/market-data/*.ts` has `>= 1` non-test importer in `app/src/` (or an unexpired grandfathered TTL).
  * Links: scripts/quant/AGENTS.md, scripts/quant/lib/index.ts, work/items/task.1791071439
  * @internal
@@ -160,16 +160,21 @@ describe("scripts/quant/ folder hygiene", () => {
 			}
 			const importSpecRe =
 				/(?:(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+			const featuresDirPrefix =
+				path.join(REPO_ROOT, "app/src/features") + path.sep;
 			for (const match of content.matchAll(importSpecRe)) {
 				const spec = match[1] ?? "";
 				if (spec.startsWith("@/")) {
 					violations.push(
-						`${name}: @/ alias forbidden (${spec}; use relative ./ imports)`,
+						`${name}: @/ alias forbidden (${spec}; use relative ./ or ../../../app/src/features/ imports)`,
 					);
 				} else if (spec.startsWith("../")) {
-					violations.push(
-						`${name}: parent-dir escape forbidden (${spec}; keep lib/ self-contained)`,
-					);
+					const resolved = path.resolve(QUANT_LIB_DIR, spec);
+					if (!resolved.startsWith(featuresDirPrefix)) {
+						violations.push(
+							`${name}: parent-dir escape forbidden (${spec}; only app/src/features/ or ./ allowed)`,
+						);
+					}
 				}
 			}
 		}

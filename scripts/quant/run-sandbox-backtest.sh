@@ -1931,7 +1931,9 @@ def write_cscv_pbo(val):
     except Exception:
         pass
 def parse_opt_fin(d, key, lo=None, hi=None):
-    if key not in d or d[key] is None:
+    if key not in d:
+        return (False, None)
+    if d[key] is None:
         return (True, None)
     v = fin(d[key])
     if v is None:

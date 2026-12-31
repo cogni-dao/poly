@@ -181,6 +181,15 @@ describe("sandbox_bundle_research.mjs & Node 22 --permission", () => {
 				readFileSync(path.join(REPO_ROOT, "scripts/quant/lib", libFile)),
 			);
 		}
+		mkdirSync(path.join(repo, "app/src/features/backtest"), {
+			recursive: true,
+		});
+		writeFileSync(
+			path.join(repo, "app/src/features/backtest/quant-metrics.ts"),
+			readFileSync(
+				path.join(REPO_ROOT, "app/src/features/backtest/quant-metrics.ts"),
+			),
+		);
 		writeFileSync(
 			path.join(repo, "scripts/quant/polymarket-research-lib.ts"),
 			readFileSync(

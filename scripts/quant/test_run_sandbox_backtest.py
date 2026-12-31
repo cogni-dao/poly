@@ -3128,13 +3128,14 @@ class TestRunSandboxBacktest(unittest.TestCase):
             },
         }
         valid_pbo = {"pbo": 0.0, "nBlocks": 8, "nCombos": 70, "nStrategies": 2, "medianOosLogit": 1.2}
-        repo_root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for case, pbo_in, qm_in, expect_arms_null, expect_pbo in (
                 ("valid", valid_pbo, valid_qm, False, valid_pbo),
+                ("legacy_omitted", "__OMIT__", "__OMIT__", False, None),
                 ("bad_pbo_ignored", {"pbo": 0.5, "nBlocks": 7, "nCombos": 0, "nStrategies": 2, "medianOosLogit": None}, None, False, None),
                 ("bad_qm_rejects", valid_pbo, {**valid_qm, "quarterKellyFraction": 0.9}, True, None),
+                ("missing_key_qm_rejects", valid_pbo, {k: v for k, v in valid_qm.items() if k != "sharpePerEvent"}, True, None),
             ):
                 repo = tmp / f"repo-{case}"
                 (repo / "scripts" / "quant").mkdir(parents=True)
@@ -3192,25 +3193,26 @@ class TestRunSandboxBacktest(unittest.TestCase):
                     "esac\n"
                 )
                 py.chmod(0o755)
-                payload = json.dumps({
-                    "schemaVersion": 1,
-                    "cscvPbo": pbo_in,
-                    "arms": [{
-                        "spec": "R",
-                        "hash": "h0",
-                        "fillsCount": 0,
-                        "marketsWithFills": 0,
-                        "settledMarkets": 0,
-                        "totalMarkets": 0,
-                        "unsettledMarkets": 0,
-                        "settledNetUsdc": 0,
-                        "markout60sMeanCents": None,
-                        "markout300sMeanCents": None,
-                        "feesUsdc": 0,
-                        "makerRebateUsdc": 0,
-                        "quantMetrics": qm_in,
-                    }],
-                })
+                arm_doc = {
+                    "spec": "R",
+                    "hash": "h0",
+                    "fillsCount": 0,
+                    "marketsWithFills": 0,
+                    "settledMarkets": 0,
+                    "totalMarkets": 0,
+                    "unsettledMarkets": 0,
+                    "settledNetUsdc": 0,
+                    "markout60sMeanCents": None,
+                    "markout300sMeanCents": None,
+                    "feesUsdc": 0,
+                    "makerRebateUsdc": 0,
+                }
+                if qm_in != "__OMIT__":
+                    arm_doc["quantMetrics"] = qm_in
+                root_doc = {"schemaVersion": 1, "arms": [arm_doc]}
+                if pbo_in != "__OMIT__":
+                    root_doc["cscvPbo"] = pbo_in
+                payload = json.dumps(root_doc)
                 tsx = cache / "node" / "node_modules" / ".bin" / "tsx"
                 tsx.write_text(
                     "#!/usr/bin/env bash\n"
@@ -3245,6 +3247,8 @@ class TestRunSandboxBacktest(unittest.TestCase):
                     self.assertIn("invalid_arm_quant_metrics", res.stderr, msg=case)
                 elif case == "valid":
                     self.assertEqual(summary["catalogArms"][0]["quantMetrics"], valid_qm)
+                elif case == "legacy_omitted":
+                    self.assertNotIn("quantMetrics", summary["catalogArms"][0])
 
     def test_sandbox_bundle_candidate_market_features_boundaries(self) -> None:
         node_bin = shutil.which("node")
