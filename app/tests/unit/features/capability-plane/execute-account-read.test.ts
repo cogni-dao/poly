@@ -15,6 +15,8 @@
  * @internal
  */
 
+import { PolyAccountCopyTradeOrdersToolInputSchema } from "@cogni/poly-graphs";
+import { PolyAccountRecentAttemptsOwnerQuerySchema } from "@cogni/poly-node-contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -332,6 +334,82 @@ describe("executeAccountRead dispatch order", () => {
       accountId: ACCOUNT,
       requiredScope: "account:read",
     });
+  });
+});
+
+// NAMED_ACCOUNT_WINS (bug.5223). An owner transport's schema has no
+// `billing_account_id`, so it strips one. A principal reaching several accounts
+// must still be able to name one, and the named one must pass authorize().
+describe("executeAccountRead named account on a principal transport", () => {
+  beforeEach(() => reset(DELEGATE));
+
+  it("needs the raw wire: the real owner schema strips billing_account_id", () => {
+    // Why the executor reads the name from rawInput (NAMED_ACCOUNT_WINS).
+    const parsed = PolyAccountRecentAttemptsOwnerQuerySchema.parse({
+      billing_account_id: ACCOUNT,
+    });
+    expect(parsed).not.toHaveProperty("billing_account_id");
+  });
+
+  it("the orders graph tool cannot name an account: its input schema strips it", () => {
+    // The bound runtime passes validateInput's parse to exec, so a model
+    // never reaches NAMED_ACCOUNT_WINS through the orders tool.
+    const parsed = PolyAccountCopyTradeOrdersToolInputSchema.parse({
+      billing_account_id: ACCOUNT,
+    });
+    expect(parsed).not.toHaveProperty("billing_account_id");
+  });
+
+  it("authorizes and reads the account named on the wire instead of failing as ambiguous", async () => {
+    const handler = vi.fn(async () => ({ rows: ["a"] }));
+    const result = await run({
+      handler,
+      operation: principalOperation,
+      rawInput: { billing_account_id: ACCOUNT, limit: "5" },
+    });
+
+    expect(result).toMatchObject({ status: "ok" });
+    expect(resolveSubjectAccountId).not.toHaveBeenCalled();
+    expect(authorize).toHaveBeenCalledWith(tx, {
+      principalId: PRINCIPAL,
+      accountId: ACCOUNT,
+      requiredScope: "account:read",
+    });
+    expect(handler).toHaveBeenCalledWith(tx, { limit: 5 }, ACCOUNT);
+  });
+
+  it("answers the non-disclosing denial for a named account the principal cannot reach", async () => {
+    reset(null);
+    const handler = vi.fn(async () => ({ rows: ["a"] }));
+    const result = await run({
+      handler,
+      operation: principalOperation,
+      rawInput: { billing_account_id: ACCOUNT },
+    });
+
+    expect(result.status).toBe("denied");
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each(["not-a-uuid", "", "__proto__"])(
+    "refuses a malformed named account %j before any database work",
+    async (named) => {
+      const result = await run({
+        operation: principalOperation,
+        rawInput: { billing_account_id: named },
+      });
+
+      expect(result).toMatchObject({ status: "invalid_input" });
+      expect(authorize).not.toHaveBeenCalled();
+      expect(resolveSubjectAccountId).not.toHaveBeenCalled();
+    }
+  );
+
+  it("still resolves from the principal when no account is named", async () => {
+    resolveSubjectAccountId.mockResolvedValue({ kind: "resolved", accountId: ACCOUNT });
+    await run({ operation: principalOperation, rawInput: {} });
+
+    expect(resolveSubjectAccountId).toHaveBeenCalledTimes(1);
   });
 });
 
