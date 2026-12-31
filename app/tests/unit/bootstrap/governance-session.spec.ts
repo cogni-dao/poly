@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
   enabled: true,
   tamper: "",
   fail: "",
+  callers: [] as string[],
   phases: 0,
   commits: 0,
   rollbacks: 0,
@@ -97,6 +98,7 @@ import {
   GOVERNANCE_RECONCILE_MAX_ATTEMPTS,
   GOVERNANCE_RECONCILE_RETRY_DELAY_MS,
 } from "@/bootstrap/startup-reconcile";
+import { currentCaller } from "@/shared/observability/pool-caller";
 
 // Execute the submitted Drizzle SQL, translating only PostgreSQL scalar syntax.
 // SQLite is a predicate oracle here, not native Postgres/session proof.
@@ -110,6 +112,7 @@ function sqliteSql(sql: string): string {
 }
 function proxy(pinned: boolean) {
   return drizzle(async (query, params) => {
+    state.callers.push(currentCaller());
     if (!pinned && state.held) {
       state.blocked?.();
       await new Promise<void>((resolve) => state.waiters.push(resolve));
@@ -194,6 +197,7 @@ beforeEach(() => {
     enabled: true,
     tamper: "",
     fail: "",
+    callers: [],
     phases: 0,
     commits: 0,
     rollbacks: 0,
@@ -291,6 +295,11 @@ describe("native transaction wiring and submitted SQL", () => {
     expect(state.phases).toBe(1);
     expect(state.commits).toBe(1);
     expect(state.held).toBe(false);
+    expect(state.callers.length).toBeGreaterThan(0);
+    expect(state.callers.every((c) => c === "governance-schedule-sync")).toBe(
+      true
+    );
+    expect(currentCaller()).toBe("unlabeled");
     // Compile each submitted disable predicate and falsify each selected identity dimension.
     const update = state.sql.find((s) => s.startsWith("update"))!;
     for (const field of [

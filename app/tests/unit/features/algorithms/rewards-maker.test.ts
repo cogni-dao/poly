@@ -1056,6 +1056,105 @@ describe("rewards-maker control runtime recovery and slate persistence (PR #887 
 
 		expect(executeCalls).toBe(1);
 	});
+
+	it("strips changedAt from slateDigest so unchanged polls emit zero writes (bug.5382)", async () => {
+		let executeCalls = 0;
+		const writtenSlates: string[] = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("with target as")) {
+					executeCalls += 1;
+					writtenSlates.push(text);
+					return [{ row_exists: true, updated: true }];
+				}
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "preview",
+					algorithm_id: REWARDS_MAKER_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 1,
+					enabled_revision: 1,
+					config: {},
+					risk_start: new Date(NOW - 10_000),
+					updated_at: new Date(NOW),
+				},
+			],
+		} as unknown as Database;
+		const baseSlate = {
+			counts: { candidates: 1, eligible: 1, prepared: 0, active: 1 },
+			items: [],
+		};
+		let report:
+			| ((s: ReturnType<typeof PolyAlgorithmSlateSchema.parse>) => void)
+			| undefined;
+		const handle = startRewardsMakerControlRuntime({
+			db,
+			readDb,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: REVISION,
+			current: () => true,
+			ledger: {} as OrderLedger,
+			resolveVenue: async () => "paper",
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			}),
+			bootLane: async (_control, helpers) => {
+				report = helpers.reportSlate;
+				return { stop: async () => {} };
+			},
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => NOW,
+		});
+		try {
+			await vi.waitFor(() => {
+				expect(report).toBeDefined();
+			});
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					...baseSlate,
+					changedAt: new Date(NOW).toISOString(),
+				}),
+			);
+			await vi.waitFor(() => {
+				expect(executeCalls).toBe(1);
+			});
+
+			// Identical slate content with a later changedAt must emit 0 additional writes.
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					...baseSlate,
+					changedAt: new Date(NOW + 60_000).toISOString(),
+				}),
+			);
+			await flushTick();
+			expect(executeCalls).toBe(1);
+
+			// Real content change writes once with the updated changedAt.
+			const changedIso = new Date(NOW + 120_000).toISOString();
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					counts: { candidates: 2, eligible: 1, prepared: 0, active: 1 },
+					items: [],
+					changedAt: changedIso,
+				}),
+			);
+			await vi.waitFor(() => {
+				expect(executeCalls).toBe(2);
+			});
+			expect(writtenSlates.at(-1)).toContain(changedIso);
+		} finally {
+			await handle.stop();
+		}
+	});
 });
 
 describe("rewards-maker handover and rotation orphan sweep (bug.5354)", () => {

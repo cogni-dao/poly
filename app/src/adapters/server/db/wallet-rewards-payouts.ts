@@ -7,8 +7,10 @@
  *   `poly_wallet_rewards_sync_state` (task.1791071340).
  * Scope: Bounded SQL helpers over `postgres.js` `Sql`. No HTTP or scheduling.
  * Invariants:
- *   - SET_LOCAL_IN_TX: every statement runs inside `sql.begin(...)` after
- *     `SET LOCAL statement_timeout`.
+ *   - SET_LOCAL_IN_TX: sync-job reads and writes run inside `sql.begin(...)` after
+ *     `SET LOCAL statement_timeout`; `readAttributedRewardsIncome` runs outside
+ *     `maker-read-gate` on `service_read` as one auto-commit `SELECT` bounded by
+ *     `service_read`'s connection `statement_timeout` and stall watchdog (`bug.5382`).
  *   - KIND_IS_THE_DISCRIMINATOR: sync target selection filters strictly on
  *     `poly_wallet_connections.kind = 'privy_live'`, never nullable columns.
  *   - CONTIGUOUS_WATERMARK: `synced_from` and `synced_through` move only when
@@ -360,10 +362,8 @@ export async function readAttributedRewardsIncome(
 		args.since.getTime() - LOOKBACK_DAYS * 86_400_000,
 	).toISOString();
 
-	return sql.begin(async (tx) => {
-		await tx.unsafe("SET LOCAL statement_timeout = '2s'");
-		const result = await tx.unsafe(
-			`
+	const result = await sql.unsafe(
+		`
 WITH sync_row AS (
 	SELECT 1 AS present
 	FROM poly_wallet_rewards_sync_state
@@ -410,24 +410,23 @@ SELECT
 	COALESCE(sum(usdc_atomic) FILTER (WHERE paid_at >= $5::timestamptz), 0)::text AS night_atomic
 FROM matched
 `,
-			[
-				args.billingAccountId,
-				wallet,
-				args.algorithmId,
-				args.since.toISOString(),
-				args.nightSince.toISOString(),
-				lookbackStartIso,
-				nowIso,
-			],
-		);
-		const row = rowsOf(result)[0];
-		if (row?.has_sync_row !== true) {
-			return { hasSyncRow: false, totalUsd: 0, nightUsd: 0 };
-		}
-		return {
-			hasSyncRow: true,
-			totalUsd: atomicToUsd(toAtomicBigInt(row.total_atomic)),
-			nightUsd: atomicToUsd(toAtomicBigInt(row.night_atomic)),
-		};
-	});
+		[
+			args.billingAccountId,
+			wallet,
+			args.algorithmId,
+			args.since.toISOString(),
+			args.nightSince.toISOString(),
+			lookbackStartIso,
+			nowIso,
+		],
+	);
+	const row = rowsOf(result)[0];
+	if (row?.has_sync_row !== true) {
+		return { hasSyncRow: false, totalUsd: 0, nightUsd: 0 };
+	}
+	return {
+		hasSyncRow: true,
+		totalUsd: atomicToUsd(toAtomicBigInt(row.total_atomic)),
+		nightUsd: atomicToUsd(toAtomicBigInt(row.night_atomic)),
+	};
 }

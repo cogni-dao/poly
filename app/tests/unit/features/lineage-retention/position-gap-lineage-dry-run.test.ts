@@ -252,4 +252,87 @@ describe("dry-run walk", () => {
 			unitsTotal: 1,
 		});
 	});
+
+	it("caps windows per call via maxWindows and resumes cleanly (bug.5382)", async () => {
+		const edges = { "-infinity": "a", a: "b", b: "c", c: "d" };
+		const { store: s } = store({ edges });
+		const walk = newDryRunWalk();
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
+
+		await advanceDryRunWalk(s, walk, () => false, { maxWindows: 2 });
+		expect(summarizeDryRunWalk(walk)).toMatchObject({
+			complete: false,
+			windows: 2,
+		});
+
+		await advanceDryRunWalk(s, walk, () => false, { maxWindows: 2 });
+		expect(summarizeDryRunWalk(walk)).toMatchObject({
+			complete: false,
+			windows: 4,
+		});
+
+		await advanceDryRunWalk(s, walk, () => false, { maxWindows: 2 });
+		expect(summarizeDryRunWalk(walk)).toMatchObject({
+			complete: true,
+			windows: 5,
+		});
+	});
+
+	it("pauses between statements and re-checks shouldStop after sleeping (bug.5382)", async () => {
+		const events: string[] = [];
+		const base = store({ edges: { "-infinity": "a" } }).store;
+		const spy: DryRunStore = {
+			...base,
+			async snapshotWindowBoundary(a, b, c, d) {
+				events.push("boundary");
+				return base.snapshotWindowBoundary(a, b, c, d);
+			},
+			async dryRunSnapshots(a, b, c, d) {
+				events.push("count");
+				return base.dryRunSnapshots(a, b, c, d);
+			},
+		};
+		const walk = newDryRunWalk();
+		startDryRunWalk(walk, [], ["acct"], 0, CUTOFF);
+		await advanceDryRunWalk(spy, walk, () => false, {
+			interStatementPauseMs: 300,
+			sleep: async (ms) => {
+				events.push(`sleep:${ms}`);
+			},
+		});
+		expect(events).toEqual([
+			"boundary",
+			"sleep:300",
+			"count",
+			"sleep:300",
+			"boundary",
+			"sleep:300",
+			"count",
+		]);
+
+		let stopped = false;
+		const stopEvents: string[] = [];
+		const stopSpy: DryRunStore = {
+			...base,
+			async snapshotWindowBoundary(a, b, c, d) {
+				stopEvents.push("boundary");
+				return base.snapshotWindowBoundary(a, b, c, d);
+			},
+			async dryRunSnapshots(a, b, c, d) {
+				stopEvents.push("count");
+				return base.dryRunSnapshots(a, b, c, d);
+			},
+		};
+		const walk2 = newDryRunWalk();
+		startDryRunWalk(walk2, [], ["acct"], 0, CUTOFF);
+		await advanceDryRunWalk(stopSpy, walk2, () => stopped, {
+			interStatementPauseMs: 300,
+			sleep: async () => {
+				stopEvents.push("sleep");
+				stopped = true;
+			},
+		});
+		expect(stopEvents).toEqual(["boundary", "sleep"]);
+		expect(summarizeDryRunWalk(walk2).windows).toBe(0);
+	});
 });

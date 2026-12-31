@@ -3390,7 +3390,7 @@ function createContainer(): Container {
 									...(isRewardsUniverse ? { includeRewardsMakerOpen: true } : {}),
 									...(isRewardsUniverse
 										? rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
-												sql: serviceDb.$client,
+												getSql: () => getServiceReadDb().$client,
 												billingAccountId,
 												walletAddress: executor.funderAddress,
 												logger: providerLog,
@@ -3791,7 +3791,7 @@ function createContainer(): Container {
 									limits: guardLimits,
 									algorithmId: contractsModule.REWARDS_MAKER_ALGORITHM_ID,
 									...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
-										sql: serviceDb.$client,
+										getSql: () => getServiceReadDb().$client,
 										billingAccountId,
 										walletAddress: executor.funderAddress,
 										logger: providerLog,
@@ -4177,7 +4177,7 @@ function createContainer(): Container {
 								limits: guardLimits,
 								algorithmId: contractsModule.METAR_LOCK_ALGORITHM_ID,
 								...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
-									sql: serviceDb.$client,
+									getSql: () => getServiceReadDb().$client,
 									billingAccountId,
 									walletAddress: executor.funderAddress,
 									logger: providerLog,

@@ -41,6 +41,7 @@ import {
 	type RequestContext,
 	statusBucket,
 } from "@/shared/observability";
+import { runAsCaller } from "@/shared/observability/pool-caller";
 
 function bearerFromHeader(authHeader: string | null): string | null {
 	if (!authHeader?.toLowerCase().startsWith("bearer ")) return null;
@@ -210,10 +211,11 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
 		// Wrap entire request in OTel root span for distributed tracing.
 		// Resolve session inside the span so credential outcomes (401 v1_superseded, 429 rate_limited, 503 authz_unavailable)
 		// are logged, measured, and traced once like every other response.
-		return withRootSpan(
-			`${request.method} ${options.routeId}`,
-			{ route_id: options.routeId },
-			async ({ traceId, span }) => {
+		return runAsCaller(`http:${options.routeId}`, () =>
+			withRootSpan(
+				`${request.method} ${options.routeId}`,
+				{ route_id: options.routeId },
+				async ({ traceId, span }) => {
 				const start = performance.now();
 
 				let sessionUser: SessionUser | null = null;
@@ -335,7 +337,8 @@ export function wrapRouteHandlerWithLogging<TContext = unknown>(
 						);
 					}
 				}
-			},
+				},
+			),
 		);
 	};
 }

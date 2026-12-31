@@ -481,7 +481,8 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 		readonly observedRevision: number;
 		readonly slate: PolyAlgorithmSlate;
 	}): Promise<void> {
-		const slateDigest = hashCanonical(args.slate);
+		const { changedAt: _changedAt, ...digestableSlate } = args.slate;
+		const slateDigest = hashCanonical(digestableSlate);
 		const key = `${args.billingAccountId}:${args.observedRevision}`;
 		if (lastSlateDigest.get(key) === slateDigest) {
 			pendingSlates.delete(args.billingAccountId);

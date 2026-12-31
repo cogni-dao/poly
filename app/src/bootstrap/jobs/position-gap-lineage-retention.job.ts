@@ -38,11 +38,15 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	createLineageRetentionStore,
 	type LineageRetentionResult,
+	type LineageRetentionStore,
 	newDryRunWalk,
 	newSampleCursors,
+	RETENTION_JOB_INTER_STATEMENT_PAUSE_MS,
 	type RetentionMode,
 	retentionErrorCode,
 	runPositionGapLineageRetentionTick,
+	WINDOW_WALK_BUDGET_MS,
+	WINDOW_WALK_MAX_WINDOWS_PER_TICK,
 } from "@/features/lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
 import {
@@ -52,6 +56,8 @@ import {
 
 export const LINEAGE_RETENTION_POLL_MS = 5 * 60 * 1000;
 export const LINEAGE_RETENTION_FIRST_RUN_DELAY_MS = 3 * 60 * 1000;
+/** TTL for caching a verified `missingIndexes() === []` result (bug.5382). */
+export const LINEAGE_RETENTION_INDEX_CACHE_TTL_MS = 60 * 60 * 1000;
 
 export type PositionGapLineageRetentionJobStopFn = () => void;
 
@@ -89,6 +95,16 @@ export interface PositionGapLineageRetentionJobDeps {
 	mode: RetentionMode;
 	pollMs?: number;
 	firstRunDelayMs?: number;
+	/** Test seam: injectable store (defaults to `createLineageRetentionStore(deps.db)`). */
+	store?: LineageRetentionStore;
+	/** Test seam: clock function (defaults to `Date.now`). */
+	now?: () => number;
+	/** Test seam: cache TTL for verified empty `missingIndexes()` results. */
+	indexCacheTtlMs?: number;
+	/** Test seam: inter-statement pause in ms (defaults to 300 ms). */
+	interStatementPauseMs?: number;
+	/** Test seam: injectable sleep function for pacing. */
+	sleep?: (ms: number) => Promise<void>;
 }
 
 export function startPositionGapLineageRetentionJob(
@@ -97,10 +113,31 @@ export function startPositionGapLineageRetentionJob(
 	const pollMs = deps.pollMs ?? LINEAGE_RETENTION_POLL_MS;
 	const firstRunDelayMs =
 		deps.firstRunDelayMs ?? LINEAGE_RETENTION_FIRST_RUN_DELAY_MS;
+	const now = deps.now ?? Date.now;
+	const indexCacheTtlMs =
+		deps.indexCacheTtlMs ?? LINEAGE_RETENTION_INDEX_CACHE_TTL_MS;
+	const interStatementPauseMs =
+		deps.interStatementPauseMs ?? RETENTION_JOB_INTER_STATEMENT_PAUSE_MS;
 	const log = deps.logger.child({
 		component: "position-gap-lineage-retention-job",
 	});
-	const store = createLineageRetentionStore(deps.db);
+	const baseStore = deps.store ?? createLineageRetentionStore(deps.db);
+	// Cache only verified empty `missingIndexes()` results for 1 h; invalidate on any error (bug.5382).
+	let indexesVerifiedAtMs: number | null = null;
+	const store: LineageRetentionStore = {
+		...baseStore,
+		async missingIndexes() {
+			if (
+				indexesVerifiedAtMs !== null &&
+				now() - indexesVerifiedAtMs < indexCacheTtlMs
+			) {
+				return [];
+			}
+			const missing = await baseStore.missingIndexes();
+			indexesVerifiedAtMs = missing.length === 0 ? now() : null;
+			return missing;
+		},
+	};
 	// The production dry run is a walk that resumes across ticks (bug.5103).
 	const dryRunWalk = newDryRunWalk();
 	// The delete mode's per-account hour cursors. The first tick reads them from
@@ -132,13 +169,26 @@ export function startPositionGapLineageRetentionJob(
 				dryRunWalk,
 				sampleCursors,
 				windowWalk,
+				windowWalkMaxWindows: WINDOW_WALK_MAX_WINDOWS_PER_TICK,
+				windowWalkBudgetMs: WINDOW_WALK_BUDGET_MS,
+				interStatementPauseMs,
+				now,
+				...(deps.sleep ? { sleep: deps.sleep } : {}),
 				logger: log,
 			});
+			if (
+				result.failures > 0 ||
+				(result.windowWalk?.failedUnits ?? 0) > 0 ||
+				(result.dryRun?.failedUnits ?? 0) > 0
+			) {
+				indexesVerifiedAtMs = null;
+			}
 			if (result.windowWalkCompletedAtMs !== null) {
 				try {
 					database ??= await store.currentDatabase();
 					publishRetentionWindowCheck(result, database);
 				} catch (err: unknown) {
+					indexesVerifiedAtMs = null;
 					// The walk stays complete; its gauges wait for the next complete walk.
 					log.warn(
 						{
@@ -151,6 +201,7 @@ export function startPositionGapLineageRetentionJob(
 				}
 			}
 		} catch (err: unknown) {
+			indexesVerifiedAtMs = null;
 			// The service never throws; this guard keeps the timer alive regardless.
 			log.warn(
 				{
