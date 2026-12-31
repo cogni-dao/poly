@@ -567,6 +567,41 @@ const CASES = [
     expectExit: 1,
     expectMatch: /component_mode/,
   },
+  {
+    name: "deleting exit 1 only from component-doltgres branch must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
+  {
+    name: "gate step with expression continue-on-error must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "      - name: Require every unit shard to succeed\n",
+      "      - name: Require every unit shard to succeed\n        continue-on-error: ${{ true }}\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must not set continue-on-error/,
+  },
+  {
+    name: "mismatched pinned node-ci SHA across jobs must fail",
+    mutate: ({ read, write }) => {
+      const path = ".github/workflows/ci.yaml";
+      const before = read(path);
+      const pattern = /cogni-dao\/node-template\/\.github\/actions\/node-ci@[0-9a-f]{40}/;
+      if (!pattern.test(before)) throw new Error("fixture anchor missing: pinned node-ci SHA");
+      write(path, before.replace(pattern, "cogni-dao/node-template/.github/actions/node-ci@0000000000000000000000000000000000000000"));
+    },
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must pin the same commit SHA/,
+  },
 ];
 
 let failed = 0;

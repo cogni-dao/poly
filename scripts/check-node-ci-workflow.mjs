@@ -305,21 +305,42 @@ function isCompleteShardPartition(shards) {
   return seen.size === total;
 }
 
-function stepChecksDepResult(step, dep) {
-  if (!step || typeof step.run !== "string") return false;
-  if (Object.hasOwn(step, "if") || step["continue-on-error"] === true) return false;
-  const run = step.run;
-  if (/\|\|\s*true\b/.test(run) || !/\bexit\s+1\b/.test(run)) return false;
-  const directRef = new RegExp(`needs\\.${dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.result`);
-  if (directRef.test(run) && /!=/.test(run) && /success/.test(run)) return true;
-  const envExpr = `\${{ needs.${dep}.result }}`;
-  for (const [key, value] of Object.entries(step.env ?? {})) {
-    if (String(value ?? "").replace(/\s+/g, " ").trim() !== envExpr) continue;
-    const envCheck = new RegExp(`["']?\\$${key}["']?\\s*!=\\s*["']?success["']?`);
-    if (envCheck.test(run)) return true;
+function hasFailClosedIfBlock(run, conditionPattern) {
+  const ifBlocks = [...run.matchAll(/\bif\b([\s\S]*?)\bthen\b([\s\S]*?)\bfi\b/g)];
+  for (const [, cond, body] of ifBlocks) {
+    if (/\belse\b|\belif\b/.test(body) || cond.includes("&&")) continue;
+    if (!conditionPattern.test(cond)) continue;
+    if (
+      /\bexit\s+[1-9][0-9]*\b/.test(body) &&
+      !/\bexit\s+0\b/.test(body) &&
+      !/\|\|\s*true\b/.test(body)
+    ) {
+      return true;
+    }
   }
   return false;
 }
+
+function stepChecksDepResult(step, dep) {
+  if (!step || typeof step.run !== "string") return false;
+  if (Object.hasOwn(step, "if") || Object.hasOwn(step, "continue-on-error")) return false;
+  const run = step.run;
+  if (/\|\|\s*true\b/.test(run)) return false;
+  const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const directPattern = new RegExp(
+    `["']?\\$\\{\\{\\s*needs\\.${escapedDep}\\.result\\s*\\}\\}["']?\\s*!=\\s*["']?success["']?`
+  );
+  if (hasFailClosedIfBlock(run, directPattern)) return true;
+  const envExpr = `\${{ needs.${dep}.result }}`;
+  for (const [key, value] of Object.entries(step.env ?? {})) {
+    if (String(value ?? "").replace(/\s+/g, " ").trim() !== envExpr) continue;
+    const envPattern = new RegExp(`["']?\\$${key}["']?\\s*!=\\s*["']?success["']?`);
+    if (hasFailClosedIfBlock(run, envPattern)) return true;
+  }
+  return false;
+}
+
+const seenActionRefs = new Map();
 
 function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
   // The workers run in PARALLEL: each does its own install and build, so gating one on another
@@ -352,6 +373,10 @@ function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
       CI_WORKFLOW_PATH,
       `${jobId} must call ${CI_ACTION_LOCAL} or cogni-dao/node-template/.github/actions/node-ci@<40-char commit SHA>; got ${JSON.stringify(action.uses)}`
     );
+  } else {
+    const callers = seenActionRefs.get(action.uses) ?? [];
+    callers.push(jobId);
+    seenActionRefs.set(action.uses, callers);
   }
   expectEqual(CI_WORKFLOW_PATH, action.with?.lane, expectedLane, `${expectedLane} node-ci lane input`);
   expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${jobId} node-ci node_version input`);
@@ -490,8 +515,8 @@ function validateShardedGateJob(lane, job) {
     return;
   }
   for (const step of steps) {
-    if (step?.["continue-on-error"] === true) {
-      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error: true`);
+    if (step && Object.hasOwn(step, "continue-on-error")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error`);
     }
   }
   for (const dep of needsList) {
@@ -525,6 +550,16 @@ for (const [jobId, job] of Object.entries(ciWorkflow?.jobs ?? {})) {
       `jobs.${jobId} invokes node-ci but is unreferenced (orphaned) by its required lane gate`
     );
   }
+}
+
+if (seenActionRefs.size > 1) {
+  const summary = [...seenActionRefs.entries()]
+    .map(([ref, jobs]) => `${ref} (${jobs.join(", ")})`)
+    .join("; ");
+  fail(
+    CI_WORKFLOW_PATH,
+    `all node-ci callers in ci.yaml must pin the same commit SHA; found ${seenActionRefs.size}: ${summary}`
+  );
 }
 // FORK_FREEDOM: CI runs without secrets.
 if (JSON.stringify(ciWorkflow).includes("secrets.")) {
