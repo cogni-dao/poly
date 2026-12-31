@@ -22,6 +22,7 @@ import {
 	ContributionCitationDiffEntrySchema,
 	ContributionCommitRecordSchema,
 	ContributionDiffEntrySchema,
+	ContributionMergePreviewSchema,
 	ContributionMessageSchema,
 	ContributionRecordSchema,
 	KnowledgeContributionEditSchema,
@@ -29,7 +30,10 @@ import {
 } from "@cogni/knowledge-store/contribution-schemas";
 import { z } from "zod";
 
-export { ContributionMessageSchema };
+export { ContributionMergePreviewSchema, ContributionMessageSchema };
+export type ContributionMergePreview = z.infer<
+	typeof ContributionMergePreviewSchema
+>;
 
 export const ContributionsCreateRequestSchema = z.object({
 	message: ContributionMessageSchema,
@@ -163,4 +167,131 @@ export const ContributionMergeResponseSchema = z.object({
 });
 export type ContributionMergeResponse = z.infer<
 	typeof ContributionMergeResponseSchema
+>;
+
+export const CONTRIBUTION_STATUS_MAX_IDS = 50;
+
+const CONTRIBUTION_PATH_RE =
+	/^\/knowledge\/(?:inbox|contributions)\/([^/]+)\/?$/;
+const CONTRIBUTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+
+/**
+ * Normalize a bare contribution id or `/knowledge/{inbox|contributions}/{id}` path/URL
+ * to its validated contribution id, returning `null` for malformed inputs.
+ */
+export function normalizeContributionId(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+
+	let segment: string;
+	if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+		let url: URL;
+		try {
+			url = new URL(trimmed);
+		} catch {
+			return null;
+		}
+		const match = CONTRIBUTION_PATH_RE.exec(url.pathname);
+		if (!match?.[1]) return null;
+		segment = match[1];
+	} else if (trimmed.startsWith("/")) {
+		const pathOnly = trimmed.split(/[?#]/, 1)[0] ?? "";
+		const match = CONTRIBUTION_PATH_RE.exec(pathOnly);
+		if (!match?.[1]) return null;
+		segment = match[1];
+	} else {
+		segment = trimmed;
+	}
+
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(segment);
+	} catch {
+		return null;
+	}
+	return CONTRIBUTION_ID_RE.test(decoded) ? decoded : null;
+}
+
+export const ContributionsStatusRequestSchema = z
+	.object({
+		ids: z
+			.array(z.string().trim().min(1).max(512))
+			.max(CONTRIBUTION_STATUS_MAX_IDS)
+			.optional(),
+		includeOpen: z.boolean().optional().default(false),
+		checkMerge: z.boolean().optional().default(true),
+	})
+	.refine((d) => (d.ids !== undefined && d.ids.length > 0) || d.includeOpen, {
+		message: "provide at least one id in ids or set includeOpen: true",
+		path: ["ids"],
+	});
+export type ContributionsStatusRequest = z.infer<
+	typeof ContributionsStatusRequestSchema
+>;
+
+export const ContributionStatusStateSchema = z.enum([
+	"open",
+	"merged",
+	"closed",
+	"not_found",
+]);
+export type ContributionStatusState = z.infer<
+	typeof ContributionStatusStateSchema
+>;
+
+export const ContributionStatusMergeSchema = z.enum([
+	"clean",
+	"conflicted",
+	"changed",
+	"unavailable",
+	"skipped",
+	"not_applicable",
+]);
+export type ContributionStatusMerge = z.infer<
+	typeof ContributionStatusMergeSchema
+>;
+
+export const ContributionStatusItemSchema = z.object({
+	contributionId: z.string(),
+	state: ContributionStatusStateSchema,
+	mergeStatus: ContributionStatusMergeSchema,
+	mergeReason: ContributionMergePreviewSchema.shape.reason,
+	conflicts: ContributionMergePreviewSchema.shape.conflicts,
+	message: z.string().nullable(),
+	commitCount: z.number().int().nullable(),
+	headCommit: z.string().nullable(),
+	mainCommit: z.string().nullable(),
+	mergedCommit: z.string().nullable(),
+	closedReason: z.string().nullable(),
+	createdAt: z.string().nullable(),
+	resolvedAt: z.string().nullable(),
+	checkedAt: z.string(),
+	cached: z.boolean(),
+});
+export type ContributionStatusItem = z.infer<
+	typeof ContributionStatusItemSchema
+>;
+
+export const ContributionsStatusSummarySchema = z.object({
+	total: z.number().int().nonnegative(),
+	openClean: z.number().int().nonnegative(),
+	openConflicted: z.number().int().nonnegative(),
+	openOther: z.number().int().nonnegative(),
+	merged: z.number().int().nonnegative(),
+	closed: z.number().int().nonnegative(),
+	notFound: z.number().int().nonnegative(),
+});
+export type ContributionsStatusSummary = z.infer<
+	typeof ContributionsStatusSummarySchema
+>;
+
+export const ContributionsStatusResponseSchema = z.object({
+	checkedAt: z.string(),
+	mainCommit: z.string().nullable(),
+	truncated: z.boolean(),
+	summary: ContributionsStatusSummarySchema,
+	items: z.array(ContributionStatusItemSchema),
+});
+export type ContributionsStatusResponse = z.infer<
+	typeof ContributionsStatusResponseSchema
 >;

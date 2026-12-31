@@ -4,6 +4,7 @@
 import { composeAgentRoutes } from "@cogni/agent-grants";
 import {
 	COGNITION_EXCLUDED_FIELDS,
+	createNodeMcpHandler,
 	MCP_WRITE_TOOL_AUTHORITY,
 	NODE_MCP_EVENTS,
 	projectCognitionEnvelope,
@@ -11,6 +12,7 @@ import {
 import { NextResponse } from "next/server";
 import { describe, expect, it } from "vitest";
 import {
+	KnowledgeContributionStatusArgsSchema,
 	KnowledgeSearchArgsSchema,
 	narrowPolySkills,
 	PolyAlgorithmsArgsSchema,
@@ -136,6 +138,7 @@ describe("Poly MCP host ports & authority parity", () => {
 			"poly_portfolio_snapshot",
 			"poly_algorithms",
 			"poly_maker_status",
+			"knowledge_contribution_status",
 		]);
 		for (const tool of tools) {
 			expect(tool.authority).toBeUndefined();
@@ -185,5 +188,102 @@ describe("Poly MCP host ports & authority parity", () => {
 			`https://poly.example/api/v1/poly/account/algorithms?billing_account_id=${ACCOUNT_ID}`,
 			`https://poly.example/api/v1/poly/account/maker-status?billing_account_id=${ACCOUNT_ID}&window_minutes=60`,
 		]);
+	});
+
+	it("knowledge_contribution_status delegates via POST with JSON content-type and registers cleanly", async () => {
+		let captured: {
+			method: string;
+			url: string;
+			auth: string | null;
+			contentType: string | null;
+			sessionId: string | null;
+			body: unknown;
+		} | null = null;
+		const tools = polyMcpExtraTools({
+			contributionsStatus: async (req: Request) => {
+				captured = {
+					method: req.method,
+					url: req.url,
+					auth: req.headers.get("authorization"),
+					contentType: req.headers.get("content-type"),
+					sessionId: req.headers.get("mcp-session-id"),
+					body: await req.json(),
+				};
+				return NextResponse.json({
+					checkedAt: "2026-12-30T20:00:00.000Z",
+					mainCommit: null,
+					truncated: false,
+					summary: {
+						total: 1,
+						openClean: 1,
+						openConflicted: 0,
+						openOther: 0,
+						merged: 0,
+						closed: 0,
+						notFound: 0,
+					},
+					items: [],
+				});
+			},
+		});
+
+		const statusTool = tools.find(
+			(t) => t.name === "knowledge_contribution_status",
+		);
+		expect(statusTool).toBeDefined();
+		expect(statusTool?.authority).toBeUndefined();
+		expect(statusTool?.annotations?.readOnlyHint).toBe(true);
+		expect(
+			KnowledgeContributionStatusArgsSchema.safeParse({
+				ids: ["contrib-1"],
+				includeOpen: false,
+				checkMerge: true,
+			}).success,
+		).toBe(true);
+		expect(
+			KnowledgeContributionStatusArgsSchema.safeParse({
+				ids: Array.from({ length: 51 }, (_, i) => `contrib-${i}`),
+			}).success,
+		).toBe(false);
+
+		const res = await statusTool?.run(
+			{ ids: ["contrib-1"], checkMerge: true },
+			{
+				caller: { userId: "u1", via: "bearer" as const },
+				request: new Request("https://poly.example/api/v1/mcp", {
+					method: "POST",
+					headers: {
+						authorization: "Bearer tok",
+						"content-type": "application/json",
+						"mcp-session-id": "drop-me",
+					},
+				}),
+			},
+		);
+		expect(res?.status).toBe(200);
+		expect(captured).toEqual({
+			method: "POST",
+			url: "https://poly.example/api/v1/knowledge/contributions/status",
+			auth: "Bearer tok",
+			contentType: "application/json",
+			sessionId: null,
+			body: { ids: ["contrib-1"], checkMerge: true },
+		});
+
+		expect(() =>
+			createNodeMcpHandler({
+				serverInfo: { name: "poly-mcp-test", version: "0.0.0" },
+				reads: new Proxy({} as never, {
+					get: () => async () => ({ status: 200, body: {} }),
+				}),
+				writes: new Proxy({} as never, {
+					get: () => async () => ({ status: 200, body: {} }),
+				}),
+				extraTools: tools,
+				authorizeRoute: async () => ({ decision: "allow" }),
+				routeAttribution: (id) => ({ userId: id }),
+				log: { info: () => undefined, warn: () => undefined },
+			}),
+		).not.toThrow();
 	});
 });

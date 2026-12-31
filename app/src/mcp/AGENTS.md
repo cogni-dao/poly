@@ -43,5 +43,5 @@ Poly's thin binding for `@cogni-dao/node-mcp` (stateless Streamable HTTP MCP end
 ## Standards
 
 - Core write tools (`work_item_create`, `work_item_update`, `work_item_artifact_record`, `knowledge_contribution_create`) call `authorizeRoute` per call with `routeAttribution(caller.userId)`.
-- Poly `extraTools` (`poly_portfolio_snapshot`, `poly_algorithms`, `poly_maker_status`) are read-only and delegate to existing capability-plane GET handlers (`accountFrom: "input"`).
+- Poly `extraTools` (`poly_portfolio_snapshot`, `poly_algorithms`, `poly_maker_status`, and temporary `knowledge_contribution_status` until promoted to core `@cogni-dao/node-mcp`) are read-only and delegate to existing route handlers.
 - `app/src/mcp/server.ts` stays server-only; browser code imports `@cogni-dao/node-mcp/webmcp` only.

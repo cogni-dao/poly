@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/api/v1/mcp/route`
- * Purpose: POST /api/v1/mcp — Poly's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp@0.1.0`): 10 core read tools, 4 gated core write tools, and 3 read-only Poly capability-plane extraTools.
+ * Purpose: POST /api/v1/mcp — Poly's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): core read/write tools plus 4 read-only extraTools (3 capability-plane reads + `knowledge_contribution_status`).
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses.
@@ -20,6 +20,7 @@ import { resolveRequestActorKind } from "@/app/_lib/auth/request-identity";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { createNodeMcpServer } from "@/mcp/server";
+import { handleBatchStatus } from "../knowledge/contributions/_handlers";
 import { nodeMcpPorts, polyMcpExtraTools } from "./_ports";
 
 export const dynamic = "force-dynamic";
@@ -38,7 +39,16 @@ export const POST = wrapRouteHandlerWithLogging(
 		const handle = createNodeMcpServer(
 			nodeMcpPorts(sessionUser, ctx),
 			ctx.log,
-			polyMcpExtraTools(),
+			polyMcpExtraTools({
+				contributionsStatus: (innerRequest) =>
+					handleBatchStatus(
+						innerRequest,
+						sessionUser,
+						ctx.log,
+						ctx.reqId,
+						"knowledge.contributions.status",
+					),
+			}),
 		);
 		const response = await handle(request, {
 			caller: {

@@ -17,6 +17,7 @@
  */
 
 import {
+	CONTRIBUTION_STATUS_MAX_IDS,
 	workItemsCreateOperation,
 	workItemsPatchOperation,
 } from "@cogni/node-contracts";
@@ -78,6 +79,7 @@ import {
 	handleMerge as mergeContribution,
 } from "../knowledge/contributions/_handlers";
 import { GET as contributionsList } from "../knowledge/contributions/route";
+import { POST as contributionsStatusPost } from "../knowledge/contributions/status/route";
 import { GET as knowledgeIndex } from "../knowledge/index/route";
 import { GET as goals } from "../metrics/goals/route";
 import { GET as polyAlgorithms } from "../poly/account/algorithms/route";
@@ -90,6 +92,8 @@ type RouteGet = (
 	request: NextRequest,
 	context?: { params: Promise<{ id: string }> },
 ) => Promise<NextResponse>;
+
+type RoutePost = (request: NextRequest) => Promise<NextResponse>;
 
 /** The GET route behind each core route-backed read tool (`MCP_READ_ROUTES`). */
 const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
@@ -447,6 +451,28 @@ export const PolyAlgorithmsArgsSchema = z.object({
 	billing_account_id: z.string().min(1).max(128),
 });
 
+async function postRoute(
+	handler: RoutePost,
+	path: string,
+	body: unknown,
+	request: Request,
+): Promise<NodeMcpToolResult> {
+	const url = new URL(path, request.url);
+	const headers = new Headers(stripOuterMcpHeaders(request, "content-type"));
+	headers.set("content-type", "application/json");
+	const response = await handler(
+		new NextRequest(url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: request.signal,
+		}),
+	);
+	const parsedBody: unknown =
+		response.status === 204 ? null : await response.json().catch(() => null);
+	return { status: response.status, body: parsedBody };
+}
+
 export const PolyMakerStatusArgsSchema = z.object({
 	billing_account_id: z.string().uuid(),
 	window_minutes: z
@@ -455,6 +481,17 @@ export const PolyMakerStatusArgsSchema = z.object({
 		.min(1)
 		.max(POLY_MAKER_STATUS_MAX_WINDOW_MINUTES)
 		.optional(),
+});
+
+// Plain z.object (no .refine) so MCP JSON Schema serialization stays clean;
+// handleBatchStatus enforces the ids-or-includeOpen invariant and returns 400.
+export const KnowledgeContributionStatusArgsSchema = z.object({
+	ids: z
+		.array(z.string().trim().min(1).max(512))
+		.max(CONTRIBUTION_STATUS_MAX_IDS)
+		.optional(),
+	includeOpen: z.boolean().optional(),
+	checkMerge: z.boolean().optional(),
 });
 
 function buildQuery(params: Record<string, unknown>): string {
@@ -469,15 +506,16 @@ function buildQuery(params: Record<string, unknown>): string {
 }
 
 /**
- * Poly's 3 read-only capability-plane extraTools. Each omits `authority` and delegates
- * directly to its existing GET handler so `authorize(tx, { account:read })`, RLS, and
- * non-disclosing 404 hold structurally (`NO_PRIVILEGED_TRANSPORT`).
+ * Poly's 4 read-only extraTools: 3 capability-plane GET delegates (`account:read`,
+ * `accountFrom: "input"`, non-disclosing 404) plus `knowledge_contribution_status`
+ * (temporary extraTool until promoted to core `@cogni-dao/node-mcp`).
  */
 export function polyMcpExtraTools(
 	handlers: {
 		readonly portfolioSnapshot?: RouteGet;
 		readonly algorithms?: RouteGet;
 		readonly makerStatus?: RouteGet;
+		readonly contributionsStatus?: RoutePost;
 	} = {},
 ): readonly NodeMcpExtraTool[] {
 	const portfolioHandler =
@@ -485,6 +523,8 @@ export function polyMcpExtraTools(
 	const algorithmsHandler = handlers.algorithms ?? (polyAlgorithms as RouteGet);
 	const makerStatusHandler =
 		handlers.makerStatus ?? (polyMakerStatus as RouteGet);
+	const contributionsStatusHandler =
+		handlers.contributionsStatus ?? (contributionsStatusPost as RoutePost);
 
 	return [
 		{
@@ -533,6 +573,20 @@ export function polyMcpExtraTools(
 						billing_account_id: args.billing_account_id,
 						window_minutes: args.window_minutes,
 					})}`,
+					request,
+				),
+		},
+		{
+			name: "knowledge_contribution_status",
+			title: "Knowledge Contribution Status",
+			description: `Check open/merged/closed/not_found state and Dolt mergeability (clean/conflicted/changed/unavailable/skipped/not_applicable) for up to ${CONTRIBUTION_STATUS_MAX_IDS} knowledge contribution inboxes via POST /api/v1/knowledge/contributions/status. Accepts bare contribution ids or /knowledge/{inbox|contributions}/{id} URLs/paths in ids, plus optional includeOpen (default false) and checkMerge (default true). Provide at least one id or set includeOpen: true. Read-only; runs merge previews sequentially for open rows only.`,
+			inputSchema: KnowledgeContributionStatusArgsSchema,
+			annotations: READ_ONLY_ANNOTATIONS,
+			run: (args, { request }) =>
+				postRoute(
+					contributionsStatusHandler,
+					"/api/v1/knowledge/contributions/status",
+					args,
 					request,
 				),
 		},

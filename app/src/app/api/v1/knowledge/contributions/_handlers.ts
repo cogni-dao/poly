@@ -31,13 +31,20 @@ import {
 	sessionUserToPrincipal,
 } from "@cogni/knowledge-store";
 import {
+	CONTRIBUTION_STATUS_MAX_IDS,
 	ContributionAppendCommitRequestSchema,
 	ContributionCloseRequestSchema,
 	ContributionDiffResponseSchema,
+	type ContributionMergePreview,
 	ContributionMergeRequestSchema,
+	type ContributionRecord,
+	type ContributionStatusItem,
 	ContributionsCreateRequestSchema,
 	ContributionsListQuerySchema,
+	ContributionsStatusRequestSchema,
+	type ContributionsStatusSummary,
 	confidenceGuideHint,
+	normalizeContributionId,
 } from "@cogni/node-contracts";
 import type { SessionUser } from "@cogni/node-shared";
 import { calculatorShape } from "@cogni-dao/metrics";
@@ -47,10 +54,172 @@ import {
 	StoredMetricSpecSchema,
 } from "@cogni-dao/metrics/contracts";
 import { NextResponse } from "next/server";
+import pLimit from "p-limit";
 import type { Logger } from "pino";
 
 import { getContainer } from "@/bootstrap/container";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
+import { processSingleton } from "@/shared/util/process-singleton";
+
+const MAX_PREVIEW_CACHE_ENTRIES = 512;
+const PREVIEW_BATCH_BUDGET_MS = 20_000;
+const DOLT_COMMIT_HASH_RE = /^[0-9a-v]{32}$/;
+const PREVIEW_CACHE_SINGLETON_KEY = "poly.knowledge.merge-preview-cache.v1";
+const PREVIEW_SINGLEFLIGHT_SINGLETON_KEY =
+	"poly.knowledge.merge-preview-singleflight.v1";
+
+interface CachedMergePreviewVerdict {
+	readonly status: "clean" | "conflicted";
+	readonly conflicts: ReadonlyArray<
+		ContributionMergePreview["conflicts"][number]
+	>;
+	readonly checkedAt: string;
+}
+
+function previewCache(): Map<string, CachedMergePreviewVerdict> {
+	return processSingleton(
+		PREVIEW_CACHE_SINGLETON_KEY,
+		() => new Map<string, CachedMergePreviewVerdict>(),
+	);
+}
+
+function previewSingleflight(): Map<string, Promise<ContributionMergePreview>> {
+	return processSingleton(
+		PREVIEW_SINGLEFLIGHT_SINGLETON_KEY,
+		() => new Map<string, Promise<ContributionMergePreview>>(),
+	);
+}
+
+function cloneConflicts(
+	conflicts: ReadonlyArray<ContributionMergePreview["conflicts"][number]>,
+): ContributionMergePreview["conflicts"] {
+	return conflicts.map((c) => ({
+		table: c.table,
+		dataConflicts: c.dataConflicts,
+		schemaConflicts: c.schemaConflicts,
+	}));
+}
+
+function previewCacheKey(
+	mainCommit: string,
+	contributionId: string,
+	headCommit: string,
+): string {
+	return `${mainCommit}:${contributionId}:${headCommit}`;
+}
+
+function getCachedPreview(
+	mainCommit: string,
+	contributionId: string,
+	headCommit: string,
+): ContributionMergePreview | null {
+	if (
+		!DOLT_COMMIT_HASH_RE.test(mainCommit) ||
+		!DOLT_COMMIT_HASH_RE.test(headCommit)
+	) {
+		return null;
+	}
+	const cache = previewCache();
+	const key = previewCacheKey(mainCommit, contributionId, headCommit);
+	const entry = cache.get(key);
+	if (!entry) return null;
+	// Refresh LRU recency.
+	cache.delete(key);
+	cache.set(key, entry);
+	return {
+		contributionId,
+		status: entry.status,
+		mainCommit,
+		contributionCommit: headCommit,
+		checkedAt: entry.checkedAt,
+		reason: null,
+		conflicts: cloneConflicts(entry.conflicts),
+	};
+}
+
+function setCachedPreview(
+	contributionId: string,
+	preview: ContributionMergePreview,
+): void {
+	if (preview.status !== "clean" && preview.status !== "conflicted") return;
+	if (
+		!preview.mainCommit ||
+		!preview.contributionCommit ||
+		!DOLT_COMMIT_HASH_RE.test(preview.mainCommit) ||
+		!DOLT_COMMIT_HASH_RE.test(preview.contributionCommit)
+	) {
+		return;
+	}
+	const cache = previewCache();
+	const key = previewCacheKey(
+		preview.mainCommit,
+		contributionId,
+		preview.contributionCommit,
+	);
+	if (cache.has(key)) cache.delete(key);
+	while (cache.size >= MAX_PREVIEW_CACHE_ENTRIES) {
+		const oldest = cache.keys().next().value;
+		if (oldest === undefined) break;
+		cache.delete(oldest);
+	}
+	cache.set(key, {
+		status: preview.status,
+		conflicts: cloneConflicts(preview.conflicts),
+		checkedAt: preview.checkedAt,
+	});
+}
+
+async function readMainCommit(): Promise<string | null> {
+	const store = getContainer().knowledgeStorePort;
+	if (!store?.currentCommit) return null;
+	try {
+		const commit = await store.currentCommit();
+		return typeof commit === "string" && DOLT_COMMIT_HASH_RE.test(commit)
+			? commit
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+async function singleflightPreviewMerge(
+	svc: NonNullable<ReturnType<typeof service>>,
+	mainCommit: string | null,
+	contributionId: string,
+	headCommit: string | null,
+): Promise<{ preview: ContributionMergePreview; coalesced: boolean }> {
+	const inflight = previewSingleflight();
+	const key = `${mainCommit ?? "live"}:${contributionId}:${headCommit ?? "none"}`;
+	const existing = inflight.get(key);
+	if (existing) {
+		const preview = await existing;
+		return {
+			preview: { ...preview, conflicts: cloneConflicts(preview.conflicts) },
+			coalesced: true,
+		};
+	}
+	const promise = svc
+		.previewMerge(contributionId)
+		.then((preview) => {
+			setCachedPreview(contributionId, preview);
+			return preview;
+		})
+		.finally(() => {
+			inflight.delete(key);
+		});
+	inflight.set(key, promise);
+	const preview = await promise;
+	return {
+		preview: { ...preview, conflicts: cloneConflicts(preview.conflicts) },
+		coalesced: false,
+	};
+}
+
+/** Test-only reset of the process-wide merge-preview LRU cache and singleflight map. */
+export function clearMergePreviewCacheForTest(): void {
+	previewCache().clear();
+	previewSingleflight().clear();
+}
 
 function service() {
 	const svc = getContainer().knowledgeContributionService;
@@ -486,6 +655,438 @@ export async function handleDiff(
 				citations,
 				...(parity ? { parity } : {}),
 			}),
+		);
+	} catch (e) {
+		return mapError(e);
+	}
+}
+
+export async function handleMergeCheck(
+	contributionId: string,
+	sessionUser: SessionUser | null,
+	log: Logger,
+	reqId: string,
+	routeId: string,
+): Promise<NextResponse> {
+	const startedAt = Date.now();
+	if (!sessionUser)
+		return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+	const svc = service();
+	if (!svc)
+		return NextResponse.json(
+			{ error: "knowledge contribution service not configured" },
+			{ status: 503 },
+		);
+
+	const normalizedId = normalizeContributionId(contributionId);
+	if (!normalizedId) {
+		return NextResponse.json(
+			{ error: "invalid contribution id" },
+			{ status: 400 },
+		);
+	}
+
+	let mainCommit: string | null = null;
+	let headCommit: string | null = null;
+	try {
+		try {
+			const [record, current] = await Promise.all([
+				svc.getById(normalizedId),
+				readMainCommit(),
+			]);
+			mainCommit = current;
+			if (
+				record?.state === "open" &&
+				record.commitCount >= 1 &&
+				record.headCommit &&
+				DOLT_COMMIT_HASH_RE.test(record.headCommit)
+			) {
+				headCommit = record.headCommit;
+				if (mainCommit) {
+					const cached = getCachedPreview(mainCommit, normalizedId, headCommit);
+					if (cached) {
+						logEvent(log, EVENT_NAMES.KNOWLEDGE_CONTRIBUTION_MERGE_CHECK, {
+							reqId,
+							routeId,
+							contributionId: normalizedId,
+							mergeStatus: cached.status,
+							mergeReason: cached.reason,
+							conflictCount: cached.conflicts.length,
+							cached: true,
+							outcome: "success",
+							status: 200,
+							durationMs: Date.now() - startedAt,
+						});
+						return NextResponse.json(cached, {
+							status: 200,
+							headers: { "cache-control": "no-store" },
+						});
+					}
+				}
+			}
+		} catch {
+			// Fail open to live previewMerge to preserve 200 unavailable operator parity.
+		}
+
+		const { preview } = await singleflightPreviewMerge(
+			svc,
+			mainCommit,
+			normalizedId,
+			headCommit,
+		);
+		logEvent(log, EVENT_NAMES.KNOWLEDGE_CONTRIBUTION_MERGE_CHECK, {
+			reqId,
+			routeId,
+			contributionId: normalizedId,
+			mergeStatus: preview.status,
+			mergeReason: preview.reason,
+			conflictCount: preview.conflicts.length,
+			cached: false,
+			outcome: "success",
+			status: 200,
+			durationMs: Date.now() - startedAt,
+		});
+		return NextResponse.json(preview, {
+			status: 200,
+			headers: { "cache-control": "no-store" },
+		});
+	} catch (e) {
+		return mapError(e);
+	}
+}
+
+function terminalStatusItem(
+	record: ContributionRecord,
+	checkedAt: string,
+): ContributionStatusItem {
+	return {
+		contributionId: record.contributionId,
+		state: record.state === "merged" ? "merged" : "closed",
+		mergeStatus: "not_applicable",
+		mergeReason: null,
+		conflicts: [],
+		message: record.message,
+		commitCount: record.commitCount,
+		headCommit: record.headCommit,
+		mainCommit: null,
+		mergedCommit: record.mergedCommit,
+		closedReason: record.closedReason,
+		createdAt: record.createdAt,
+		resolvedAt: record.resolvedAt,
+		checkedAt,
+		cached: false,
+	};
+}
+
+export async function handleBatchStatus(
+	request: Request,
+	sessionUser: SessionUser | null,
+	log: Logger,
+	reqId: string,
+	routeId: string,
+): Promise<NextResponse> {
+	const startedAt = Date.now();
+	if (!sessionUser)
+		return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+	const svc = service();
+	if (!svc)
+		return NextResponse.json(
+			{ error: "knowledge contribution service not configured" },
+			{ status: 503 },
+		);
+
+	let body: unknown;
+	try {
+		body = await request.json();
+	} catch {
+		return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
+	}
+	const parsed = ContributionsStatusRequestSchema.safeParse(body);
+	if (!parsed.success)
+		return NextResponse.json(
+			{ error: "invalid input", issues: parsed.error.issues },
+			{ status: 400 },
+		);
+
+	const rawIds = parsed.data.ids ?? [];
+	const invalidIds: string[] = [];
+	const orderedIds: string[] = [];
+	const seenIds = new Set<string>();
+	for (const raw of rawIds) {
+		const normalized = normalizeContributionId(raw);
+		if (!normalized) {
+			invalidIds.push(raw);
+			continue;
+		}
+		if (!seenIds.has(normalized)) {
+			seenIds.add(normalized);
+			orderedIds.push(normalized);
+		}
+	}
+	if (invalidIds.length > 0) {
+		return NextResponse.json(
+			{ error: "invalid contribution id", invalidIds },
+			{ status: 400 },
+		);
+	}
+
+	const nowIso = new Date().toISOString();
+	const recordsById = new Map<string, ContributionRecord | null>();
+	const principal = sessionUserToPrincipal(sessionUser, authSource(request));
+	let truncated = false;
+	let dbReadCalls = 0;
+	let previewCacheHits = 0;
+	let previewChecksRun = 0;
+	let previewCoalesced = 0;
+
+	try {
+		// Layer 1: batch metadata reads before bounded getById fallback.
+		if (parsed.data.includeOpen) {
+			dbReadCalls += 1;
+			const openRecords = await svc.list({
+				principal,
+				query: { state: "open", limit: CONTRIBUTION_STATUS_MAX_IDS + 1 },
+			});
+			if (openRecords.length > CONTRIBUTION_STATUS_MAX_IDS) {
+				truncated = true;
+			}
+			for (const rec of openRecords) {
+				recordsById.set(rec.contributionId, rec);
+				if (!seenIds.has(rec.contributionId)) {
+					if (orderedIds.length < CONTRIBUTION_STATUS_MAX_IDS) {
+						seenIds.add(rec.contributionId);
+						orderedIds.push(rec.contributionId);
+					} else {
+						truncated = true;
+					}
+				}
+			}
+		}
+
+		const missingIds = orderedIds.filter((id) => !recordsById.has(id));
+		if (missingIds.length >= 2) {
+			const missingSet = new Set(missingIds);
+			dbReadCalls += 1;
+			const recentRecords = await svc.list({
+				principal,
+				query: { state: "all", limit: 100 },
+			});
+			for (const rec of recentRecords) {
+				if (missingSet.has(rec.contributionId)) {
+					recordsById.set(rec.contributionId, rec);
+				}
+			}
+		}
+
+		const stillMissing = orderedIds.filter((id) => !recordsById.has(id));
+		if (stillMissing.length > 0) {
+			const limit = pLimit(4);
+			await Promise.all(
+				stillMissing.map((id) =>
+					limit(async () => {
+						if (request.signal?.aborted) return;
+						dbReadCalls += 1;
+						recordsById.set(id, await svc.getById(id));
+					}),
+				),
+			);
+		}
+
+		if (request.signal?.aborted) {
+			return NextResponse.json({ error: "request aborted" }, { status: 503 });
+		}
+
+		// Layer 2: read Dolt HEAD commit once only when at least one open row needs mergeability.
+		const hasOpenToCheck =
+			parsed.data.checkMerge &&
+			orderedIds.some((id) => recordsById.get(id)?.state === "open");
+		let mainCommit: string | null = null;
+		if (hasOpenToCheck) {
+			dbReadCalls += 1;
+			mainCommit = await readMainCommit();
+		}
+
+		// Layer 3: immutable cache hits skip Dolt writer lock; misses run sequentially via singleflight within budget.
+		let previewLoopStartedAt: number | null = null;
+		const items: ContributionStatusItem[] = [];
+		for (const id of orderedIds) {
+			const record = recordsById.get(id) ?? null;
+			if (!record) {
+				items.push({
+					contributionId: id,
+					state: "not_found",
+					mergeStatus: "not_applicable",
+					mergeReason: null,
+					conflicts: [],
+					message: null,
+					commitCount: null,
+					headCommit: null,
+					mainCommit: null,
+					mergedCommit: null,
+					closedReason: null,
+					createdAt: null,
+					resolvedAt: null,
+					checkedAt: nowIso,
+					cached: false,
+				});
+				continue;
+			}
+			if (record.state !== "open") {
+				items.push(terminalStatusItem(record, nowIso));
+				continue;
+			}
+			if (!parsed.data.checkMerge) {
+				items.push({
+					contributionId: record.contributionId,
+					state: "open",
+					mergeStatus: "skipped",
+					mergeReason: null,
+					conflicts: [],
+					message: record.message,
+					commitCount: record.commitCount,
+					headCommit: record.headCommit,
+					mainCommit: null,
+					mergedCommit: record.mergedCommit,
+					closedReason: record.closedReason,
+					createdAt: record.createdAt,
+					resolvedAt: record.resolvedAt,
+					checkedAt: nowIso,
+					cached: false,
+				});
+				continue;
+			}
+			if (
+				mainCommit &&
+				record.commitCount >= 1 &&
+				record.headCommit &&
+				DOLT_COMMIT_HASH_RE.test(record.headCommit)
+			) {
+				const cached = getCachedPreview(mainCommit, id, record.headCommit);
+				if (cached) {
+					previewCacheHits += 1;
+					items.push({
+						contributionId: record.contributionId,
+						state: "open",
+						mergeStatus: cached.status,
+						mergeReason: cached.reason,
+						conflicts: cached.conflicts,
+						message: record.message,
+						commitCount: record.commitCount,
+						headCommit: record.headCommit,
+						mainCommit: cached.mainCommit,
+						mergedCommit: record.mergedCommit,
+						closedReason: record.closedReason,
+						createdAt: record.createdAt,
+						resolvedAt: record.resolvedAt,
+						checkedAt: cached.checkedAt,
+						cached: true,
+					});
+					continue;
+				}
+			}
+			if (previewLoopStartedAt === null) {
+				previewLoopStartedAt = Date.now();
+			}
+			if (
+				request.signal?.aborted ||
+				Date.now() - previewLoopStartedAt >= PREVIEW_BATCH_BUDGET_MS
+			) {
+				items.push({
+					contributionId: record.contributionId,
+					state: "open",
+					mergeStatus: "unavailable",
+					mergeReason: null,
+					conflicts: [],
+					message: record.message,
+					commitCount: record.commitCount,
+					headCommit: record.headCommit,
+					mainCommit: null,
+					mergedCommit: record.mergedCommit,
+					closedReason: record.closedReason,
+					createdAt: record.createdAt,
+					resolvedAt: record.resolvedAt,
+					checkedAt: nowIso,
+					cached: false,
+				});
+				continue;
+			}
+			// Intra-batch sequential: previewMerge holds the single Dolt branch session lock.
+			const { preview, coalesced } = await singleflightPreviewMerge(
+				svc,
+				mainCommit,
+				id,
+				record.headCommit,
+			);
+			if (coalesced) {
+				previewCoalesced += 1;
+			} else {
+				previewChecksRun += 1;
+			}
+			if (preview.status === "changed" && preview.reason === "not_open") {
+				dbReadCalls += 1;
+				const fresh = await svc.getById(id);
+				if (fresh && fresh.state !== "open") {
+					items.push(terminalStatusItem(fresh, nowIso));
+					continue;
+				}
+			}
+			items.push({
+				contributionId: record.contributionId,
+				state: "open",
+				mergeStatus: preview.status,
+				mergeReason: preview.reason,
+				conflicts: cloneConflicts(preview.conflicts),
+				message: record.message,
+				commitCount: record.commitCount,
+				headCommit: record.headCommit,
+				mainCommit: preview.mainCommit,
+				mergedCommit: record.mergedCommit,
+				closedReason: record.closedReason,
+				createdAt: record.createdAt,
+				resolvedAt: record.resolvedAt,
+				checkedAt: preview.checkedAt,
+				cached: false,
+			});
+		}
+
+		const summary: ContributionsStatusSummary = {
+			total: items.length,
+			openClean: 0,
+			openConflicted: 0,
+			openOther: 0,
+			merged: 0,
+			closed: 0,
+			notFound: 0,
+		};
+		for (const item of items) {
+			if (item.state === "merged") summary.merged += 1;
+			else if (item.state === "closed") summary.closed += 1;
+			else if (item.state === "not_found") summary.notFound += 1;
+			else if (item.mergeStatus === "clean") summary.openClean += 1;
+			else if (item.mergeStatus === "conflicted") summary.openConflicted += 1;
+			else summary.openOther += 1;
+		}
+
+		logEvent(log, EVENT_NAMES.KNOWLEDGE_CONTRIBUTION_STATUS_COMPLETE, {
+			reqId,
+			routeId,
+			requestedCount: rawIds.length,
+			returnedCount: items.length,
+			...summary,
+			dbReadCalls,
+			previewCacheHits,
+			previewChecksRun,
+			previewCoalesced,
+			checkMerge: parsed.data.checkMerge,
+			includeOpen: parsed.data.includeOpen,
+			truncated,
+			outcome: "success",
+			status: 200,
+			durationMs: Date.now() - startedAt,
+		});
+		return NextResponse.json(
+			{ checkedAt: nowIso, mainCommit, truncated, summary, items },
+			{ status: 200, headers: { "cache-control": "no-store" } },
 		);
 	} catch (e) {
 		return mapError(e);
