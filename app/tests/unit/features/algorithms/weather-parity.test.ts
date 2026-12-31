@@ -336,7 +336,7 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 		expect(buy1000.orders[0]).toMatchObject({
 			outcome: "YES",
 			side: "BUY",
-			limitPrice: 0.203,
+			limitPrice: 0.202,
 			shares: 20,
 		});
 
@@ -699,7 +699,7 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 
 	it("supports native NO entry, edge ranking, band refusal, and slot capacity sizing", () => {
 		// pStar = 0.29, hSpd = 0.01 -> kA = 0.30, NO fair = 0.70.
-		// NO book bid=0.58, ask=0.62 -> mid=0.60, limN=0.60, edge=0.10 >= 0.05.
+		// NO book bid=0.58, ask=0.62 -> mid=0.60, limN=min(0.60, 0.59, 0.61)=0.59, edge=0.11 >= 0.05.
 		const noEntry = planWeatherParityOrders({
 			input: makeBaseInput({
 				yesBook: { bestBid: 0.38, bestAsk: 0.42 },
@@ -711,7 +711,7 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 		expect(noEntry.orders[0]).toMatchObject({
 			outcome: "NO",
 			side: "BUY",
-			limitPrice: 0.6,
+			limitPrice: 0.59,
 			shares: 20,
 			positionBranch: "entry_no",
 		});
@@ -721,12 +721,12 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 			input: makeBaseInput({
 				yesBook: { bestBid: 0.38, bestAsk: 0.42 },
 				noBook: { bestBid: 0.58, bestAsk: 0.62 },
-				slotCapacityUsd: 6,
+				slotCapacityUsd: 5.9,
 			}),
 			config: DEFAULT_WEATHER_PARITY_CONFIG,
 		});
 		expect(capped.orders[0]?.shares).toBe(10);
-		expect(capped.orders[0]?.sizeUsdc).toBe(6);
+		expect(capped.orders[0]?.sizeUsdc).toBe(5.9);
 
 		// Null or insufficient capacity refuses entry.
 		expect(
@@ -761,6 +761,112 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 			config: DEFAULT_WEATHER_PARITY_CONFIG,
 		});
 		expect(noEdge.reason).toBe("no_edge");
+	});
+
+	it("rejects wide >0.18 entry spreads per side without blocking tight NO or held exits, and caps entry bids at bestBid + 1 tick", () => {
+		// (a1) Wide 0.001/0.739 on YES and wide on NO -> book_one_sided.
+		const bothWide = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.001, bestAsk: 0.739 },
+				noBook: { bestBid: 0.261, bestAsk: 0.999 },
+				openOrders: [
+					{
+						orderId: "stale-buy-1",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.2,
+						shares: 10,
+						placedAtMs: BASE_NOW_MS - 60_000,
+					},
+				],
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(bothWide.status).toBe("skipped");
+		expect(bothWide.reason).toBe("book_one_sided");
+		expect(bothWide.orders).toEqual([]);
+		expect(bothWide.cancellations).toHaveLength(1);
+
+		// (a2) Wide 0.001/0.739 on YES does NOT block a tight NO book.
+		const wideYesTightNo = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.001, bestAsk: 0.739 },
+				noBook: { bestBid: 0.58, bestAsk: 0.62 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(wideYesTightNo.status).toBe("ready");
+		expect(wideYesTightNo.reason).toBe("entry_quote_placed");
+		expect(wideYesTightNo.orders[0]).toMatchObject({
+			outcome: "NO",
+			side: "BUY",
+			limitPrice: 0.59,
+			positionBranch: "entry_no",
+		});
+
+		// (a3) Wide 0.001/0.739 on YES with NO entry disabled -> book_one_sided.
+		const wideYesOnly = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.001, bestAsk: 0.739 },
+				noBook: { bestBid: 0.58, bestAsk: 0.62 },
+			}),
+			config: { ...DEFAULT_WEATHER_PARITY_CONFIG, allowNoEntry: false },
+		});
+		expect(wideYesOnly.status).toBe("skipped");
+		expect(wideYesOnly.reason).toBe("book_one_sided");
+
+		// (a4) Held position exit branch (d) stays unrestricted on wide 0.001/0.739 book.
+		const heldWideExit = planWeatherParityOrders({
+			input: makeBaseInput({
+				heldTokenId: "yes-tok-1",
+				heldShares: 10,
+				yesShares: 10,
+				yesBook: { bestBid: 0.001, bestAsk: 0.739 },
+				firstEntryFilledAtMs: BASE_NOW_MS - 60_000,
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(heldWideExit.status).toBe("ready");
+		expect(heldWideExit.reason).toBe("exit_quote_placed");
+		expect(heldWideExit.orders[0]).toMatchObject({
+			outcome: "YES",
+			side: "SELL",
+			positionBranch: "exit_yes",
+		});
+
+		// (b) 0.10/0.24 (spread 0.14 <= 0.18) caps YES BUY bid at 0.11 (bestBid + 1t), NOT 0.17 (floor(mid)).
+		const cappedYesBid = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.1, bestAsk: 0.24 },
+				noBook: { bestBid: 0.76, bestAsk: 0.9 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(cappedYesBid.status).toBe("ready");
+		expect(cappedYesBid.reason).toBe("entry_quote_placed");
+		expect(cappedYesBid.orders[0]).toMatchObject({
+			outcome: "YES",
+			side: "BUY",
+			limitPrice: 0.11,
+			positionBranch: "entry_yes",
+		});
+
+		// Symmetric NO cap: 0.50/0.64 (spread 0.14 <= 0.18) caps NO BUY bid at 0.51, NOT 0.57.
+		const cappedNoBid = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.36, bestAsk: 0.5 },
+				noBook: { bestBid: 0.5, bestAsk: 0.64 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(cappedNoBid.status).toBe("ready");
+		expect(cappedNoBid.reason).toBe("entry_quote_placed");
+		expect(cappedNoBid.orders[0]).toMatchObject({
+			outcome: "NO",
+			side: "BUY",
+			limitPrice: 0.51,
+			positionBranch: "entry_no",
+		});
 	});
 });
 
@@ -905,7 +1011,7 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 
 	it("pins golden planner digest and complies with naming rules", () => {
 		expect(WEATHER_PARITY_PLANNER_DIGEST).toBe(
-			"sha256:1a89680f5d927dc6b6ba333045b615029a13c405dc57b15aed8bec0385a602f5",
+			"sha256:c713d3e2b29e5ec552b50f2228870758277fba0247d38c5669940fabe85860c3",
 		);
 		const fileNames = [
 			...readdirSync(path.resolve("src/features/algorithms/weather-parity")),

@@ -35,6 +35,7 @@ export const WEATHER_PARITY_CONFIG_CONTRACT =
 	"weather-parity-config-contract" as const;
 
 export const HARD_UPPER_TAIL_BAN_PRICE = 0.96;
+export const MAX_ENTRY_BOOK_SPREAD = 0.18;
 export const MAX_LADDER_BRACKETS = 64;
 
 const EPS = 1e-9;
@@ -810,6 +811,10 @@ export function planWeatherParityOrders(args: {
 	const kBid = Math.max(0, pStar - halfSpread);
 	const kAsk = Math.min(1, pStar + halfSpread);
 	const minEdge = config.minEdgeCents / 100;
+	const yesSpread = input.yesBook.bestAsk - input.yesBook.bestBid;
+	const noSpread = input.noBook.bestAsk - input.noBook.bestBid;
+	const yesTight = yesSpread <= MAX_ENTRY_BOOK_SPREAD + EPS;
+	const noTight = noSpread <= MAX_ENTRY_BOOK_SPREAD + EPS;
 
 	type EntryCandidate = {
 		readonly outcome: "YES" | "NO";
@@ -820,13 +825,25 @@ export function planWeatherParityOrders(args: {
 		readonly positionBranch: "entry_yes" | "entry_no";
 	};
 
+	const anyAllowedSideTight =
+		(config.allowYesEntry && yesTight) || (config.allowNoEntry && noTight);
+	if ((config.allowYesEntry || config.allowNoEntry) && !anyAllowedSideTight) {
+		return failCancelAll("skipped", "book_one_sided", openSorted, {
+			detail: "entry_book_spread_exceeds_max",
+			yesSpread: Number(yesSpread.toFixed(6)),
+			noSpread: Number(noSpread.toFixed(6)),
+			maxEntryBookSpread: MAX_ENTRY_BOOK_SPREAD,
+		});
+	}
+
 	let edgePassedButOutOfBand = false;
 	const candidates: EntryCandidate[] = [];
 
-	if (config.allowYesEntry) {
+	if (config.allowYesEntry && yesTight) {
 		const yMid = (input.yesBook.bestBid + input.yesBook.bestAsk) / 2;
 		const limYTicks = Math.min(
 			priceToFloorTicks(yMid, scale),
+			priceToFloorTicks(input.yesBook.bestBid, scale) + 1,
 			priceToCeilTicks(input.yesBook.bestAsk, scale) - 1,
 		);
 		const limY = ticksToPrice(limYTicks, scale);
@@ -854,10 +871,11 @@ export function planWeatherParityOrders(args: {
 		}
 	}
 
-	if (config.allowNoEntry) {
+	if (config.allowNoEntry && noTight) {
 		const nMid = (input.noBook.bestBid + input.noBook.bestAsk) / 2;
 		const limNTicks = Math.min(
 			priceToFloorTicks(nMid, scale),
+			priceToFloorTicks(input.noBook.bestBid, scale) + 1,
 			priceToCeilTicks(input.noBook.bestAsk, scale) - 1,
 		);
 		const limN = ticksToPrice(limNTicks, scale);
