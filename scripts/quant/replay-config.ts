@@ -61,6 +61,7 @@ export {
 	POLY_MAKER_CORE_CONFIG,
 	POLY_MAKER_INTELLIGENT_CONFIG,
 	POLY_MAKER_REWARDS_CONFIG,
+	parseConfigSpec,
 };
 
 /** @deprecated Read-only alias for `POLY_MAKER_CORE_CONFIG`. Use `poly-maker-core`. */
