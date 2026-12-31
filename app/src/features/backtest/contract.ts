@@ -778,6 +778,64 @@ export type BacktestCatalogArtifactStatus = z.infer<
 	typeof BacktestCatalogArtifactStatusSchema
 >;
 
+export const BacktestDeflatedSharpeSchema = z.object({
+	dsr: z.number().finite().min(0).max(1).nullable(),
+	sr: z.number().finite().nullable(),
+	sr0: z.number().finite().nullable(),
+	skew: z.number().finite().nullable(),
+	kurt: z.number().finite().nullable(),
+});
+
+export type BacktestDeflatedSharpe = z.infer<
+	typeof BacktestDeflatedSharpeSchema
+>;
+
+export const BacktestCscvPboSchema = z.object({
+	pbo: z.number().finite().min(0).max(1).nullable(),
+	nBlocks: z
+		.number()
+		.int()
+		.min(4)
+		.max(16)
+		.refine((n) => n % 2 === 0, { message: "nBlocks must be even" }),
+	nCombos: z.number().int().nonnegative(),
+	nStrategies: z.number().int().nonnegative(),
+	medianOosLogit: z.number().finite().nullable(),
+});
+
+export type BacktestCscvPbo = z.infer<typeof BacktestCscvPboSchema>;
+
+export const BacktestFiveTermMarkoutCentsSchema = z.object({
+	n: z.number().int().positive(),
+	t1HalfSpreadCents: z.number().finite(),
+	t2IncentivesCents: z.number().finite(),
+	t3InstantToxicityCents: z.number().finite(),
+	t4MacroDriftCents: z.number().finite(),
+	t5FeesSlipCents: z.number().finite(),
+	m60Cents: z.number().finite(),
+	netPerShareCents: z.number().finite(),
+	maxIdentityErrorCents: z.number().finite().nonnegative(),
+});
+
+export type BacktestFiveTermMarkoutCents = z.infer<
+	typeof BacktestFiveTermMarkoutCentsSchema
+>;
+
+export const BacktestQuantMetricsSchema = z.object({
+	eventCount: z.number().int().nonnegative(),
+	orderUsed: z.enum(["settled_at_ms", "event_key"]),
+	sharpePerEvent: z.number().finite().nullable(),
+	deflatedSharpe: BacktestDeflatedSharpeSchema,
+	sortinoPerEvent: z.number().finite().nullable(),
+	maxDrawdownUsdc: z.number().finite().nonnegative().nullable(),
+	calmarRatio: z.number().finite().nullable(),
+	profitFactor: z.number().finite().nonnegative().nullable(),
+	quarterKellyFraction: z.number().finite().min(0).max(0.25).nullable(),
+	fiveTermMarkoutCents: BacktestFiveTermMarkoutCentsSchema.nullable(),
+});
+
+export type BacktestQuantMetrics = z.infer<typeof BacktestQuantMetricsSchema>;
+
 export const BacktestCatalogArmSummarySchema = z.object({
 	spec: z.string(),
 	hash: z.string(),
@@ -800,6 +858,7 @@ export const BacktestCatalogArmSummarySchema = z.object({
 	modeledGrossRewardsUsdc: z.number().finite().nullable().optional(),
 	scoringMinutes: z.number().int().nonnegative().optional(),
 	quotedMinutes: z.number().int().nonnegative().optional(),
+	quantMetrics: BacktestQuantMetricsSchema.nullable().optional(),
 	refusedByReason: z
 		.unknown()
 		.refine(
@@ -887,6 +946,7 @@ export const BacktestSummarySchema = z.object({
 		.optional(),
 	catalogDetailStatus: BacktestCatalogArtifactStatusSchema.optional(),
 	catalogFillsStatus: BacktestCatalogArtifactStatusSchema.optional(),
+	cscvPbo: BacktestCscvPboSchema.nullable().optional(),
 	rewardsParamSourceCounts: z
 		.object({
 			marker: z.number().int().nonnegative(),

@@ -871,3 +871,52 @@ describe("determinism", () => {
 		expect(JSON.stringify(l1)).toBe(JSON.stringify(l2));
 	});
 });
+
+describe("quantMetrics integration (task.1791071450)", () => {
+	it("computes paired-paper quantMetrics on event deltas, live quantMetrics only on eventNets, and nulls on refusal", () => {
+		const dev = evaluateDevelopmentReading(devInput());
+		expect("quantMetrics" in dev).toBe(false);
+
+		const paper = evaluatePairedPaperReading(paperInput());
+		expect(paper.quantMetrics).not.toBeNull();
+		expect(paper.quantMetrics?.eventCount).toBe(
+			DEFAULT_PAPER_MIN_SETTLED_EVENTS,
+		);
+		expect(paper.quantMetrics?.orderUsed).toBe("settled_at_ms");
+		expect(paper.quantMetrics?.quarterKellyFraction).toBeNull();
+		expect(paper.quantMetrics?.fiveTermMarkoutCents).toBeNull();
+
+		const paperRefused = evaluatePairedPaperReading(
+			paperInput({ lookbackTruncated: true }),
+		);
+		expect(paperRefused.verdict).toBe("unavailable");
+		expect(paperRefused.quantMetrics).toBeNull();
+
+		const liveScalar = evaluateLiveReading(liveInput());
+		expect(liveScalar.verdict).toBe("qualified");
+		expect(liveScalar.quantMetrics).toBeNull();
+
+		const eventNets = Array.from(
+			{ length: DEFAULT_LIVE_MIN_SETTLED_MARKETS },
+			(_, i) => (i % 5 === 0 ? -0.5 : 1.5),
+		);
+		const { eventSummary: _omit, ...liveBase } = liveInput();
+		const liveVec = evaluateLiveReading({ ...liveBase, eventNets });
+		expect(liveVec.quantMetrics).not.toBeNull();
+		expect(liveVec.quantMetrics?.eventCount).toBe(
+			DEFAULT_LIVE_MIN_SETTLED_MARKETS,
+		);
+		expect(liveVec.quantMetrics?.orderUsed).toBe("event_key");
+		expect(liveVec.quantMetrics?.sharpePerEvent).not.toBeNull();
+		expect(liveVec.quantMetrics?.sortinoPerEvent).not.toBeNull();
+		expect(liveVec.quantMetrics?.quarterKellyFraction).toBeNull();
+
+		const liveRefused = evaluateLiveReading({
+			...liveBase,
+			eventNets,
+			mixedModes: true,
+		});
+		expect(liveRefused.verdict).toBe("unavailable");
+		expect(liveRefused.quantMetrics).toBeNull();
+	});
+});

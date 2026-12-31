@@ -33,6 +33,10 @@
  */
 
 import { z } from "zod";
+import {
+	computeEventQuantMetrics,
+	type QuantEvaluationMetrics,
+} from "./quant-metrics";
 
 /** Paired-paper `KEEP` floor (`poly-algo-experiments` & `quant-proof-checklist` hosted paper arm). */
 export const DEFAULT_PAPER_MIN_SETTLED_EVENTS = 50;
@@ -205,6 +209,7 @@ export interface PairedPaperReadingResult {
 	readonly firstHalfMeanDelta: number | null;
 	readonly secondHalfMeanDelta: number | null;
 	readonly timeHalfOrder: TimeHalfOrder | null;
+	readonly quantMetrics: QuantEvaluationMetrics | null;
 	readonly note: string;
 }
 
@@ -262,6 +267,7 @@ export interface LiveReadingResult {
 	readonly seEventDelta: number | null;
 	readonly tStat: number | null;
 	readonly effectiveZThreshold: number;
+	readonly quantMetrics: QuantEvaluationMetrics | null;
 	readonly note: string;
 }
 
@@ -671,6 +677,7 @@ export function evaluatePairedPaperReading(
 			firstHalfMeanDelta: null,
 			secondHalfMeanDelta: null,
 			timeHalfOrder: null,
+			quantMetrics: null,
 			note: `Paired paper reading unavailable (${refusalReasons.join(", ")})${fillDetail}; aggregate P&L is never substituted for missing per-condition rows.`,
 		};
 	}
@@ -729,6 +736,14 @@ export function evaluatePairedPaperReading(
 		groupedEvents.length < DEFAULT_PAPER_MIN_SETTLED_EVENTS
 			? ` KEEP requires >= ${DEFAULT_PAPER_MIN_SETTLED_EVENTS} paired events.`
 			: "";
+	const quantMetrics = computeEventQuantMetrics({
+		events: groupedEvents.map((e) => ({
+			eventKey: e.eventKey,
+			netUsdc: e.eventDelta,
+			settledAtMs: timeHalfOrder === "settled_at_ms" ? e.lastSettledAtMs : null,
+		})),
+		trialCount: input.trialCount,
+	});
 	return {
 		reading: "paper",
 		verdict,
@@ -750,6 +765,7 @@ export function evaluatePairedPaperReading(
 		firstHalfMeanDelta: round6(firstHalfMeanDelta),
 		secondHalfMeanDelta: round6(secondHalfMeanDelta),
 		timeHalfOrder,
+		quantMetrics,
 		note: `Paired paper verdict: ${verdict} (events=${groupedEvents.length}, markets=${pairedSettled.length}, minEvents=${input.minSettledEvents}, rMin=${input.rMin}, N=${input.trialCount}, zEff=${round6(effectiveZ)}, halfOrder=${timeHalfOrder}).${keepFloorNote}${negativityNote}`,
 	};
 }
@@ -823,6 +839,7 @@ export function evaluateLiveReading(
 			seEventDelta: null,
 			tStat: null,
 			effectiveZThreshold: round6(effectiveZ),
+			quantMetrics: null,
 			note: `Live reading unavailable (${refusalReasons.join(", ")}); simulated paper/development P&L and unproven scalar totals never qualify live DAO profit.`,
 		};
 	}
@@ -835,6 +852,17 @@ export function evaluateLiveReading(
 			? meanEventDelta > 0 && meanEventDelta >= input.rMin
 			: meanEventDelta / seEventDelta >= effectiveZ;
 	const qualified = absoluteNet > 0 && netPerMarket >= input.rMin && sigPasses;
+	const quantMetrics =
+		input.eventNets !== undefined
+			? computeEventQuantMetrics({
+					events: input.eventNets.map((netUsdc, i) => ({
+						eventKey: `ev-${String(i).padStart(6, "0")}`,
+						netUsdc,
+					})),
+					trialCount: input.trialCount,
+					orderOverride: "event_key",
+				})
+			: null;
 	return {
 		reading: "live",
 		verdict: qualified ? "qualified" : "negative",
@@ -848,6 +876,7 @@ export function evaluateLiveReading(
 		seEventDelta: round6(seEventDelta),
 		tStat: tStat === null ? null : round6(tStat),
 		effectiveZThreshold: round6(effectiveZ),
+		quantMetrics,
 		note: `Live reading ${qualified ? "qualified" : "negative"} across ${input.settledMarkets} settled markets / ${eventCount} events (level=${input.level}, min=${input.minSettledMarkets}, rMin=${input.rMin}, N=${input.trialCount}, zEff=${round6(effectiveZ)}, quant-proof-checklist).`,
 	};
 }

@@ -11726,4 +11726,155 @@ describe("checkpoint fast-forward & inter-boot dead-zone parity (task.1791071434
 			/non-negative integer/,
 		);
 	});
+
+	it("recomputes per-arm quantMetrics and run-level cscvPbo post-shard-merge and serializes both", () => {
+		const mkEventArm = (
+			accountId: string,
+			spec: string,
+			hash: string,
+			events: readonly {
+				slug: string;
+				net: number;
+				cost: number;
+				endMs: number;
+			}[],
+			completeFill: boolean,
+		) => ({
+			accountId,
+			spec,
+			hash,
+			result: {
+				fills: events.map((ev, idx) => ({
+					t: BASE_MS + idx * 1_000,
+					conditionId: `0x${ev.slug}`,
+					tokenId: `tok-yes-${ev.slug}`,
+					price: 0.49,
+					shares: 10,
+					queueAheadAtPlacement: 0,
+					markoutCents: [2, null],
+					side: "BUY" as const,
+					midAtDecision: completeFill ? 0.5 : null,
+					midAt60s: 0.51,
+					feePerShare: 0.002,
+				})),
+				markets: events.map((ev) => ({
+					conditionId: `0x${ev.slug}`,
+					eventSlug: ev.slug,
+					slug: ev.slug,
+					sport: null,
+					marketType: null,
+					negRisk: false,
+					volumeUsd: null,
+					liquidityUsd: null,
+					fills: 1,
+					costUsdc: ev.cost,
+					valueUsdc: ev.cost + ev.net,
+					netUsdc: ev.net,
+					settled: true,
+					winnerTokenId: `tok-yes-${ev.slug}`,
+					feesUsdc: 0.02,
+					makerRebateUsdc: 0,
+					markout60sMeanCents: 2,
+					markout300sMeanCents: null,
+					held: [],
+				})),
+				cycles: 2,
+				refusedByReason: {},
+				postOnlyRejects: 0,
+				endMs: BASE_MS + 100_000,
+				plans: 0,
+				hedgeCapBound: 0,
+				hedgeLotsUnknown: 0,
+			},
+			feesUsdc: 0.02 * events.length,
+			makerRebateUsdc: 0,
+			finalBalance: { cash: 500, free: 500, locked: 0, starting_balance: 500 },
+			unpricedMarkets: [],
+			eventNets: events.map((ev) => ({
+				eventSlug: ev.slug,
+				net: ev.net,
+				settledMarkets: 1,
+				markets: 1,
+				fills: 1,
+				costUsdc: ev.cost,
+				endedAtMs: ev.endMs,
+			})),
+		});
+		const mkShard = (
+			arm0Evs: readonly {
+				slug: string;
+				net: number;
+				cost: number;
+				endMs: number;
+			}[],
+			arm1Evs: readonly {
+				slug: string;
+				net: number;
+				cost: number;
+				endMs: number;
+			}[],
+		) => ({
+			banner:
+				"A replay may choose an experiment; it never judges a preset." as const,
+			startMs: BASE_MS,
+			endMs: BASE_MS + 100_000,
+			cycles: 2,
+			warnings: [],
+			health: {
+				bootChanges: 0,
+				tapeGaps: 0,
+				feedGapUnknownEvents: 0,
+				readErrors: 0,
+				instrumentUpdates: 0,
+				bookResets: 0,
+				stateLostEvents: 0,
+				accountFaults: 0,
+				placeRefused: 0,
+				placeRefusedByReason: {},
+				historyTruncated: false,
+			},
+			arms: [
+				mkEventArm("arm-0", "R", "h0", arm0Evs, true),
+				mkEventArm("arm-1", "C", "h1", arm1Evs, false),
+			],
+		});
+		const evs0 = Array.from({ length: 8 }, (_, i) => ({
+			slug: `ev-${i}`,
+			net: i % 3 === 0 ? -1 : 2,
+			cost: 10,
+			endMs: BASE_MS + (8 - i) * 10_000,
+		}));
+		const evs1 = evs0.map((e) => ({ ...e, net: e.net - 3 }));
+		const merged = mergeCatalogReplayReports(
+			[
+				mkShard(evs0.slice(0, 4), evs1.slice(0, 4)),
+				mkShard(evs0.slice(4), evs1.slice(4)),
+			],
+			{ startingBalanceUsdc: 1_000 },
+		);
+		expect(merged.cscvPbo).toMatchObject({
+			pbo: 0,
+			nBlocks: 8,
+			nCombos: 70,
+			nStrategies: 2,
+		});
+		expect(merged.arms[0]?.quantMetrics?.eventCount).toBe(8);
+		expect(merged.arms[0]?.quantMetrics?.orderUsed).toBe("settled_at_ms");
+		expect(merged.arms[0]?.quantMetrics?.quarterKellyFraction).not.toBeNull();
+		expect(merged.arms[0]?.quantMetrics?.fiveTermMarkoutCents?.n).toBe(8);
+		expect(
+			merged.arms[0]?.quantMetrics?.fiveTermMarkoutCents?.maxIdentityErrorCents,
+		).toBeLessThanOrEqual(1e-7);
+		// Missing book midAtDecision on arm-1 fails closed to null (never fairAtPlacement).
+		expect(merged.arms[1]?.quantMetrics?.fiveTermMarkoutCents).toBeNull();
+
+		const wire = buildCatalogReplayJson(merged, {
+			queueMode: "queue_position",
+			cycleMs: 5_000,
+			startingBalanceUsdc: 1_000,
+		});
+		expect(wire.cscvPbo?.nCombos).toBe(70);
+		expect(wire.arms[0]?.quantMetrics?.eventCount).toBe(8);
+		expect(wire.arms[1]?.quantMetrics?.fiveTermMarkoutCents).toBeNull();
+	});
 });

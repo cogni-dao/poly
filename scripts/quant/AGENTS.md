@@ -5,7 +5,7 @@
 ## Rules (CI-enforced by `app/tests/meta/quant-folder-hygiene.test.ts`)
 
 1. **Zero new top-level files:** adding any new file directly under `scripts/quant/` fails CI.
-2. **One subdirectory only:** `scripts/quant/lib/` (`<= 1,200 LOC`/file, relative `./` imports only, zero `@/` aliases, zero one-off probe filenames).
+2. **One subdirectory only:** `scripts/quant/lib/` (`<= 1,200 LOC`/file, relative `./` or `../../../app/src/features/` imports only, zero `@/` aliases, zero one-off probe filenames).
 3. **Inline probes by default (zero PRs, zero CI burn):**
    - Put reusable helpers in `scripts/quant/lib/{polymarket-data,stats,sim-fills,index}.ts`.
    - Write ephemeral research probes locally (e.g. `.context/tmp/probe.ts`, importing `./lib/index`), typically `150–400 LOC` (`< 20 KiB`).

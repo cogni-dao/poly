@@ -48,6 +48,10 @@ import {
 import { METAR_LOCK_PLANNER_DIGEST } from "../../app/src/features/algorithms/metar-lock/runtime/planner-digest";
 import { METAR_LOCK_POST_TROUGH_PLANNER_DIGEST } from "../../app/src/features/algorithms/metar-lock/runtime/post-trough-digest";
 import { resolveRewardsRankerVersion } from "../../app/src/features/algorithms/selectors";
+import type {
+	PboResult,
+	QuantEvaluationMetrics,
+} from "../../app/src/features/backtest/quant-metrics";
 import {
 	armHasRewardsBand,
 	type CatalogAlgorithmId,
@@ -383,6 +387,7 @@ export interface CatalogReplayJsonArm {
 	readonly unsettledMarkets: number;
 	readonly markout60sMeanCents: number | null;
 	readonly markout300sMeanCents: number | null;
+	readonly quantMetrics?: QuantEvaluationMetrics | null;
 	readonly eventNets: readonly Record<string, unknown>[];
 	readonly markets: readonly Record<string, unknown>[];
 	readonly fills: readonly CatalogReplayJsonFill[];
@@ -398,6 +403,7 @@ export interface CatalogReplayJsonOutput {
 	readonly startingBalanceUsdc: number;
 	readonly warnings: readonly string[];
 	readonly health: CatalogReplayReport["health"];
+	readonly cscvPbo?: PboResult | null;
 	readonly arms: readonly CatalogReplayJsonArm[];
 }
 
@@ -452,6 +458,7 @@ export function buildCatalogReplayJson(
 		startingBalanceUsdc: context.startingBalanceUsdc,
 		warnings: [...report.warnings],
 		health: report.health,
+		cscvPbo: report.cscvPbo ?? null,
 		arms: report.arms.map((arm) => {
 			const r = arm.result;
 			const m60 =
@@ -533,6 +540,7 @@ export function buildCatalogReplayJson(
 				unsettledMarkets: r.markets.length - settled.length,
 				markout60sMeanCents: m60.length > 0 ? mean(m60) : null,
 				markout300sMeanCents: m300.length > 0 ? mean(m300) : null,
+				quantMetrics: arm.quantMetrics ?? null,
 				eventNets: arm.eventNets,
 				markets: r.markets,
 				fills: r.fills.map((f) => ({
