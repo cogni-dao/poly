@@ -8,7 +8,7 @@
 # separate from /workspace/.backtest/ (active.lock and tape caches).
 # Enforces secret scrubbing (env -i), static esbuild allowlist bundling, fail-closed
 # Node 22 --permission isolation check, verify-clean-dirs, repeated --allow-fs-read
-# flags, and cgroup RAM watchdog yielding at 80% (below catalog replay's 82% kill line).
+# flags, and cgroup working-set RAM watchdog (80% soft 2-poll yield, 90% hard kill).
 #
 # Usage: bash scripts/quant/run-sandbox-research.sh <request.json>
 
@@ -45,6 +45,23 @@ MAX_RETAINED_RUNS=20
 MAX_RESULT_BYTES=262144
 WATCHDOG_POLL_S="${RESEARCH_WATCHDOG_POLL_S:-2}"
 CONTAINER_YIELD_PCT="${RESEARCH_CONTAINER_YIELD_PCT:-80}"
+CONTAINER_HARD_PCT="${RESEARCH_CONTAINER_HARD_PCT:-90}"
+CONTAINER_SOFT_STREAK_REQUIRED="${RESEARCH_CONTAINER_SOFT_STREAK:-2}"
+RESEARCH_PROC_ROOT="${RESEARCH_PROC_ROOT:-/proc}"
+RESEARCH_CGROUP_V2_DIR="${RESEARCH_CGROUP_V2_DIR:-/sys/fs/cgroup}"
+RESEARCH_CGROUP_V1_DIR="${RESEARCH_CGROUP_V1_DIR:-/sys/fs/cgroup/memory}"
+if ! [[ "$CONTAINER_YIELD_PCT" =~ ^[1-9][0-9]*$ ]] || [ "$CONTAINER_YIELD_PCT" -gt 100 ]; then
+  CONTAINER_YIELD_PCT=80
+fi
+if ! [[ "$CONTAINER_HARD_PCT" =~ ^[1-9][0-9]*$ ]] || [ "$CONTAINER_HARD_PCT" -gt 100 ]; then
+  CONTAINER_HARD_PCT=90
+fi
+if [ "$CONTAINER_HARD_PCT" -lt "$CONTAINER_YIELD_PCT" ]; then
+  CONTAINER_HARD_PCT="$CONTAINER_YIELD_PCT"
+fi
+if ! [[ "$CONTAINER_SOFT_STREAK_REQUIRED" =~ ^[1-9][0-9]*$ ]]; then
+  CONTAINER_SOFT_STREAK_REQUIRED=2
+fi
 
 STARTED_EPOCH="$(date +%s)"
 RUN_ID="$(jq -r '.runId // empty' "$REQUEST_FILE")"
@@ -461,77 +478,215 @@ set +e
 CHILD_PID=$!
 set -e
 
-RSS_KILL_MB=$((HEAP_MB + 512))
-MEMORY_KILLED=0
-while kill -0 "$CHILD_PID" 2>/dev/null; do
-  if is_stopped; then
-    kill_pid_tree "$CHILD_PID" TERM
-    sleep 0.5
-    kill_pid_tree "$CHILD_PID" KILL
-    break
-  fi
-  stats="$("$PY_BIN" -I - "$CHILD_PID" <<'PY'
-import json, sys
+# --- watchdog helpers start ---
+sample_memory_stats() {
+  local root_pid="$1"
+  "$PY_BIN" -I - "$root_pid" "$RESEARCH_PROC_ROOT" "$RESEARCH_CGROUP_V2_DIR" "$RESEARCH_CGROUP_V1_DIR" <<'PY'
+import json, re, sys
 from pathlib import Path
-pid = int(sys.argv[1])
-rss_mb = 0
-def read_rss_mb(p: int) -> int:
+
+root_pid = int(sys.argv[1])
+proc_root = Path(sys.argv[2])
+cg_v2_dir = Path(sys.argv[3])
+cg_v1_dir = Path(sys.argv[4])
+
+children_map = {}
+if proc_root.is_dir():
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8")
+            ppid = int(stat_txt.rsplit(") ", 1)[-1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children_map.setdefault(ppid, []).append(pid)
+
+tree = []
+stack = [root_pid]
+seen = set()
+while stack:
+    p = stack.pop()
+    if p in seen or p <= 0:
+        continue
+    seen.add(p)
+    tree.append(p)
+    stack.extend(children_map.get(p, ()))
+
+total_rss_kb = 0
+total_hwm_kb = 0
+for p in tree:
     try:
-        txt = Path(f"/proc/{p}/status").read_text(encoding="utf-8")
+        txt = (proc_root / str(p) / "status").read_text(encoding="utf-8")
     except OSError:
-        return 0
-    best = 0
+        continue
+    p_rss = 0
+    p_hwm = 0
     for line in txt.splitlines():
-        if line.startswith(("VmRSS:", "VmHWM:")):
+        if line.startswith("VmRSS:"):
             parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                best = max(best, int(parts[1]) // 1024)
-    return best
-rss_mb = read_rss_mb(pid)
-# Also sum direct child processes (timeout wraps node).
-try:
-    for ch in Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8").split():
-        if ch.isdigit():
-            rss_mb += read_rss_mb(int(ch))
-except OSError:
-    pass
+            if len(parts) >= 2 and re.fullmatch(r"[0-9]+", parts[1]):
+                p_rss = int(parts[1])
+        elif line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2 and re.fullmatch(r"[0-9]+", parts[1]):
+                p_hwm = int(parts[1])
+    total_rss_kb += p_rss
+    total_hwm_kb += max(p_rss, p_hwm)
+
+rss_mb = total_rss_kb // 1024
+hwm_mb = max(total_rss_kb, total_hwm_kb) // 1024
+
 ONE_PIB = 1 << 50
-def read_int(path_str):
+UINT_RE = re.compile(r"^[0-9]+$")
+MIB = 1024 * 1024
+
+def read_int(path_obj: Path, allow_zero: bool = False):
     try:
-        raw = Path(path_str).read_text(encoding="utf-8").strip()
+        raw = path_obj.read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not raw or raw == "max":
+    if not raw or raw == "max" or not UINT_RE.fullmatch(raw):
         return None
-    try:
-        v = int(raw)
-    except ValueError:
-        return None
+    v = int(raw)
+    if allow_zero:
+        return v if 0 <= v < ONE_PIB else None
     return v if 0 < v < ONE_PIB else None
-lim = read_int("/sys/fs/cgroup/memory.max")
-cur = read_int("/sys/fs/cgroup/memory.current")
-if lim is None or cur is None:
-    lim = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-    cur = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-pct = int((cur * 100) // lim) if (lim is not None and cur is not None and lim > 0) else 0
-print(json.dumps({"rssMb": rss_mb, "containerPct": pct}))
+
+def read_stat(path_obj: Path):
+    out = {}
+    try:
+        txt = path_obj.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and UINT_RE.fullmatch(parts[1]):
+            v = int(parts[1])
+            if 0 <= v < ONE_PIB:
+                out[parts[0]] = v
+    return out
+
+cg_ver = None
+lim = read_int(cg_v2_dir / "memory.max", allow_zero=False)
+cur = read_int(cg_v2_dir / "memory.current", allow_zero=True)
+inactive_file = None
+anon = None
+if lim is not None and cur is not None:
+    cg_ver = "v2"
+    st = read_stat(cg_v2_dir / "memory.stat")
+    inactive_file = st.get("inactive_file")
+    anon = st.get("anon")
+else:
+    lim = read_int(cg_v1_dir / "memory.limit_in_bytes", allow_zero=False)
+    cur = read_int(cg_v1_dir / "memory.usage_in_bytes", allow_zero=True)
+    if lim is not None and cur is not None:
+        cg_ver = "v1"
+        st = read_stat(cg_v1_dir / "memory.stat")
+        inactive_file = st["total_inactive_file"] if "total_inactive_file" in st else st.get("inactive_file")
+        anon = st["total_rss"] if "total_rss" in st else st.get("rss")
+
+if lim is not None and cur is not None and lim > 0:
+    ws = max(0, cur - inactive_file) if inactive_file is not None else cur
+    ws_pct = int((ws * 100) // lim)
+    raw_pct = int((cur * 100) // lim)
+    ws_mb = ws // MIB
+    lim_mb = lim // MIB
+    anon_mb = (anon // MIB) if anon is not None else None
+    inactive_mb = (inactive_file // MIB) if inactive_file is not None else None
+else:
+    ws_pct = 0
+    raw_pct = 0
+    ws_mb = None
+    lim_mb = None
+    anon_mb = None
+    inactive_mb = None
+
+print(json.dumps({
+    "rssMb": rss_mb,
+    "hwmMb": hwm_mb,
+    "workingSetPct": ws_pct,
+    "rawPct": raw_pct,
+    "workingSetMb": ws_mb,
+    "limitMb": lim_mb,
+    "anonMb": anon_mb,
+    "inactiveFileMb": inactive_mb,
+    "cgroupVersion": cg_ver,
+}))
 PY
-)"
-  cur_rss="$(printf '%s' "$stats" | jq -r '.rssMb // 0')"
-  cur_pct="$(printf '%s' "$stats" | jq -r '.containerPct // 0')"
-  if [ "$cur_rss" -gt "$PEAK_RSS_MB" ]; then
-    PEAK_RSS_MB="$cur_rss"
+}
+
+monitor_child_memory() {
+  MEMORY_KILLED=0
+  KILL_REASON=""
+  KILL_DETAIL=""
+  SOFT_WS_STREAK=0
+  while kill -0 "$CHILD_PID" 2>/dev/null; do
+    if is_stopped; then
+      kill_pid_tree "$CHILD_PID" TERM
+      sleep 0.5
+      kill_pid_tree "$CHILD_PID" KILL
+      break
+    fi
+    local stats parsed cur_rss cur_hwm cur_ws_pct cur_raw_pct cur_anon_mb cur_inactive_file_mb
+    stats="$(sample_memory_stats "$CHILD_PID" 2>/dev/null || echo '{}')"
+    parsed="$(printf '%s' "$stats" | jq -r '"\(.rssMb // 0) \(.hwmMb // 0) \(.workingSetPct // 0) \(.rawPct // 0) \(.anonMb // "na") \(.inactiveFileMb // "na")"' 2>/dev/null || echo "0 0 0 0 na na")"
+    IFS=' ' read -r cur_rss cur_hwm cur_ws_pct cur_raw_pct cur_anon_mb cur_inactive_file_mb <<< "$parsed"
+    [[ "${cur_rss:-}" =~ ^[0-9]+$ ]] || cur_rss=0
+    [[ "${cur_hwm:-}" =~ ^[0-9]+$ ]] || cur_hwm=0
+    [[ "${cur_ws_pct:-}" =~ ^[0-9]+$ ]] || cur_ws_pct=0
+    [[ "${cur_raw_pct:-}" =~ ^[0-9]+$ ]] || cur_raw_pct=0
+    [ -n "${cur_anon_mb:-}" ] || cur_anon_mb="na"
+    [ -n "${cur_inactive_file_mb:-}" ] || cur_inactive_file_mb="na"
+
+    if [ "$cur_rss" -gt "$PEAK_RSS_MB" ]; then
+      PEAK_RSS_MB="$cur_rss"
+    fi
+    if [ "$cur_hwm" -gt "$PEAK_RSS_MB" ]; then
+      PEAK_RSS_MB="$cur_hwm"
+    fi
+
+    if [ "$cur_rss" -gt "$RSS_KILL_MB" ]; then
+      KILL_REASON="process_rss_limit"
+    elif [ "$cur_ws_pct" -ge "$CONTAINER_HARD_PCT" ]; then
+      KILL_REASON="container_working_set_hard"
+    elif [ "$cur_ws_pct" -ge "$CONTAINER_YIELD_PCT" ]; then
+      SOFT_WS_STREAK=$((SOFT_WS_STREAK + 1))
+      if [ "$SOFT_WS_STREAK" -ge "$CONTAINER_SOFT_STREAK_REQUIRED" ]; then
+        KILL_REASON="container_working_set_soft"
+      else
+        echo "[research] watchdog soft working-set warning pid=${CHILD_PID} streak=${SOFT_WS_STREAK}/${CONTAINER_SOFT_STREAK_REQUIRED} workingSetPct=${cur_ws_pct} rawPct=${cur_raw_pct} anonMb=${cur_anon_mb} inactiveFileMb=${cur_inactive_file_mb} rssMb=${cur_rss}" >&2
+      fi
+    else
+      SOFT_WS_STREAK=0
+    fi
+
+    if [ -n "$KILL_REASON" ]; then
+      MEMORY_KILLED=1
+      KILL_DETAIL="killReason=${KILL_REASON} rssMb=${cur_rss} limitMb=${RSS_KILL_MB} workingSetPct=${cur_ws_pct} yieldPct=${CONTAINER_YIELD_PCT} hardPct=${CONTAINER_HARD_PCT} rawPct=${cur_raw_pct} anonMb=${cur_anon_mb} inactiveFileMb=${cur_inactive_file_mb}"
+      echo "[research] watchdog killing child pid=${CHILD_PID} ${KILL_DETAIL}" >&2
+      kill_pid_tree "$CHILD_PID" TERM
+      sleep 0.5
+      kill_pid_tree "$CHILD_PID" KILL
+      break
+    fi
+    sleep "$WATCHDOG_POLL_S"
+  done
+}
+
+format_memory_kill_message() {
+  local peak="$1" detail="${2:-}"
+  if [ -n "$detail" ]; then
+    printf 'research process exceeded memory budget (peak %s MiB; %s)' "$peak" "$detail"
+  else
+    printf 'research process exceeded memory budget (peak %s MiB)' "$peak"
   fi
-  if [ "$cur_rss" -gt "$RSS_KILL_MB" ] || [ "$cur_pct" -ge "$CONTAINER_YIELD_PCT" ]; then
-    MEMORY_KILLED=1
-    echo "[research] watchdog killing child pid=$CHILD_PID rssMb=${cur_rss} limitMb=${RSS_KILL_MB} containerPct=${cur_pct} yieldPct=${CONTAINER_YIELD_PCT}" >&2
-    kill_pid_tree "$CHILD_PID" TERM
-    sleep 0.5
-    kill_pid_tree "$CHILD_PID" KILL
-    break
-  fi
-  sleep "$WATCHDOG_POLL_S"
-done
+}
+# --- watchdog helpers end ---
+
+RSS_KILL_MB=$((HEAP_MB + 512))
+monitor_child_memory
 
 set +e
 wait "$CHILD_PID"
@@ -626,8 +781,9 @@ if is_stopped; then
 fi
 
 if [ "$MEMORY_KILLED" -eq 1 ]; then
-  write_summary "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
-  write_status "failed" "failed" "memory_budget_exceeded" "research process exceeded memory budget (peak ${PEAK_RSS_MB} MiB)" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+  MEM_MSG="$(format_memory_kill_message "$PEAK_RSS_MB" "$KILL_DETAIL")"
+  write_summary "failed" "memory_budget_exceeded" "$MEM_MSG" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
+  write_status "failed" "failed" "memory_budget_exceeded" "$MEM_MSG" "$CHILD_RC" "$NOW_ISO" "$DURATION_S" "$RESULT_BYTES_JSON" "$RESULT_TRUNCATED"
   exit 0
 fi
 

@@ -950,3 +950,706 @@ describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
 		expect(errs.join("\n")).not.toContain("SyntaxError");
 	});
 });
+
+describe("working-set cgroup accounting & descendant VmRSS watchdog (bug.5383)", () => {
+	const GIB = 1024 * 1024 * 1024;
+	const MIB = 1024 * 1024;
+
+	const writeCgroupV2 = (
+		dir: string,
+		opts: { max: string; current: string; stat?: string },
+	) => {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(path.join(dir, "memory.max"), `${opts.max}\n`);
+		writeFileSync(path.join(dir, "memory.current"), `${opts.current}\n`);
+		if (opts.stat !== undefined) {
+			writeFileSync(path.join(dir, "memory.stat"), opts.stat);
+		}
+	};
+
+	const writeCgroupV1 = (
+		dir: string,
+		opts: { limit: string; usage: string; stat?: string },
+	) => {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(path.join(dir, "memory.limit_in_bytes"), `${opts.limit}\n`);
+		writeFileSync(path.join(dir, "memory.usage_in_bytes"), `${opts.usage}\n`);
+		if (opts.stat !== undefined) {
+			writeFileSync(path.join(dir, "memory.stat"), opts.stat);
+		}
+	};
+
+	const writeProcPid = (
+		procRoot: string,
+		pid: number,
+		ppid: number,
+		rssKb: number,
+		hwmKb: number,
+	) => {
+		const pdir = path.join(procRoot, String(pid));
+		mkdirSync(pdir, { recursive: true });
+		writeFileSync(
+			path.join(pdir, "stat"),
+			`${pid} (proc ${pid}) S ${ppid} 1\n`,
+		);
+		writeFileSync(
+			path.join(pdir, "status"),
+			`Name:\tproc${pid}\nVmHWM:\t${hwmKb} kB\nVmRSS:\t${rssKb} kB\n`,
+		);
+	};
+
+	const runBash = (script: string, env: Record<string, string>) => {
+		const res = spawnSync("bash", ["-c", script], {
+			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+			encoding: "utf8",
+		});
+		return res;
+	};
+
+	it("passes bash -n and Python AST parsing for run-sandbox-research.sh", () => {
+		const shPath = path.join(
+			REPO_ROOT,
+			"scripts/quant/run-sandbox-research.sh",
+		);
+		const shSrc = readFileSync(shPath, "utf8");
+		const bashRes = spawnSync("bash", ["-n", shPath], { encoding: "utf8" });
+		expect(bashRes.status, bashRes.stderr).toBe(0);
+
+		const matches = shSrc.matchAll(/<<'PY'[^\n]*\n([\s\S]*?)\nPY(?:\s|$)/g);
+		let count = 0;
+		for (const m of matches) {
+			count += 1;
+			const pyRes = spawnSync(
+				"python3",
+				["-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())"],
+				{ input: m[1] ?? "", encoding: "utf8" },
+			);
+			expect(pyRes.status, `heredoc #${count}: ${pyRes.stderr}`).toBe(0);
+		}
+		expect(count).toBeGreaterThanOrEqual(3);
+	});
+
+	it("uses working-set bytes in RESEARCH_LAUNCH_COMMAND headroom check for v2/v1 and fails closed when memory.stat missing", () => {
+		const startIdx = RESEARCH_LAUNCH_COMMAND.indexOf(
+			"# Pre-launch cgroup working-set headroom check",
+		);
+		const endIdx = RESEARCH_LAUNCH_COMMAND.indexOf("\npid_alive()");
+		expect(startIdx).toBeGreaterThan(-1);
+		expect(endIdx).toBeGreaterThan(startIdx);
+		const headroomBash = RESEARCH_LAUNCH_COMMAND.slice(startIdx, endIdx);
+
+		const pyMatch = headroomBash.match(
+			/headroom_check="\$\(python3 -I - "\$RS_HEAP_MB" <<'PY'\n([\s\S]*?)\nPY/,
+		);
+		expect(pyMatch).not.toBeNull();
+		const headroomPy = pyMatch?.[1] ?? "";
+
+		const runHeadroomPy = (
+			v2Dir: string,
+			v1Dir: string,
+			heapMb = "1024",
+		): Record<string, unknown> => {
+			const res = spawnSync("python3", ["-I", "-c", headroomPy, heapMb], {
+				env: {
+					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					RESEARCH_CGROUP_V2_DIR: v2Dir,
+					RESEARCH_CGROUP_V1_DIR: v1Dir,
+				},
+				encoding: "utf8",
+			});
+			expect(res.status, res.stderr).toBe(0);
+			return JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+		};
+
+		const runHeadroomBash = (
+			v2Dir: string,
+			v1Dir: string,
+			heapMb = "1024",
+		): { ok: true } | { outcome: string; message: string } => {
+			const script = `set -euo pipefail\nSENTINEL="__L__"\nRS_HEAP_MB="${heapMb}"\n${headroomBash}\necho '__L__{"outcome":"ok"}'\n`;
+			const res = runBash(script, {
+				RESEARCH_CGROUP_V2_DIR: v2Dir,
+				RESEARCH_CGROUP_V1_DIR: v1Dir,
+			});
+			expect(res.status, res.stderr).toBe(0);
+			const line = res.stdout.trim();
+			expect(line.startsWith("__L__")).toBe(true);
+			const parsed = JSON.parse(line.slice("__L__".length));
+			return parsed.outcome === "ok" ? { ok: true } : parsed;
+		};
+
+		const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), "poly-ws-hd-")));
+		try {
+			const missing = path.join(tmp, "does-not-exist");
+
+			// v2 high inactive_file (raw free 1.5 GiB < 2 GiB, working-set free 12.5 GiB >= 2 GiB) -> ok
+			const v2Cache = path.join(tmp, "v2-cache");
+			writeCgroupV2(v2Cache, {
+				max: String(16 * GIB),
+				current: String(14.5 * GIB),
+				stat: `anon ${3.5 * GIB}\ninactive_file ${11 * GIB}\n`,
+			});
+			expect(runHeadroomPy(v2Cache, missing)).toEqual({ ok: true });
+			expect(runHeadroomBash(v2Cache, missing)).toEqual({ ok: true });
+
+			// v2 high anon / low inactive_file -> refused with exact breakdown <= 256 chars
+			const v2Anon = path.join(tmp, "v2-anon");
+			writeCgroupV2(v2Anon, {
+				max: String(16 * GIB),
+				current: String(15 * GIB),
+				stat: `anon ${14.5 * GIB}\ninactive_file ${512 * MIB}\n`,
+			});
+			expect(runHeadroomPy(v2Anon, missing)).toEqual({
+				ok: false,
+				freeMb: 1536,
+				needMb: 2048,
+				workingSetMb: 14848,
+				rawMb: 15360,
+				limitMb: 16384,
+				anonMb: 14848,
+				inactiveFileMb: 512,
+			});
+			const anonRefusal = runHeadroomBash(v2Anon, missing);
+			expect(anonRefusal).toMatchObject({
+				outcome: "insufficient_memory_headroom",
+			});
+			if ("message" in anonRefusal) {
+				expect(anonRefusal.message.length).toBeLessThanOrEqual(256);
+				expect(anonRefusal.message).toContain("working-set free 1536 MiB");
+				expect(anonRefusal.message).toContain("workingSetMb=14848");
+				expect(anonRefusal.message).toContain("rawMb=15360");
+				expect(anonRefusal.message).toContain("anonMb=14848");
+				expect(anonRefusal.message).toContain("inactiveFileMb=512");
+			}
+
+			// v2 missing memory.stat -> fail-closed to raw cur, na for unmeasured fields
+			const v2NoStat = path.join(tmp, "v2-nostat");
+			writeCgroupV2(v2NoStat, {
+				max: String(16 * GIB),
+				current: String(15 * GIB),
+			});
+			expect(runHeadroomPy(v2NoStat, missing)).toEqual({
+				ok: false,
+				freeMb: 1024,
+				needMb: 2048,
+				workingSetMb: 15360,
+				rawMb: 15360,
+				limitMb: 16384,
+				anonMb: null,
+				inactiveFileMb: null,
+			});
+			const noStatRefusal = runHeadroomBash(v2NoStat, missing);
+			expect(noStatRefusal).toMatchObject({
+				outcome: "insufficient_memory_headroom",
+			});
+			if ("message" in noStatRefusal) {
+				expect(noStatRefusal.message.length).toBeLessThanOrEqual(256);
+				expect(noStatRefusal.message).toContain("anonMb=na");
+				expect(noStatRefusal.message).toContain("inactiveFileMb=na");
+			}
+
+			// v2 malformed/negative inactive_file -> ignored, fail-closed to raw cur
+			const v2BadStat = path.join(tmp, "v2-badstat");
+			writeCgroupV2(v2BadStat, {
+				max: String(16 * GIB),
+				current: String(15 * GIB),
+				stat: `anon ${14 * GIB}\ninactive_file -999\n`,
+			});
+			expect(runHeadroomPy(v2BadStat, missing)).toMatchObject({
+				ok: false,
+				workingSetMb: 15360,
+				inactiveFileMb: null,
+			});
+
+			// v2 current=0 is accepted as valid (not treated as missing)
+			const v2Zero = path.join(tmp, "v2-zero");
+			writeCgroupV2(v2Zero, {
+				max: String(16 * GIB),
+				current: "0",
+				stat: "anon 0\ninactive_file 0\n",
+			});
+			expect(runHeadroomPy(v2Zero, missing)).toEqual({ ok: true });
+
+			// v2 racy inactive_file > cur clamps working_set to 0
+			const v2Race = path.join(tmp, "v2-race");
+			writeCgroupV2(v2Race, {
+				max: String(16 * GIB),
+				current: String(15 * GIB),
+				stat: `inactive_file ${16 * GIB}\n`,
+			});
+			expect(runHeadroomPy(v2Race, missing)).toEqual({ ok: true });
+
+			// Unconstrained memory.max="max" -> ok
+			const v2Max = path.join(tmp, "v2-max");
+			writeCgroupV2(v2Max, {
+				max: "max",
+				current: String(15 * GIB),
+			});
+			expect(runHeadroomPy(v2Max, missing)).toEqual({ ok: true });
+
+			// v1 total_inactive_file high cache -> ok
+			const v1Cache = path.join(tmp, "v1-cache");
+			writeCgroupV1(v1Cache, {
+				limit: String(16 * GIB),
+				usage: String(15 * GIB),
+				stat: `total_inactive_file ${10 * GIB}\ntotal_rss ${5 * GIB}\n`,
+			});
+			expect(runHeadroomPy(missing, v1Cache)).toEqual({ ok: true });
+
+			// v1 explicit total_inactive_file=0 must NOT fall through to inactive_file
+			const v1ZeroTotal = path.join(tmp, "v1-zero-total");
+			writeCgroupV1(v1ZeroTotal, {
+				limit: String(16 * GIB),
+				usage: String(15 * GIB),
+				stat: `total_inactive_file 0\ninactive_file ${10 * GIB}\ntotal_rss 0\nrss ${12 * GIB}\n`,
+			});
+			expect(runHeadroomPy(missing, v1ZeroTotal)).toEqual({
+				ok: false,
+				freeMb: 1024,
+				needMb: 2048,
+				workingSetMb: 15360,
+				rawMb: 15360,
+				limitMb: 16384,
+				anonMb: 0,
+				inactiveFileMb: 0,
+			});
+
+			// v1 fallback to inactive_file & rss when total_* absent
+			const v1Fallback = path.join(tmp, "v1-fallback");
+			writeCgroupV1(v1Fallback, {
+				limit: String(16 * GIB),
+				usage: String(15 * GIB),
+				stat: `inactive_file ${512 * MIB}\nrss ${14 * GIB}\n`,
+			});
+			expect(runHeadroomPy(missing, v1Fallback)).toEqual({
+				ok: false,
+				freeMb: 1536,
+				needMb: 2048,
+				workingSetMb: 14848,
+				rawMb: 15360,
+				limitMb: 16384,
+				anonMb: 14336,
+				inactiveFileMb: 512,
+			});
+
+			// v1 missing memory.stat -> fail-closed to raw usage
+			const v1NoStat = path.join(tmp, "v1-nostat");
+			writeCgroupV1(v1NoStat, {
+				limit: String(16 * GIB),
+				usage: String(15 * GIB),
+			});
+			expect(runHeadroomPy(missing, v1NoStat)).toMatchObject({
+				ok: false,
+				workingSetMb: 15360,
+				anonMb: null,
+				inactiveFileMb: null,
+			});
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("exercises real run-sandbox-research.sh sample_memory_stats and monitor_child_memory across v2/v1, /proc trees, soft/hard/RSS precedence, and sticky VmHWM", () => {
+		const shSrc = readFileSync(
+			path.join(REPO_ROOT, "scripts/quant/run-sandbox-research.sh"),
+			"utf8",
+		);
+		const startMarker = "# --- watchdog helpers start ---";
+		const endMarker = "# --- watchdog helpers end ---";
+		const sIdx = shSrc.indexOf(startMarker);
+		const eIdx = shSrc.indexOf(endMarker);
+		expect(sIdx).toBeGreaterThan(-1);
+		expect(eIdx).toBeGreaterThan(sIdx);
+		const helpersSrc = shSrc.slice(sIdx, eIdx + endMarker.length);
+
+		const tmp = realpathSync(mkdtempSync(path.join(tmpdir(), "poly-ws-wd-")));
+		try {
+			const missing = path.join(tmp, "missing-cg");
+			const runSampler = (
+				rootPid: number,
+				procRoot: string,
+				v2Dir: string,
+				v1Dir: string,
+			): Record<string, unknown> => {
+				const script = `set -euo pipefail
+PY_BIN="$(command -v python3)"
+RESEARCH_PROC_ROOT="$1"
+RESEARCH_CGROUP_V2_DIR="$2"
+RESEARCH_CGROUP_V1_DIR="$3"
+${helpersSrc}
+sample_memory_stats "$4"
+`;
+				const res = spawnSync(
+					"bash",
+					["-c", script, "_", procRoot, v2Dir, v1Dir, String(rootPid)],
+					{
+						env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+						encoding: "utf8",
+					},
+				);
+				expect(res.status, res.stderr).toBe(0);
+				return JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+			};
+
+			// 1. Multi-level /proc tree (100 -> 200 -> 300) excludes unrelated pid 999; sticky VmHWM stays in hwmMb.
+			const procTree = path.join(tmp, "proc-tree");
+			writeProcPid(procTree, 100, 1, 100 * 1024, 150 * 1024);
+			writeProcPid(procTree, 200, 100, 200 * 1024, 250 * 1024);
+			writeProcPid(procTree, 300, 200, 300 * 1024, 1800 * 1024);
+			writeProcPid(procTree, 999, 1, 9000 * 1024, 9000 * 1024);
+
+			const v2HighCache = path.join(tmp, "v2-high-cache");
+			writeCgroupV2(v2HighCache, {
+				max: String(16 * GIB),
+				current: String(14 * GIB), // 87% raw
+				stat: `anon ${3 * GIB}\ninactive_file ${11 * GIB}\n`, // 18% working-set
+			});
+			expect(runSampler(100, procTree, v2HighCache, missing)).toEqual({
+				rssMb: 600,
+				hwmMb: 2200,
+				workingSetPct: 18,
+				rawPct: 87,
+				workingSetMb: 3072,
+				limitMb: 16384,
+				anonMb: 3072,
+				inactiveFileMb: 11264,
+				cgroupVersion: "v2",
+			});
+
+			// 2. v2 missing memory.stat -> fail-closed raw; v2 race clamps working-set to 0.
+			const v2NoStat = path.join(tmp, "v2-nostat");
+			writeCgroupV2(v2NoStat, {
+				max: String(16 * GIB),
+				current: String(14 * GIB),
+			});
+			expect(runSampler(100, procTree, v2NoStat, missing)).toMatchObject({
+				workingSetPct: 87,
+				rawPct: 87,
+				anonMb: null,
+				inactiveFileMb: null,
+				cgroupVersion: "v2",
+			});
+
+			const v2Race = path.join(tmp, "v2-race");
+			writeCgroupV2(v2Race, {
+				max: String(16 * GIB),
+				current: String(10 * GIB),
+				stat: `inactive_file ${12 * GIB}\n`,
+			});
+			expect(runSampler(100, procTree, v2Race, missing)).toMatchObject({
+				workingSetPct: 0,
+				workingSetMb: 0,
+				rawPct: 62,
+				cgroupVersion: "v2",
+			});
+
+			// 3. v1 explicit total_inactive_file=0 does not fall through; v1 fallback & missing stat; unconstrained.
+			const v1Zero = path.join(tmp, "v1-zero");
+			writeCgroupV1(v1Zero, {
+				limit: String(16 * GIB),
+				usage: String(14 * GIB),
+				stat: `total_inactive_file 0\ninactive_file ${11 * GIB}\ntotal_rss 0\nrss ${12 * GIB}\n`,
+			});
+			expect(runSampler(100, procTree, missing, v1Zero)).toMatchObject({
+				workingSetPct: 87,
+				rawPct: 87,
+				anonMb: 0,
+				inactiveFileMb: 0,
+				cgroupVersion: "v1",
+			});
+
+			const v1Fb = path.join(tmp, "v1-fb");
+			writeCgroupV1(v1Fb, {
+				limit: String(16 * GIB),
+				usage: String(14 * GIB),
+				stat: `inactive_file ${10 * GIB}\nrss ${4 * GIB}\n`,
+			});
+			expect(runSampler(100, procTree, missing, v1Fb)).toMatchObject({
+				workingSetPct: 25,
+				rawPct: 87,
+				anonMb: 4096,
+				inactiveFileMb: 10240,
+				cgroupVersion: "v1",
+			});
+
+			const v1NoStat = path.join(tmp, "v1-nostat");
+			writeCgroupV1(v1NoStat, {
+				limit: String(16 * GIB),
+				usage: String(14 * GIB),
+			});
+			expect(runSampler(100, procTree, missing, v1NoStat)).toMatchObject({
+				workingSetPct: 87,
+				rawPct: 87,
+				anonMb: null,
+				inactiveFileMb: null,
+				cgroupVersion: "v1",
+			});
+
+			const v2Max = path.join(tmp, "v2-max");
+			writeCgroupV2(v2Max, { max: "max", current: String(14 * GIB) });
+			expect(runSampler(100, procTree, v2Max, missing)).toMatchObject({
+				workingSetPct: 0,
+				rawPct: 0,
+				limitMb: null,
+				cgroupVersion: null,
+			});
+
+			// Helper to execute real monitor_child_memory loop with deterministic sleep hook and live child.
+			const runMonitor = (opts: {
+				v2Dir: string;
+				procDir: string;
+				rssKillMb?: number;
+				maxPolls?: number;
+				onPoll1Hook?: string;
+				rewriteChildPid?: (realPid: number) => void;
+			}) => {
+				const script = `set -euo pipefail
+PY_BIN="$(command -v python3)"
+RESEARCH_PROC_ROOT="${opts.procDir}"
+RESEARCH_CGROUP_V2_DIR="${opts.v2Dir}"
+RESEARCH_CGROUP_V1_DIR="${missing}"
+WATCHDOG_POLL_S=1
+CONTAINER_YIELD_PCT=80
+CONTAINER_HARD_PCT=90
+CONTAINER_SOFT_STREAK_REQUIRED=2
+RSS_KILL_MB=${opts.rssKillMb ?? 1536}
+PEAK_RSS_MB=0
+POLL_COUNT=0
+KILLED_SIGS=""
+is_stopped() { return 1; }
+kill_pid_tree() {
+  local p="$1" sig="$2"
+  KILLED_SIGS="\${KILLED_SIGS}\${sig},"
+  command kill "-$sig" "$p" 2>/dev/null || true
+}
+sleep() {
+  if [ "\${1:-}" = "0.5" ]; then return 0; fi
+  POLL_COUNT=$((POLL_COUNT + 1))
+  ${opts.onPoll1Hook ?? ""}
+  if [ "$POLL_COUNT" -ge ${opts.maxPolls ?? 3} ]; then
+    command kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+${helpersSrc}
+command sleep 30 &
+CHILD_PID=$!
+trap 'command kill -KILL "$CHILD_PID" 2>/dev/null || true; wait "$CHILD_PID" 2>/dev/null || true' EXIT
+monitor_child_memory
+MSG="$(format_memory_kill_message "$PEAK_RSS_MB" "$KILL_DETAIL")"
+command kill -KILL "$CHILD_PID" 2>/dev/null || true
+wait "$CHILD_PID" 2>/dev/null || true
+trap - EXIT
+jq -nc \
+  --argjson memoryKilled "$MEMORY_KILLED" \
+  --arg killReason "$KILL_REASON" \
+  --arg killDetail "$KILL_DETAIL" \
+  --arg msg "$MSG" \
+  --argjson peakRssMb "$PEAK_RSS_MB" \
+  --argjson pollCount "$POLL_COUNT" \
+  --arg killedSigs "$KILLED_SIGS" \
+  '{memoryKilled:$memoryKilled,killReason:$killReason,killDetail:$killDetail,msg:$msg,peakRssMb:$peakRssMb,pollCount:$pollCount,killedSigs:$killedSigs}'
+`;
+				const res = spawnSync("bash", ["-c", script], {
+					env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+					encoding: "utf8",
+				});
+				expect(res.status, res.stderr).toBe(0);
+				return {
+					out: JSON.parse(res.stdout.trim()) as {
+						memoryKilled: number;
+						killReason: string;
+						killDetail: string;
+						msg: string;
+						peakRssMb: number;
+						pollCount: number;
+						killedSigs: string;
+					},
+					stderr: res.stderr,
+				};
+			};
+
+			// Case A: High inactive_file (87% raw, 18% working-set) -> zero false kills.
+			const emptyProc = path.join(tmp, "proc-empty");
+			mkdirSync(emptyProc, { recursive: true });
+			const caseCache = runMonitor({
+				v2Dir: v2HighCache,
+				procDir: emptyProc,
+				maxPolls: 3,
+			});
+			expect(caseCache.out.memoryKilled).toBe(0);
+			expect(caseCache.out.killReason).toBe("");
+			expect(caseCache.out.pollCount).toBe(3);
+
+			// Case B: Soft 82% for 1 poll then drops to 55% on poll 2 -> warns, resets streak, no kill.
+			const v2Soft = path.join(tmp, "v2-soft-reset");
+			writeCgroupV2(v2Soft, {
+				max: String(1000 * MIB),
+				current: String(870 * MIB),
+				stat: `anon ${820 * MIB}\ninactive_file ${50 * MIB}\n`,
+			});
+			const caseReset = runMonitor({
+				v2Dir: v2Soft,
+				procDir: emptyProc,
+				maxPolls: 3,
+				onPoll1Hook: `if [ "$POLL_COUNT" -eq 1 ]; then printf '${550 * MIB}\\n' > '${v2Soft}/memory.current'; printf 'anon ${500 * MIB}\\ninactive_file ${50 * MIB}\\n' > '${v2Soft}/memory.stat'; fi`,
+			});
+			expect(caseReset.out.memoryKilled).toBe(0);
+			expect(caseReset.stderr).toContain("watchdog soft working-set warning");
+			expect(caseReset.stderr).toContain("streak=1/2");
+			expect(caseReset.out.pollCount).toBe(3);
+
+			// Case C: Soft 82% for 2 consecutive polls -> kills on poll 2 with bounded diagnostics.
+			const v2SoftKill = path.join(tmp, "v2-soft-kill");
+			writeCgroupV2(v2SoftKill, {
+				max: String(16 * GIB),
+				current: String(Math.floor(14.5 * GIB)), // 90% raw
+				stat: `anon ${13 * GIB}\ninactive_file ${Math.floor(1.25 * GIB)}\n`, // ~82% working-set
+			});
+			const caseSoftKill = runMonitor({
+				v2Dir: v2SoftKill,
+				procDir: emptyProc,
+				maxPolls: 5,
+			});
+			expect(caseSoftKill.out.memoryKilled).toBe(1);
+			expect(caseSoftKill.out.killReason).toBe("container_working_set_soft");
+			expect(caseSoftKill.out.pollCount).toBe(1); // killed on 2nd poll before 2nd poll sleep
+			expect(caseSoftKill.out.killedSigs).toBe("TERM,KILL,");
+			expect(caseSoftKill.stderr).toContain("streak=1/2");
+			expect(caseSoftKill.stderr).toContain(
+				"killReason=container_working_set_soft",
+			);
+			expect(caseSoftKill.out.msg).toContain(
+				"killReason=container_working_set_soft",
+			);
+			expect(caseSoftKill.out.msg).toContain("workingSetPct=");
+			expect(caseSoftKill.out.msg).toContain("rawPct=");
+			expect(caseSoftKill.out.msg).toContain("anonMb=");
+			expect(caseSoftKill.out.msg).toContain("inactiveFileMb=");
+			expect(JSON.stringify(caseSoftKill.out.msg).length).toBeLessThanOrEqual(
+				256,
+			);
+
+			// Case D: Hard 91% on poll 1 -> immediate kill before any poll sleep.
+			const v2Hard = path.join(tmp, "v2-hard");
+			writeCgroupV2(v2Hard, {
+				max: String(1000 * MIB),
+				current: String(960 * MIB),
+				stat: `anon ${910 * MIB}\ninactive_file ${50 * MIB}\n`,
+			});
+			const caseHard = runMonitor({
+				v2Dir: v2Hard,
+				procDir: emptyProc,
+				maxPolls: 3,
+			});
+			expect(caseHard.out.memoryKilled).toBe(1);
+			expect(caseHard.out.killReason).toBe("container_working_set_hard");
+			expect(caseHard.out.pollCount).toBe(0);
+			expect(JSON.stringify(caseHard.out.msg).length).toBeLessThanOrEqual(256);
+
+			// Case E: Soft warning on poll 1 followed by hard 91% on poll 2 -> hard wins.
+			const v2SoftToHard = path.join(tmp, "v2-soft-to-hard");
+			writeCgroupV2(v2SoftToHard, {
+				max: String(1000 * MIB),
+				current: String(870 * MIB),
+				stat: `anon ${820 * MIB}\ninactive_file ${50 * MIB}\n`,
+			});
+			const caseSoftToHard = runMonitor({
+				v2Dir: v2SoftToHard,
+				procDir: emptyProc,
+				maxPolls: 3,
+				onPoll1Hook: `if [ "$POLL_COUNT" -eq 1 ]; then printf '${960 * MIB}\\n' > '${v2SoftToHard}/memory.current'; printf 'anon ${910 * MIB}\\ninactive_file ${50 * MIB}\\n' > '${v2SoftToHard}/memory.stat'; fi`,
+			});
+			expect(caseSoftToHard.out.memoryKilled).toBe(1);
+			expect(caseSoftToHard.out.killReason).toBe("container_working_set_hard");
+			expect(caseSoftToHard.out.pollCount).toBe(1);
+
+			// Case F: Sticky VmHWM > RSS_KILL_MB while live VmRSS < RSS_KILL_MB -> NO kill, records peakRssMb from VmHWM.
+			// Use a real bash wrapper that overrides sample_memory_stats to simulate a live tree with known PIDs
+			// while still verifying the real sample_memory_stats output on the mock /proc tree separately.
+			const runMonitorWithFixedSampler = (
+				sampleJson: string,
+				v2Dir: string,
+				rssKillMb = 1536,
+			) => {
+				const script = `set -euo pipefail
+PY_BIN="$(command -v python3)"
+RESEARCH_PROC_ROOT="${emptyProc}"
+RESEARCH_CGROUP_V2_DIR="${v2Dir}"
+RESEARCH_CGROUP_V1_DIR="${missing}"
+WATCHDOG_POLL_S=1
+CONTAINER_YIELD_PCT=80
+CONTAINER_HARD_PCT=90
+CONTAINER_SOFT_STREAK_REQUIRED=2
+RSS_KILL_MB=${rssKillMb}
+PEAK_RSS_MB=0
+POLL_COUNT=0
+is_stopped() { return 1; }
+kill_pid_tree() { command kill "-$2" "$1" 2>/dev/null || true; }
+sleep() {
+  if [ "\${1:-}" = "0.5" ]; then return 0; fi
+  POLL_COUNT=$((POLL_COUNT + 1))
+  if [ "$POLL_COUNT" -ge 3 ]; then
+    command kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+${helpersSrc}
+sample_memory_stats() { printf '%s\\n' '${sampleJson}'; }
+command sleep 30 &
+CHILD_PID=$!
+trap 'command kill -KILL "$CHILD_PID" 2>/dev/null || true; wait "$CHILD_PID" 2>/dev/null || true' EXIT
+monitor_child_memory
+MSG="$(format_memory_kill_message "$PEAK_RSS_MB" "$KILL_DETAIL")"
+command kill -KILL "$CHILD_PID" 2>/dev/null || true
+wait "$CHILD_PID" 2>/dev/null || true
+trap - EXIT
+jq -nc --argjson memoryKilled "$MEMORY_KILLED" --arg killReason "$KILL_REASON" --arg msg "$MSG" --argjson peakRssMb "$PEAK_RSS_MB" --argjson pollCount "$POLL_COUNT" '{memoryKilled:$memoryKilled,killReason:$killReason,msg:$msg,peakRssMb:$peakRssMb,pollCount:$pollCount}'
+`;
+				const res = spawnSync("bash", ["-c", script], {
+					env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+					encoding: "utf8",
+				});
+				expect(res.status, res.stderr).toBe(0);
+				return JSON.parse(res.stdout.trim()) as {
+					memoryKilled: number;
+					killReason: string;
+					msg: string;
+					peakRssMb: number;
+					pollCount: number;
+				};
+			};
+
+			// Sticky VmHWM (2200 MiB) > 1536 MiB while live VmRSS (600 MiB) <= 1536 MiB -> no kill, peakRssMb=2200.
+			const realTreeSample = runSampler(100, procTree, v2HighCache, missing);
+			expect(realTreeSample.rssMb).toBe(600);
+			expect(realTreeSample.hwmMb).toBe(2200);
+			const caseHwm = runMonitorWithFixedSampler(
+				JSON.stringify(realTreeSample),
+				v2HighCache,
+				1536,
+			);
+			expect(caseHwm.memoryKilled).toBe(0);
+			expect(caseHwm.peakRssMb).toBe(2200);
+			expect(caseHwm.pollCount).toBe(3);
+
+			// Descendant tree live VmRSS (600 MiB) > RSS_KILL_MB (512 MiB) AND workingSetPct=95 -> process_rss_limit wins precedence.
+			const highBothSample = runSampler(100, procTree, v2Hard, missing);
+			expect(highBothSample.rssMb).toBe(600);
+			expect(highBothSample.workingSetPct).toBe(91);
+			const casePrecedence = runMonitorWithFixedSampler(
+				JSON.stringify(highBothSample),
+				v2Hard,
+				512,
+			);
+			expect(casePrecedence.memoryKilled).toBe(1);
+			expect(casePrecedence.killReason).toBe("process_rss_limit");
+			expect(casePrecedence.pollCount).toBe(0);
+			expect(JSON.stringify(casePrecedence.msg).length).toBeLessThanOrEqual(
+				256,
+			);
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+});

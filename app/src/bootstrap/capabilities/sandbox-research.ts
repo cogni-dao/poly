@@ -97,42 +97,77 @@ if [[ ! "$RS_HEAP_MB" =~ ^[0-9]+$ ]]; then
   exit 0
 fi
 
-# Pre-launch cgroup headroom check (require heapMb + 1024 MiB free when container has finite limit).
+# Pre-launch cgroup working-set headroom check (require heapMb + 1024 MiB free when container has finite limit).
 headroom_check="$(python3 -I - "$RS_HEAP_MB" <<'PY'
-import json, sys
+import json, os, re, sys
 from pathlib import Path
 heap_mb = int(sys.argv[1])
 ONE_PIB = 1 << 50
-def read_int(p):
+MIB = 1024 * 1024
+UINT_RE = re.compile(r"^[0-9]+$")
+def read_int(p, allow_zero=False):
     try:
-        raw = Path(p).read_text(encoding="utf-8").strip()
+        raw = p.read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not raw or raw == "max":
+    if not raw or raw == "max" or not UINT_RE.fullmatch(raw):
         return None
-    try:
-        v = int(raw)
-    except ValueError:
-        return None
+    v = int(raw)
+    if allow_zero:
+        return v if 0 <= v < ONE_PIB else None
     return v if 0 < v < ONE_PIB else None
-lim = read_int("/sys/fs/cgroup/memory.max")
-cur = read_int("/sys/fs/cgroup/memory.current")
-if lim is None or cur is None:
-    lim = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-    cur = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+def read_stat(p):
+    out = {}
+    try:
+        txt = p.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and UINT_RE.fullmatch(parts[1]):
+            v = int(parts[1])
+            if 0 <= v < ONE_PIB:
+                out[parts[0]] = v
+    return out
+v2_dir = Path(os.environ.get("RESEARCH_CGROUP_V2_DIR") or "/sys/fs/cgroup")
+v1_dir = Path(os.environ.get("RESEARCH_CGROUP_V1_DIR") or "/sys/fs/cgroup/memory")
+lim = read_int(v2_dir / "memory.max", allow_zero=False)
+cur = read_int(v2_dir / "memory.current", allow_zero=True)
+inactive_file = None
+anon = None
 if lim is not None and cur is not None:
-    free_mb = (lim - cur) // (1024 * 1024)
+    st = read_stat(v2_dir / "memory.stat")
+    inactive_file = st.get("inactive_file")
+    anon = st.get("anon")
+else:
+    lim = read_int(v1_dir / "memory.limit_in_bytes", allow_zero=False)
+    cur = read_int(v1_dir / "memory.usage_in_bytes", allow_zero=True)
+    if lim is not None and cur is not None:
+        st = read_stat(v1_dir / "memory.stat")
+        inactive_file = st["total_inactive_file"] if "total_inactive_file" in st else st.get("inactive_file")
+        anon = st["total_rss"] if "total_rss" in st else st.get("rss")
+if lim is not None and cur is not None:
+    working_set = max(0, cur - inactive_file) if inactive_file is not None else cur
+    free_mb = max(0, lim - working_set) // MIB
     need_mb = heap_mb + 1024
     if free_mb < need_mb:
-        print(json.dumps({"ok": False, "freeMb": free_mb, "needMb": need_mb}))
+        print(json.dumps({
+            "ok": False,
+            "freeMb": free_mb,
+            "needMb": need_mb,
+            "workingSetMb": working_set // MIB,
+            "rawMb": cur // MIB,
+            "limitMb": lim // MIB,
+            "anonMb": (anon // MIB) if anon is not None else None,
+            "inactiveFileMb": (inactive_file // MIB) if inactive_file is not None else None,
+        }))
         sys.exit(0)
 print(json.dumps({"ok": True}))
 PY
 )"
 if [ "$(printf '%s' "$headroom_check" | jq -r '.ok')" != "true" ]; then
-  free_mb="$(printf '%s' "$headroom_check" | jq -r '.freeMb // "?"')"
-  need_mb="$(printf '%s' "$headroom_check" | jq -r '.needMb // "?"')"
-  jq -nc --arg m "insufficient memory headroom (free \${free_mb} MiB < required \${need_mb} MiB)" '{outcome:"insufficient_memory_headroom",message:$m}' | sed "s/^/$SENTINEL/"
+  read -r free_mb need_mb ws_mb raw_mb lim_mb anon_mb inactive_mb <<< "$(printf '%s' "$headroom_check" | jq -r '"\\(.freeMb // "?") \\(.needMb // "?") \\(.workingSetMb // "?") \\(.rawMb // "?") \\(.limitMb // "?") \\(.anonMb // "na") \\(.inactiveFileMb // "na")"')"
+  jq -nc --arg m "insufficient memory headroom (working-set free \${free_mb} MiB < required \${need_mb} MiB; workingSetMb=\${ws_mb} rawMb=\${raw_mb} limitMb=\${lim_mb} anonMb=\${anon_mb} inactiveFileMb=\${inactive_mb})" '{outcome:"insufficient_memory_headroom",message:$m}' | sed "s/^/$SENTINEL/"
   exit 0
 fi
 
