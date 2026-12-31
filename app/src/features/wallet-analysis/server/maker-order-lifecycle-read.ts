@@ -50,7 +50,8 @@ export function isValidPlannerDigest(
 	}
 	if (
 		algorithmId === "poly.rewards-maker" ||
-		algorithmId === "poly.metar-lock"
+		algorithmId === "poly.metar-lock" ||
+		algorithmId === "poly.weather-parity"
 	) {
 		return REWARDS_MAKER_PLANNER_DIGEST_RE.test(value);
 	}

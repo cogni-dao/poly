@@ -60,3 +60,15 @@ export function metarLockTargetId(conditionId: string): string {
 		POLY_TARGET_WALLET_NAMESPACE,
 	);
 }
+
+/**
+ * Ledger `target_id` of the exact-ICAO shifted-Kalshi weather parity family (story.5077).
+ * Disjoint from `marketMakerTargetId`, `rewardsMakerTargetId`, and `metarLockTargetId`
+ * so families never collide under `one_open_per_market_token`.
+ */
+export function weatherParityTargetId(conditionId: string): string {
+	return uuidv5(
+		`poly.weather-parity:${conditionId.toLowerCase()}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
+}

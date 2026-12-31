@@ -256,13 +256,105 @@ describe("weather-parity CDF shift parity and hygiene", () => {
 				],
 			}),
 		).toBeNull();
-		// No 0.01 halfSpread fallback on null / NaN / negative / unmatched bracket.
+		// No 0.01 halfSpread fallback on null / NaN / negative exact matches.
 		const nullSpread = makeStandardBrackets({ 1: { halfSpread: null } });
 		expect(findMatchedBracketHalfSpread(nullSpread, 70, 71)).toBeNull();
 		const negSpread = makeStandardBrackets({ 1: { halfSpread: -0.01 } });
 		expect(findMatchedBracketHalfSpread(negSpread, 70, 71)).toBeNull();
+
+		// Parity-offset grid: conservative max(halfSpread) across overlapping brackets.
+		const offsetBrackets = makeStandardBrackets({
+			1: { halfSpread: 0.005 },
+			2: { halfSpread: 0.02 },
+		});
+		expect(findMatchedBracketHalfSpread(offsetBrackets, 71, 72)).toBe(0.02);
+		const offsetPlan = planWeatherParityOrders({
+			input: makeBaseInput({
+				bracketLabel: "71-72°F",
+				bracketMinInclusive: 71,
+				bracketMaxInclusive: 72,
+				referenceLadder: {
+					stationIcao: "KAUS",
+					temperatureMode: "daily_high",
+					localDateIso: "2026-12-31",
+					unit: "F",
+					brackets: offsetBrackets,
+					observedAtMs: BASE_NOW_MS - 1_000,
+					receiptAtMs: BASE_NOW_MS - 1_000,
+				},
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(offsetPlan.status).toBe("ready");
+		expect(offsetPlan.reason).toBe("entry_quote_placed");
+
+		// LA-style 62-63 over Kalshi <=60, 61-62, 63-64, >=65.
+		const laBrackets: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 60, mid: 0.1, halfSpread: 0.04 },
+			{ lo: 61, hi: 62, mid: 0.4, halfSpread: 0.015 },
+			{ lo: 63, hi: 64, mid: 0.35, halfSpread: 0.025 },
+			{ lo: 65, hi: null, mid: 0.15, halfSpread: 0.05 },
+		];
+		expect(findMatchedBracketHalfSpread(laBrackets, 62, 63)).toBe(0.025);
+		const laPlan = planWeatherParityOrders({
+			input: makeBaseInput({
+				bracketLabel: "62-63°F",
+				bracketMinInclusive: 62,
+				bracketMaxInclusive: 63,
+				referenceLadder: {
+					stationIcao: "KAUS",
+					temperatureMode: "daily_high",
+					localDateIso: "2026-12-31",
+					unit: "F",
+					brackets: laBrackets,
+					observedAtMs: BASE_NOW_MS - 1_000,
+					receiptAtMs: BASE_NOW_MS - 1_000,
+				},
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(laPlan.status).toBe("ready");
+
+		// Parity-offset fails closed if either overlapping bracket has null or negative halfSpread.
 		expect(
-			findMatchedBracketHalfSpread(makeStandardBrackets(), 71, 72),
+			findMatchedBracketHalfSpread(
+				makeStandardBrackets({ 1: { halfSpread: null } }),
+				71,
+				72,
+			),
+		).toBeNull();
+		expect(
+			findMatchedBracketHalfSpread(
+				makeStandardBrackets({ 2: { halfSpread: null } }),
+				71,
+				72,
+			),
+		).toBeNull();
+		expect(
+			findMatchedBracketHalfSpread(
+				makeStandardBrackets({ 1: { halfSpread: -0.01 } }),
+				71,
+				72,
+			),
+		).toBeNull();
+		expect(
+			findMatchedBracketHalfSpread(
+				makeStandardBrackets({ 2: { halfSpread: -0.01 } }),
+				71,
+				72,
+			),
+		).toBeNull();
+
+		// Completely outside a finite ladder with no open tails returns null.
+		expect(
+			findMatchedBracketHalfSpread(
+				[
+					{ lo: 70, hi: 71, mid: 0.5, halfSpread: 0.01 },
+					{ lo: 72, hi: 73, mid: 0.5, halfSpread: 0.01 },
+				],
+				60,
+				61,
+			),
 		).toBeNull();
 		const missingSpreadPlan = planWeatherParityOrders({
 			input: makeBaseInput({
@@ -1011,7 +1103,7 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 
 	it("pins golden planner digest and complies with naming rules", () => {
 		expect(WEATHER_PARITY_PLANNER_DIGEST).toBe(
-			"sha256:c713d3e2b29e5ec552b50f2228870758277fba0247d38c5669940fabe85860c3",
+			"sha256:5604a49efa96bf3dd5fe678fcc1a25048bc116df0ee1925d982b2ce0a539d99f",
 		);
 		const fileNames = [
 			...readdirSync(path.resolve("src/features/algorithms/weather-parity")),

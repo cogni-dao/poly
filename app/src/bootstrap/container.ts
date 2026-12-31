@@ -4387,6 +4387,370 @@ function createContainer(): Container {
 				);
 			}
 		})();
+		// poly.weather-parity control runtime (story.5077, subtask.5023). Leader
+		// only, sibling to metar-lock; shares POLY_METAR_WEATHER_UNIVERSE_SOURCE_KEY
+		// and its 60s cached reader. Zero NO_ENV_FORK checks in algorithms/runtime.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			try {
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return;
+				const [
+					weatherParityRuntimeModule,
+					weatherParityJobModule,
+					weatherParityScannerModule,
+					metarParserModule,
+					selectorsModule,
+					guardModule,
+					gammaModule,
+					paperModule,
+					contractsModule,
+					rewardsIncomeModule,
+				] = await Promise.all([
+					import("@/features/algorithms/weather-parity/runtime"),
+					import("@/bootstrap/jobs/weather-parity-quote.job"),
+					import("@/bootstrap/weather-parity-scanner"),
+					import("@/adapters/server/market-data/metar-weather-parser"),
+					import("@/features/algorithms/selectors"),
+					import("@/features/assignment-guards"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/features/paper-accounts"),
+					import("@cogni/poly-node-contracts"),
+					import("@/bootstrap/assignment-rewards-income"),
+				]);
+				if (!current()) return;
+				const scanner =
+					weatherParityScannerModule.getWeatherParityScannerService();
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const providerLog =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				const weatherParityControl = asCaller(
+					"weather-parity-control-runtime",
+					weatherParityRuntimeModule.startWeatherParityControlRuntime,
+				)({
+					db: serviceDb,
+					readDb: getServiceReadDb(),
+					environment: deployEnvironment,
+					leaderEpoch: epoch,
+					buildSha: revision,
+					current,
+					leaderSession: () => _jobLeaderSession?.() ?? null,
+					ledger: orderLedger,
+					recoveryModes: async (account) => {
+						const venue = await executionVenueResolver(account).catch(
+							() => null,
+						);
+						return venue
+							? [venue, venue === "live" ? "paper" : "live"]
+							: ["live", "paper"];
+					},
+					readOpenOrdersForMode: (account, mode, exec) => {
+						if (mode === "live") {
+							return (async () =>
+								(
+									await (
+										await import("@/bootstrap/poly-venue-open-orders")
+									).readVenueOpenOrders(account)
+								).orders.map((o) => ({ orderId: o.orderId })))();
+						}
+						return exec.listOpenOrders ? exec.listOpenOrders() : null;
+					},
+					inferRealizedFillSource: (mode, receipt) => {
+						const fillSource = receipt.attributes?.realizedFillSource;
+						if (
+							fillSource === "clob_associated_trades" ||
+							fillSource === "paper_order_receipt"
+						) {
+							return fillSource;
+						}
+						return mode === "paper" && fillSource === undefined
+							? "paper_order_receipt"
+							: undefined;
+					},
+					supportsTradeLookup: (mode, exec) =>
+						mode === "live" &&
+						typeof exec.getOrderFillsFromTrades === "function",
+					supportsSimulatorLost: (mode) => mode === "paper",
+					executor: (account, venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							account,
+							venue,
+						),
+					emit: (fields, message) => log.info(fields, message),
+					emitWarn: (fields, message) => log.warn(fields, message),
+					bootLane: async (control, helpers) => {
+						const parsedPolicy =
+							contractsModule.WeatherParityControlPolicySchema.safeParse(
+								control.config,
+							);
+						if (!parsedPolicy.success) return undefined;
+						const policy = parsedPolicy.data;
+						if (policy.market.kind === "weather_parity_ranked_universe") {
+							const resolvedSelector =
+								selectorsModule.resolveWeatherParityRankerVersion(
+									policy.market.version,
+								);
+							if (!resolvedSelector) {
+								return undefined;
+							}
+						}
+						const { billingAccountId } = control;
+						const laneVenue = await executionVenueResolver(
+							billingAccountId,
+						).catch(() => null);
+						if (!current() || !laneVenue) return undefined;
+						const createdByUserId =
+							await paperModule.createPaperTenantUserResolver({
+								db: serviceDb as unknown as Parameters<
+									typeof paperModule.createPaperTenantUserResolver
+								>[0]["db"],
+								kind:
+									laneVenue === "live"
+										? paperModule.LIVE_CONNECTION_KIND
+										: "paper",
+							})(billingAccountId);
+						if (!current() || !createdByUserId) return undefined;
+						const sources = weatherParityJobModule.createWeatherParitySources({
+							logger: providerLog,
+						});
+						let executor: Awaited<
+							ReturnType<
+								typeof polyTradeExecutorFactory.getPolyTradeExecutorForVenue
+							>
+						>;
+						try {
+							executor =
+								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									laneVenue,
+								);
+						} catch (error) {
+							await sources.close().catch(() => {});
+							throw error;
+						}
+						if (!current()) {
+							await sources.close().catch(() => {});
+							return undefined;
+						}
+						const decisionWriter = processSingleton(
+							DECISION_BATCH_WRITER_KEY,
+							() =>
+								createDecisionBatchWriter({
+									flush: (rows) => orderLedger.writeDecisionBatch(rows),
+									logger: providerLog,
+								}),
+						);
+						_decisionWriter = decisionWriter;
+						const guardLimits = {
+							...policy.risk,
+							startMs: control.riskStart.getTime(),
+						};
+						const guard = guardModule.createAssignmentRiskGuard({
+							limits: guardLimits,
+							read: guardModule.createAssignmentRiskReader({
+								limits: guardLimits,
+								algorithmId: contractsModule.WEATHER_PARITY_ALGORITHM_ID,
+								...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
+									getSql: () => getServiceReadDb().$client,
+									billingAccountId,
+									walletAddress: executor.funderAddress,
+									logger: providerLog,
+								}),
+								exposureWindows: (args) =>
+									orderLedger.readMakerAlgorithmExposureWindows
+										? orderLedger.readMakerAlgorithmExposureWindows({
+												billing_account_id: billingAccountId,
+												created_by_user_id: createdByUserId,
+												...args,
+											})
+										: orderLedger
+												.forTenant({
+													billing_account_id: billingAccountId,
+													created_by_user_id: createdByUserId,
+												})
+												.algorithmExposureWindows(args),
+								readMarks: (conditionIds) => gamma.readMarkets(conditionIds),
+							}),
+						});
+						const assignmentId = `weather-parity:${deployEnvironment}`;
+						const laneHandle =
+							weatherParityRuntimeModule.startWeatherParityLane({
+								billingAccountId,
+								assignmentId,
+								policy,
+								guard,
+								isCurrent: () => current() && helpers.isEnabled(),
+								logger: providerLog,
+								onSlate: helpers.reportSlate,
+								getCandidates: async ({ version, held, liveSlots, limit }) => {
+									const out = await scanner.getCandidates({
+										version,
+										held,
+										liveSlots,
+										limit,
+									});
+									if (!out.ok) return null;
+									const candidates: import("@/features/algorithms/weather-parity/runtime").WeatherParitySlotCandidate[] =
+										[];
+									for (const c of out.snapshot.candidates) {
+										if (c.item.unit !== "F") continue;
+										if (
+											c.item.contractKind !== "daily_high" &&
+											c.item.contractKind !== "daily_low"
+										) {
+											continue;
+										}
+										const stationTimezone =
+											metarParserModule.getVerifiedIcaoTimezone(
+												c.item.stationIcao,
+											);
+										if (!stationTimezone) continue;
+										candidates.push({
+											conditionId: c.item.conditionId,
+											rank: c.rank,
+											eventId: c.item.eventId,
+											eventSlug: c.item.eventSlug,
+											stationIcao: c.item.stationIcao,
+											stationTimezone,
+											temperatureMode: c.item.contractKind,
+											bracketLabel: c.item.bracketLabel,
+											unit: "F",
+											bracketMinInclusive: c.item.bracketMinInclusive,
+											bracketMaxInclusive: c.item.bracketMaxInclusive,
+											yesTokenId: c.item.yesTokenId,
+											noTokenId: c.item.noTokenId,
+											tickSize: c.item.tickSize,
+											minOrderShares: c.item.minOrderShares,
+											dayStartUtcMs: c.item.dayStartUtcMs,
+											dayEndUtcMs: c.item.dayEndUtcMs,
+											liquidityUsd: c.item.liquidityUsd,
+											spreadCents: c.item.spreadCents,
+											question: c.item.question,
+											umaDisputed: c.item.umaDisputed,
+											pendingReview: c.item.pendingReview,
+										});
+									}
+									return {
+										selectorVersion: out.snapshot.selectorVersion,
+										scanComplete: out.snapshot.scanComplete,
+										warnings: out.snapshot.warnings,
+										...(out.snapshot.pagesFetched !== undefined
+											? { pagesFetched: out.snapshot.pagesFetched }
+											: {}),
+										...(out.snapshot.eventsScanned !== undefined
+											? { eventsScanned: out.snapshot.eventsScanned }
+											: {}),
+										candidates,
+									};
+								},
+								startSlot: async ({ candidate, getSlotCapacityUsd }) => {
+									const facts = sources.createFeed({
+										conditionId: candidate.conditionId,
+										eventId: candidate.eventId,
+										eventSlug: candidate.eventSlug,
+										bracketLabel: candidate.bracketLabel,
+										stationIcao: candidate.stationIcao,
+										stationTimezone: candidate.stationTimezone,
+										temperatureMode: candidate.temperatureMode,
+										unit: candidate.unit,
+										bracketMinInclusive: candidate.bracketMinInclusive,
+										bracketMaxInclusive: candidate.bracketMaxInclusive,
+										yesTokenId: candidate.yesTokenId,
+										noTokenId: candidate.noTokenId,
+										dayStartUtcMs: candidate.dayStartUtcMs,
+										dayEndUtcMs: candidate.dayEndUtcMs,
+										umaDisputed: candidate.umaDisputed,
+										pendingReview: candidate.pendingReview,
+										initialTickSize: candidate.tickSize,
+										initialMinOrderShares: candidate.minOrderShares,
+									});
+									const cancelOrders = executor.cancelOrdersWithOutcome;
+									const readTrades = executor.getOrderFillsFromTrades;
+									const slotJob =
+										weatherParityJobModule.startWeatherParityQuoteJob({
+											assignment: {
+												assignmentId,
+												billingAccountId,
+												createdByUserId,
+												conditionId: candidate.conditionId,
+												yesTokenId: candidate.yesTokenId,
+												noTokenId: candidate.noTokenId,
+												config: policy.config,
+											},
+											facts,
+											ledger: orderLedger,
+											decisionWriter,
+											slotCapacityUsd: getSlotCapacityUsd,
+											plannerDigest:
+												weatherParityRuntimeModule.WEATHER_PARITY_PLANNER_DIGEST,
+											venue: {
+												placeOrder: (intent, dispatchFence) =>
+													executor.placeIntent(
+														{
+															...intent,
+															attributes: {
+																...intent.attributes,
+																control_revision: control.revision,
+															},
+														},
+														() =>
+															current() &&
+															helpers.isEnabled() &&
+															(dispatchFence?.() ?? true),
+													),
+												cancelOrder: (orderId) =>
+													executor.cancelOrderWithOutcome(orderId),
+												...(cancelOrders
+													? {
+															cancelOrders: (orderIds) =>
+																cancelOrders(orderIds),
+														}
+													: {}),
+												getOrder: (orderId) => executor.getOrder(orderId),
+												...(readTrades
+													? {
+															getOrderFillsFromTrades: (orderId, query) =>
+																readTrades(orderId, query),
+														}
+													: {}),
+											},
+											executionMode: laneVenue,
+											implementationRevision: revision,
+											logger: providerLog,
+										});
+									return {
+										stop: (mode) => slotJob.stop(mode),
+									};
+								},
+							});
+						return {
+							activeConditionIds: () => laneHandle.activeConditionIds(),
+							hasInitialPollCompleted: () =>
+								laneHandle.hasInitialPollCompleted(),
+							stop: async (mode) => {
+								await laneHandle.stop(mode);
+								await sources.close();
+							},
+						};
+					},
+				});
+				_marketMakerQuoteStops.push(() => weatherParityControl.stop("handover"));
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_WEATHER_PARITY_CONTROL,
+						phase: "boot_failed",
+						error_code: err instanceof Error ? err.name : "unknown",
+					},
+					"weather-parity control runtime boot failed — continuing without it",
+				);
+			}
+		})();
 		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

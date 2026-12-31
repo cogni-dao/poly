@@ -421,6 +421,10 @@ export const EVENT_NAMES = {
 	// METAR post-observation lock runtime (story.5073).
 	POLY_METAR_LOCK_CONTROL: "poly.metar_lock.control",
 	POLY_METAR_LOCK_SLATE: "poly.metar_lock.slate",
+	// Exact-ICAO shifted-Kalshi weather parity runtime (story.5077).
+	POLY_WEATHER_PARITY_CONTROL: "poly.weather_parity.control",
+	POLY_WEATHER_PARITY_SLATE: "poly.weather_parity.slate",
+	POLY_KALSHI_WEATHER_FEED: "poly.kalshi_weather.feed",
 	// Server-computed live-vs-backtest accuracy calibration (task.1791071375).
 	POLY_BACKTEST_CALIBRATION_COMPUTED: "poly.backtest.calibration.computed",
 	// P3a PR 2 (task.1791071372): confirmed poly_merge_jobs FIFO cap-release guard warnings.

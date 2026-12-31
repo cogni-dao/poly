@@ -24,10 +24,12 @@ import { z } from "zod";
 export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const REWARDS_MAKER_ALGORITHM_ID = "poly.rewards-maker" as const;
 export const METAR_LOCK_ALGORITHM_ID = "poly.metar-lock" as const;
+export const WEATHER_PARITY_ALGORITHM_ID = "poly.weather-parity" as const;
 export const PolyAccountAlgorithmIdSchema = z.enum([
 	MARKET_MAKER_ALGORITHM_ID,
 	REWARDS_MAKER_ALGORITHM_ID,
 	METAR_LOCK_ALGORITHM_ID,
+	WEATHER_PARITY_ALGORITHM_ID,
 ]);
 export type PolyAccountAlgorithmId = z.infer<
 	typeof PolyAccountAlgorithmIdSchema
@@ -579,6 +581,95 @@ export const PolyAccountAlgorithmsConfigureMetarLockInputSchema = z
 	})
 	.strict();
 
+export const WEATHER_PARITY_MAX_LIVE_SLOTS = 32;
+export const WEATHER_PARITY_HARD_UPPER_TAIL_BAN_PRICE = 0.96;
+
+export const WeatherParityPlannerConfigSchema = z
+	.object({
+		temperatureMode: z.enum(["all", "daily_high", "daily_low"]).default("all"),
+		highShiftF: z.number().finite().default(0.8),
+		lowShiftF: z.number().finite().default(-0.4),
+		tailTauF: z.number().finite().positive().default(1.5),
+		minEdgeCents: z.number().finite().nonnegative().default(5),
+		exitRequoteOffsetCents: z.number().finite().nonnegative().default(1),
+		maxExitHoldSec: z.number().finite().positive().default(43_200),
+		highPreLockMaxLocalHour: z.number().finite().min(0).max(24).default(12),
+		lowPreLockMaxLocalHour: z.number().finite().min(0).max(24).default(6),
+		minEntryPrice: z.number().finite().gt(0).max(0.95).default(0.05),
+		maxEntryPrice: z
+			.number()
+			.finite()
+			.gt(0)
+			.lt(WEATHER_PARITY_HARD_UPPER_TAIL_BAN_PRICE)
+			.default(0.95),
+		maxFeedAgeSec: z.number().finite().positive().default(600),
+		maxQuoteHoldSec: z.number().finite().positive().default(3_600),
+		sizeShares: z.number().finite().positive().default(20),
+		allowYesEntry: z.boolean().default(true),
+		allowNoEntry: z.boolean().default(true),
+		enablePassiveExit: z.boolean().default(true),
+	})
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.minEntryPrice >= cfg.maxEntryPrice) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxEntryPrice"],
+				message: "maxEntryPrice must be strictly greater than minEntryPrice",
+			});
+		}
+	});
+export type WeatherParityPlannerConfig = z.infer<
+	typeof WeatherParityPlannerConfigSchema
+>;
+
+export const WeatherParityMarketSelectorSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("weather_parity_ranked_universe"),
+			version: z.string().trim().min(1).max(64).optional(),
+		})
+		.strict(),
+	z
+		.object({
+			kind: z.literal("condition"),
+			conditionId: z.string().min(1).max(128),
+		})
+		.strict(),
+]);
+export type WeatherParityMarketSelectorConfig = z.infer<
+	typeof WeatherParityMarketSelectorSchema
+>;
+
+export const WeatherParityControlPolicySchema = z
+	.object({
+		market: WeatherParityMarketSelectorSchema,
+		config: WeatherParityPlannerConfigSchema,
+		maxMarkets: z.number().int().min(1).max(WEATHER_PARITY_MAX_LIVE_SLOTS),
+		risk: MarketMakerRiskPolicySchema,
+	})
+	.strict();
+export type WeatherParityControlPolicy = z.infer<
+	typeof WeatherParityControlPolicySchema
+>;
+
+export const PolyAccountAlgorithmsConfigureWeatherParityInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(WEATHER_PARITY_ALGORITHM_ID),
+		action: z.literal("configure"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+		config: WeatherParityControlPolicySchema,
+		canary_start_ms: z
+			.number()
+			.int()
+			.nonnegative()
+			.max(8_640_000_000_000_000)
+			.optional(),
+	})
+	.strict();
+
 export const PolyAccountAlgorithmsConfigureRewardsInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
@@ -641,6 +732,7 @@ export const PolyAccountAlgorithmsApplyInputSchema = z.discriminatedUnion(
 			PolyAccountAlgorithmsConfigureInputSchema,
 			PolyAccountAlgorithmsConfigureRewardsInputSchema,
 			PolyAccountAlgorithmsConfigureMetarLockInputSchema,
+			PolyAccountAlgorithmsConfigureWeatherParityInputSchema,
 		]),
 		PolyAccountAlgorithmsEnableInputSchema,
 		PolyAccountAlgorithmsDisableInputSchema,

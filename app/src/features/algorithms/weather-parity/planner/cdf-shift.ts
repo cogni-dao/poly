@@ -10,8 +10,11 @@
  *   - FAHRENHEIT_ONLY — refuses any unit other than `"F"`.
  *   - CONTIGUOUS_INTERIOR — rejects overlapping, inverted, or gapped interior
  *     brackets and misaligned open tails (`null`).
- *   - NO_HALF_SPREAD_FALLBACK — requires finite `halfSpread >= 0` on the exact
- *     matched reference bracket; never substitutes `0.01`.
+ *   - NO_HALF_SPREAD_FALLBACK — requires finite `halfSpread` in `[0, 1]` on
+ *     the exact matched reference bracket, or on every overlapping reference
+ *     bracket (returning their conservative `max`) for parity-offset grids;
+ *     returns `null` when unmatched, invalid, or missing and never substitutes
+ *     `0.01`.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/poly-algorithm-contract,
  *   work/items/story.5077
@@ -199,10 +202,22 @@ export function probShifted(
 	return Math.min(PROB_CLAMP_MAX, Math.max(PROB_CLAMP_MIN, raw));
 }
 
+function isValidHalfSpread(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isFinite(value) &&
+		value >= 0 &&
+		value <= 1
+	);
+}
+
 /**
  * Looks up the exact matching reference bracket and requires a valid finite
- * `halfSpread` in `[0, 1]`. Returns `null` when unmatched or missing — never
- * falls back to a default spread.
+ * `halfSpread` in `[0, 1]`. When no exact bracket matches (e.g., 1°F
+ * parity-offset ladders), falls back to the conservative `max(halfSpread)`
+ * across every bracket with strict interior overlap, failing closed to `null`
+ * if any overlapping bracket is missing/invalid or if none overlap. Never
+ * substitutes a default spread.
  */
 export function findMatchedBracketHalfSpread(
 	brackets: readonly WeatherParityLadderBracket[],
@@ -225,15 +240,29 @@ export function findMatchedBracketHalfSpread(
 				? targetHi === null
 				: targetHi !== null && Math.abs(bracket.hi - targetHi) <= EPS;
 		if (!loMatches || !hiMatches) continue;
-		if (
-			typeof bracket.halfSpread !== "number" ||
-			!Number.isFinite(bracket.halfSpread) ||
-			bracket.halfSpread < 0 ||
-			bracket.halfSpread > 1
-		) {
-			return null;
-		}
-		return bracket.halfSpread;
+		return isValidHalfSpread(bracket.halfSpread) ? bracket.halfSpread : null;
 	}
-	return null;
+
+	const tMin = targetLo === null ? Number.NEGATIVE_INFINITY : targetLo - 0.5;
+	const tMax = targetHi === null ? Number.POSITIVE_INFINITY : targetHi + 0.5;
+	let maxHalfSpread: number | null = null;
+	for (const bracket of brackets) {
+		if (bracket.lo === null && bracket.hi === null) continue;
+		if (bracket.lo !== null && !Number.isFinite(bracket.lo)) continue;
+		if (bracket.hi !== null && !Number.isFinite(bracket.hi)) continue;
+		if (bracket.lo !== null && bracket.hi !== null && bracket.hi < bracket.lo) {
+			continue;
+		}
+		const bMin =
+			bracket.lo === null ? Number.NEGATIVE_INFINITY : bracket.lo - 0.5;
+		const bMax =
+			bracket.hi === null ? Number.POSITIVE_INFINITY : bracket.hi + 0.5;
+		if (!(bMin < tMax - EPS && bMax > tMin + EPS)) continue;
+		if (!isValidHalfSpread(bracket.halfSpread)) return null;
+		maxHalfSpread =
+			maxHalfSpread === null
+				? bracket.halfSpread
+				: Math.max(maxHalfSpread, bracket.halfSpread);
+	}
+	return maxHalfSpread;
 }
