@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
+// biome-ignore-all lint/suspicious/noThenProperty: declarative WorkItemRankPolicy AST branch key matching JSON spec (never a Promise/thenable)
 
 /**
  * Module: `@/node-extensions`
  * Purpose: Poly's ONE node composition root for the shared identity plane (https://node-template.cognidao.org/knowledge/node-plugin-architecture): what Poly adds to
- *   the baseline of `@cogni/agent-grants`, declared through `@cogni/extension-kit` and read by `bootstrap/agent-authority.ts`.
- * Scope: Declarations only (data, no code at run time). Three route-only capabilities. (1) Poly's agent-reachable quant and copy-trade reads carry the
+ *   the baseline of `@cogni/agent-grants`, declared through `@cogni/extension-kit` and read by `bootstrap/agent-authority.ts`, plus Poly's declarative
+ *   `workItemRankPolicy` (task.1791071445) read by `bootstrap/container.ts`.
+ * Scope: Declarations only (data, no code at run time). Three route-only capabilities plus `workItemRankPolicy` (`poly-goal-aligned` v1). (1) Poly's agent-reachable quant and copy-trade reads carry the
  *   shared `account:read` grant ("Read your account data", kind `account`): the account owner approves it on `/profile`, and the delegated SELECT policies
  *   (migration 0093) call the same `agent_has_scope()` the package uses. (2) story.5037: the account-algorithms write route carries Poly's own `poly.account:write`
  *   ("Change your account settings", kind `account`, until Off): the agent may change the account's settings the same as the owner can. The delegated
@@ -20,7 +22,7 @@
  *   - ROUTE_IDS_ARE_REAL: every listed route id is the `routeId` of a Poly account-read route file (a unit test reads the files).
  *   - A Poly scope is `poly.`-prefixed and route-only, declared here through `routeOnlyCapabilities`.
  * Side-effects: none
- * Links: story.0090, task.0205, story.5037, https://node-template.cognidao.org/knowledge/grant-account-outside-ai
+ * Links: story.0090, task.0205, story.5037, task.1791071445, https://node-template.cognidao.org/knowledge/grant-account-outside-ai
  * @public
  */
 
@@ -29,6 +31,11 @@ import {
 	POLY_ACCOUNT_WRITE_SCOPE,
 	POLY_BACKTEST_RUN_SCOPE,
 } from "@cogni/poly-node-contracts";
+import {
+	DEFAULT_REQUIRED_AXES,
+	DEFAULT_WORK_ITEM_RANK_POLICY,
+	type WorkItemRankPolicy,
+} from "@cogni/work-items";
 import { accountCreditsReadContract } from "@cogni-dao/ai-tools";
 
 /** The `routeId` of every Poly route that serves an account's data under `account:read` (the published account-read operations). */
@@ -124,6 +131,65 @@ export const POLY_BACKTEST_RUN_REQUIRES = {
 		"Start, read, and calibrate hosted market-tape backtests on the node sandbox.",
 } as const;
 
+/**
+ * Poly's declarative goal-aligned work-item ranking policy (`task.1791071445`).
+ * Wraps the 6-axis WSJF base with bounded multiplicative lifts (1.0..1.5525x)
+ * compiled identically to TypeScript and Doltgres 0.57.3 SQL.
+ */
+export const POLY_WORK_ITEM_RANK_POLICY: WorkItemRankPolicy = {
+	id: "poly-goal-aligned",
+	version: 1,
+	description:
+		"6-axis WSJF base with bounded multiplicative lifts for Poly North Star maker KPIs (1.35x), velocity/research KPIs (1.20x), any other declared metric move (1.10x), and P0 incidents (1.15x).",
+	requiredAxes: [...DEFAULT_REQUIRED_AXES],
+	expr: {
+		kind: "op",
+		op: "*",
+		left: {
+			kind: "op",
+			op: "*",
+			left: DEFAULT_WORK_ITEM_RANK_POLICY.expr,
+			right: {
+				kind: "when",
+				condition: {
+					kind: "or",
+					predicates: [
+						{ kind: "movesMetric", metricId: "maker-net-pnl-7d" },
+						{ kind: "movesMetric", metricId: "maker-cancel-pending-1h" },
+						{ kind: "movesMetric", metricId: "maker-market-net-1h" },
+					],
+				},
+				then: { kind: "const", value: 1.35 },
+				else: {
+					kind: "when",
+					condition: {
+						kind: "or",
+						predicates: [
+							{ kind: "movesMetric", metricId: "backtest-100m-duration-s" },
+							{ kind: "movesMetric", metricId: "backtest-success-rate-24h" },
+							{ kind: "movesMetric", metricId: "ci-run-p95-7d" },
+							{ kind: "movesMetric", metricId: "poly-work-convergence-7d" },
+						],
+					},
+					then: { kind: "const", value: 1.2 },
+					else: {
+						kind: "when",
+						condition: { kind: "hasMoves" },
+						then: { kind: "const", value: 1.1 },
+						else: { kind: "const", value: 1.0 },
+					},
+				},
+			},
+		},
+		right: {
+			kind: "when",
+			condition: { kind: "priorityLte", value: 0 },
+			then: { kind: "const", value: 1.15 },
+			else: { kind: "const", value: 1.0 },
+		},
+	},
+};
+
 export const nodeExtensions = defineNodeExtensions({
 	routes: {
 		routeOnlyCapabilities: {
@@ -141,4 +207,5 @@ export const nodeExtensions = defineNodeExtensions({
 			},
 		},
 	},
+	workItemRankPolicy: POLY_WORK_ITEM_RANK_POLICY,
 });

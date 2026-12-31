@@ -29,6 +29,7 @@ import type {
   WorkItem,
   WorkItemCommandPort,
   WorkItemQueryPort,
+  WorkItemRankPolicyInput,
   WorkItemStatus,
   WorkItemType,
 } from "@cogni/work-items";
@@ -70,6 +71,8 @@ export interface WorkItemCapabilityDeps {
       error: unknown;
     }) => void;
   };
+  /** Optional active ranking policy applied when mapping items to DTOs. */
+  readonly rankPolicy?: WorkItemRankPolicyInput | undefined;
 }
 
 /**
@@ -85,10 +88,6 @@ function supportedSortBy(sortBy: string): WorkItemSortBy {
   );
 }
 
-function toWorkItemInfo(item: WorkItem): WorkItemInfo {
-  return toWorkItemDto(item);
-}
-
 /** The patch `set` without explicit-undefined keys (the route facade drops them the same way). */
 const definedOnly = (set: object): object =>
   Object.fromEntries(Object.entries(set).filter(([, v]) => v !== undefined));
@@ -100,6 +99,8 @@ export function createWorkItemCapability(
   deps: WorkItemCapabilityDeps,
 ): WorkItemCapability {
   const { workItemQuery, workItemCommand } = deps;
+  const toWorkItemInfo = (item: WorkItem): WorkItemInfo =>
+    toWorkItemDto(item, deps.rankPolicy);
 
   function list(params: WorkItemQueryParams) {
     return workItemQuery.list({
