@@ -25,10 +25,10 @@ env:
   POSTHOG_API_KEY: phc_test_key_for_ci
   POSTHOG_HOST: http://localhost:18000
 
-# story.0052: the CI logic is one composite action in cogni-dao/node-template, pinned below by full
-# commit SHA; this file keeps only the node's triggers, env and thin lane callers. The job names ARE
-# the required status contexts (.cogni/repo-policy.json): a job that runs the action keeps its bare
-# name, which a reusable workflow call would not (it reports `<caller> / <job>`).
+# story.0052 / task.1791071443: CI logic lives in cogni-dao/node-template's node-ci composite
+# action, pinned below by full commit SHA (PR #626). Unit and component Vitest suites fan out
+# across isolated 3-way shards with Doltgres isolated in its own job, while `static`, `unit`, and
+# `component` keep their bare required status context names (.cogni/repo-policy.json).
 jobs:
   static:
     runs-on: ubuntu-latest
@@ -38,7 +38,7 @@ jobs:
           # The classifier diffs a PR against its base, so it needs the merge base history.
           fetch-depth: 0
 
-      - uses: cogni-dao/node-template/.github/actions/node-ci@88ae150e447016f1e0e5ae28cc470ac500e5aa87
+      - uses: cogni-dao/node-template/.github/actions/node-ci@e0de95ae01995645bc0a772866e8117c3ca852ec
         with:
           lane: static
           node_version: ${{ env.NODE_VERSION }}
@@ -46,23 +46,30 @@ jobs:
       - name: Reject retired operations bearer tokens
         run: bash scripts/ci/tests/no-legacy-ops-token.test.sh
 
-  unit:
+  unit-shard:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
         with:
           # The classifier diffs a PR against its base, so it needs the merge base history.
           fetch-depth: 0
 
-      - uses: cogni-dao/node-template/.github/actions/node-ci@904e63d569ebb864f16dffd4b57fd6c406d55e00
+      - uses: cogni-dao/node-template/.github/actions/node-ci@e0de95ae01995645bc0a772866e8117c3ca852ec
         with:
           lane: unit
           node_version: ${{ env.NODE_VERSION }}
+          vitest_shard: ${{ matrix.shard }}
 
       - name: Verify game capture coverage and file limits
+        if: matrix.shard == '1/3'
         run: node scripts/quant/capture-game.test.mjs
 
       - name: Verify backtest dataset manifests
+        if: matrix.shard == '1/3'
         run: |
           if [ ! -d node_modules ] && [ "${{ github.event_name }}" = "pull_request" ]; then
             echo "Skipping manifest check (docs-only PR skipped pnpm install)."
@@ -72,19 +79,58 @@ jobs:
 
       # The backtest's tape converter (task.1791071242) ran in no CI lane; its pytest needs only these three libraries.
       - name: Planner replay tape converter tests
+        if: matrix.shard == '1/3'
         run: |
           python3 -m venv "$RUNNER_TEMP/tape-venv"
           "$RUNNER_TEMP/tape-venv/bin/pip" install --quiet numpy pyarrow fsspec pytest
           "$RUNNER_TEMP/tape-venv/bin/python" -I -m pytest -q scripts/quant/test_planner_replay_tape.py
 
       - name: Sandbox tape sync tests
+        if: matrix.shard == '1/3'
         run: python3 -I scripts/quant/test_sandbox_tape_sync.py -v
 
-  component:
+  unit:
     runs-on: ubuntu-latest
+    needs: [unit-shard]
+    if: always()
+    steps:
+      - name: Require every unit shard to succeed
+        env:
+          UNIT_SHARD_RESULT: ${{ needs.unit-shard.result }}
+        run: |
+          if [ "$UNIT_SHARD_RESULT" != "success" ]; then
+            echo "::error::unit-shard result was '$UNIT_SHARD_RESULT' (expected 'success')"
+            exit 1
+          fi
+
+  component-shard:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     env:
       # Route Docker Hub image substitution through Google's trusted mirror
       # to avoid anonymous Hub quota failures on merge-queue runners.
+      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          # The classifier diffs a PR against its base, so it needs the merge base history.
+          fetch-depth: 0
+
+      - uses: cogni-dao/node-template/.github/actions/node-ci@e0de95ae01995645bc0a772866e8117c3ca852ec
+        with:
+          lane: component
+          node_version: ${{ env.NODE_VERSION }}
+          component_mode: vitest
+          vitest_shard: ${{ matrix.shard }}
+
+  component-doltgres:
+    runs-on: ubuntu-latest
+    env:
+      # Route Docker Hub image substitution through Google's trusted mirror
+      # to avoid anonymous Hub quota failures (including testcontainers/ryuk).
       TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -97,8 +143,28 @@ jobs:
           docker pull mirror.gcr.io/dolthub/doltgresql:0.57.3
           docker tag mirror.gcr.io/dolthub/doltgresql:0.57.3 dolthub/doltgresql:0.57.3
 
-      - uses: cogni-dao/node-template/.github/actions/node-ci@904e63d569ebb864f16dffd4b57fd6c406d55e00
+      - uses: cogni-dao/node-template/.github/actions/node-ci@e0de95ae01995645bc0a772866e8117c3ca852ec
         with:
           lane: component
           node_version: ${{ env.NODE_VERSION }}
+          component_mode: doltgres
           doltgres_command: pnpm --filter @cogni/node-template-app test:doltgres
+
+  component:
+    runs-on: ubuntu-latest
+    needs: [component-shard, component-doltgres]
+    if: always()
+    steps:
+      - name: Require component shards and Doltgres to succeed
+        env:
+          COMPONENT_SHARD_RESULT: ${{ needs.component-shard.result }}
+          COMPONENT_DOLTGRES_RESULT: ${{ needs.component-doltgres.result }}
+        run: |
+          if [ "$COMPONENT_SHARD_RESULT" != "success" ]; then
+            echo "::error::component-shard result was '$COMPONENT_SHARD_RESULT' (expected 'success')"
+            exit 1
+          fi
+          if [ "$COMPONENT_DOLTGRES_RESULT" != "success" ]; then
+            echo "::error::component-doltgres result was '$COMPONENT_DOLTGRES_RESULT' (expected 'success')"
+            exit 1
+          fi

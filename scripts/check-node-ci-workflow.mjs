@@ -226,7 +226,19 @@ function assertRequiredChecksFailClosed(policy, workflows) {
     const providers = findRequiredCheckProviders(workflows, context);
     if (providers.length !== 1) continue; // already reported by the emitter check
     const [{ path, job }] = providers;
-    if (!Object.hasOwn(job ?? {}, "if")) continue; // no condition: cannot skip
+    const hasNeeds =
+      job?.needs !== undefined &&
+      (Array.isArray(job.needs) ? job.needs.length > 0 : String(job.needs).length > 0);
+    if (!Object.hasOwn(job ?? {}, "if")) {
+      if (hasNeeds) {
+        fail(
+          path,
+          `required check ${JSON.stringify(context)} has \`needs\` without \`if: always()\`; ` +
+            "it would SKIP on upstream failure and GitHub scores a skipped required check as SUCCESS."
+        );
+      }
+      continue;
+    }
     const condition = String(job.if).replace(/\s+/g, " ").trim();
     if (condition === "always()") continue;
     if (condition.includes("needs.") && condition.includes(".result")) {
@@ -264,31 +276,178 @@ expectEqual(CI_WORKFLOW_PATH, ciWorkflow?.concurrency?.["cancel-in-progress"], t
 const LANES = ["static", "unit", "component"];
 const CI_ACTION_LOCAL = "./.github/actions/node-ci";
 const CI_ACTION_PINNED = /^cogni-dao\/node-template\/\.github\/actions\/node-ci@[0-9a-f]{40}$/;
+const SHARD_ENTRY = /^([1-9][0-9]*)\/([1-9][0-9]*)$/;
 
-for (const lane of LANES) {
-  const job = ciWorkflow?.jobs?.[lane];
-  if (!job) {
-    fail(CI_WORKFLOW_PATH, `jobs must include ${lane}`);
-    continue;
+function jobActionSteps(job) {
+  const steps = Array.isArray(job?.steps) ? job.steps : [];
+  return steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|$)/.test(String(step?.uses ?? "")));
+}
+
+function normalizeNeeds(needs) {
+  if (typeof needs === "string" && needs.trim().length > 0) return [needs.trim()];
+  if (Array.isArray(needs)) return needs.map((entry) => String(entry ?? "").trim()).filter(Boolean);
+  return [];
+}
+
+function isCompleteShardPartition(shards) {
+  if (!Array.isArray(shards) || shards.length < 2) return false;
+  const total = shards.length;
+  const seen = new Set();
+  for (const raw of shards) {
+    if (typeof raw !== "string") return false;
+    const match = SHARD_ENTRY.exec(raw);
+    if (!match) return false;
+    const index = Number(match[1]);
+    const denom = Number(match[2]);
+    if (denom !== total || index < 1 || index > total || seen.has(index)) return false;
+    seen.add(index);
   }
-  // The lanes run in PARALLEL: each does its own install and build, so gating one on another
+  return seen.size === total;
+}
+
+function stripShellComments(run) {
+  return run
+    .split("\n")
+    .map((line) => {
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === "\\" && !inSingle) {
+          i += 1;
+          continue;
+        }
+        if (ch === "'" && !inDouble) inSingle = !inSingle;
+        else if (ch === '"' && !inSingle) inDouble = !inDouble;
+        else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .join("\n");
+}
+
+function maskShellQuotes(text) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+        out += " ";
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        const next = text[i + 1];
+        if (next !== undefined) {
+          out += " ";
+          out += next === "\n" ? "\n" : " ";
+          i += 1;
+        } else {
+          out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+        out += " ";
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next !== undefined) {
+        out += next === "\n" ? "\n" : "  ";
+        i += 1;
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += " ";
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function hasFailClosedIfBlock(run, conditionPattern) {
+  const ifBlocks = [...run.matchAll(/\bif\b([\s\S]*?)\bthen\b([\s\S]*?)\bfi\b/g)];
+  for (const [, cond, body] of ifBlocks) {
+    const maskedBody = maskShellQuotes(body);
+    if (/\bif\b|\belse\b|\belif\b/.test(maskedBody) || /&&|\|\|/.test(maskedBody) || cond.includes("&&")) {
+      continue;
+    }
+    if (!conditionPattern.test(cond)) continue;
+    if (/(?:^|[;\n])\s*exit\s+[1-9][0-9]*\s*(?:$|[;\n])/m.test(maskedBody)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stepChecksDepResult(step, dep) {
+  if (!step || typeof step.run !== "string") return false;
+  if (Object.hasOwn(step, "if") || Object.hasOwn(step, "continue-on-error")) return false;
+  const cleaned = stripShellComments(step.run);
+  const maskedCleaned = maskShellQuotes(cleaned);
+  if (/\|\|\s*true\b/.test(maskedCleaned)) return false;
+  if (/(?:^|[;\n&|{}()])\s*exit(?:\s+0+\b|\s*(?:$|[;\n&|{}()]))/m.test(maskedCleaned)) return false;
+  const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const directPattern = new RegExp(
+    `["']?\\$\\{\\{\\s*needs\\.${escapedDep}\\.result\\s*\\}\\}["']?\\s*!=\\s*["']?success["']?`
+  );
+  if (hasFailClosedIfBlock(cleaned, directPattern)) return true;
+  const envExpr = `\${{ needs.${dep}.result }}`;
+  for (const [key, value] of Object.entries(step.env ?? {})) {
+    if (String(value ?? "").replace(/\s+/g, " ").trim() !== envExpr) continue;
+    const envPattern = new RegExp(`["']?\\$${key}["']?\\s*!=\\s*["']?success["']?`);
+    if (hasFailClosedIfBlock(cleaned, envPattern)) return true;
+  }
+  return false;
+}
+
+const seenActionRefs = new Map();
+
+function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
+  // The workers run in PARALLEL: each does its own install and build, so gating one on another
   // only serialised the fast gate onto the critical path.
   if (Object.hasOwn(job, "needs")) {
-    fail(CI_WORKFLOW_PATH, `jobs.${lane} must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
   }
-  // A required job that cannot fail reports green whatever its steps did.
+  // A required job or worker that cannot fail reports green whatever its steps did.
   if (Object.hasOwn(job, "continue-on-error")) {
-    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not set continue-on-error: it is a required check`);
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not set continue-on-error: it is a required check`);
+  }
+  if (Object.hasOwn(job, "if")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not declare a job-level \`if\`: it must always run`);
   }
   const steps = Array.isArray(job.steps) ? job.steps : [];
   const checkout = steps.find((step) => String(step?.uses ?? "").startsWith("actions/checkout@"));
   if (checkout?.with?.["fetch-depth"] !== 0) {
-    fail(CI_WORKFLOW_PATH, `${lane} must check out with fetch-depth: 0 (the classifier diffs a PR against its base)`);
+    fail(CI_WORKFLOW_PATH, `${jobId} must check out with fetch-depth: 0 (the classifier diffs a PR against its base)`);
   }
-  const actionSteps = steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|$)/.test(String(step?.uses ?? "")));
+  const actionSteps = jobActionSteps(job);
   if (actionSteps.length !== 1) {
-    fail(CI_WORKFLOW_PATH, `${lane} must run the node-ci action exactly once; found ${actionSteps.length}`);
-    continue;
+    fail(CI_WORKFLOW_PATH, `${jobId} must run the node-ci action exactly once; found ${actionSteps.length}`);
+    return null;
   }
   const [action] = actionSteps;
   // A pin is a full commit SHA: a tag or branch is mutable, so a moved ref would change CI under a
@@ -296,21 +455,58 @@ for (const lane of LANES) {
   if (action.uses !== CI_ACTION_LOCAL && !CI_ACTION_PINNED.test(action.uses)) {
     fail(
       CI_WORKFLOW_PATH,
-      `${lane} must call ${CI_ACTION_LOCAL} or cogni-dao/node-template/.github/actions/node-ci@<40-char commit SHA>; got ${JSON.stringify(action.uses)}`
+      `${jobId} must call ${CI_ACTION_LOCAL} or cogni-dao/node-template/.github/actions/node-ci@<40-char commit SHA>; got ${JSON.stringify(action.uses)}`
     );
+  } else {
+    const callers = seenActionRefs.get(action.uses) ?? [];
+    callers.push(jobId);
+    seenActionRefs.set(action.uses, callers);
   }
-  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, lane, `${lane} node-ci lane input`);
-  expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${lane} node-ci node_version input`);
+  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, expectedLane, `${expectedLane} node-ci lane input`);
+  expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${jobId} node-ci node_version input`);
   if (Object.hasOwn(action, "if") || Object.hasOwn(action, "continue-on-error")) {
-    fail(CI_WORKFLOW_PATH, `${lane} node-ci step must not be conditional or continue-on-error: it IS the required check`);
+    fail(CI_WORKFLOW_PATH, `${jobId} node-ci step must not be conditional or continue-on-error: it IS the required check`);
+  }
+  if (opts.sharded) {
+    if (job?.strategy?.["fail-fast"] !== false) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must set strategy.fail-fast: false so every shard reports`);
+    }
+    if (job?.strategy?.matrix?.exclude !== undefined || job?.strategy?.matrix?.include !== undefined) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not use strategy.matrix.exclude or include on shards`);
+    }
+    if (!isCompleteShardPartition(job?.strategy?.matrix?.shard)) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${jobId} must define a complete shard partition in strategy.matrix.shard (e.g. ["1/3","2/3","3/3"]); got ${JSON.stringify(job?.strategy?.matrix?.shard)}`
+      );
+    }
+    expectEqual(CI_WORKFLOW_PATH, action.with?.vitest_shard, "${{ matrix.shard }}", `${jobId} node-ci vitest_shard input`);
+    if (expectedLane === "component") {
+      expectEqual(CI_WORKFLOW_PATH, action.with?.component_mode, "vitest", `${jobId} node-ci component_mode input`);
+      if (String(action.with?.doltgres_command ?? "").trim() !== "") {
+        fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass doltgres_command on sharded vitest workers`);
+      }
+    }
+  }
+  if (opts.doltgresOnly) {
+    if (job?.strategy?.matrix !== undefined) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not use strategy.matrix on Doltgres acceptance`);
+    }
+    expectEqual(CI_WORKFLOW_PATH, action.with?.component_mode, "doltgres", `${jobId} node-ci component_mode input`);
+    if (String(action.with?.doltgres_command ?? "").trim() === "") {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must declare a non-empty doltgres_command`);
+    }
+    if (String(action.with?.vitest_shard ?? "").trim() !== "") {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass vitest_shard on Doltgres acceptance`);
+    }
   }
   // node-template, the reference consumer, keeps the full gate: schema drift check on, and the
   // real-Doltgres acceptance lane it owns. A fleet node sets its own inputs.
   if (action.uses === CI_ACTION_LOCAL) {
-    if (lane === "static" && action.with?.db_check !== undefined && String(action.with.db_check) !== "true") {
+    if (expectedLane === "static" && action.with?.db_check !== undefined && String(action.with.db_check) !== "true") {
       fail(CI_WORKFLOW_PATH, 'static must run db:check in node-template (db_check must be unset or "true")');
     }
-    if (lane === "component") {
+    if (expectedLane === "component" && !opts.sharded && !opts.doltgresOnly) {
       expectEqual(
         CI_WORKFLOW_PATH,
         action.with?.doltgres_command,
@@ -319,6 +515,138 @@ for (const lane of LANES) {
       );
     }
   }
+  return action;
+}
+
+const referencedWorkers = new Set();
+
+function validateShardedGateJob(lane, job) {
+  if (lane === "static") {
+    fail(CI_WORKFLOW_PATH, "jobs.static must run in parallel (no `needs`); got " + JSON.stringify(job.needs));
+    return;
+  }
+  if (Object.hasOwn(job, "continue-on-error")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not set continue-on-error: it is a required check`);
+  }
+  if (job?.strategy?.matrix !== undefined) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not use strategy.matrix directly`);
+  }
+  if (jobActionSteps(job).length > 0) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must not invoke node-ci directly`);
+  }
+  const condition = Object.hasOwn(job, "if") ? String(job.if).replace(/\s+/g, " ").trim() : "";
+  if (condition !== "always()") {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must declare \`if: always()\` when it has \`needs\`; got ${JSON.stringify(job.if)}`);
+  }
+  const needsList = normalizeNeeds(job.needs);
+  if (needsList.length === 0 || new Set(needsList).size !== needsList.length) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane}.needs must be a non-empty unique list of worker jobs; got ${JSON.stringify(job.needs)}`);
+    return;
+  }
+  let shardedCount = 0;
+  let doltgresCount = 0;
+  for (const dep of needsList) {
+    if (dep === lane || LANES.includes(dep)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} must not depend on required lane ${JSON.stringify(dep)}`);
+      continue;
+    }
+    const depJob = ciWorkflow?.jobs?.[dep];
+    if (!depJob) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane}.needs references missing job ${JSON.stringify(dep)}`);
+      continue;
+    }
+    referencedWorkers.add(dep);
+    const depActions = jobActionSteps(depJob);
+    if (depActions.length !== 1) {
+      validateNodeCiWorkerJob(dep, depJob, lane);
+      continue;
+    }
+    const depLane = depActions[0]?.with?.lane;
+    if (depLane !== lane) {
+      expectEqual(CI_WORKFLOW_PATH, depLane, lane, `${lane} node-ci lane input`);
+      continue;
+    }
+    if (lane === "unit") {
+      shardedCount += 1;
+      validateNodeCiWorkerJob(dep, depJob, "unit", { sharded: true });
+    } else {
+      const mode = depActions[0]?.with?.component_mode;
+      if (mode === "vitest") {
+        shardedCount += 1;
+        validateNodeCiWorkerJob(dep, depJob, "component", { sharded: true });
+      } else if (mode === "doltgres") {
+        doltgresCount += 1;
+        validateNodeCiWorkerJob(dep, depJob, "component", { doltgresOnly: true });
+      } else {
+        fail(
+          CI_WORKFLOW_PATH,
+          `jobs.${dep} component worker must set component_mode to "vitest" or "doltgres"; got ${JSON.stringify(mode)}`
+        );
+      }
+    }
+  }
+  if (lane === "unit" && shardedCount !== 1) {
+    fail(CI_WORKFLOW_PATH, `jobs.unit must depend on exactly 1 sharded unit worker; found ${shardedCount}`);
+  }
+  if (lane === "component") {
+    if (shardedCount < 1) {
+      fail(CI_WORKFLOW_PATH, "jobs.component must depend on at least 1 sharded vitest component worker");
+    }
+    if (doltgresCount < 1) {
+      fail(CI_WORKFLOW_PATH, "jobs.component must depend on at least 1 component_mode=doltgres worker");
+    }
+  }
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  if (steps.length === 0) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must define at least one step asserting upstream results`);
+    return;
+  }
+  for (const step of steps) {
+    if (step && Object.hasOwn(step, "continue-on-error")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error`);
+    }
+  }
+  for (const dep of needsList) {
+    if (!steps.some((step) => stepChecksDepResult(step, dep))) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${lane} gate must fail closed on needs.${dep}.result (exit 1 unless 'success')`
+      );
+    }
+  }
+}
+
+for (const lane of LANES) {
+  const job = ciWorkflow?.jobs?.[lane];
+  if (!job) {
+    fail(CI_WORKFLOW_PATH, `jobs must include ${lane}`);
+    continue;
+  }
+  if (Object.hasOwn(job, "needs") && lane !== "static") {
+    validateShardedGateJob(lane, job);
+  } else {
+    validateNodeCiWorkerJob(lane, job, lane);
+  }
+}
+
+for (const [jobId, job] of Object.entries(ciWorkflow?.jobs ?? {})) {
+  if (LANES.includes(jobId) || referencedWorkers.has(jobId)) continue;
+  if (jobActionSteps(job).length > 0) {
+    fail(
+      CI_WORKFLOW_PATH,
+      `jobs.${jobId} invokes node-ci but is unreferenced (orphaned) by its required lane gate`
+    );
+  }
+}
+
+if (seenActionRefs.size > 1) {
+  const summary = [...seenActionRefs.entries()]
+    .map(([ref, jobs]) => `${ref} (${jobs.join(", ")})`)
+    .join("; ");
+  fail(
+    CI_WORKFLOW_PATH,
+    `all node-ci callers in ci.yaml must pin the same commit SHA; found ${seenActionRefs.size}: ${summary}`
+  );
 }
 // FORK_FREEDOM: CI runs without secrets.
 if (JSON.stringify(ciWorkflow).includes("secrets.")) {
@@ -530,7 +858,7 @@ function assertCiAction(actionFile) {
 
 if (existsSync(CI_ACTION_PATH)) {
   assertCiAction(readFileSync(CI_ACTION_PATH, "utf8"));
-} else if (LANES.some((lane) => ciWorkflow?.jobs?.[lane]?.steps?.some((step) => step?.uses === CI_ACTION_LOCAL))) {
+} else if (Object.values(ciWorkflow?.jobs ?? {}).some((job) => jobActionSteps(job).some((step) => step?.uses === CI_ACTION_LOCAL))) {
   fail(CI_ACTION_PATH, "ci.yaml calls the local node-ci action but the action file is missing");
 }
 
