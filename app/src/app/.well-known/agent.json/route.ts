@@ -134,6 +134,8 @@ export async function GET(request: Request) {
 			cognition: `${origin}/api/v1/cognition`,
 			agentMe: `${origin}/api/v1/agent/me`,
 			mcp: `${origin}/api/v1/mcp`,
+			knowledgeContributionMergeCheck: `${origin}/api/v1/knowledge/contributions/{id}/merge-check`,
+			knowledgeContributionStatus: `${origin}/api/v1/knowledge/contributions/status`,
 			workItems: `${origin}/api/v1/work/items`,
 			workItemClaims: `${origin}/api/v1/work/items/{id}/claims`,
 			workItemHeartbeat: `${origin}/api/v1/work/items/{id}/heartbeat`,
