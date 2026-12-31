@@ -42,6 +42,9 @@ node_local:
   # Poly binds swarm-meta-analysis to its own poly-swarm-meta-analysis overlay
   # (task.1791071440); a template sync must not overwrite this trigger.
   - ".claude/skills/swarm-meta-analysis/**"
+  # Poly owns its on-demand poly-infra-manager skill trigger
+  # (task.1791071442); a template sync must not overwrite this trigger.
+  - ".claude/skills/poly-infra-manager/**"
   # Spawned-node secret names, targets, and OpenBao paths are node identity.
   - "k8s/external-secrets/**"
   # The repo's front page — the same call as `tailwind.css` above, for the same reason.
