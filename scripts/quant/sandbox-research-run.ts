@@ -53,6 +53,11 @@ export interface ParsedResearchCliArgs {
 	readonly heapMb: number;
 	readonly commitSha?: string;
 	readonly label?: string;
+	readonly workItemId?: string;
+	readonly vertical?: string;
+	readonly verdict?: string;
+	readonly fields?: "meta";
+	readonly path?: string;
 	readonly limit: number;
 	readonly includeOutput: boolean;
 	readonly noWait: boolean;
@@ -142,6 +147,11 @@ export function parseResearchCliArgs(
 	let heapMb = DEFAULT_RESEARCH_HEAP_MB;
 	let commitSha: string | undefined;
 	let label: string | undefined;
+	let workItemId: string | undefined;
+	let vertical: string | undefined;
+	let verdict: string | undefined;
+	let fields: "meta" | undefined;
+	let resultPath: string | undefined;
 	let limit = 20;
 	let includeOutput = false;
 	let noWait = false;
@@ -173,6 +183,16 @@ export function parseResearchCliArgs(
 			heapMb = parsePositiveInt(requireVal(argv, ++i, tok), tok);
 		else if (tok === "--commit-sha") commitSha = requireVal(argv, ++i, tok);
 		else if (tok === "--label") label = requireVal(argv, ++i, tok);
+		else if (tok === "--work-item") workItemId = requireVal(argv, ++i, tok);
+		else if (tok === "--vertical") vertical = requireVal(argv, ++i, tok);
+		else if (tok === "--verdict") verdict = requireVal(argv, ++i, tok);
+		else if (tok === "--fields") {
+			const val = requireVal(argv, ++i, tok);
+			if (val !== "meta") {
+				throw new ResearchCliError("--fields must be 'meta'");
+			}
+			fields = "meta";
+		} else if (tok === "--path") resultPath = requireVal(argv, ++i, tok);
 		else if (tok === "--limit")
 			limit = parsePositiveInt(requireVal(argv, ++i, tok), tok);
 		else if (tok === "--origin")
@@ -203,8 +223,19 @@ export function parseResearchCliArgs(
 			"--dry-run applies only when launching a script",
 		);
 	}
-	if (limit < 1 || limit > 50) {
-		throw new ResearchCliError("--limit must be between 1 and 50");
+	if (limit < 1 || limit > 100) {
+		throw new ResearchCliError("--limit must be between 1 and 100");
+	}
+	if ((fields !== undefined || resultPath !== undefined) && !statusRunId) {
+		throw new ResearchCliError("--fields and --path apply only with --status");
+	}
+	if (fields !== undefined && resultPath !== undefined) {
+		throw new ResearchCliError("pass at most one of --fields or --path");
+	}
+	if (includeOutput && (fields !== undefined || resultPath !== undefined)) {
+		throw new ResearchCliError(
+			"cannot combine --include-output with --fields or --path",
+		);
 	}
 	if (pollMs < 500 || pollMs > 60_000) {
 		throw new ResearchCliError("--poll-ms must be between 500 and 60000");
@@ -237,6 +268,11 @@ export function parseResearchCliArgs(
 		heapMb,
 		...(commitSha !== undefined ? { commitSha } : {}),
 		...(label !== undefined ? { label } : {}),
+		...(workItemId !== undefined ? { workItemId } : {}),
+		...(vertical !== undefined ? { vertical } : {}),
+		...(verdict !== undefined ? { verdict } : {}),
+		...(fields !== undefined ? { fields } : {}),
+		...(resultPath !== undefined ? { path: resultPath } : {}),
 		limit,
 		includeOutput,
 		noWait,
@@ -378,7 +414,13 @@ const USAGE = `Usage: pnpm exec tsx scripts/quant/sandbox-research-run.ts [optio
   --timeout-s <10..900>                  Execution timeout (default ${DEFAULT_RESEARCH_TIMEOUT_S})
   --heap-mb <256..2048>                  Node heap limit (default ${DEFAULT_RESEARCH_HEAP_MB})
   --commit-sha <40-hex>                  Pin repo commit SHA (omit to track main)
-  --label <text>                         Short label for run history
+  --label <text>                         Short label for run history (or filter with --list)
+  --work-item <id>                       Work item id (e.g. task.1791071447; or filter with --list)
+  --vertical <name>                      Vertical tag (or filter with --list)
+  --verdict <text>                       Verdict tag (or filter with --list)
+  --limit <1..100>                       Max runs for --list (default 20)
+  --fields meta                          Metadata-only projection (with --status)
+  --path <dot.path>                      Dot-path JSON projection (with --status)
   --wait <runId>                         Wait quietly for an existing run
   --status <runId>                       Fetch status once
   --stop <runId>                         Stop a running job
@@ -420,6 +462,11 @@ export async function runResearchCli(
 				heapMb: opts.heapMb,
 				...(opts.commitSha !== undefined ? { commitSha: opts.commitSha } : {}),
 				...(opts.label !== undefined ? { label: opts.label } : {}),
+				...(opts.workItemId !== undefined
+					? { workItemId: opts.workItemId }
+					: {}),
+				...(opts.vertical !== undefined ? { vertical: opts.vertical } : {}),
+				...(opts.verdict !== undefined ? { verdict: opts.verdict } : {}),
 			};
 			if (opts.scriptPath) raw.scriptPath = opts.scriptPath;
 			if (opts.filePath)
@@ -484,8 +531,13 @@ export async function runResearchCli(
 		};
 
 		if (opts.mode === "list") {
+			const qs = new URLSearchParams({ limit: String(opts.limit) });
+			if (opts.label !== undefined) qs.set("label", opts.label);
+			if (opts.workItemId !== undefined) qs.set("workItemId", opts.workItemId);
+			if (opts.verdict !== undefined) qs.set("verdict", opts.verdict);
+			if (opts.vertical !== undefined) qs.set("vertical", opts.vertical);
 			const data = ResearchHistoryResponseSchema.parse(
-				await doFetch(`/api/v1/poly/backtest/research?limit=${opts.limit}`),
+				await doFetch(`/api/v1/poly/backtest/research?${qs.toString()}`),
 			);
 			if (opts.json) stdout(JSON.stringify(data, null, 2));
 			else {
@@ -516,10 +568,14 @@ export async function runResearchCli(
 		}
 
 		if (opts.mode === "status" && opts.targetRunId) {
-			const qs = opts.includeOutput ? "?include=output" : "";
+			const qs = new URLSearchParams();
+			if (opts.includeOutput) qs.set("include", "output");
+			if (opts.fields !== undefined) qs.set("fields", opts.fields);
+			if (opts.path !== undefined) qs.set("path", opts.path);
+			const suffix = qs.toString();
 			const data = ResearchStatusResponseSchema.parse(
 				await doFetch(
-					`/api/v1/poly/backtest/research/${opts.targetRunId}${qs}`,
+					`/api/v1/poly/backtest/research/${opts.targetRunId}${suffix ? `?${suffix}` : ""}`,
 				),
 			);
 			printStatusSummary(data, stdout, opts.json);

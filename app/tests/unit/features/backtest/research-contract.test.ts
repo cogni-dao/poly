@@ -15,7 +15,15 @@ import { describe, expect, it } from "vitest";
 import {
 	DISALLOWED_RESEARCH_SCRIPT_PATHS,
 	MAX_INLINE_RESEARCH_SCRIPT_BYTES,
+	parseResearchListQuery,
+	parseResearchPathSegments,
+	parseResearchReadQuery,
+	projectResearchResultPath,
+	ResearchLabelSchema,
 	ResearchStartInputSchema,
+	ResearchVerdictSchema,
+	ResearchVerticalSchema,
+	ResearchWorkItemIdSchema,
 	scrubBacktestOutput,
 	scrubJsonSecrets,
 	validateInlineResearchScript,
@@ -159,5 +167,168 @@ describe("research-contract validation", () => {
 		expect(scrubbedJson.nested.leak).toBe("[REDACTED]");
 		expect(scrubbedJson.nested.list[0]).toBe("[REDACTED]");
 		expect(JSON.parse(JSON.stringify(scrubbedJson))).toEqual(scrubbedJson);
+	});
+
+	it("validates workItemId, vertical, verdict, and label metadata schemas", () => {
+		expect(ResearchWorkItemIdSchema.safeParse("task.1791071447").success).toBe(
+			true,
+		);
+		expect(ResearchWorkItemIdSchema.safeParse("bug.5383").success).toBe(true);
+		expect(ResearchWorkItemIdSchema.safeParse("bad.123").success).toBe(false);
+		expect(
+			ResearchWorkItemIdSchema.safeParse(`task.${"a".repeat(65)}`).success,
+		).toBe(false);
+		expect(ResearchVerticalSchema.safeParse("sports_mm").success).toBe(true);
+		expect(ResearchVerticalSchema.safeParse("bad\nctrl").success).toBe(false);
+		expect(ResearchVerdictSchema.safeParse("PASS").success).toBe(true);
+		expect(ResearchVerdictSchema.safeParse("x".repeat(65)).success).toBe(false);
+		expect(ResearchLabelSchema.safeParse("cand-0147-proof").success).toBe(true);
+		expect(ResearchLabelSchema.safeParse("bad\x7f").success).toBe(false);
+
+		expect(
+			ResearchStartInputSchema.safeParse({
+				inlineScript: "console.log(1);",
+				workItemId: "task.1791071447",
+				vertical: "infra_smoke",
+				verdict: "PASS",
+				label: "smoke",
+			}).success,
+		).toBe(true);
+		expect(
+			ResearchStartInputSchema.safeParse({
+				inlineScript: "console.log(1);",
+				workItemId: "invalid-id",
+			}).success,
+		).toBe(false);
+	});
+
+	it("parses list query filters (limit 1..100, rejects duplicates and invalid values)", () => {
+		expect(parseResearchListQuery(new URLSearchParams())).toEqual({
+			ok: true,
+			query: { limit: 20 },
+		});
+		expect(
+			parseResearchListQuery(
+				new URLSearchParams(
+					"limit=100&label=smoke&workItemId=task.1791071447&verdict=PASS&vertical=infra",
+				),
+			),
+		).toEqual({
+			ok: true,
+			query: {
+				limit: 100,
+				label: "smoke",
+				workItemId: "task.1791071447",
+				verdict: "PASS",
+				vertical: "infra",
+			},
+		});
+		expect(parseResearchListQuery(new URLSearchParams("limit=0")).ok).toBe(
+			false,
+		);
+		expect(parseResearchListQuery(new URLSearchParams("limit=101")).ok).toBe(
+			false,
+		);
+		expect(parseResearchListQuery(new URLSearchParams("limit=abc")).ok).toBe(
+			false,
+		);
+		expect(
+			parseResearchListQuery(new URLSearchParams("limit=10&limit=20")).ok,
+		).toBe(false);
+		expect(
+			parseResearchListQuery(new URLSearchParams("label=a&label=b")).ok,
+		).toBe(false);
+		expect(
+			parseResearchListQuery(new URLSearchParams("workItemId=nope")).ok,
+		).toBe(false);
+	});
+
+	it("validates read query projections, canonical path segments, and mutual exclusions", () => {
+		expect(parseResearchReadQuery(new URLSearchParams("fields=meta"))).toEqual({
+			ok: true,
+			query: {
+				includeOutput: false,
+				fields: "meta",
+				path: null,
+				pathSegments: null,
+			},
+		});
+		expect(
+			parseResearchReadQuery(new URLSearchParams("path=nested.items.1")),
+		).toEqual({
+			ok: true,
+			query: {
+				includeOutput: false,
+				fields: null,
+				path: "nested.items.1",
+				pathSegments: ["nested", "items", "1"],
+			},
+		});
+
+		const rejected = [
+			"fields=full",
+			"fields=",
+			"fields=meta&fields=meta",
+			"fields=meta&path=a",
+			"fields=meta&include=output",
+			"path=a&include=output",
+			"path=a&path=b",
+			"path=",
+			`path=${"a".repeat(257)}`,
+			`path=${Array.from({ length: 17 }, () => "a").join(".")}`,
+			"path=items.-1",
+			"path=items.01",
+			"path=__proto__.polluted",
+			"path=constructor",
+			"path=prototype",
+			"path=toString",
+			"path=valueOf",
+			"path=hasOwnProperty",
+		];
+		for (const qs of rejected) {
+			expect(
+				parseResearchReadQuery(new URLSearchParams(qs)).ok,
+				`expected reject: ${qs}`,
+			).toBe(false);
+		}
+		expect(parseResearchPathSegments("items.0").ok).toBe(true);
+	});
+
+	it("projects nested objects, canonical array indexes, null leaves, and missing/unsafe keys", () => {
+		const root = {
+			nested: { items: ["alpha", "beta"], empty: null, numStr: "42" },
+		};
+		expect(projectResearchResultPath(root, ["nested", "items", "1"])).toEqual({
+			found: true,
+			value: "beta",
+		});
+		expect(projectResearchResultPath(root, ["nested", "empty"])).toEqual({
+			found: true,
+			value: null,
+		});
+		expect(projectResearchResultPath(root, ["nested", "numStr"])).toEqual({
+			found: true,
+			value: "42",
+		});
+		expect(projectResearchResultPath(root, ["nested", "missing"])).toEqual({
+			found: false,
+			value: null,
+		});
+		expect(projectResearchResultPath(root, ["nested", "items", "5"])).toEqual({
+			found: false,
+			value: null,
+		});
+		expect(projectResearchResultPath(root, ["nested", "items", "01"])).toEqual({
+			found: false,
+			value: null,
+		});
+		expect(projectResearchResultPath(root, ["toString"])).toEqual({
+			found: false,
+			value: null,
+		});
+		expect(projectResearchResultPath(root, ["__proto__"])).toEqual({
+			found: false,
+			value: null,
+		});
 	});
 });

@@ -320,6 +320,152 @@ describe("sandbox-research-run CLI", () => {
 			scriptPath: "scripts/quant/shadow-non-sports-flb.ts",
 		});
 	});
+
+	it("parses metadata, list filter, limit 1..100, and --fields/--path projection flags", async () => {
+		const runId = "11111111-2222-4333-8444-555555555555";
+		const launch = parseResearchCliArgs([
+			"--script",
+			"scripts/quant/shadow-non-sports-flb.ts",
+			"--work-item",
+			"task.1791071447",
+			"--vertical",
+			"infra_smoke",
+			"--verdict",
+			"PASS",
+			"--label",
+			"probe",
+		]);
+		expect(launch).toMatchObject({
+			workItemId: "task.1791071447",
+			vertical: "infra_smoke",
+			verdict: "PASS",
+			label: "probe",
+		});
+
+		const list = parseResearchCliArgs([
+			"--list",
+			"--limit",
+			"100",
+			"--work-item",
+			"task.1791071447",
+			"--label",
+			"probe",
+			"--vertical",
+			"infra_smoke",
+			"--verdict",
+			"PASS",
+		]);
+		expect(list.limit).toBe(100);
+		expect(() => parseResearchCliArgs(["--list", "--limit", "101"])).toThrow();
+
+		expect(
+			parseResearchCliArgs(["--status", runId, "--fields", "meta"]),
+		).toMatchObject({ mode: "status", fields: "meta" });
+		expect(
+			parseResearchCliArgs(["--status", runId, "--path", "a.b.1"]),
+		).toMatchObject({ mode: "status", path: "a.b.1" });
+
+		expect(() =>
+			parseResearchCliArgs(["--wait", runId, "--fields", "meta"]),
+		).toThrow();
+		expect(() =>
+			parseResearchCliArgs(["--wait", runId, "--path", "a.b"]),
+		).toThrow();
+		expect(() =>
+			parseResearchCliArgs([
+				"--status",
+				runId,
+				"--fields",
+				"meta",
+				"--path",
+				"a.b",
+			]),
+		).toThrow();
+		expect(() =>
+			parseResearchCliArgs([
+				"--status",
+				runId,
+				"--fields",
+				"meta",
+				"--include-output",
+			]),
+		).toThrow();
+		expect(() =>
+			parseResearchCliArgs([
+				"--status",
+				runId,
+				"--path",
+				"a.b",
+				"--include-output",
+			]),
+		).toThrow();
+
+		const seenUrls: string[] = [];
+		const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+			seenUrls.push(String(input));
+			if (String(input).includes("/research?")) {
+				return new Response(JSON.stringify({ runs: [], note: "ok" }), {
+					status: 200,
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					runId,
+					status: "done",
+					phase: "evicted_persisted",
+					mode: "inline_script",
+					scriptPath: null,
+					scriptSha256: null,
+					commitSha: null,
+					args: [],
+					label: "probe",
+					slot: null,
+					startedAt: "2026-12-31T01:00:00Z",
+					updatedAt: "2026-12-31T01:00:05Z",
+					finishedAt: "2026-12-31T01:00:05Z",
+					durationSeconds: 5,
+					exitCode: 0,
+					peakRssMb: 32,
+					errorCode: null,
+					message: null,
+					resultJson: "beta",
+					stdoutTail: null,
+					stderrTail: null,
+					note: "ok",
+				}),
+				{ status: 200 },
+			);
+		});
+		await runResearchCli(
+			[
+				"--list",
+				"--limit",
+				"100",
+				"--work-item",
+				"task.1791071447",
+				"--label",
+				"probe",
+			],
+			{
+				env: { COGNI_NODE_API_KEY: "cogni_ag_sk_v1_test" },
+				fetchImpl: fakeFetch as unknown as typeof fetch,
+				stdout: () => undefined,
+				stderr: () => undefined,
+			},
+		);
+		await runResearchCli(["--status", runId, "--path", "nested.items.1"], {
+			env: { COGNI_NODE_API_KEY: "cogni_ag_sk_v1_test" },
+			fetchImpl: fakeFetch as unknown as typeof fetch,
+			stdout: () => undefined,
+			stderr: () => undefined,
+		});
+		expect(seenUrls[0]).toContain(
+			"/api/v1/poly/backtest/research?limit=100&label=probe&workItemId=task.1791071447",
+		);
+		expect(seenUrls[1]).toContain(
+			`/api/v1/poly/backtest/research/${runId}?path=nested.items.1`,
+		);
+	});
 });
 
 describe("exported RESEARCH_*_COMMAND templates & redaction", () => {
