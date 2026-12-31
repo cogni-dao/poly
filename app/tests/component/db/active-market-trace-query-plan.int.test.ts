@@ -253,10 +253,10 @@ describe("active-market-trace Query 4 Option A plan under appDb RLS (bug.5358)",
 
 	it.each([
 		{
-			label: "omitted algorithm_id (3 UNION ALL branches)",
+			label: "omitted algorithm_id (4 UNION ALL branches)",
 			marketId: WEATHER_MARKET_ID,
 			algo: null,
-			expectedBranches: 3,
+			expectedBranches: 4,
 		},
 		{
 			label: "explicit poly.market-maker.two-sided",

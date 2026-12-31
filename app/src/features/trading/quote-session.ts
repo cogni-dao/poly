@@ -250,6 +250,8 @@ export interface QuoteOrderIntent {
 		| "rewards_maker"
 		| "metar_lock_maker"
 		| "metar_lock_diagnostic_cross"
+		| "weather_parity_maker"
+		| "weather_parity_exit"
 		| undefined;
 	/** Optional ISO expiry timestamp for bounded `findStaleOpen` grace (`rewards_maker`, task.1791071363). */
 	readonly endDate?: string | undefined;

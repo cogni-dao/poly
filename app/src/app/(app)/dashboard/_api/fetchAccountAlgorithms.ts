@@ -9,6 +9,8 @@ import type {
 	PolyAlgorithmSlate,
 	REWARDS_MAKER_ALGORITHM_ID,
 	RewardsMakerControlPolicy,
+	WEATHER_PARITY_ALGORITHM_ID,
+	WeatherParityControlPolicy,
 } from "@cogni/poly-node-contracts";
 import { replaceEqualDeep } from "@tanstack/react-query";
 
@@ -120,6 +122,13 @@ export type ApplyAlgorithmActionInput =
 	  }
 	| {
 			billing_account_id: string;
+			algorithm_id: typeof WEATHER_PARITY_ALGORITHM_ID;
+			action: "enable" | "disable";
+			expected_revision: number;
+			idempotency_key: string;
+	  }
+	| {
+			billing_account_id: string;
 			algorithm_id: typeof MARKET_MAKER_ALGORITHM_ID;
 			action: "configure";
 			expected_revision: number;
@@ -143,6 +152,15 @@ export type ApplyAlgorithmActionInput =
 			expected_revision: number;
 			idempotency_key: string;
 			config: MetarLockControlPolicy;
+			canary_start_ms?: number;
+	  }
+	| {
+			billing_account_id: string;
+			algorithm_id: typeof WEATHER_PARITY_ALGORITHM_ID;
+			action: "configure";
+			expected_revision: number;
+			idempotency_key: string;
+			config: WeatherParityControlPolicy;
 			canary_start_ms?: number;
 	  };
 

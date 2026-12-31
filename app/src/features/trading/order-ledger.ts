@@ -3552,7 +3552,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 				}
 				if (
 					lineage?.algorithm_id === "poly.rewards-maker" ||
-					lineage?.algorithm_id === "poly.metar-lock"
+					lineage?.algorithm_id === "poly.metar-lock" ||
+					lineage?.algorithm_id === "poly.weather-parity"
 				) {
 					return SHA256_TEXT.test(raw) ? raw : undefined;
 				}
@@ -4922,6 +4923,82 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 			);
 		},
 
+		async readFirstEntryFilledAtMs(args: {
+			billing_account_id: string;
+			created_by_user_id: string;
+			algorithm_id: string;
+			market_id: string;
+			token_id: string;
+		}): Promise<number | null> {
+			if (!args.billing_account_id || !args.created_by_user_id) {
+				throw new Error("tenant_context_required");
+			}
+			if (!args.market_id || !args.token_id) return null;
+			return runMakerRead(
+				{ op: "risk_exposure_since" },
+				async (tx) => {
+					const tradeJoin = sql`EXISTS (
+            SELECT 1 FROM ${polyOrderTrades} t
+            WHERE t.billing_account_id = ${polyCopyTradeFills.billingAccountId}
+              AND t.order_id = ${polyCopyTradeFills.orderId}
+              AND t.token_id = ${args.token_id}
+              AND lower(t.side) = 'buy'
+          )`;
+					const earliestTradeMs = sql<string | null>`(
+            SELECT floor(extract(epoch from MIN(t.match_time)) * 1000)::bigint::text
+            FROM ${polyOrderTrades} t
+            INNER JOIN ${polyCopyTradeFills} f
+              ON f.billing_account_id = t.billing_account_id
+              AND f.order_id = t.order_id
+            WHERE f.billing_account_id = ${args.billing_account_id}
+              AND f.algorithm_id = ${args.algorithm_id}
+              AND f.market_id = ${args.market_id}
+              AND f.attributes->>'token_id' = ${args.token_id}
+              AND (f.attributes->>'side' IS NULL OR upper(f.attributes->>'side') = 'BUY')
+              AND (f.position_lifecycle IS NULL OR f.position_lifecycle IN ('unresolved','open','closing'))
+              AND t.token_id = ${args.token_id}
+              AND lower(t.side) = 'buy'
+          )`;
+					const rows: Array<{
+						minObservedMs: string | null;
+						minTradeMs: string | null;
+					}> = await tx
+						.select({
+							minObservedMs: sql<
+								string | null
+							>`floor(extract(epoch from MIN(${polyCopyTradeFills.observedAt})) * 1000)::bigint::text`,
+							minTradeMs: earliestTradeMs,
+						})
+						.from(polyCopyTradeFills)
+						.where(
+							and(
+								eq(
+									polyCopyTradeFills.billingAccountId,
+									args.billing_account_id,
+								),
+								eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
+								eq(polyCopyTradeFills.marketId, args.market_id),
+								sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
+								isBuySideSql,
+								notPositionTerminal,
+								sql`(COALESCE(${polyCopyTradeFills.shares}, 0) > 0 OR ${polyCopyTradeFills.status} IN ('filled', 'partial') OR CASE WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric ELSE 0 END > 0 OR ${tradeJoin})`,
+							),
+						);
+					const first = rows[0];
+					if (!first) return null;
+					const tradeMs =
+						first.minTradeMs !== null ? Number(first.minTradeMs) : Number.NaN;
+					if (Number.isFinite(tradeMs) && tradeMs > 0) return tradeMs;
+					const obsMs =
+						first.minObservedMs !== null
+							? Number(first.minObservedMs)
+							: Number.NaN;
+					return Number.isFinite(obsMs) && obsMs > 0 ? obsMs : null;
+				},
+				"guard",
+			);
+		},
+
 		// Visit exact venue IDs first; cursor carries the identity class across pages.
 		async listMakerRecoveryPage(opts: {
 			billingAccountId: string;
@@ -5623,8 +5700,8 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 						inArray(polyCopyTradeFills.status, ["pending", "open", "partial"]),
 						// task.1791071063, task.1791071339: late-settle and rewards-maker bids rest across
 						// hours; each runtime owns its own cancel and orphan recovery, not the 2-minute TTL.
-						// task.1791071063, task.1791071339, story.5073: late-settle, rewards-maker, and metar-lock manage their own hold/orphan sweeps.
-						sql`(${polyCopyTradeFills.algorithmId} IS NULL OR ${polyCopyTradeFills.algorithmId} NOT IN ('poly.late-settle', 'poly.rewards-maker', 'poly.metar-lock'))`,
+						// task.1791071063, task.1791071339, story.5073, story.5077: late-settle, rewards-maker, metar-lock, and weather-parity manage their own hold/orphan sweeps.
+						sql`(${polyCopyTradeFills.algorithmId} IS NULL OR ${polyCopyTradeFills.algorithmId} NOT IN ('poly.late-settle', 'poly.rewards-maker', 'poly.metar-lock', 'poly.weather-parity'))`,
 						unresolvedOrder,
 						lt(
 							polyCopyTradeFills.createdAt,

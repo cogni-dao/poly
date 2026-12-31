@@ -15,6 +15,7 @@
 import {
 	createMetarWeatherUniverseSource,
 	type MetarWeatherUniverseItem,
+	type MetarWeatherUniverseReadResult,
 	type MetarWeatherUniverseSource,
 } from "@/adapters/server/market-data/metar-weather-universe-source";
 import {
@@ -28,10 +29,70 @@ import { processSingleton } from "@/shared/util/process-singleton";
 
 export const POLY_METAR_WEATHER_UNIVERSE_SOURCE_KEY =
 	"poly.market-data.metar-weather-universe-source";
+export const POLY_METAR_WEATHER_UNIVERSE_CACHE_KEY =
+	"poly.market-data.metar-weather-universe-cache";
 export const POLY_METAR_WEATHER_SCANNER_SERVICE_KEY =
 	"poly.metar-lock.scanner-service";
 
 const DEFAULT_CACHE_TTL_MS = 60_000;
+
+export type CachedMetarWeatherUniverseReader = {
+	read(): Promise<MetarWeatherUniverseReadResult>;
+};
+
+export function createCachedMetarWeatherUniverseReader(args: {
+	readonly source: MetarWeatherUniverseSource;
+	readonly cacheTtlMs?: number;
+	readonly now?: () => number;
+}): CachedMetarWeatherUniverseReader {
+	const cacheTtlMs = args.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+	const now = args.now ?? Date.now;
+	let cached: MetarWeatherUniverseReadResult | null = null;
+	let inFlight: Promise<MetarWeatherUniverseReadResult> | null = null;
+
+	return {
+		read: async () => {
+			const ts = now();
+			if (cached && ts - cached.readAtMs < cacheTtlMs) {
+				return cached;
+			}
+			if (inFlight) return inFlight;
+			inFlight = args.source
+				.read()
+				.then((res) => {
+					const next: MetarWeatherUniverseReadResult = {
+						items: res.items,
+						scanComplete: res.scanComplete,
+						readAtMs: res.readAtMs,
+						warnings: res.warnings,
+						...(res.pagesFetched !== undefined
+							? { pagesFetched: res.pagesFetched }
+							: {}),
+						...(res.eventsScanned !== undefined
+							? { eventsScanned: res.eventsScanned }
+							: {}),
+					};
+					if (res.items.length > 0 || cached === null) {
+						cached = next;
+					}
+					return next;
+				})
+				.finally(() => {
+					inFlight = null;
+				});
+			return inFlight;
+		},
+	};
+}
+
+export function getSharedMetarWeatherUniverseReader(): CachedMetarWeatherUniverseReader {
+	const source = processSingleton(POLY_METAR_WEATHER_UNIVERSE_SOURCE_KEY, () =>
+		createMetarWeatherUniverseSource({ contractKind: "all" }),
+	);
+	return processSingleton(POLY_METAR_WEATHER_UNIVERSE_CACHE_KEY, () =>
+		createCachedMetarWeatherUniverseReader({ source }),
+	);
+}
 
 export interface MetarWeatherRankedCandidate {
 	readonly rank: number;
@@ -65,59 +126,18 @@ export interface MetarWeatherScannerService {
 
 export function createMetarWeatherScannerService(args: {
 	readonly source: MetarWeatherUniverseSource;
+	readonly reader?: CachedMetarWeatherUniverseReader;
 	readonly cacheTtlMs?: number;
 	readonly now?: () => number;
 }): MetarWeatherScannerService {
-	const cacheTtlMs = args.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
 	const now = args.now ?? Date.now;
-	let cached: {
-		readonly items: readonly MetarWeatherUniverseItem[];
-		readonly scanComplete: boolean;
-		readonly readAtMs: number;
-		readonly warnings: readonly string[];
-		readonly pagesFetched?: number | undefined;
-		readonly eventsScanned?: number | undefined;
-	} | null = null;
-	let inFlight: Promise<{
-		readonly items: readonly MetarWeatherUniverseItem[];
-		readonly scanComplete: boolean;
-		readonly readAtMs: number;
-		readonly warnings: readonly string[];
-		readonly pagesFetched?: number | undefined;
-		readonly eventsScanned?: number | undefined;
-	}> | null = null;
-
-	const readCachedUniverse = async () => {
-		const ts = now();
-		if (cached && ts - cached.readAtMs < cacheTtlMs) {
-			return cached;
-		}
-		if (inFlight) return inFlight;
-		inFlight = args.source
-			.read()
-			.then((res) => {
-				const next = {
-					items: res.items,
-					scanComplete: res.scanComplete,
-					readAtMs: res.readAtMs,
-					warnings: res.warnings,
-					...(res.pagesFetched !== undefined
-						? { pagesFetched: res.pagesFetched }
-						: {}),
-					...(res.eventsScanned !== undefined
-						? { eventsScanned: res.eventsScanned }
-						: {}),
-				};
-				if (res.items.length > 0 || cached === null) {
-					cached = next;
-				}
-				return next;
-			})
-			.finally(() => {
-				inFlight = null;
-			});
-		return inFlight;
-	};
+	const reader =
+		args.reader ??
+		createCachedMetarWeatherUniverseReader({
+			source: args.source,
+			...(args.cacheTtlMs !== undefined ? { cacheTtlMs: args.cacheTtlMs } : {}),
+			now,
+		});
 
 	return {
 		async getCandidates(req) {
@@ -131,7 +151,7 @@ export function createMetarWeatherScannerService(args: {
 				resolved.id === METAR_WEATHER_RANKER_DAILY_LOW_VERSION
 					? "daily_low"
 					: "daily_high";
-			const universe = await readCachedUniverse();
+			const universe = await reader.read();
 			const byId = new Map(
 				universe.items.map((item) => [item.conditionId, item]),
 			);
@@ -211,7 +231,8 @@ export function getMetarWeatherScannerService(): MetarWeatherScannerService {
 	const source = processSingleton(POLY_METAR_WEATHER_UNIVERSE_SOURCE_KEY, () =>
 		createMetarWeatherUniverseSource({ contractKind: "all" }),
 	);
+	const reader = getSharedMetarWeatherUniverseReader();
 	return processSingleton(POLY_METAR_WEATHER_SCANNER_SERVICE_KEY, () =>
-		createMetarWeatherScannerService({ source }),
+		createMetarWeatherScannerService({ source, reader }),
 	);
 }

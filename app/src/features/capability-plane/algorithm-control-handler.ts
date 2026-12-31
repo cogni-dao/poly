@@ -12,6 +12,8 @@ import {
 	type polyAccountWriteAlgorithmsOperation,
 	REWARDS_MAKER_ALGORITHM_ID,
 	RewardsMakerControlPolicySchema,
+	WEATHER_PARITY_ALGORITHM_ID,
+	WeatherParityControlPolicySchema,
 } from "@cogni/poly-node-contracts";
 import { sql } from "drizzle-orm";
 import type { z } from "zod";
@@ -21,6 +23,7 @@ import {
 	resolveMarketRankerVersion,
 	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
+	resolveWeatherParityRankerVersion,
 } from "@/features/algorithms/selectors";
 import { enrolledPaperGrantMatches } from "@/features/paper-accounts/server/experiment-grant";
 import type { AccountReadHandler } from "./execute-account-read";
@@ -58,6 +61,9 @@ function parseControlPolicyForAlgorithm(algorithmId: string, config: unknown) {
 	}
 	if (algorithmId === METAR_LOCK_ALGORITHM_ID) {
 		return MetarLockControlPolicySchema.safeParse(config);
+	}
+	if (algorithmId === WEATHER_PARITY_ALGORITHM_ID) {
+		return WeatherParityControlPolicySchema.safeParse(config);
 	}
 	return MarketMakerControlPolicySchema.safeParse(config);
 }
@@ -223,7 +229,9 @@ export function mapMakerControlRow(
 				? `rewards-maker:${row.environment}`
 				: row.algorithm_id === METAR_LOCK_ALGORITHM_ID
 					? `metar-lock:${row.environment}`
-					: `market-maker:${row.environment}`,
+					: row.algorithm_id === WEATHER_PARITY_ALGORITHM_ID
+						? `weather-parity:${row.environment}`
+						: `market-maker:${row.environment}`,
 		algorithmId: row.algorithm_id,
 		codeVersion:
 			(
@@ -549,6 +557,15 @@ const applyAlgorithmCommand = async (
 				status: "conflict",
 				code: "config_invalid",
 				message: "Unknown rewards selector version",
+			};
+		if (
+			input.config.market.kind === "weather_parity_ranked_universe" &&
+			!resolveWeatherParityRankerVersion(input.config.market.version)
+		)
+			return {
+				status: "conflict",
+				code: "config_invalid",
+				message: "Unknown weather-parity selector version",
 			};
 		if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
 			const pairingRejected = validateMetarLockSelectorModePairing(
