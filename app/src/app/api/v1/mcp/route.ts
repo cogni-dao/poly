@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/api/v1/mcp/route`
- * Purpose: POST /api/v1/mcp — Poly's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): core read/write tools plus 4 read-only extraTools (3 capability-plane reads + `knowledge_contribution_status`).
+ * Purpose: POST /api/v1/mcp — Poly's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): core read/write tools plus 6 read-only extraTools (3 capability-plane reads, 2 hosted research run reads, + `knowledge_contribution_status`).
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses.

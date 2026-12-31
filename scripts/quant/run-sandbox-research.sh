@@ -70,6 +70,9 @@ SCRIPT_PATH="$(jq -r '.scriptPath // empty' "$REQUEST_FILE")"
 SCRIPT_SHA256="$(jq -r '.scriptSha256 // empty' "$REQUEST_FILE")"
 RESOLVED_SHA="$(jq -r '.resolvedCommitSha // .commitSha // empty' "$REQUEST_FILE")"
 LABEL="$(jq -r '.label // empty' "$REQUEST_FILE")"
+WORK_ITEM_ID="$(jq -r '.workItemId // empty' "$REQUEST_FILE")"
+VERTICAL="$(jq -r '.vertical // empty' "$REQUEST_FILE")"
+VERDICT="$(jq -r '.verdict // empty' "$REQUEST_FILE")"
 SLOT="$(jq -r '.slot // 1' "$REQUEST_FILE")"
 TIMEOUT_S="$(jq -r '.timeoutSeconds // 300' "$REQUEST_FILE")"
 HEAP_MB="$(jq -r '.heapMb // 1024' "$REQUEST_FILE")"
@@ -163,6 +166,9 @@ write_status() {
     --arg scriptSha "$SCRIPT_SHA256" \
     --arg commitSha "$RESOLVED_SHA" \
     --arg label "$LABEL" \
+    --arg workItemId "$WORK_ITEM_ID" \
+    --arg vertical "$VERTICAL" \
+    --arg verdict "$VERDICT" \
     --arg startedAt "$STARTED_AT" \
     --arg updatedAt "$now" \
     --arg finishedAt "$finished" \
@@ -184,6 +190,9 @@ write_status() {
       scriptSha256: (if $scriptSha == "" then null else $scriptSha end),
       commitSha: (if $commitSha == "" then null else $commitSha end),
       label: (if $label == "" then null else $label end),
+      workItemId: (if $workItemId == "" then null else $workItemId end),
+      vertical: (if $vertical == "" then null else $vertical end),
+      verdict: (if $verdict == "" then null else $verdict end),
       startedAt: $startedAt,
       updatedAt: $updatedAt,
       finishedAt: (if $finishedAt == "null" or $finishedAt == "" then null else $finishedAt end),
@@ -214,6 +223,9 @@ write_summary() {
     --arg scriptSha "$SCRIPT_SHA256" \
     --arg commitSha "$RESOLVED_SHA" \
     --arg label "$LABEL" \
+    --arg workItemId "$WORK_ITEM_ID" \
+    --arg vertical "$VERTICAL" \
+    --arg verdict "$VERDICT" \
     --argjson slot "$SLOT" \
     --arg startedAt "$STARTED_AT" \
     --arg finishedAt "$finished" \
@@ -234,6 +246,9 @@ write_summary() {
       commitSha: (if $commitSha == "" then null else $commitSha end),
       args: ($req[0].args // []),
       label: (if $label == "" then null else $label end),
+      workItemId: (if $workItemId == "" then null else $workItemId end),
+      vertical: (if $vertical == "" then null else $vertical end),
+      verdict: (if $verdict == "" then null else $verdict end),
       slot: $slot,
       startedAt: $startedAt,
       finishedAt: $finishedAt,

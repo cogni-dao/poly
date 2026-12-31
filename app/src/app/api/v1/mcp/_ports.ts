@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/api/v1/mcp/_ports`
- * Purpose: Poly's MCP ports: core reads delegate to existing GET routes, core writes delegate to existing handlers, and Poly extraTools expose 3 read-only capability-plane views.
+ * Purpose: Poly's MCP ports: core reads delegate to existing GET routes, core writes delegate to existing handlers, and Poly extraTools expose 6 read-only extraTools (3 capability-plane views, 2 hosted research run reads, and `knowledge_contribution_status`).
  * Scope: Delegation only. No page cap, no body cut, no duplicate capability-plane authorization or DB queries.
  * Invariants:
  *   - BOUNDED_MCP_READS: route-backed reads call each route's own GET handler (`MCP_READ_ROUTES`); `knowledge_search` caps at 1..20 (default 20).
@@ -85,6 +85,8 @@ import { GET as goals } from "../metrics/goals/route";
 import { GET as polyAlgorithms } from "../poly/account/algorithms/route";
 import { GET as polyMakerStatus } from "../poly/account/maker-status/route";
 import { GET as polyPortfolioSnapshot } from "../poly/account/portfolio-snapshot/route";
+import { GET as polyResearchRunRead } from "../poly/backtest/research/[runId]/route";
+import { GET as polyResearchRunsList } from "../poly/backtest/research/route";
 import { GET as workItemGet } from "../work/items/[id]/route";
 import { GET as workSummaries } from "../work/summaries/route";
 
@@ -94,6 +96,11 @@ type RouteGet = (
 ) => Promise<NextResponse>;
 
 type RoutePost = (request: NextRequest) => Promise<NextResponse>;
+
+type RouteRunGet = (
+	request: NextRequest,
+	context?: { params: Promise<{ runId: string }> },
+) => Promise<NextResponse>;
 
 /** The GET route behind each core route-backed read tool (`MCP_READ_ROUTES`). */
 const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
@@ -494,6 +501,42 @@ export const KnowledgeContributionStatusArgsSchema = z.object({
 	checkMerge: z.boolean().optional(),
 });
 
+// Plain z.object (no .refine) so MCP JSON Schema serialization stays clean;
+// GET /api/v1/poly/backtest/research validates filter bounds and returns 400.
+export const PolyResearchRunsListArgsSchema = z.object({
+	limit: z.number().int().min(1).max(100).optional(),
+	label: z.string().min(1).max(128).optional(),
+	workItemId: z.string().min(1).max(72).optional(),
+	verdict: z.string().min(1).max(64).optional(),
+	vertical: z.string().min(1).max(64).optional(),
+});
+
+// Plain z.object (no .refine); GET /api/v1/poly/backtest/research/[runId] enforces
+// UUID validation, mutual-exclusion rules, and canonical path segment checks.
+export const PolyResearchRunReadArgsSchema = z.object({
+	runId: z.string().uuid(),
+	fields: z.enum(["meta"]).optional(),
+	path: z.string().min(1).max(256).optional(),
+	includeOutput: z.boolean().optional(),
+});
+
+async function readRunRoute(
+	handler: RouteRunGet,
+	pathAndQuery: string,
+	request: Request,
+	runId: string,
+): Promise<NodeMcpToolResult> {
+	const url = new URL(pathAndQuery, request.url);
+	const headers = stripOuterMcpHeaders(request, "accept");
+	const response = await handler(
+		new NextRequest(url, { method: "GET", headers, signal: request.signal }),
+		{ params: Promise.resolve({ runId }) },
+	);
+	const body: unknown =
+		response.status === 204 ? null : await response.json().catch(() => null);
+	return { status: response.status, body };
+}
+
 function buildQuery(params: Record<string, unknown>): string {
 	const search = new URLSearchParams();
 	for (const [key, value] of Object.entries(params)) {
@@ -506,8 +549,9 @@ function buildQuery(params: Record<string, unknown>): string {
 }
 
 /**
- * Poly's 4 read-only extraTools: 3 capability-plane GET delegates (`account:read`,
- * `accountFrom: "input"`, non-disclosing 404) plus `knowledge_contribution_status`
+ * Poly's 6 read-only extraTools: 3 capability-plane GET delegates (`account:read`,
+ * `accountFrom: "input"`, non-disclosing 404), 2 hosted research run GET delegates
+ * (`poly.backtest:run` via `requireBacktestAccess`), plus `knowledge_contribution_status`
  * (temporary extraTool until promoted to core `@cogni-dao/node-mcp`).
  */
 export function polyMcpExtraTools(
@@ -515,6 +559,8 @@ export function polyMcpExtraTools(
 		readonly portfolioSnapshot?: RouteGet;
 		readonly algorithms?: RouteGet;
 		readonly makerStatus?: RouteGet;
+		readonly researchRunsList?: RouteGet;
+		readonly researchRunRead?: RouteRunGet;
 		readonly contributionsStatus?: RoutePost;
 	} = {},
 ): readonly NodeMcpExtraTool[] {
@@ -523,6 +569,10 @@ export function polyMcpExtraTools(
 	const algorithmsHandler = handlers.algorithms ?? (polyAlgorithms as RouteGet);
 	const makerStatusHandler =
 		handlers.makerStatus ?? (polyMakerStatus as RouteGet);
+	const researchRunsListHandler =
+		handlers.researchRunsList ?? (polyResearchRunsList as RouteGet);
+	const researchRunReadHandler =
+		handlers.researchRunRead ?? (polyResearchRunRead as RouteRunGet);
 	const contributionsStatusHandler =
 		handlers.contributionsStatus ?? (contributionsStatusPost as RoutePost);
 
@@ -575,6 +625,49 @@ export function polyMcpExtraTools(
 					})}`,
 					request,
 				),
+		},
+		{
+			name: "poly_research_runs_list",
+			title: "Poly Research Runs List",
+			description:
+				"List hosted research runs (merged live sandbox + 90-day persisted poly_research_runs rows, evicted rows marked persistedOnly: true) via GET /api/v1/poly/backtest/research. Optional filters: limit (1..100, default 20), label, workItemId, verdict, vertical. Requires poly.backtest:run grant or node admin. Never returns raw resultJson.",
+			inputSchema: PolyResearchRunsListArgsSchema,
+			annotations: READ_ONLY_ANNOTATIONS,
+			run: (args, { request }) =>
+				readRoute(
+					researchRunsListHandler,
+					`/api/v1/poly/backtest/research${buildQuery({
+						limit: args.limit,
+						label: args.label,
+						workItemId: args.workItemId,
+						verdict: args.verdict,
+						vertical: args.vertical,
+					})}`,
+					request,
+				),
+		},
+		{
+			name: "poly_research_run_read",
+			title: "Poly Research Run Read",
+			description:
+				"Read one hosted research run via GET /api/v1/poly/backtest/research/[runId], falling back to 90-day poly_research_runs (persistedOnly: true, phase: 'evicted_persisted') when evicted from sandbox disk. Supports fields: 'meta' (metadata + summaryJson only), path (dot-path projection via SQL #> on evicted rows), or includeOutput: true (live runs only). Requires poly.backtest:run grant or node admin.",
+			inputSchema: PolyResearchRunReadArgsSchema,
+			annotations: READ_ONLY_ANNOTATIONS,
+			run: (args, { request }) => {
+				const runId = String(args.runId ?? "");
+				return readRunRoute(
+					researchRunReadHandler,
+					`/api/v1/poly/backtest/research/${encodeURIComponent(runId)}${buildQuery(
+						{
+							fields: args.fields,
+							path: args.path,
+							include: args.includeOutput ? "output" : undefined,
+						},
+					)}`,
+					request,
+					runId,
+				);
+			},
 		},
 		{
 			name: "knowledge_contribution_status",

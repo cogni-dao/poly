@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @derek @core-dev
-- **Last reviewed:** 2026-12-29
+- **Last reviewed:** 2026-12-31
 - **Status:** draft
 
 ## Purpose
@@ -91,8 +91,8 @@ routes direct adapter, persistence or feature-policy ownership.
   - `/api/v1/poly/backtest` [GET, POST] - `requireBacktestAccess` (node admin OR bearer holding live `poly.backtest:run` grant): `GET` lists newest-first merged live sandbox + 90d DB-persisted run history (`?limit=1..100`, sandbox clamped `<= 50`); `POST` dispatches one wave-streamed market-tape backtest on `poly-sandbox` with immutable `manifest.json` and optional idempotency (`202` started, `200` deduplicated, `409` active or `idempotency_conflict`, `503` when sandbox or read keys absent; task.1791071242, task.1791071268, task.1791071422)
   - `/api/v1/poly/backtest/[runId]` [GET] - `requireBacktestAccess` (node admin OR bearer holding live `poly.backtest:run` grant): poll status, PID liveness, peaks, parity summary, immutable manifest, and scrubbed log tail for a sandbox backtest run; falls back to persisted 90d summary when evicted from sandbox disk (`persistedOnly: true`; task.1791071242, task.1791071268, task.1791071422)
   - `/api/v1/poly/backtest/[runId]/stop` [POST] - `requireBacktestAccess` (node admin OR bearer holding live `poly.backtest:run` grant): idempotently stop a running backtest, reap candidate UID if active, and release lock only if owner matches (task.1791071268)
-  - `/api/v1/poly/backtest/research` [GET, POST] - `requireBacktestAccess` (`poly.backtest:run` or node admin): `GET` lists newest-first research runs (`?limit=1..50`); `POST` launches a zero-CI TS/ESM research script (`scriptPath` or `inlineScript <= 64 KiB`) in one of 2 concurrent `node_permission` slots under `/workspace/.research` (`202` started, `409 research_slots_busy`, `503` unavailable/headroom; task.1791071425)
-  - `/api/v1/poly/backtest/research/[runId]` [GET] - `requireBacktestAccess` (`poly.backtest:run` or node admin): poll research run status, `resultJson`, scrubbed `stdoutTail`/`stderrTail`, and optional `?include=output` (task.1791071425)
+  - `/api/v1/poly/backtest/research` [GET, POST] - `requireBacktestAccess` (`poly.backtest:run` or node admin): `GET` lists newest-first merged live sandbox + 90d `poly_research_runs` rows (`?limit=1..100`, optional `?label=`, `?workItemId=`, `?verdict=`, `?vertical=`); `POST` launches a zero-CI TS/ESM research script (`scriptPath` or `inlineScript <= 64 KiB`, optional `workItemId`, `vertical`, `verdict`) in one of 2 concurrent `node_permission` slots under `/workspace/.research` (`202` started, `409 research_slots_busy`, `503` unavailable/headroom; task.1791071425, task.1791071447)
+  - `/api/v1/poly/backtest/research/[runId]` [GET] - `requireBacktestAccess` (`poly.backtest:run` or node admin): poll research run status, `resultJson` (or `?fields=meta` / `?path=<dot.path>` SQL `#>` projection), scrubbed `stdoutTail`/`stderrTail`, and optional `?include=output`; falls back to 90d `poly_research_runs` when evicted (`persistedOnly: true`, `phase: "evicted_persisted"`; task.1791071425, task.1791071447)
   - `/api/v1/poly/backtest/research/[runId]/stop` [POST] - `requireBacktestAccess` (`poly.backtest:run` or node admin): idempotently stop a running research script and release its slot lock only if owner matches (task.1791071425)
   - `/api/v1/poly/account/own-trades` [GET] - delegated, account-scoped own CLOB executions per trade from saved `poly_order_trades` (bounded window, cursor, per-row order completeness; task.1791071157)
   - `/api/v1/poly/account/algorithm-net-pnl` [GET] - delegated net P&L after fees of one algorithm in one account, from the order ledger and saved payouts (task.1791071044)

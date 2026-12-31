@@ -2419,11 +2419,16 @@ function createContainer(): Container {
 		// listRuns(50), and 90-day bounded retention on poly_backtest_runs.
 		void (async () => {
 			try {
-				const [{ startBacktestReconcilerJob }, { getSharedSandboxBacktestCapability }] =
-					await Promise.all([
-						import("@/bootstrap/jobs/backtest-reconciler.job"),
-						import("@/bootstrap/backtest-runtime"),
-					]);
+				const [
+					{ startBacktestReconcilerJob },
+					{
+						getSharedSandboxBacktestCapability,
+						getSharedSandboxResearchCapability,
+					},
+				] = await Promise.all([
+					import("@/bootstrap/jobs/backtest-reconciler.job"),
+					import("@/bootstrap/backtest-runtime"),
+				]);
 				const backtestReconcilerStop = asCaller(
 					"backtest-reconciler-job",
 					startBacktestReconcilerJob,
@@ -2432,6 +2437,7 @@ function createContainer(): Container {
 					environment: env.DEPLOY_ENVIRONMENT ?? "unknown",
 					capability: getSharedSandboxBacktestCapability,
 					capabilityPersistsStatus: true,
+					researchCapability: getSharedSandboxResearchCapability,
 					logger:
 						log as unknown as import("@cogni/poly-market-provider").LoggerPort,
 				});

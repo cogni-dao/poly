@@ -451,6 +451,9 @@ def project_meta(raw, include_args: bool):
         "scriptSha256": bound_str(raw.get("scriptSha256"), 128),
         "commitSha": bound_str(raw.get("commitSha"), 80),
         "label": bound_str(raw.get("label"), 256),
+        "workItemId": bound_str(raw.get("workItemId"), 80),
+        "vertical": bound_str(raw.get("vertical"), 80),
+        "verdict": bound_str(raw.get("verdict"), 80),
         "slot": raw.get("slot") if raw.get("slot") in (1, 2) else None,
         "pid": raw.get("pid") if isinstance(raw.get("pid"), int) and not isinstance(raw.get("pid"), bool) else None,
         "startedAt": bound_str(raw.get("startedAt"), 64),
@@ -876,6 +879,9 @@ for _mtime, name, d in entries[:limit]:
         "scriptSha256": bound_list_str(st_obj.get("scriptSha256"), 128),
         "commitSha": bound_list_str(st_obj.get("commitSha"), 80),
         "label": bound_list_str(st_obj.get("label"), 256),
+        "workItemId": bound_list_str(st_obj.get("workItemId"), 80),
+        "vertical": bound_list_str(st_obj.get("vertical"), 64),
+        "verdict": bound_list_str(st_obj.get("verdict"), 64),
         "slot": slot,
         "startedAt": bound_list_str(st_obj.get("startedAt"), 64),
         "updatedAt": bound_list_str(st_obj.get("updatedAt"), 64),
@@ -1008,13 +1014,32 @@ export type ResearchResult<T> =
 			readonly message: string;
 	  };
 
+export interface ResearchRunRecorder {
+	onStart?(params: {
+		readonly input: ResearchStartInput;
+		readonly response: ResearchStartResponse;
+	}): Promise<void>;
+	onStatus?(params: { readonly status: ResearchStatusResponse }): Promise<void>;
+	onStop?(params: { readonly runId: string }): Promise<void>;
+}
+
+export interface SandboxResearchDeps {
+	readonly recorder?: ResearchRunRecorder;
+	readonly fetchImpl?: typeof fetch;
+	readonly newRunId?: () => string;
+	readonly logger?: ReturnType<typeof makeLogger>;
+}
+
 export interface SandboxResearchCapability {
 	startRun(
 		input: ResearchStartInput,
 	): Promise<ResearchResult<ResearchStartResponse>>;
 	getRunStatus(
 		runId: string,
-		opts?: { readonly includeOutput?: boolean },
+		opts?: {
+			readonly includeOutput?: boolean;
+			readonly includeResult?: boolean;
+		},
 	): Promise<ResearchResult<ResearchStatusResponse>>;
 	listRuns(limit?: number): Promise<ResearchResult<ResearchHistoryResponse>>;
 	stopRun(runId: string): Promise<ResearchResult<ResearchStopResponse>>;
@@ -1410,21 +1435,66 @@ async function fetchOutputFull(
 }
 
 export function createSandboxResearchCapability(
-	env: ServerEnv,
+	env: Pick<
+		ServerEnv,
+		"SANDBOX_EXECD_TOKEN" | "SANDBOX_BASE_URL" | "APP_BASE_URL"
+	>,
+	deps: SandboxResearchDeps = {},
 ): SandboxResearchCapability | null {
 	const accessToken = env.SANDBOX_EXECD_TOKEN;
 	if (!accessToken) return null;
 	const baseUrl = resolveSandboxWorkspaceOrigin(env, getNodeName());
 	if (!baseUrl) return null;
 
-	const client = new ExecdSandboxClient({ baseUrl, accessToken });
-	const logger = makeLogger({ component: "SandboxResearch" });
+	const client = new ExecdSandboxClient({
+		baseUrl,
+		accessToken,
+		...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+	});
+	const logger = deps.logger ?? makeLogger({ component: "SandboxResearch" });
+	const newRunId = deps.newRunId ?? randomUUID;
+	const recorder = deps.recorder;
+
+	function recordSafe(
+		runId: string,
+		op: () => Promise<void> | undefined,
+	): void {
+		if (!recorder) return;
+		const logErr = (err: unknown) => {
+			const code =
+				err && typeof err === "object" && "code" in err
+					? String((err as { code?: unknown }).code ?? "persist_error").slice(
+							0,
+							64,
+						)
+					: err instanceof Error
+						? err.name.slice(0, 64)
+						: "persist_error";
+			logger.warn(
+				{
+					event: EVENT_NAMES.POLY_RESEARCH_PERSIST_FAILED,
+					runId,
+					error_code: code,
+				},
+				EVENT_NAMES.POLY_RESEARCH_PERSIST_FAILED,
+			);
+		};
+		let pending: Promise<void> | undefined;
+		try {
+			pending = op();
+		} catch (err) {
+			logErr(err);
+			return;
+		}
+		if (!pending) return;
+		pending.catch(logErr);
+	}
 
 	return {
 		async startRun(
 			input: ResearchStartInput,
 		): Promise<ResearchResult<ResearchStartResponse>> {
-			const runId = randomUUID();
+			const runId = newRunId();
 			const isInline = input.inlineScript !== undefined;
 			const mode = isInline ? "inline_script" : "repo_script";
 			let scriptSha256: string | null = null;
@@ -1453,6 +1523,9 @@ export function createSandboxResearchCapability(
 				heapMb: input.heapMb,
 				commitSha: input.commitSha ?? null,
 				label: input.label ?? null,
+				workItemId: input.workItemId ?? null,
+				vertical: input.vertical ?? null,
+				verdict: input.verdict ?? null,
 			};
 			const requestB64 = Buffer.from(
 				JSON.stringify(requestPayload),
@@ -1550,21 +1623,28 @@ export function createSandboxResearchCapability(
 					},
 					EVENT_NAMES.POLY_RESEARCH_STARTED,
 				);
+				const startResponse: ResearchStartResponse = {
+					runId: parsed.data.runId,
+					status: "running",
+					phase: "bootstrapping",
+					mode,
+					scriptPath: input.scriptPath ?? null,
+					scriptSha256,
+					commitSha: input.commitSha ?? null,
+					slot: parsed.data.slot,
+					label: input.label ?? null,
+					workItemId: input.workItemId ?? null,
+					vertical: input.vertical ?? null,
+					verdict: input.verdict ?? null,
+					startedAt: parsed.data.startedAt,
+					note: RESEARCH_NOTE,
+				};
+				recordSafe(startResponse.runId, () =>
+					recorder?.onStart?.({ input, response: startResponse }),
+				);
 				return {
 					ok: true,
-					data: {
-						runId: parsed.data.runId,
-						status: "running",
-						phase: "bootstrapping",
-						mode,
-						scriptPath: input.scriptPath ?? null,
-						scriptSha256,
-						commitSha: input.commitSha ?? null,
-						slot: parsed.data.slot,
-						label: input.label ?? null,
-						startedAt: parsed.data.startedAt,
-						note: RESEARCH_NOTE,
-					},
+					data: startResponse,
 				};
 			} catch (err) {
 				logger.warn(
@@ -1590,8 +1670,12 @@ export function createSandboxResearchCapability(
 
 		async getRunStatus(
 			runId: string,
-			opts?: { readonly includeOutput?: boolean },
+			opts?: {
+				readonly includeOutput?: boolean;
+				readonly includeResult?: boolean;
+			},
 		): Promise<ResearchResult<ResearchStatusResponse>> {
+			const includeResult = opts?.includeResult !== false;
 			try {
 				const result = await client.runCommand({
 					command: RESEARCH_STATUS_COMMAND,
@@ -1674,7 +1758,16 @@ export function createSandboxResearchCapability(
 				let resultTruncated = false;
 				let chunkCount = 0;
 
-				if (encoding === "inline_gzip") {
+				if (!includeResult) {
+					if (
+						encoding === "oversize" ||
+						rawStatus.resultTruncated === true ||
+						rawSummary.resultTruncated === true ||
+						(message?.includes("result.json ignored") ?? false)
+					) {
+						resultTruncated = true;
+					}
+				} else if (encoding === "inline_gzip") {
 					const b64 = parsed.data.resultGzipB64;
 					const decoded =
 						typeof b64 === "string" && b64.length > 0
@@ -1810,9 +1903,10 @@ export function createSandboxResearchCapability(
 				}
 
 				if (
-					effectiveResultBytes > 0 ||
-					resultTruncated ||
-					scrubbedResult !== null
+					includeResult &&
+					(effectiveResultBytes > 0 ||
+						resultTruncated ||
+						scrubbedResult !== null)
 				) {
 					logger.info(
 						{
@@ -1855,55 +1949,68 @@ export function createSandboxResearchCapability(
 						)
 					: "";
 
+				const statusData: ResearchStatusResponse = {
+					runId,
+					status,
+					phase,
+					mode: parsedMode.success ? parsedMode.data : null,
+					scriptPath:
+						asNullableString(rawStatus.scriptPath) ??
+						asNullableString(rawSummary.scriptPath),
+					scriptSha256:
+						asNullableString(rawStatus.scriptSha256) ??
+						asNullableString(rawSummary.scriptSha256),
+					commitSha:
+						asNullableString(rawStatus.commitSha) ??
+						asNullableString(rawSummary.commitSha),
+					args: asStringArray(rawSummary.args ?? rawStatus.args).map((a) =>
+						scrubBacktestOutput(a, MAX_RESEARCH_ARG_CHARS),
+					),
+					label:
+						asNullableString(rawStatus.label) ??
+						asNullableString(rawSummary.label),
+					workItemId:
+						asNullableString(rawStatus.workItemId) ??
+						asNullableString(rawSummary.workItemId),
+					vertical:
+						asNullableString(rawStatus.vertical) ??
+						asNullableString(rawSummary.vertical),
+					verdict:
+						asNullableString(rawStatus.verdict) ??
+						asNullableString(rawSummary.verdict),
+					slot: asSlot(rawStatus.slot ?? rawSummary.slot),
+					startedAt:
+						asNullableString(rawStatus.startedAt) ??
+						asNullableString(rawSummary.startedAt),
+					updatedAt: asNullableString(rawStatus.updatedAt),
+					finishedAt:
+						asNullableString(rawStatus.finishedAt) ??
+						asNullableString(rawSummary.finishedAt),
+					durationSeconds:
+						asNullableNumber(rawStatus.durationSeconds) ??
+						asNullableNumber(rawSummary.durationSeconds),
+					exitCode:
+						asNullableInt(rawStatus.exitCode) ??
+						asNullableInt(rawSummary.exitCode),
+					peakRssMb:
+						asNullableNumber(rawStatus.peakRssMb) ??
+						asNullableNumber(rawSummary.peakRssMb),
+					errorCode,
+					message: message ? scrubBacktestOutput(message, 512) : null,
+					resultJson: scrubbedResult,
+					resultBytes: effectiveResultBytes,
+					resultTruncated,
+					stdoutTail: stdoutTail || null,
+					stderrTail: stderrTail || null,
+					...(outputFull !== undefined ? { outputFull } : {}),
+					note: RESEARCH_NOTE,
+				};
+				if (status !== "running" && includeResult) {
+					recordSafe(runId, () => recorder?.onStatus?.({ status: statusData }));
+				}
 				return {
 					ok: true,
-					data: {
-						runId,
-						status,
-						phase,
-						mode: parsedMode.success ? parsedMode.data : null,
-						scriptPath:
-							asNullableString(rawStatus.scriptPath) ??
-							asNullableString(rawSummary.scriptPath),
-						scriptSha256:
-							asNullableString(rawStatus.scriptSha256) ??
-							asNullableString(rawSummary.scriptSha256),
-						commitSha:
-							asNullableString(rawStatus.commitSha) ??
-							asNullableString(rawSummary.commitSha),
-						args: asStringArray(rawSummary.args ?? rawStatus.args).map((a) =>
-							scrubBacktestOutput(a, MAX_RESEARCH_ARG_CHARS),
-						),
-						label:
-							asNullableString(rawStatus.label) ??
-							asNullableString(rawSummary.label),
-						slot: asSlot(rawStatus.slot ?? rawSummary.slot),
-						startedAt:
-							asNullableString(rawStatus.startedAt) ??
-							asNullableString(rawSummary.startedAt),
-						updatedAt: asNullableString(rawStatus.updatedAt),
-						finishedAt:
-							asNullableString(rawStatus.finishedAt) ??
-							asNullableString(rawSummary.finishedAt),
-						durationSeconds:
-							asNullableNumber(rawStatus.durationSeconds) ??
-							asNullableNumber(rawSummary.durationSeconds),
-						exitCode:
-							asNullableInt(rawStatus.exitCode) ??
-							asNullableInt(rawSummary.exitCode),
-						peakRssMb:
-							asNullableNumber(rawStatus.peakRssMb) ??
-							asNullableNumber(rawSummary.peakRssMb),
-						errorCode,
-						message: message ? scrubBacktestOutput(message, 512) : null,
-						resultJson: scrubbedResult,
-						resultBytes: effectiveResultBytes,
-						resultTruncated,
-						stdoutTail: stdoutTail || null,
-						stderrTail: stderrTail || null,
-						...(outputFull !== undefined ? { outputFull } : {}),
-						note: RESEARCH_NOTE,
-					},
+					data: statusData,
 				};
 			} catch (err) {
 				return {
@@ -2002,17 +2109,21 @@ export function createSandboxResearchCapability(
 						},
 					};
 				}
+				const stoppedRunId = parsed.data.runId;
+				recordSafe(stoppedRunId, () =>
+					recorder?.onStop?.({ runId: stoppedRunId }),
+				);
 				logger.info(
 					{
 						event: EVENT_NAMES.POLY_RESEARCH_STOPPED,
-						runId: parsed.data.runId,
+						runId: stoppedRunId,
 					},
 					EVENT_NAMES.POLY_RESEARCH_STOPPED,
 				);
 				return {
 					ok: true,
 					data: {
-						runId: parsed.data.runId,
+						runId: stoppedRunId,
 						status: "stopped",
 						stopped: true,
 					},

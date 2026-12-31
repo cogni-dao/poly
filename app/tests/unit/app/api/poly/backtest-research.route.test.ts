@@ -22,6 +22,8 @@ const io = vi.hoisted(() => ({
 	getRunStatus: vi.fn(),
 	listRuns: vi.fn(),
 	stopRun: vi.fn(),
+	listPersisted: vi.fn(),
+	getPersisted: vi.fn(),
 	hasCap: true,
 	info: vi.fn(),
 	warn: vi.fn(),
@@ -68,6 +70,10 @@ vi.mock("@/bootstrap/backtest-runtime", () => ({
 					stopRun: io.stopRun,
 				}
 			: null,
+	listPersistedResearchRunsForEnv: (filters: unknown) =>
+		io.listPersisted(filters),
+	getPersistedResearchRunForEnv: (runId: string, opts?: unknown) =>
+		io.getPersisted(runId, opts),
 }));
 
 import { GET as STATUS } from "@/app/api/v1/poly/backtest/research/[runId]/route";
@@ -108,6 +114,8 @@ describe("poly backtest research routes", () => {
 			decision: "allow",
 			basis: "node_role",
 		});
+		io.listPersisted.mockResolvedValue([]);
+		io.getPersisted.mockResolvedValue(null);
 	});
 
 	it("enforces 401/403/503 authz, cookie CSRF same-origin, and missing sandbox capability", async () => {
@@ -258,7 +266,7 @@ describe("poly backtest research routes", () => {
 
 	it("handles LIST, STATUS (including 400 bad UUID, 400 bad include, 404), and idempotent STOP", async () => {
 		expect(
-			(await LIST(makeBearerReq(`${BASE_URL}?limit=99`, "GET"))).status,
+			(await LIST(makeBearerReq(`${BASE_URL}?limit=101`, "GET"))).status,
 		).toBe(400);
 
 		io.listRuns.mockResolvedValueOnce({
@@ -398,5 +406,312 @@ describe("poly backtest research routes", () => {
 			status: "done",
 			stopped: false,
 		});
+	});
+
+	it("merges live sandbox list(50) with persisted rows, enriches before filtering, sorts numerically, and fails soft on DB errors", async () => {
+		const liveId = "11111111-2222-4333-8444-555555555501";
+		const evictedId = "11111111-2222-4333-8444-555555555502";
+		io.listRuns.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runs: [
+					{
+						runId: liveId,
+						status: "done",
+						phase: "done",
+						mode: "inline_script",
+						scriptPath: null,
+						scriptSha256: "a".repeat(64),
+						commitSha: null,
+						label: null,
+						workItemId: null,
+						vertical: null,
+						verdict: null,
+						slot: 1,
+						startedAt: "2026-12-31T01:00:00Z",
+						updatedAt: "2026-12-31T01:00:05Z",
+						durationSeconds: 5,
+						exitCode: 0,
+						errorCode: null,
+					},
+				],
+				note: RESEARCH_NOTE,
+			},
+		});
+		io.listPersisted.mockResolvedValueOnce([
+			{
+				runId: liveId,
+				status: "done",
+				mode: "inline_script",
+				scriptPath: null,
+				scriptSha256: "a".repeat(64),
+				commitSha: null,
+				label: "enriched",
+				workItemId: "task.1791071447",
+				vertical: "infra",
+				verdict: "PASS",
+				args: [],
+				startedAt: "2026-12-31T01:00:00.000Z",
+				completedAt: "2026-12-31T01:00:05.000Z",
+				updatedAt: "2026-12-31T01:00:05.000Z",
+				durationSeconds: 5,
+				exitCode: 0,
+				peakRssMb: 64,
+				errorCode: null,
+				message: null,
+				resultBytes: 12,
+				resultTruncated: false,
+				resultJson: null,
+				summaryJson: { _resultType: "object", verdict: "PASS" },
+			},
+			{
+				runId: evictedId,
+				status: "done",
+				mode: "inline_script",
+				scriptPath: null,
+				scriptSha256: "b".repeat(64),
+				commitSha: null,
+				label: "evicted",
+				workItemId: "task.1791071447",
+				vertical: "infra",
+				verdict: "PASS",
+				args: [],
+				startedAt: "2026-12-31T02:00:00.000Z",
+				completedAt: "2026-12-31T02:00:04.000Z",
+				updatedAt: "2026-12-31T02:00:04.000Z",
+				durationSeconds: 4,
+				exitCode: 0,
+				peakRssMb: 32,
+				errorCode: null,
+				message: null,
+				resultBytes: 99,
+				resultTruncated: false,
+				resultJson: null,
+				summaryJson: { _resultType: "object", verdict: "PASS" },
+			},
+		]);
+
+		const res = await LIST(
+			makeBearerReq(`${BASE_URL}?workItemId=task.1791071447&limit=10`, "GET"),
+		);
+		expect(res.status).toBe(200);
+		expect(io.listRuns).toHaveBeenCalledWith(50);
+		const body = (await res.json()) as { runs: Array<Record<string, unknown>> };
+		expect(body.runs.map((r) => r.runId)).toEqual([evictedId, liveId]);
+		expect(body.runs[0]).toMatchObject({
+			persistedOnly: true,
+			phase: "evicted_persisted",
+			slot: null,
+		});
+		expect(body.runs[1]).toMatchObject({
+			persistedOnly: false,
+			workItemId: "task.1791071447",
+			label: "enriched",
+		});
+
+		io.listRuns.mockResolvedValueOnce({
+			ok: true,
+			data: { runs: [], note: RESEARCH_NOTE },
+		});
+		io.listPersisted.mockRejectedValueOnce(new Error("db_down"));
+		const failSoftRes = await LIST(makeBearerReq(`${BASE_URL}?limit=5`, "GET"));
+		expect(failSoftRes.status).toBe(200);
+	});
+
+	it("serves evicted fallback on not_found and result_pruned, live meta/path projections, and 400 mutual-exclusion refusals", async () => {
+		const evictedRow = {
+			runId: RUN_ID,
+			status: "done",
+			mode: "inline_script",
+			scriptPath: null,
+			scriptSha256: "a".repeat(64),
+			commitSha: "b".repeat(40),
+			label: "smoke",
+			workItemId: "task.1791071447",
+			vertical: "infra_smoke",
+			verdict: "PASS",
+			args: ["--x"],
+			startedAt: "2026-12-31T01:00:00.000Z",
+			completedAt: "2026-12-31T01:00:05.000Z",
+			updatedAt: "2026-12-31T01:00:05.000Z",
+			durationSeconds: 5,
+			exitCode: 0,
+			peakRssMb: 48,
+			errorCode: null,
+			message: null,
+			resultBytes: 42,
+			resultTruncated: false,
+			resultJson: "beta",
+			summaryJson: { _resultType: "object", _summaryTruncated: false },
+			projectedFound: true,
+		};
+
+		for (const sandboxErr of ["not_found", "result_pruned"] as const) {
+			io.getRunStatus.mockResolvedValueOnce({
+				ok: false,
+				status: 404,
+				error: sandboxErr,
+				message: sandboxErr,
+			});
+			io.getPersisted.mockResolvedValueOnce(evictedRow);
+			const res = await STATUS(
+				makeBearerReq(`${BASE_URL}/${RUN_ID}?path=nested.items.1`, "GET"),
+				{ params: Promise.resolve({ runId: RUN_ID }) },
+			);
+			expect(res.status, sandboxErr).toBe(200);
+			expect(await res.json()).toMatchObject({
+				persistedOnly: true,
+				phase: "evicted_persisted",
+				resultJson: "beta",
+				projectedPath: "nested.items.1",
+				projectedFound: true,
+				stdoutTail: null,
+				stderrTail: null,
+			});
+		}
+
+		// Evicted with ?include=output -> null tails and null outputFull
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "gone",
+		});
+		io.getPersisted.mockResolvedValueOnce({
+			...evictedRow,
+			resultJson: { ok: true },
+		});
+		const outRes = await STATUS(
+			makeBearerReq(`${BASE_URL}/${RUN_ID}?include=output`, "GET"),
+			{ params: Promise.resolve({ runId: RUN_ID }) },
+		);
+		expect(outRes.status).toBe(200);
+		expect(await outRes.json()).toMatchObject({
+			persistedOnly: true,
+			stdoutTail: null,
+			stderrTail: null,
+			outputFull: null,
+		});
+
+		// DB outage degrades evicted fallback to sandbox 404
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: false,
+			status: 404,
+			error: "not_found",
+			message: "gone",
+		});
+		io.getPersisted.mockRejectedValueOnce(new Error("db_down"));
+		expect(
+			(
+				await STATUS(makeBearerReq(`${BASE_URL}/${RUN_ID}`, "GET"), {
+					params: Promise.resolve({ runId: RUN_ID }),
+				})
+			).status,
+		).toBe(404);
+
+		// Live ?fields=meta skips result transfer and overlays DB summaryJson
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "done",
+				phase: "done",
+				mode: "inline_script",
+				scriptPath: null,
+				scriptSha256: "a".repeat(64),
+				commitSha: null,
+				args: [],
+				label: null,
+				slot: 1,
+				startedAt: "2026-12-31T01:00:00Z",
+				updatedAt: "2026-12-31T01:00:05Z",
+				finishedAt: "2026-12-31T01:00:05Z",
+				durationSeconds: 5,
+				exitCode: 0,
+				peakRssMb: 64,
+				errorCode: null,
+				message: null,
+				resultJson: null,
+				resultBytes: 42,
+				resultTruncated: false,
+				stdoutTail: null,
+				stderrTail: null,
+				note: RESEARCH_NOTE,
+			},
+		});
+		io.getPersisted.mockResolvedValueOnce({ ...evictedRow, resultJson: null });
+		const liveMeta = await STATUS(
+			makeBearerReq(`${BASE_URL}/${RUN_ID}?fields=meta`, "GET"),
+			{ params: Promise.resolve({ runId: RUN_ID }) },
+		);
+		expect(liveMeta.status).toBe(200);
+		expect(io.getRunStatus).toHaveBeenLastCalledWith(RUN_ID, {
+			includeOutput: false,
+			includeResult: false,
+		});
+		expect(await liveMeta.json()).toMatchObject({
+			persistedOnly: false,
+			resultJson: null,
+			summaryJson: evictedRow.summaryJson,
+		});
+
+		// Live ?path= projects leaf in-memory
+		io.getRunStatus.mockResolvedValueOnce({
+			ok: true,
+			data: {
+				runId: RUN_ID,
+				status: "done",
+				phase: "done",
+				mode: "inline_script",
+				scriptPath: null,
+				scriptSha256: "a".repeat(64),
+				commitSha: null,
+				args: [],
+				label: null,
+				slot: 1,
+				startedAt: "2026-12-31T01:00:00Z",
+				updatedAt: "2026-12-31T01:00:05Z",
+				finishedAt: "2026-12-31T01:00:05Z",
+				durationSeconds: 5,
+				exitCode: 0,
+				peakRssMb: 64,
+				errorCode: null,
+				message: null,
+				resultJson: { nested: { items: ["alpha", "beta"] } },
+				resultBytes: 36,
+				resultTruncated: false,
+				stdoutTail: null,
+				stderrTail: null,
+				note: RESEARCH_NOTE,
+			},
+		});
+		const livePath = await STATUS(
+			makeBearerReq(`${BASE_URL}/${RUN_ID}?path=nested.items.1`, "GET"),
+			{ params: Promise.resolve({ runId: RUN_ID }) },
+		);
+		expect(livePath.status).toBe(200);
+		expect(await livePath.json()).toMatchObject({
+			persistedOnly: false,
+			resultJson: "beta",
+			projectedPath: "nested.items.1",
+			projectedFound: true,
+		});
+
+		for (const qs of [
+			"fields=meta&path=a",
+			"fields=meta&include=output",
+			"path=a&include=output",
+			"path=__proto__",
+			"path=items.-1",
+		]) {
+			expect(
+				(
+					await STATUS(makeBearerReq(`${BASE_URL}/${RUN_ID}?${qs}`, "GET"), {
+						params: Promise.resolve({ runId: RUN_ID }),
+					})
+				).status,
+				qs,
+			).toBe(400);
+		}
 	});
 });
