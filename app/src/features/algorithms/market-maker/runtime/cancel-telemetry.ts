@@ -34,6 +34,7 @@ export const MAKER_TELEMETRY_ALGORITHM_ID =
 	"poly.market-maker.two-sided" as const;
 export const CANCEL_INCLUDE_PATHS = ["replace", "blocked", "eager"] as const;
 export const CANCEL_MIN_PRESERVE_SAMPLES = 20;
+export const DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS = 20_000;
 export const DEFAULT_CANCEL_REFRESH_INTERVAL_MS = 300_000;
 
 export interface CancelTelemetryUpsertInput {
@@ -204,6 +205,7 @@ interface AccountCancelBuffer {
 	nightStartMs: number;
 	samples: number[];
 	dirty: boolean;
+	debounceTimer: ReturnType<typeof setTimeout> | null;
 	inFlight: Promise<void> | null;
 }
 
@@ -215,14 +217,27 @@ export function createMakerCancelTelemetryAggregator(deps: {
 		"upsertCancelTelemetry" | "refreshCancelObservedAt"
 	>;
 	readonly now?: () => number;
+	readonly flushDebounceMs?: number;
 	readonly refreshIntervalMs?: number;
 	readonly onError?: (err: unknown) => void;
 }): MakerCancelTelemetryAggregator {
 	const now = deps.now ?? Date.now;
+	const flushDebounceMs = Math.max(
+		0,
+		deps.flushDebounceMs ?? DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS,
+	);
 	const refreshIntervalMs =
 		deps.refreshIntervalMs ?? DEFAULT_CANCEL_REFRESH_INTERVAL_MS;
 	const accounts = new Map<string, AccountCancelBuffer>();
 	let stopped = false;
+	let stopPromise: Promise<void> | null = null;
+
+	const clearDebounceTimer = (buf: AccountCancelBuffer) => {
+		if (buf.debounceTimer !== null) {
+			clearTimeout(buf.debounceTimer);
+			buf.debounceTimer = null;
+		}
+	};
 
 	const getBuffer = (billingAccountId: string, nowMs: number) => {
 		const nightStartMs = computeMakerNightStartMs(nowMs);
@@ -232,6 +247,7 @@ export function createMakerCancelTelemetryAggregator(deps: {
 				nightStartMs,
 				samples: [],
 				dirty: false,
+				debounceTimer: null,
 				inFlight: null,
 			};
 			accounts.set(billingAccountId, buf);
@@ -243,50 +259,71 @@ export function createMakerCancelTelemetryAggregator(deps: {
 		return buf;
 	};
 
-	const scheduleFlush = (billingAccountId: string) => {
-		if (stopped) return;
+	const startFlushNow = (
+		billingAccountId: string,
+		allowDuringStop: boolean,
+	) => {
+		if (stopped && !allowDuringStop) return;
 		const buf = accounts.get(billingAccountId);
-		if (!buf || buf.inFlight) return;
+		if (!buf || buf.inFlight || !buf.dirty) return;
+		clearDebounceTimer(buf);
+		buf.dirty = false;
 
 		let run: Promise<void> | null = null;
 		run = (async () => {
 			try {
-				while (buf.dirty && !stopped) {
-					buf.dirty = false;
-					const currentMs = now();
-					const nightStartMs = computeMakerNightStartMs(currentMs);
-					if (buf.nightStartMs !== nightStartMs) {
-						buf.nightStartMs = nightStartMs;
-						buf.samples = [];
-					}
-					const summary = summarizeCancelLatency(buf.samples);
-					try {
-						await deps.store.upsertCancelTelemetry({
-							billingAccountId,
-							environment: deps.environment,
-							buildSha: deps.buildSha,
-							sampleCount: summary.n,
-							censoredCount: summary.censored,
-							p50Ms: summary.p50Ms,
-							p95Ms: summary.p95Ms,
-							observedAt: new Date(currentMs),
-							nightStartMs: buf.nightStartMs,
-						});
-					} catch (err) {
-						deps.onError?.(err);
-					}
+				const currentMs = now();
+				const nightStartMs = computeMakerNightStartMs(currentMs);
+				if (buf.nightStartMs !== nightStartMs) {
+					buf.nightStartMs = nightStartMs;
+					buf.samples = [];
+				}
+				if (buf.samples.length === 0) return;
+				const summary = summarizeCancelLatency(buf.samples);
+				try {
+					await deps.store.upsertCancelTelemetry({
+						billingAccountId,
+						environment: deps.environment,
+						buildSha: deps.buildSha,
+						sampleCount: summary.n,
+						censoredCount: summary.censored,
+						p50Ms: summary.p50Ms,
+						p95Ms: summary.p95Ms,
+						observedAt: new Date(currentMs),
+						nightStartMs: buf.nightStartMs,
+					});
+				} catch (err) {
+					deps.onError?.(err);
 				}
 			} finally {
 				if (buf.inFlight === run) {
 					buf.inFlight = null;
 					if (buf.dirty && !stopped) {
-						scheduleFlush(billingAccountId);
+						scheduleDebouncedFlush(billingAccountId);
 					}
 				}
 			}
 		})();
 
 		buf.inFlight = run;
+	};
+
+	const scheduleDebouncedFlush = (billingAccountId: string) => {
+		if (stopped) return;
+		const buf = accounts.get(billingAccountId);
+		if (!buf || buf.inFlight || buf.debounceTimer !== null) return;
+		if (flushDebounceMs <= 0) {
+			startFlushNow(billingAccountId, false);
+			return;
+		}
+		const handle = setTimeout(() => {
+			buf.debounceTimer = null;
+			startFlushNow(billingAccountId, false);
+		}, flushDebounceMs);
+		if (typeof handle.unref === "function") {
+			handle.unref();
+		}
+		buf.debounceTimer = handle;
 	};
 
 	const refreshObservedAt = async (targetBillingAccountId?: string) => {
@@ -349,30 +386,46 @@ export function createMakerCancelTelemetryAggregator(deps: {
 				);
 			}
 			buf.dirty = true;
-			scheduleFlush(billingAccountId);
+			scheduleDebouncedFlush(billingAccountId);
 		},
 
 		refreshObservedAt,
 
 		async flush() {
 			for (const [billingAccountId, buf] of accounts.entries()) {
-				if (buf.dirty && !buf.inFlight) {
-					scheduleFlush(billingAccountId);
-				}
-				while (buf.inFlight) {
-					await buf.inFlight;
+				while (buf.inFlight || (!stopped && buf.dirty)) {
+					if (buf.inFlight) {
+						await buf.inFlight;
+					}
+					if (!stopped && buf.dirty && !buf.inFlight) {
+						clearDebounceTimer(buf);
+						startFlushNow(billingAccountId, false);
+					}
 				}
 			}
 		},
 
 		async stop() {
+			if (stopPromise) return stopPromise;
 			stopped = true;
 			if (timer) clearInterval(timer);
 			for (const buf of accounts.values()) {
-				if (buf.inFlight) {
-					await buf.inFlight.catch(() => {});
-				}
+				clearDebounceTimer(buf);
 			}
+			stopPromise = (async () => {
+				for (const [billingAccountId, buf] of accounts.entries()) {
+					if (buf.inFlight) {
+						await buf.inFlight.catch(() => {});
+					}
+					if (buf.dirty) {
+						startFlushNow(billingAccountId, true);
+						if (buf.inFlight) {
+							await buf.inFlight.catch(() => {});
+						}
+					}
+				}
+			})();
+			return stopPromise;
 		},
 	};
 }

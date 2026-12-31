@@ -9,8 +9,10 @@ import { wrapLoggerWithCancelTelemetry } from "@/bootstrap/jobs/market-maker-quo
 import {
 	createMakerCancelTelemetryAggregator,
 	createMakerQuantTelemetryStore,
+	DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS,
 } from "@/features/algorithms/market-maker/runtime";
 import { CANCEL_TIMING_EVENT } from "@/features/trading";
+import { asCaller, currentCaller } from "@/shared/observability/pool-caller";
 
 const BUILD_SHA = "a861092b274acfde84ea33c267437fff0746ce8a";
 const ACCOUNT_ID = "2aa53f4c-0000-4000-8000-000000000001";
@@ -169,6 +171,131 @@ describe("createMakerCancelTelemetryAggregator", () => {
 		);
 
 		await aggregator.stop();
+	});
+
+	it("debounces burst writes to DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS, re-arms after in-flight, drains flush/stop cleanly, skips empty rollover, and preserves asCaller (bug.5378)", async () => {
+		expect(DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS).toBe(20_000);
+		vi.useFakeTimers();
+		try {
+			let nowMs = Date.parse("2026-12-15T11:50:00.000Z");
+			const upserts: Array<{ sampleCount: number; caller: string }> = [];
+			const errors: unknown[] = [];
+			let gate: (() => void) | null = null;
+			let holdNext = false;
+			let failNext = false;
+			const upsertRaw = async (input: { sampleCount: number }) => {
+				upserts.push({
+					sampleCount: input.sampleCount,
+					caller: currentCaller(),
+				});
+				if (holdNext) {
+					holdNext = false;
+					await new Promise<void>((resolve) => {
+						gate = resolve;
+					});
+				}
+				if (failNext) {
+					failNext = false;
+					throw new Error("flush_failed");
+				}
+			};
+			const aggregator = asCaller(
+				"maker-cancel-telemetry",
+				createMakerCancelTelemetryAggregator,
+			)({
+				environment: "preview",
+				buildSha: BUILD_SHA,
+				now: () => nowMs,
+				refreshIntervalMs: 0,
+				onError: (err) => errors.push(err),
+				store: {
+					upsertCancelTelemetry: asCaller("maker-cancel-telemetry", upsertRaw),
+					refreshCancelObservedAt: asCaller(
+						"maker-cancel-telemetry",
+						async () => {},
+					),
+				},
+			});
+
+			const emitSample = (ms: number) =>
+				aggregator.record({
+					event: CANCEL_TIMING_EVENT,
+					billing_account_id: ACCOUNT_ID,
+					implementation_revision: BUILD_SHA,
+					path: "eager",
+					trigger_reason: "book_change",
+					still_owned: false,
+					frame_to_ack_ms: ms,
+				});
+
+			for (let i = 0; i < 10; i += 1) {
+				emitSample(100 + i);
+			}
+			expect(upserts).toHaveLength(0);
+
+			await vi.advanceTimersByTimeAsync(DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS - 1);
+			expect(upserts).toHaveLength(0);
+
+			await vi.advanceTimersByTimeAsync(1);
+			expect(upserts).toEqual([
+				{ sampleCount: 10, caller: "maker-cancel-telemetry" },
+			]);
+
+			// Sample recorded while flush is in flight re-arms debounce instead of looping.
+			holdNext = true;
+			emitSample(200);
+			await vi.advanceTimersByTimeAsync(DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS);
+			expect(upserts).toHaveLength(2);
+			emitSample(210);
+			gate?.();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(upserts).toHaveLength(2);
+
+			// Explicit flush() drains in-flight and dirty samples immediately (Note 3).
+			await aggregator.flush();
+			expect(upserts).toHaveLength(3);
+			expect(upserts[2]).toEqual({
+				sampleCount: 12,
+				caller: "maker-cancel-telemetry",
+			});
+
+			// Concurrent stop() calls drain dirty buffer exactly once and route errors to onError (Note 4).
+			failNext = true;
+			emitSample(220);
+			await Promise.all([aggregator.stop(), aggregator.stop()]);
+			expect(upserts).toHaveLength(4);
+			expect(errors).toHaveLength(1);
+			emitSample(230);
+			await vi.advanceTimersByTimeAsync(DEFAULT_CANCEL_FLUSH_DEBOUNCE_MS * 2);
+			expect(upserts).toHaveLength(4);
+
+			// 12:00Z rollover before stop() clears buffer and skips writing a 0-sample row (Note 4).
+			const rolloverAgg = createMakerCancelTelemetryAggregator({
+				environment: "preview",
+				buildSha: BUILD_SHA,
+				now: () => nowMs,
+				refreshIntervalMs: 0,
+				store: {
+					upsertCancelTelemetry: upsertRaw,
+					refreshCancelObservedAt: async () => {},
+				},
+			});
+			rolloverAgg.record({
+				event: CANCEL_TIMING_EVENT,
+				billing_account_id: ACCOUNT_ID,
+				implementation_revision: BUILD_SHA,
+				path: "replace",
+				trigger_reason: "book_change",
+				still_owned: false,
+				frame_to_ack_ms: 90,
+			});
+			nowMs = Date.parse("2026-12-15T12:05:00.000Z");
+			await rolloverAgg.stop();
+			expect(upserts).toHaveLength(4);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

@@ -503,4 +503,173 @@ describe("known-order failure boundary diagnostics", () => {
       }), "reconciler: row processing failed");
     });
   });
+
+  describe("bug.5378 zero-fill paper receipt guard", () => {
+    it("skips updateStatus across repeated ticks for 0-fill resting paper orders", async () => {
+      const openRow = row({
+        mode: "paper",
+        order_id: "paper-1",
+        status: "open",
+        executed_shares: 0,
+        attributes: { size_usdc: 5, filled_size_usdc: 0 },
+      });
+      const get = vi.fn(async () => ({
+        found: receipt({
+          order_id: "paper-1",
+          status: "open",
+          filled_size_usdc: 0,
+          total_shares: 0,
+          fill_price: undefined,
+          attributes: {},
+        }),
+      }));
+      const h = harness([openRow], get);
+      await runReconcileOnce(h.deps);
+      await runReconcileOnce(h.deps);
+      expect(h.updateStatus).not.toHaveBeenCalled();
+      expect(h.markSynced).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      { label: "zero cost with positive shares", total_shares: 5, filled_size_usdc: 0, fill_price: 0.5 },
+      { label: "zero shares with positive cost", total_shares: 0, filled_size_usdc: 5, fill_price: 0.5 },
+      { label: "missing price", total_shares: 5, filled_size_usdc: 2.5, fill_price: undefined },
+      { label: "NaN shares and zero cost", total_shares: Number.NaN, filled_size_usdc: 0, fill_price: 0.5 },
+    ])("omits paper_order_receipt for incomplete fill receipt ($label)", async ({ total_shares, filled_size_usdc, fill_price }) => {
+      const openRow = row({
+        mode: "paper",
+        order_id: "paper-incomplete",
+        status: "open",
+        executed_shares: 0,
+        attributes: { size_usdc: 5, filled_size_usdc: 0 },
+      });
+      const h = harness(
+        [openRow],
+        vi.fn(async () => ({
+          found: receipt({
+            order_id: "paper-incomplete",
+            status: "open",
+            total_shares,
+            filled_size_usdc,
+            fill_price,
+            attributes: {},
+          }),
+        })),
+      );
+      await runReconcileOnce(h.deps);
+      if (filled_size_usdc === 0) {
+        expect(h.updateStatus).not.toHaveBeenCalled();
+      } else {
+        expect(h.updateStatus).toHaveBeenCalledOnce();
+        const arg = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
+        expect(arg.realized_fill_source).toBeUndefined();
+      }
+    });
+
+    it.each(["partial", "filled"] as const)(
+      "persists paper_order_receipt for positive %s paper fills",
+      async (nextStatus) => {
+        const shares = nextStatus === "partial" ? 4 : 10;
+        const cost = nextStatus === "partial" ? 2 : 5;
+        const h = harness(
+          [
+            row({
+              mode: "paper",
+              order_id: "paper-fill",
+              status: "open",
+              executed_shares: 0,
+              attributes: { size_usdc: 5, filled_size_usdc: 0 },
+            }),
+          ],
+          vi.fn(async () => ({
+            found: receipt({
+              order_id: "paper-fill",
+              status: nextStatus,
+              total_shares: shares,
+              fill_price: 0.5,
+              filled_size_usdc: cost,
+              attributes: {},
+            }),
+          })),
+        );
+        await runReconcileOnce(h.deps);
+        expect(h.updateStatus).toHaveBeenCalledOnce();
+        expect(h.updateStatus).toHaveBeenCalledWith(
+          expect.objectContaining({
+            status: nextStatus,
+            total_shares: shares,
+            fill_price: 0.5,
+            filled_size_usdc: cost,
+            realized_fill_source: "paper_order_receipt",
+          }),
+        );
+      },
+    );
+
+    it("persists final_order_observation on 0-fill paper cancel without realized_fill_source", async () => {
+      const h = harness(
+        [
+          row({
+            mode: "paper",
+            order_id: "paper-cancel-0",
+            status: "open",
+            executed_shares: 0,
+            attributes: { size_usdc: 5, filled_size_usdc: 0 },
+          }),
+        ],
+        vi.fn(async () => ({
+          found: receipt({
+            order_id: "paper-cancel-0",
+            status: "canceled",
+            total_shares: 0,
+            fill_price: undefined,
+            filled_size_usdc: 0,
+            attributes: {},
+          }),
+        })),
+      );
+      await runReconcileOnce(h.deps);
+      expect(h.updateStatus).toHaveBeenCalledOnce();
+      const arg = h.updateStatus.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(arg.status).toBe("canceled");
+      expect(arg.realized_fill_source).toBeUndefined();
+      expect(arg.final_order_observation).toEqual(
+        expect.objectContaining({
+          status: "canceled",
+          filled_size_usdc: 0,
+          fill_evidence: "paper_order_receipt",
+        }),
+      );
+    });
+
+    it("preserves live clob_associated_trades source unchanged", async () => {
+      const h = harness(
+        [
+          row({
+            mode: "live",
+            order_id: "live-1",
+            status: "open",
+            executed_shares: 0,
+            attributes: { size_usdc: 5, filled_size_usdc: 0 },
+          }),
+        ],
+        vi.fn(async () => ({
+          found: receipt({
+            order_id: "live-1",
+            status: "partial",
+            total_shares: 4,
+            fill_price: 0.5,
+            filled_size_usdc: 2,
+            attributes: { realizedFillSource: "clob_associated_trades" },
+          }),
+        })),
+      );
+      await runReconcileOnce(h.deps);
+      expect(h.updateStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          realized_fill_source: "clob_associated_trades",
+        }),
+      );
+    });
+  });
 });

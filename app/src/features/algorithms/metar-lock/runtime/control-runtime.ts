@@ -59,7 +59,7 @@ function resolveRowPlannerDigest(
 		: fallbackDigest;
 }
 
-export const METAR_LOCK_HEARTBEAT_INTERVAL_MS = 5_000;
+export const METAR_LOCK_HEARTBEAT_INTERVAL_MS = 10_000;
 const ORPHAN_SWEEP_INTERVAL_MS = 60_000;
 const CONTROL_READ_TIMEOUT_MS = 2_500;
 const MAX_RECOVERY_PAGES = 5;
@@ -462,6 +462,99 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 				observedRevision: pending.revision,
 				slate: pending.slate,
 			}).catch(() => {});
+		}
+	}
+
+	async function writeObservations(
+		items: readonly {
+			readonly billingAccountId: string;
+			readonly observedRevision: number;
+			readonly stopStatus: "ENABLED" | "STOPPING" | "STOPPED" | "UNCONFIRMED";
+		}[],
+	): Promise<void> {
+		if (items.length === 0) return;
+		const deduped = new Map<
+			string,
+			{
+				readonly billingAccountId: string;
+				readonly observedRevision: number;
+				readonly stopStatus: "ENABLED" | "STOPPING" | "STOPPED" | "UNCONFIRMED";
+			}
+		>();
+		for (const item of items) {
+			deduped.set(item.billingAccountId, item);
+		}
+		const batch = [...deduped.values()];
+		const observedAtIso = new Date(now()).toISOString();
+		const rowDigestByAccount = new Map<string, string>();
+		const rows = JSON.stringify(
+			batch.map((item) => {
+				const rowPlannerDigest = resolveRowPlannerDigest(
+					latestControls.get(item.billingAccountId)?.config,
+					plannerDigest,
+				);
+				rowDigestByAccount.set(item.billingAccountId, rowPlannerDigest);
+				return {
+					billing_account_id: item.billingAccountId,
+					environment: deps.environment,
+					algorithm_id: METAR_LOCK_RUNTIME_ALGORITHM_ID,
+					observed_revision: item.observedRevision,
+					leader_epoch: deps.leaderEpoch,
+					build_sha: deps.buildSha,
+					planner_digest: rowPlannerDigest,
+					stop_status: item.stopStatus,
+					observed_at: observedAtIso,
+				};
+			}),
+		);
+		await deps.db.execute(sql`insert into poly_algorithm_observations (billing_account_id, environment, algorithm_id, observed_revision, leader_epoch, build_sha, planner_digest, stop_status, observed_at)
+select c.billing_account_id, c.environment, c.algorithm_id, c.revision, v.leader_epoch, v.build_sha, v.planner_digest, v.stop_status, v.observed_at
+from jsonb_to_recordset(${rows}::jsonb) as v(billing_account_id text, environment text, algorithm_id text, observed_revision integer, leader_epoch integer, build_sha text, planner_digest text, stop_status text, observed_at timestamptz)
+join poly_algorithm_controls c on c.billing_account_id = v.billing_account_id and c.environment = v.environment and c.algorithm_id = v.algorithm_id and c.revision = v.observed_revision
+on conflict (billing_account_id, environment, algorithm_id) do update
+set observed_revision = excluded.observed_revision,
+    leader_epoch = excluded.leader_epoch,
+    build_sha = excluded.build_sha,
+    planner_digest = excluded.planner_digest,
+    stop_status = excluded.stop_status,
+    observed_at = excluded.observed_at
+where poly_algorithm_observations.observed_revision <= excluded.observed_revision
+  and poly_algorithm_observations.observed_at <= excluded.observed_at`);
+
+		for (const item of batch) {
+			const rowPlannerDigest =
+				rowDigestByAccount.get(item.billingAccountId) ?? plannerDigest;
+			const prev = lastObserved.get(item.billingAccountId);
+			if (
+				!prev ||
+				prev.revision !== item.observedRevision ||
+				prev.status !== item.stopStatus
+			) {
+				lastObserved.set(item.billingAccountId, {
+					revision: item.observedRevision,
+					status: item.stopStatus,
+				});
+				deps.emit(
+					{
+						event: EVENT_NAMES.POLY_METAR_LOCK_CONTROL,
+						billing_account_id: item.billingAccountId,
+						environment: deps.environment,
+						algorithm_id: METAR_LOCK_RUNTIME_ALGORITHM_ID,
+						revision: item.observedRevision,
+						stop_status: item.stopStatus,
+						planner_digest: rowPlannerDigest,
+					},
+					"metar-lock control state updated",
+				);
+			}
+			const pending = pendingSlates.get(item.billingAccountId);
+			if (pending && pending.revision === item.observedRevision) {
+				await writeSlate({
+					billingAccountId: item.billingAccountId,
+					observedRevision: pending.revision,
+					slate: pending.slate,
+				}).catch(() => {});
+			}
 		}
 	}
 
@@ -985,13 +1078,20 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 		void sweepOrphanedOrders(control.billingAccountId, running);
 	}
 
-	async function reconcileControl(control: MetarLockControlRow): Promise<void> {
+	async function reconcileControl(
+		control: MetarLockControlRow,
+		dueEnabledHeartbeats: Array<{
+			readonly billingAccountId: string;
+			readonly observedRevision: number;
+			readonly stopStatus: "ENABLED";
+		}>,
+	): Promise<void> {
 		if (stopped || !deps.current()) return;
 		latestControls.set(control.billingAccountId, control);
 		if (control.desiredEnabled) {
 			const running = activeLanes.get(control.billingAccountId);
 			if (running && running.revision === control.revision) {
-				await writeObservation({
+				dueEnabledHeartbeats.push({
 					billingAccountId: control.billingAccountId,
 					observedRevision: control.revision,
 					stopStatus: "ENABLED",
@@ -1070,6 +1170,14 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 			return;
 		}
 
+		const prevObserved = lastObserved.get(control.billingAccountId);
+		if (
+			!activeLanes.has(control.billingAccountId) &&
+			prevObserved?.revision === control.revision &&
+			prevObserved.status === "STOPPED"
+		) {
+			return;
+		}
 		if (stopInFlight.has(control.billingAccountId)) return;
 		stopInFlight.add(control.billingAccountId);
 		try {
@@ -1117,13 +1225,29 @@ where poly_algorithm_observations.observed_revision <= excluded.observed_revisio
 			const controls = await readControls();
 			if (stopped || !deps.current()) return;
 			const seen = new Set<string>();
+			const dueEnabledHeartbeats: Array<{
+				readonly billingAccountId: string;
+				readonly observedRevision: number;
+				readonly stopStatus: "ENABLED";
+			}> = [];
 			for (const control of controls) {
 				seen.add(control.billingAccountId);
-				await reconcileControl(control);
+				await reconcileControl(control, dueEnabledHeartbeats);
+			}
+			if (dueEnabledHeartbeats.length > 0) {
+				if (stopped || !deps.current()) return;
+				await writeObservations(dueEnabledHeartbeats);
 			}
 			for (const billingAccountId of [...activeLanes.keys()]) {
 				if (!seen.has(billingAccountId)) {
 					await stopActiveLane(billingAccountId);
+				}
+			}
+			for (const billingAccountId of [...lastObserved.keys()]) {
+				if (!seen.has(billingAccountId)) {
+					lastObserved.delete(billingAccountId);
+					latestControls.delete(billingAccountId);
+					pendingSlates.delete(billingAccountId);
 				}
 			}
 		} catch (error) {
