@@ -13,8 +13,8 @@
  *   algorithm-family or assignment-guard imports.
  * Invariants:
  *   - DETERMINISTIC — identical input yields identical output bytes in any
- *     input order (canonical dedup, tie-break `hoursToDayEnd ASC`, then
- *     `conditionId ASC`).
+ *     input order (canonical dedup, tie-break `liquidityUsd DESC`, then
+ *     `hoursToDayEnd ASC`, then `conditionId ASC`).
  *   - COMPLETE_SCAN — incomplete snapshots (`scanComplete !== true`) admit zero
  *     new markets and emit empty `paper`, keeping held sessions only.
  *   - HELD_PRESERVATION — held markets bypass non-held admission gates, stay in
@@ -63,6 +63,7 @@ export type WeatherParityExclusionReason =
 	| "blocked_icao"
 	| "unverified_icao"
 	| "outside_time_window"
+	| "wide_spread"
 	| "max_markets_per_event";
 
 export type WeatherParityExclusionCounts = Readonly<
@@ -90,6 +91,8 @@ export interface WeatherParityCandidateInput {
 	readonly umaDisputed?: boolean | null | undefined;
 	readonly pendingReview?: boolean | null | undefined;
 	readonly dayEndUtcMs: number;
+	readonly liquidityUsd?: number | null | undefined;
+	readonly spreadCents?: number | null | undefined;
 }
 
 export interface WeatherParityHeldMarket {
@@ -99,7 +102,10 @@ export interface WeatherParityHeldMarket {
 export interface WeatherParityRankerConfig {
 	readonly allowedIcaos: readonly string[];
 	readonly blockedIcaos: readonly string[];
+	readonly minHoursToDayEndHigh: number;
+	readonly minHoursToDayEndLow: number;
 	readonly maxHoursToDayEnd: number;
+	readonly maxSpreadCents: number;
 	readonly maxMarketsPerEvent: number | null;
 }
 
@@ -107,7 +113,10 @@ export const WEATHER_PARITY_RANKER_CONFIG: WeatherParityRankerConfig =
 	Object.freeze({
 		allowedIcaos: DEFAULT_WEATHER_PARITY_ALLOWED_ICAOS,
 		blockedIcaos: DEFAULT_WEATHER_PARITY_BLOCKED_ICAOS,
+		minHoursToDayEndHigh: 12,
+		minHoursToDayEndLow: 18,
 		maxHoursToDayEnd: 52,
+		maxSpreadCents: 18,
 		maxMarketsPerEvent: null,
 	});
 
@@ -187,6 +196,7 @@ function emptyExclusionCounts(): Record<WeatherParityExclusionReason, number> {
 		blocked_icao: 0,
 		unverified_icao: 0,
 		outside_time_window: 0,
+		wide_spread: 0,
 		max_markets_per_event: 0,
 	};
 }
@@ -310,6 +320,7 @@ export function rankExactIcaoWeatherMarkets(
 		readonly temperatureMode: string;
 		readonly bracketLabel: string;
 		readonly hoursToDayEnd: number | null;
+		readonly sortLiquidity: number;
 		readonly sortHours: number;
 		readonly held: boolean;
 	}> = [];
@@ -359,16 +370,34 @@ export function rankExactIcaoWeatherMarkets(
 				excluded.unverified_icao += 1;
 				continue;
 			}
+			const minHours =
+				candidate.temperatureMode === "daily_low"
+					? config.minHoursToDayEndLow
+					: config.minHoursToDayEndHigh;
 			if (
 				!Number.isFinite(rawHours) ||
-				rawHours <= 0 ||
+				rawHours <= minHours ||
 				rawHours > config.maxHoursToDayEnd
 			) {
 				excluded.outside_time_window += 1;
 				continue;
 			}
+			if (
+				typeof candidate.spreadCents === "number" &&
+				Number.isFinite(candidate.spreadCents) &&
+				candidate.spreadCents > config.maxSpreadCents
+			) {
+				excluded.wide_spread += 1;
+				continue;
+			}
 		}
 
+		const sortLiquidity =
+			typeof candidate.liquidityUsd === "number" &&
+			Number.isFinite(candidate.liquidityUsd) &&
+			candidate.liquidityUsd >= 0
+				? candidate.liquidityUsd
+				: Number.NEGATIVE_INFINITY;
 		surviving.push({
 			conditionId: candidate.conditionId,
 			eventId: candidate.eventId,
@@ -377,6 +406,7 @@ export function rankExactIcaoWeatherMarkets(
 			temperatureMode: candidate.temperatureMode,
 			bracketLabel: candidate.bracketLabel,
 			hoursToDayEnd,
+			sortLiquidity,
 			sortHours: Number.isFinite(rawHours)
 				? rawHours
 				: Number.POSITIVE_INFINITY,
@@ -385,6 +415,9 @@ export function rankExactIcaoWeatherMarkets(
 	}
 
 	surviving.sort((a, b) => {
+		if (a.sortLiquidity !== b.sortLiquidity) {
+			return b.sortLiquidity - a.sortLiquidity;
+		}
 		if (a.sortHours !== b.sortHours) return a.sortHours - b.sortHours;
 		return compareStrings(a.conditionId, b.conditionId);
 	});

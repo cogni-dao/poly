@@ -1011,7 +1011,7 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 
 	it("pins golden planner digest and complies with naming rules", () => {
 		expect(WEATHER_PARITY_PLANNER_DIGEST).toBe(
-			"sha256:c713d3e2b29e5ec552b50f2228870758277fba0247d38c5669940fabe85860c3",
+			"sha256:006edd56f988817f81c01b38f47d804ec22c4604f4a2d34bfcc413ab465f8cd3",
 		);
 		const fileNames = [
 			...readdirSync(path.resolve("src/features/algorithms/weather-parity")),

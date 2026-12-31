@@ -118,6 +118,8 @@ export function createWeatherParityScannerService(args: {
 					umaDisputed: item.umaDisputed,
 					pendingReview: item.pendingReview,
 					dayEndUtcMs: item.dayEndUtcMs,
+					liquidityUsd: item.liquidityUsd,
+					spreadCents: item.spreadCents,
 				})),
 				held: req.held,
 				nowMs: now(),

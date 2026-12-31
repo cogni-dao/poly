@@ -106,6 +106,26 @@ describe("extractKalshiRulesPrimaryIcao strict matching", () => {
 	it("extracts exact airport ICAOs and rejects missing, ambiguous, and uppercase English words", () => {
 		expect(
 			extractKalshiRulesPrimaryIcao(
+				"If the maximum temperature recorded at Miami (CLIMIA) for Jan 1, 2027, is less than 70° fahrenheit according to The Weather Company, then the market resolves to Yes.",
+			),
+		).toBe("KMIA");
+		expect(
+			extractKalshiRulesPrimaryIcao(
+				"If the maximum temperature recorded at Dallas (CLIDFW) for Jan 1, 2027, is greater than 65° fahrenheit, then the market resolves to Yes.",
+			),
+		).toBe("KDFW");
+		expect(
+			extractKalshiRulesPrimaryIcao(
+				"If the maximum temperature recorded at Salt Lake City (CLISLC) for Jan 1, 2027, is greater than 40° fahrenheit, then the market resolves to Yes.",
+			),
+		).toBe("KSLC");
+		expect(
+			extractKalshiRulesPrimaryIcao(
+				"Highest temperature at Miami International Airport (CLISLC) per NWS CLI.",
+			),
+		).toBeNull();
+		expect(
+			extractKalshiRulesPrimaryIcao(
 				"Highest temperature recorded at Miami International Airport (KMIA) per NWS CLI.",
 			),
 		).toBe("KMIA");
@@ -342,6 +362,86 @@ describe("parseKalshiBracketBoundsF and parseKalshiWeatherEventsResponse", () =>
 });
 
 describe("createKalshiWeatherFeed pacing, backoff, bounds, and lifecycle", () => {
+	it("emits subscribe_rejected warning when station is unsupported or dayStartUtcMs is invalid", async () => {
+		const { logger, warn } = createTestLogger();
+		const fetchFn = vi.fn();
+		const feed = createKalshiWeatherFeed({
+			logger,
+			fetchFn: fetchFn as typeof fetch,
+		});
+		const badStation = feed.subscribe(
+			{
+				stationIcao: "KDAL",
+				temperatureMode: "daily_high",
+				dayStartUtcMs: Date.parse("2026-12-31T06:00:00Z"),
+			},
+			() => {},
+		);
+		expect(badStation.seriesTicker).toBeNull();
+		expect(badStation.current()).toBeNull();
+		expect(warn[0]?.fields).toMatchObject({
+			phase: "subscribe_rejected",
+			station_icao: "KDAL",
+			temperature_mode: "daily_high",
+			series_ticker: null,
+		});
+		const badDate = feed.subscribe(
+			{
+				stationIcao: "KMIA",
+				temperatureMode: "daily_high",
+				dayStartUtcMs: Number.NaN,
+			},
+			() => {},
+		);
+		expect(badDate.localDateIso).toBeNull();
+		expect(warn[1]?.fields).toMatchObject({
+			phase: "subscribe_rejected",
+			station_icao: "KMIA",
+			series_ticker: "KXHIGHMIA",
+			local_date_iso: null,
+		});
+		expect(fetchFn).not.toHaveBeenCalled();
+		feed.close();
+	});
+
+	it("matches Dallas (CLIDFW) for KDFW and rejects Dallas (CLIDFW) for KDAL", () => {
+		const payload = {
+			events: [
+				{
+					event_ticker: "KXHIGHTDAL-27JAN01",
+					markets: [
+						{
+							rules_primary:
+								"If the maximum temperature recorded at Dallas (CLIDFW) for Jan 1, 2027, is less than 60° fahrenheit according to The Weather Company, then the market resolves to Yes.",
+							strike_type: "less",
+							cap_strike: 60,
+							yes_bid_dollars: "0.40",
+							yes_ask_dollars: "0.44",
+						},
+					],
+				},
+			],
+		};
+		const ok = parseKalshiWeatherEventsResponse({
+			body: payload,
+			seriesTicker: "KXHIGHTDAL",
+			stationIcao: "KDFW",
+			temperatureMode: "daily_high",
+			receiptAtMs: 1_767_200_000_000,
+		});
+		expect(ok.matchedEvents).toBe(1);
+		expect(ok.rejectedMismatchCount).toBe(0);
+		const mismatch = parseKalshiWeatherEventsResponse({
+			body: payload,
+			seriesTicker: "KXHIGHTDAL",
+			stationIcao: "KDAL",
+			temperatureMode: "daily_high",
+			receiptAtMs: 1_767_200_000_000,
+		});
+		expect(mismatch.matchedEvents).toBe(0);
+		expect(mismatch.rejectedMismatchCount).toBe(1);
+	});
+
 	it("enforces >=850ms spacing across series, lazy starts, backs off on 429 Retry-After, and rejects >2 MiB bodies", async () => {
 		vi.useFakeTimers();
 		let clockMs = Date.parse("2026-12-31T14:00:00Z");
@@ -455,6 +555,7 @@ describe("createKalshiWeatherFeed pacing, backoff, bounds, and lifecycle", () =>
 			r429: 0,
 			matched_events: 1,
 			rejected_mismatch_count: 0,
+			local_dates: ["2026-12-31"],
 		});
 		expect(warn[0]?.fields).toMatchObject({
 			http_status: 429,

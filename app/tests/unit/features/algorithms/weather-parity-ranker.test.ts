@@ -57,7 +57,7 @@ function makeCandidate(
 		acceptingOrders: true,
 		umaDisputed: false,
 		pendingReview: false,
-		dayEndUtcMs: BASE_NOW_MS + 10 * 3_600_000,
+		dayEndUtcMs: BASE_NOW_MS + 24 * 3_600_000,
 		...overrides,
 	};
 }
@@ -133,7 +133,7 @@ describe("weather-parity-ranker/exact-icao", () => {
 		expect(res.excludedByReason.unverified_icao).toBe(4);
 	});
 
-	it("enforces 0 < hoursToDayEnd <= 52 including pre_day windows, unit F, and temperature modes", () => {
+	it("enforces pre-lock minHours (daily_high > 12h, daily_low > 18h), <= 52h max, wide_spread > 18c, unit F, and temperature modes", () => {
 		const res = rankExactIcaoWeatherMarkets(
 			makeRequest({
 				markets: [
@@ -146,12 +146,30 @@ describe("weather-parity-ranker/exact-icao", () => {
 						dayEndUtcMs: BASE_NOW_MS - 1_000,
 					}),
 					makeCandidate({
+						conditionId: "high-post-lock-12h",
+						temperatureMode: "daily_high",
+						dayEndUtcMs: BASE_NOW_MS + 12 * 3_600_000,
+					}),
+					makeCandidate({
+						conditionId: "low-post-lock-18h",
+						temperatureMode: "daily_low",
+						dayEndUtcMs: BASE_NOW_MS + 18 * 3_600_000,
+					}),
+					makeCandidate({
 						conditionId: "too-far",
 						dayEndUtcMs: BASE_NOW_MS + 52.001 * 3_600_000,
 					}),
 					makeCandidate({
-						conditionId: "edge-min",
-						dayEndUtcMs: BASE_NOW_MS + 60_000,
+						conditionId: "high-ok-13h",
+						temperatureMode: "daily_high",
+						dayEndUtcMs: BASE_NOW_MS + 13 * 3_600_000,
+						spreadCents: 18,
+					}),
+					makeCandidate({
+						conditionId: "low-ok-19h",
+						temperatureMode: "daily_low",
+						dayEndUtcMs: BASE_NOW_MS + 19 * 3_600_000,
+						spreadCents: null,
 					}),
 					makeCandidate({
 						conditionId: "pre-day",
@@ -160,6 +178,11 @@ describe("weather-parity-ranker/exact-icao", () => {
 					makeCandidate({
 						conditionId: "edge-max",
 						dayEndUtcMs: BASE_NOW_MS + 52 * 3_600_000,
+					}),
+					makeCandidate({
+						conditionId: "too-wide",
+						dayEndUtcMs: BASE_NOW_MS + 24 * 3_600_000,
+						spreadCents: 18.01,
 					}),
 					makeCandidate({
 						conditionId: "celsius",
@@ -173,11 +196,13 @@ describe("weather-parity-ranker/exact-icao", () => {
 			}),
 		);
 		expect(res.ranked.map((r) => r.conditionId)).toEqual([
-			"edge-min",
+			"high-ok-13h",
+			"low-ok-19h",
 			"pre-day",
 			"edge-max",
 		]);
-		expect(res.excludedByReason.outside_time_window).toBe(3);
+		expect(res.excludedByReason.outside_time_window).toBe(5);
+		expect(res.excludedByReason.wide_spread).toBe(1);
 		expect(res.excludedByReason.non_fahrenheit_unit).toBe(1);
 		expect(res.excludedByReason.unsupported_temperature_mode).toBe(1);
 	});
@@ -208,6 +233,8 @@ describe("weather-parity-ranker/exact-icao", () => {
 						eventId: "ev-a",
 						closed: true,
 						umaDisputed: true,
+						spreadCents: 45,
+						dayEndUtcMs: BASE_NOW_MS + 2 * 3_600_000,
 					}),
 					makeCandidate({ conditionId: "c1", eventId: "ev-a" }),
 					makeCandidate({ conditionId: "c2", eventId: "ev-a" }),
@@ -216,7 +243,7 @@ describe("weather-parity-ranker/exact-icao", () => {
 			}),
 			{ ...WEATHER_PARITY_RANKER_CONFIG, maxMarketsPerEvent: 2 },
 		);
-		expect(capped.ranked.map((r) => r.conditionId)).toEqual(["c1", "h1"]);
+		expect(capped.ranked.map((r) => r.conditionId)).toEqual(["h1", "c1"]);
 		expect(capped.excludedByReason.max_markets_per_event).toBe(1);
 
 		// UNKNOWN_REFUSES catches missing/invalid fields cleanly.
@@ -239,30 +266,45 @@ describe("weather-parity-ranker/exact-icao", () => {
 		expect(unknownRefused.ranked.map((r) => r.conditionId)).toEqual(["ok"]);
 		expect(unknownRefused.excludedByReason.missing_field).toBe(5);
 
-		// Deterministic ordering: hoursToDayEnd ASC, then conditionId ASC.
+		// Deterministic ordering: liquidityUsd DESC, hoursToDayEnd ASC, then conditionId ASC.
 		const a = makeCandidate({
 			conditionId: "cond-b",
-			dayEndUtcMs: BASE_NOW_MS + 10 * 3_600_000,
+			liquidityUsd: 500,
+			dayEndUtcMs: BASE_NOW_MS + 24 * 3_600_000,
 		});
 		const b = makeCandidate({
 			conditionId: "cond-a",
-			dayEndUtcMs: BASE_NOW_MS + 10 * 3_600_000,
+			liquidityUsd: 500,
+			dayEndUtcMs: BASE_NOW_MS + 24 * 3_600_000,
 		});
 		const c = makeCandidate({
 			conditionId: "cond-z",
-			dayEndUtcMs: BASE_NOW_MS + 4 * 3_600_000,
+			liquidityUsd: 500,
+			dayEndUtcMs: BASE_NOW_MS + 20 * 3_600_000,
+		});
+		const d = makeCandidate({
+			conditionId: "cond-liq",
+			liquidityUsd: 1_500,
+			dayEndUtcMs: BASE_NOW_MS + 36 * 3_600_000,
+		});
+		const e = makeCandidate({
+			conditionId: "cond-null-liq",
+			liquidityUsd: null,
+			dayEndUtcMs: BASE_NOW_MS + 14 * 3_600_000,
 		});
 		const forward = rankExactIcaoWeatherMarkets(
-			makeRequest({ markets: [a, b, c] }),
+			makeRequest({ markets: [a, b, c, d, e] }),
 		);
 		const reverse = rankExactIcaoWeatherMarkets(
-			makeRequest({ markets: [c, b, a] }),
+			makeRequest({ markets: [e, d, c, b, a] }),
 		);
 		expect(forward).toEqual(reverse);
 		expect(forward.ranked.map((r) => r.conditionId)).toEqual([
+			"cond-liq",
 			"cond-z",
 			"cond-a",
 			"cond-b",
+			"cond-null-liq",
 		]);
 	});
 

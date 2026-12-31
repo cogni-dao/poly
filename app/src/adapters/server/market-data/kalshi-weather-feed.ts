@@ -109,69 +109,94 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 const STATION_RULE_PATTERNS: ReadonlyArray<
 	readonly [icao: string, pattern: RegExp]
 > = [
-	["KMIA", /\b(?:KMIA|miami\s+international(?:\s+airport)?)\b/i],
-	["KLAX", /\b(?:KLAX|los\s+angeles\s+international(?:\s+airport)?)\b/i],
-	["KPHL", /\b(?:KPHL|philadelphia\s+international(?:\s+airport)?)\b/i],
+	["KMIA", /\b(?:KMIA|CLIMIA|miami\s+international(?:\s+airport)?)\b/i],
+	["KLAX", /\b(?:KLAX|CLILAX|los\s+angeles\s+international(?:\s+airport)?)\b/i],
+	[
+		"KPHL",
+		/\b(?:KPHL|CLIPHL|philadelphia\s+international(?:\s+airport)?)\b/i,
+	],
 	[
 		"KDCA",
-		/\b(?:KDCA|reagan\s+national|washington\s+national(?:\s+airport)?)\b/i,
+		/\b(?:KDCA|CLIDCA|reagan\s+national|washington\s+national(?:\s+airport)?)\b/i,
 	],
-	["KDEN", /\b(?:KDEN|denver\s+international(?:\s+airport)?)\b/i],
+	["KDEN", /\b(?:KDEN|CLIDEN|denver\s+international(?:\s+airport)?)\b/i],
 	[
 		"KAUS",
-		/\b(?:KAUS|austin[- ]bergstrom(?:\s+international)?(?:\s+airport)?)\b/i,
+		/\b(?:KAUS|CLIAUS|austin[- ]bergstrom(?:\s+international)?(?:\s+airport)?)\b/i,
 	],
 	[
 		"KATL",
-		/\b(?:KATL|hartsfield[- ]jackson|atlanta\s+international(?:\s+airport)?)\b/i,
+		/\b(?:KATL|CLIATL|hartsfield[- ]jackson|atlanta\s+international(?:\s+airport)?)\b/i,
 	],
 	[
 		"KBOS",
-		/\b(?:KBOS|boston\s+logan(?:\s+international)?(?:\s+airport)?|logan\s+international(?:\s+airport)?)\b/i,
+		/\b(?:KBOS|CLIBOS|boston\s+logan(?:\s+international)?(?:\s+airport)?|logan\s+international(?:\s+airport)?)\b/i,
 	],
 	[
 		"KDFW",
-		/\b(?:KDFW|dallas[/\s-]*(?:fort|ft\.?)\s+worth(?:\s+international)?(?:\s+airport)?|dfw\s+(?:international\s+)?airport)\b/i,
+		/\b(?:KDFW|CLIDFW|dallas[/\s-]*(?:fort|ft\.?)\s+worth(?:\s+international)?(?:\s+airport)?|dfw\s+(?:international\s+)?airport)\b/i,
 	],
-	["KDAL", /\b(?:KDAL|dallas\s+love\s+field(?:\s+airport)?|love\s+field)\b/i],
+	[
+		"KDAL",
+		/\b(?:KDAL|CLIDAL|dallas\s+love\s+field(?:\s+airport)?|love\s+field)\b/i,
+	],
 	[
 		"KHOU",
-		/\b(?:KHOU|william\s+p\.?\s+hobby(?:\s+airport)?|houston\s+hobby(?:\s+airport)?|hobby\s+airport)\b/i,
+		/\b(?:KHOU|CLIHOU|william\s+p\.?\s+hobby(?:\s+airport)?|houston\s+hobby(?:\s+airport)?|hobby\s+airport)\b/i,
 	],
 	[
 		"KIAH",
-		/\b(?:KIAH|george\s+bush\s+intercontinental(?:\s+airport)?|bush\s+intercontinental)\b/i,
+		/\b(?:KIAH|CLIIAH|george\s+bush\s+intercontinental(?:\s+airport)?|bush\s+intercontinental)\b/i,
 	],
 	[
 		"KLAS",
-		/\b(?:KLAS|harry\s+reid(?:\s+international)?(?:\s+airport)?|mccarran(?:\s+international)?(?:\s+airport)?|las\s+vegas\s+international)\b/i,
+		/\b(?:KLAS|CLILAS|harry\s+reid(?:\s+international)?(?:\s+airport)?|mccarran(?:\s+international)?(?:\s+airport)?|las\s+vegas\s+international)\b/i,
 	],
 	[
 		"KSEA",
-		/\b(?:KSEA|seattle[- ]tacoma(?:\s+international)?(?:\s+airport)?|sea[- ]tac)\b/i,
+		/\b(?:KSEA|CLISEA|seattle[- ]tacoma(?:\s+international)?(?:\s+airport)?|sea[- ]tac)\b/i,
 	],
-	["KSFO", /\b(?:KSFO|san\s+francisco\s+international(?:\s+airport)?)\b/i],
+	[
+		"KSFO",
+		/\b(?:KSFO|CLISFO|san\s+francisco\s+international(?:\s+airport)?)\b/i,
+	],
 	[
 		"KPHX",
-		/\b(?:KPHX|phoenix\s+sky\s+harbor(?:\s+international)?(?:\s+airport)?|sky\s+harbor)\b/i,
+		/\b(?:KPHX|CLIPHX|phoenix\s+sky\s+harbor(?:\s+international)?(?:\s+airport)?|sky\s+harbor)\b/i,
 	],
 	[
 		"KMSP",
-		/\b(?:KMSP|minneapolis[- ]?(?:st\.?|saint)\s+paul(?:\s+international)?(?:\s+airport)?)\b/i,
+		/\b(?:KMSP|CLIMSP|minneapolis[- ]?(?:st\.?|saint)\s+paul(?:\s+international)?(?:\s+airport)?)\b/i,
 	],
-	["KNYC", /\b(?:KNYC|central\s+park)\b/i],
-	["KLGA", /\b(?:KLGA|laguardia(?:\s+airport)?)\b/i],
-	["KORD", /\b(?:KORD|o'?hare(?:\s+international)?(?:\s+airport)?)\b/i],
-	["KMDW", /\b(?:KMDW|midway(?:\s+international)?(?:\s+airport)?)\b/i],
-	["KBWI", /\b(?:KBWI|baltimore[-/\s]*washington(?:\s+international)?)\b/i],
-	["KIAD", /\b(?:KIAD|dulles(?:\s+international)?(?:\s+airport)?)\b/i],
-	["KEWR", /\b(?:KEWR|newark(?:\s+liberty)?(?:\s+international)?)\b/i],
-	["KJFK", /\b(?:KJFK|john\s+f\.?\s+kennedy|jfk\s+international)\b/i],
+	["KNYC", /\b(?:KNYC|CLINYC|central\s+park)\b/i],
+	["KLGA", /\b(?:KLGA|CLILGA|laguardia(?:\s+airport)?)\b/i],
+	["KORD", /\b(?:KORD|CLIORD|o'?hare(?:\s+international)?(?:\s+airport)?)\b/i],
+	["KMDW", /\b(?:KMDW|CLIMDW|midway(?:\s+international)?(?:\s+airport)?)\b/i],
+	[
+		"KBWI",
+		/\b(?:KBWI|CLIBWI|baltimore[-/\s]*washington(?:\s+international)?)\b/i,
+	],
+	[
+		"KIAD",
+		/\b(?:KIAD|CLIIAD|dulles(?:\s+international)?(?:\s+airport)?)\b/i,
+	],
+	[
+		"KEWR",
+		/\b(?:KEWR|CLIEWR|newark(?:\s+liberty)?(?:\s+international)?)\b/i,
+	],
+	[
+		"KJFK",
+		/\b(?:KJFK|CLIJFK|john\s+f\.?\s+kennedy|jfk\s+international)\b/i,
+	],
 ];
 
 // Match explicit station-context 4-letter US ICAOs (avoids English words like KEEP/KING/KNOW).
 const CONTEXTUAL_US_ICAO_RE =
 	/(?:\(|station\s+|airport\s+|code\s+|site\s+|location\s+|report\s+for\s+|at\s+)\s*(K[A-Z]{3})(?=\)|\b)/g;
+
+// Match NWS Climate Report parenthesized codes (e.g. "(CLIMIA)" -> "KMIA") so
+// unlisted mismatch stations also fail closed instead of matching city text alone.
+const CONTEXTUAL_CLI_CODE_RE = /\(\s*CLI([A-Z]{3})\s*\)/g;
 
 const MONTH_ABBR: Readonly<Record<string, string>> = Object.freeze({
 	JAN: "01",
@@ -231,6 +256,12 @@ export function extractKalshiRulesPrimaryIcao(
 		const code = match[1];
 		if (code && code !== "KCLI") {
 			matches.add(code);
+		}
+	}
+	for (const match of text.matchAll(CONTEXTUAL_CLI_CODE_RE)) {
+		const iata = match[1];
+		if (iata) {
+			matches.add(`K${iata}`);
 		}
 	}
 	if (matches.size !== 1) return null;
@@ -754,6 +785,7 @@ export function createKalshiWeatherFeed(
 				signal: controller.signal,
 				headers: {
 					accept: "application/json",
+					"user-agent": "cogni-poly-weather-parity/1.0",
 				},
 			});
 			httpStatus = res.status;
@@ -838,6 +870,7 @@ export function createKalshiWeatherFeed(
 				r429,
 				matched_events: matchedEvents,
 				rejected_mismatch_count: rejectedMismatchCount,
+				local_dates: [...entry.laddersByDate.keys()],
 			};
 			if (errorCode !== null) {
 				opts.logger.warn(logFields, "kalshi weather public feed fetch failed");
@@ -916,10 +949,23 @@ export function createKalshiWeatherFeed(
 				req.temperatureMode,
 			);
 			const localDateIso = formatStationLocalDateIso(
-				req.dayStartUtcMs,
+				req.dayStartUtcMs + 6 * 3_600_000,
 				stationIcao,
 			);
 			if (closed || !seriesTicker || !localDateIso) {
+				if (!closed) {
+					opts.logger.warn(
+						{
+							event: EVENT_NAMES.POLY_KALSHI_WEATHER_FEED,
+							phase: "subscribe_rejected",
+							station_icao: stationIcao,
+							temperature_mode: req.temperatureMode,
+							series_ticker: seriesTicker,
+							local_date_iso: localDateIso,
+						},
+						"kalshi weather feed subscription skipped",
+					);
+				}
 				return {
 					localDateIso,
 					seriesTicker,
