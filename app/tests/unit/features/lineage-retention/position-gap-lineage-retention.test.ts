@@ -35,6 +35,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	LINEAGE_RETENTION_FIRST_RUN_DELAY_MS,
+	LINEAGE_RETENTION_INDEX_CACHE_TTL_MS,
 	LINEAGE_RETENTION_POLL_MS,
 	publishRetentionWindowCheck,
 	startPositionGapLineageRetentionJob,
@@ -57,6 +58,7 @@ import {
 	pruneRunsStatement,
 	pruneUnreferencedPositionGapLineage,
 	REQUIRED_RETENTION_INDEXES,
+	RETENTION_JOB_INTER_STATEMENT_PAUSE_MS,
 	RETENTION_STATEMENT_TIMEOUT_MS,
 	RETENTION_TICK_DEADLINE_MS,
 	RUN_BATCH_LIMIT,
@@ -69,9 +71,13 @@ import {
 	SNAPSHOT_BATCH_LIMIT,
 	SNAPSHOTS_PER_TICK,
 	type StoredSampleCursor,
+	sampleHourEdgesStatement,
 	sampleHourPlanStatement,
 	sampleHourRunsStatement,
 	sampleHourSnapshotsStatement,
+	upsertSampleCursorsStatement,
+	WINDOW_WALK_BUDGET_MS,
+	WINDOW_WALK_MAX_WINDOWS_PER_TICK,
 	WINDOW_WALK_REFRESH_MS,
 } from "@/features/lineage-retention";
 import { EVENT_NAMES } from "@/shared/observability/events";
@@ -146,6 +152,26 @@ function fakeStore(options: FakeStoreOptions = {}) {
 		async loadSampleCursors() {
 			loads.count += 1;
 			return [...stored.values()].map((c) => ({ ...c }));
+		},
+		async sampleHourEdges(entries) {
+			calls.push(`sampleHourEdges:${entries.length}`);
+			const edges = new Map<string, string | null>();
+			for (const entry of entries) {
+				const have = snapshotBacklog[entry.billingAccountId] ?? 0;
+				const empty = !(have instanceof Error) && have === 0;
+				edges.set(entry.billingAccountId, empty ? null : `hour-${entry.after}`);
+			}
+			return edges;
+		},
+		async upsertSampleCursors(entries) {
+			calls.push(`upsertSampleCursors:${entries.length}`);
+			for (const entry of entries) {
+				stored.set(entry.billingAccountId, {
+					billingAccountId: entry.billingAccountId,
+					hourCursor: entry.hourCursor ?? "-infinity",
+					resetAtMs: Date.parse(entry.resetAt),
+				});
+			}
 		},
 		async pruneSampleHour(account, after, limit, skipHour = false, resetAt) {
 			calls.push(
@@ -355,7 +381,7 @@ describe("sample hour cursors", () => {
 		const { store, afters } = fakeStore({
 			accounts: ["acct-a"],
 			targets: [],
-			snapshotBacklog: { "acct-a": 120 },
+			snapshotBacklog: { "acct-a": 600 },
 		});
 		let clock = 0;
 		const cursors = newSampleCursors();
@@ -453,9 +479,20 @@ describe("sample hour cursors", () => {
 			hourCursor: "hour-7",
 			resetAtMs: 0,
 		});
-		afters.length = 0;
-		await tickAt(day);
-		expect(afters[0]).toBe("-infinity");
+		const restarted = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotBacklog: { "acct-a": 10 },
+			stored,
+		});
+		await pruneUnreferencedPositionGapLineage({
+			store: restarted.store,
+			mode: "delete",
+			sampleCursors: newSampleCursors(),
+			now: () => day,
+			yieldToEventLoop: noYield,
+		});
+		expect(restarted.afters[0]).toBe("-infinity");
 		// The reset time is stored with the batch, so the next restart counts from it.
 		expect(stored.get("acct-a")?.resetAtMs).toBe(day);
 	});
@@ -685,8 +722,9 @@ describe("pruneUnreferencedPositionGapLineage", () => {
 		// t=0, 8s, 16s batches; t=24s >= 20s deadline.
 		expect(result.hitDeadline).toBe(true);
 		expect(result.runsDeleted).toBe(1_500);
-		// The hour phase ran first (and found nothing); the run pass used the rest of the tick.
-		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(true);
+		// The hour phase probed the account (empty, so pruneSampleHour was skipped); the run pass used the rest of the tick.
+		expect(calls.some((c) => c.startsWith("sampleHourEdges"))).toBe(true);
+		expect(calls.some((c) => c.startsWith("pruneSampleHour"))).toBe(false);
 	});
 
 	it("on a slow database the hour batches still run first and the run pass still gets the tick's last quarter", async () => {
@@ -1360,6 +1398,132 @@ describe("startPositionGapLineageRetentionJob", () => {
 		expect(transactions()).toBe(0);
 	});
 
+	it("batches empty-account probing and cursor upserts, emitting zero writes when unchanged (bug.5382)", async () => {
+		const edgesSql = render(
+			sampleHourEdgesStatement([
+				{ billingAccountId: "a", after: "-infinity" },
+				{ billingAccountId: "b", after: "2026-12-06 00:00:00+00" },
+			]),
+		);
+		expect(edgesSql.sql).toContain("jsonb_to_recordset");
+		expect(edgesSql.sql).toContain("LATERAL");
+		expect(edgesSql.sql).toContain("min(s.created_at)");
+		const upsertSql = render(
+			upsertSampleCursorsStatement([
+				{
+					billingAccountId: "a",
+					hourCursor: null,
+					resetAt: "2026-12-06T00:00:00.000Z",
+				},
+			]),
+		);
+		expect(upsertSql.sql).toContain("jsonb_to_recordset");
+		expect(upsertSql.sql).toContain("IS DISTINCT FROM");
+
+		const accounts = ["e1", "e2", "e3", "e4", "e5", "active"];
+		const { store, calls, stored } = fakeStore({
+			accounts,
+			targets: [],
+			snapshotBacklog: { active: 10 },
+		});
+		let clock = Date.UTC(2026, 11, 10, 0, 0, 0);
+		const cursors = newSampleCursors();
+		const tick = () =>
+			pruneUnreferencedPositionGapLineage({
+				store,
+				mode: "delete",
+				sampleCursors: cursors,
+				now: () => clock,
+				yieldToEventLoop: noYield,
+			});
+
+		// Tick 1: one batched edge probe, pruneSampleHour only for "active", one batched upsert for 5 empty accounts.
+		await tick();
+		expect(calls.filter((c) => c.startsWith("sampleHourEdges"))).toEqual([
+			"sampleHourEdges:6",
+		]);
+		expect(calls.filter((c) => c.startsWith("pruneSampleHour"))).toEqual([
+			"pruneSampleHour:active:50",
+			"pruneSampleHour:active:50",
+		]);
+		expect(calls.filter((c) => c.startsWith("upsertSampleCursors"))).toEqual([
+			"upsertSampleCursors:5",
+		]);
+		expect(stored.size).toBe(6);
+
+		// Tick 2 within 24h: zero cursor writes and zero pruneSampleHour calls (all 6 empty).
+		calls.length = 0;
+		clock += LINEAGE_RETENTION_POLL_MS;
+		await tick();
+		expect(calls.filter((c) => c.startsWith("sampleHourEdges"))).toEqual([
+			"sampleHourEdges:6",
+		]);
+		expect(calls.filter((c) => c.startsWith("pruneSampleHour"))).toEqual([]);
+		expect(calls.filter((c) => c.startsWith("upsertSampleCursors"))).toEqual(
+			[],
+		);
+
+		// Tick 3 after 24h daily reset: one batched upsert across all 6 changed empty accounts.
+		calls.length = 0;
+		clock += SAMPLE_CURSOR_RESET_MS;
+		await tick();
+		expect(calls.filter((c) => c.startsWith("upsertSampleCursors"))).toEqual([
+			"upsertSampleCursors:6",
+		]);
+	});
+
+	it("caps delete-mode windowWalk at 2 windows and 4_000 ms per tick, defaulting core pause to 0 (bug.5382)", async () => {
+		expect(WINDOW_WALK_MAX_WINDOWS_PER_TICK).toBe(2);
+		expect(WINDOW_WALK_BUDGET_MS).toBe(4_000);
+		expect(RETENTION_JOB_INTER_STATEMENT_PAUSE_MS).toBe(300);
+
+		const { store, calls } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotWindows: { "-infinity": "w1", w1: "w2", w2: "w3" },
+		});
+		const walk = newDryRunWalk();
+		const sleeps: number[] = [];
+		const clock = 1_000_000;
+		const first = await pruneUnreferencedPositionGapLineage({
+			store,
+			mode: "delete",
+			windowWalk: walk,
+			now: () => clock,
+			sleep: async (ms) => {
+				sleeps.push(ms);
+			},
+			yieldToEventLoop: noYield,
+		});
+		expect(first.windowWalk?.windows).toBe(2);
+		expect(first.windowWalk?.complete).toBe(false);
+		expect(sleeps).toEqual([]);
+
+		// Budget exhaustion stops the walk even before 2 windows complete.
+		let budgetClock = 2_000_000;
+		const { store: slowStore } = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotWindows: { "-infinity": "w1", w1: "w2" },
+		});
+		const origDry = slowStore.dryRunSnapshots;
+		slowStore.dryRunSnapshots = async (...args) => {
+			budgetClock += WINDOW_WALK_BUDGET_MS;
+			return origDry(...args);
+		};
+		const budgetWalk = newDryRunWalk();
+		const second = await pruneUnreferencedPositionGapLineage({
+			store: slowStore,
+			mode: "delete",
+			windowWalk: budgetWalk,
+			now: () => budgetClock,
+			yieldToEventLoop: noYield,
+		});
+		expect(second.windowWalk?.windows).toBe(1);
+		expect(second.windowWalk?.complete).toBe(false);
+		expect(calls.some((c) => c.startsWith("dryRunSnapshots"))).toBe(true);
+	});
+
 	it("keeps ticking after a failed tick", async () => {
 		let transactions = 0;
 		const db = {
@@ -1380,5 +1544,230 @@ describe("startPositionGapLineageRetentionJob", () => {
 		await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
 		expect(transactions).toBeGreaterThan(before);
 		stop();
+	});
+
+	it("caches verified empty missingIndexes for 1 h, never caches missing, wires 300 ms pause, and invalidates on failures/throws (bug.5382)", async () => {
+		let clock = 10_000;
+		let missingResult: string[] = [];
+		let missingCalls = 0;
+		let failTarget = false;
+		let failWindow = false;
+		let failCurrentDb = false;
+		const sleeps: number[] = [];
+		const base = fakeStore({
+			accounts: ["acct-a"],
+			targets: [],
+			snapshotWindows: {},
+		});
+		const injectableStore: LineageRetentionStore = {
+			...base.store,
+			async missingIndexes() {
+				missingCalls += 1;
+				return missingResult;
+			},
+			async runTargets() {
+				if (failTarget) {
+					throw Object.assign(new Error("boom"), { code: "57014" });
+				}
+				return [];
+			},
+			async dryRunSnapshots(...args) {
+				if (failWindow) {
+					throw Object.assign(new Error("walk timeout"), { code: "57014" });
+				}
+				return base.store.dryRunSnapshots(...args);
+			},
+			async currentDatabase() {
+				if (failCurrentDb) throw new Error("db_down");
+				return "poly";
+			},
+		};
+		const { logger } = fakeLogger();
+		const stop = startPositionGapLineageRetentionJob({
+			db: {} as Database,
+			logger,
+			mode: "delete",
+			store: injectableStore,
+			now: () => clock,
+			sleep: async (ms) => {
+				sleeps.push(ms);
+			},
+		});
+
+		try {
+			// Tick 1: verifies indexes and caches empty result; wires 300 ms inter-statement pause.
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_FIRST_RUN_DELAY_MS);
+			expect(missingCalls).toBe(1);
+			expect(sleeps.length).toBeGreaterThan(0);
+			expect(sleeps.every((ms) => ms === 300)).toBe(true);
+
+			// Tick 2 within 1 h: reuses cache.
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(1);
+
+			// After 1 h TTL: re-queries missingIndexes.
+			clock += LINEAGE_RETENTION_INDEX_CACHE_TTL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(2);
+
+			// result.failures > 0 invalidates cache.
+			failTarget = true;
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			failTarget = false;
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(3);
+
+			// Non-empty missingIndexes is never cached (expire cache first after tick 5 re-armed it).
+			missingResult = ["poly_copy_trade_fills_input_snapshot_idx"];
+			clock += LINEAGE_RETENTION_INDEX_CACHE_TTL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(4);
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(5);
+			missingResult = [];
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(6);
+
+			// windowWalk.failedUnits > 0 invalidates cache (isolate from 24h TTL expiry).
+			failWindow = true;
+			clock += WINDOW_WALK_REFRESH_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			// First tick after 24h refreshes index cache (call #7) and records 2 consecutive window failures.
+			expect(missingCalls).toBe(7);
+			// Second tick (5 min later, inside 1h TTL) hits 3rd consecutive failure -> failedUnits = 1 -> invalidates cache.
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(7);
+			failWindow = false;
+			clock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(missingCalls).toBe(8);
+		} finally {
+			stop();
+		}
+
+		// Thrown error in window_check_gauges catch invalidates cache (inside 1h TTL).
+		let gaugeMissingCalls = 0;
+		let gaugeClock = 10_000;
+		failCurrentDb = true;
+		const gaugeStore: LineageRetentionStore = {
+			...injectableStore,
+			async missingIndexes() {
+				gaugeMissingCalls += 1;
+				return [];
+			},
+		};
+		const stopGauge = startPositionGapLineageRetentionJob({
+			db: {} as Database,
+			logger,
+			mode: "delete",
+			store: gaugeStore,
+			now: () => gaugeClock,
+			sleep: async () => undefined,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_FIRST_RUN_DELAY_MS);
+			expect(gaugeMissingCalls).toBe(1);
+			failCurrentDb = false;
+			gaugeClock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(gaugeMissingCalls).toBe(2);
+		} finally {
+			stopGauge();
+		}
+
+		// dryRun.failedUnits > 0 invalidates cache.
+		let dryMissingCalls = 0;
+		let dryClock = 10_000;
+		let failDry = true;
+		const dryBase = fakeStore({ accounts: ["acct-a"], targets: [] });
+		const dryStore: LineageRetentionStore = {
+			...dryBase.store,
+			async missingIndexes() {
+				dryMissingCalls += 1;
+				return [];
+			},
+			async dryRunSnapshots(...args) {
+				if (failDry) {
+					throw Object.assign(new Error("dry timeout"), { code: "57014" });
+				}
+				return dryBase.store.dryRunSnapshots(...args);
+			},
+		};
+		const stopDry = startPositionGapLineageRetentionJob({
+			db: {} as Database,
+			logger,
+			mode: "dry_run",
+			store: dryStore,
+			now: () => dryClock,
+			sleep: async () => undefined,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_FIRST_RUN_DELAY_MS);
+			expect(dryMissingCalls).toBe(1);
+			dryClock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			// Second tick hits 3rd consecutive failure -> dryRun.failedUnits === 1 -> invalidates cache.
+			expect(dryMissingCalls).toBe(1);
+			failDry = false;
+			dryClock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(dryMissingCalls).toBe(2);
+		} finally {
+			stopDry();
+		}
+
+		// Outer tick catch (e.g., thrown logger error) invalidates cache.
+		let outerMissingCalls = 0;
+		let outerClock = 10_000;
+		let throwLog = false;
+		const outerBase = fakeStore({ accounts: [], targets: [] });
+		const outerStore: LineageRetentionStore = {
+			...outerBase.store,
+			async missingIndexes() {
+				outerMissingCalls += 1;
+				return [];
+			},
+		};
+		const outerLogger: LoggerPort = {
+			debug: () => undefined,
+			error: () => undefined,
+			warn: () => undefined,
+			info: (obj) => {
+				if (
+					throwLog &&
+					(obj as { event?: string }).event === "poly.db_retention.pruned"
+				) {
+					throw new Error("logger_boom");
+				}
+			},
+			child: () => outerLogger,
+		};
+		const stopOuter = startPositionGapLineageRetentionJob({
+			db: {} as Database,
+			logger: outerLogger,
+			mode: "delete",
+			store: outerStore,
+			now: () => outerClock,
+			sleep: async () => undefined,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_FIRST_RUN_DELAY_MS);
+			expect(outerMissingCalls).toBe(1);
+			throwLog = true;
+			outerClock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			throwLog = false;
+			outerClock += LINEAGE_RETENTION_POLL_MS;
+			await vi.advanceTimersByTimeAsync(LINEAGE_RETENTION_POLL_MS);
+			expect(outerMissingCalls).toBe(2);
+		} finally {
+			stopOuter();
+		}
 	});
 });

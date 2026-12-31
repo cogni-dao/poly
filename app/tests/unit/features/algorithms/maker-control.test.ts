@@ -2148,7 +2148,15 @@ describe("leader maker control runtime", () => {
 			executor: async () => ({}) as never,
 		});
 		try {
+			const { MAKER_HEARTBEAT_INTERVAL_MS } = await import(
+				"@cogni/poly-node-contracts"
+			);
+			expect(MAKER_HEARTBEAT_INTERVAL_MS).toBe(10_000);
 			await vi.advanceTimersByTimeAsync(0);
+			expect(
+				observations.filter((o) => o.stopStatus === "ENABLED"),
+			).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(5000);
 			expect(
 				observations.filter((o) => o.stopStatus === "ENABLED"),
 			).toHaveLength(1);
@@ -5567,7 +5575,7 @@ describe("active-session control-read liveness grace (bug.5164)", () => {
 				items: [],
 				digest: "digest-a",
 			});
-			await vi.advanceTimersByTimeAsync(10_000);
+			await vi.advanceTimersByTimeAsync(15_000);
 			mode = "fail";
 			await vi.advanceTimersByTimeAsync(40_000);
 			mode = "ok";

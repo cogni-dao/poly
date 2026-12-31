@@ -426,7 +426,7 @@ export const PolyAlgorithmSlateSchema = z.object({
 });
 export type PolyAlgorithmSlate = z.infer<typeof PolyAlgorithmSlateSchema>;
 
-export const MAKER_HEARTBEAT_INTERVAL_MS = 5_000;
+export const MAKER_HEARTBEAT_INTERVAL_MS = 10_000;
 export const MAKER_OBSERVATION_TTL_MS = 30_000;
 
 export const polyAccountReadAlgorithmsOperation = defineAccountReadOperation({

@@ -28,6 +28,7 @@ import { getContainer } from "@/bootstrap/container";
 import { getGovernanceConfig, getNodeId } from "@/shared/config";
 import { schedules } from "@/shared/db/schema";
 import { serverEnv } from "@/shared/env/server-env";
+import { runAsCaller } from "@/shared/observability/pool-caller";
 
 const GOVERNANCE_GRANT_SCOPES = ["graph:execute:sandbox:openclaw"] as const;
 
@@ -58,6 +59,7 @@ export interface GovernanceScheduleSyncSummary {
  * 3. Calls syncGovernanceSchedules with repo-spec config
  */
 export async function runGovernanceSchedulesSyncJob(): Promise<GovernanceScheduleSyncSummary> {
+  return runAsCaller("governance-schedule-sync", async () => {
   const container = getContainer();
   const { log } = container;
 
@@ -221,4 +223,5 @@ export async function runGovernanceSchedulesSyncJob(): Promise<GovernanceSchedul
     skipped: result.skipped.length,
     paused: result.paused.length,
   };
+  });
 }

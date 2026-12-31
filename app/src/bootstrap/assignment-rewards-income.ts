@@ -28,6 +28,8 @@ import type { AttributedRewardsIncomeResult } from "@/adapters/server/db/wallet-
 import type { AssignmentRiskReaderDeps } from "@/features/assignment-guards";
 
 export const REWARDS_INCOME_WARN_INTERVAL_MS = 10 * 60_000;
+export const REWARDS_INCOME_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 16;
 
 export type ReadAttributedRewardsIncomeFn = (
 	sql: Sql,
@@ -41,10 +43,13 @@ export type ReadAttributedRewardsIncomeFn = (
 ) => Promise<AttributedRewardsIncomeResult>;
 
 export interface CreateAssignmentRewardsIncomeDepsInput {
-	readonly sql: Sql;
+	/** Resolved per uncached read so `bug.5200` `service_read` recycles hit fresh `stableClient`. */
+	readonly getSql: () => Sql;
 	readonly billingAccountId: string;
 	readonly walletAddress: string;
 	readonly logger: Pick<LoggerPort, "warn">;
+	/** Test seam: defaults to `REWARDS_INCOME_CACHE_TTL_MS`. */
+	readonly cacheTtlMs?: number;
 	/** Test seam: defaults to lazy import of `readAttributedRewardsIncome`. */
 	readonly readAttributed?: ReadAttributedRewardsIncomeFn;
 	/** Test seam: defaults to `Date.now`. */
@@ -60,6 +65,18 @@ export function createAssignmentRewardsIncomeDeps(
 	input: CreateAssignmentRewardsIncomeDepsInput,
 ): AssignmentRewardsIncomeGuardDeps {
 	const now = input.now ?? Date.now;
+	const cacheTtlMs = input.cacheTtlMs ?? REWARDS_INCOME_CACHE_TTL_MS;
+	const cache = new Map<
+		string,
+		{
+			readonly expiresAtMs: number;
+			readonly value: {
+				readonly totalUsd: number;
+				readonly nightUsd: number;
+				readonly complete: true;
+			};
+		}
+	>();
 	let lastWarnMs: number | null = null;
 
 	return {
@@ -70,22 +87,43 @@ export function createAssignmentRewardsIncomeDeps(
 			since,
 			night_since,
 		}) => {
+			const normalizedWallet = wallet_address.toLowerCase();
+			const cacheKey = `${algorithm_id}\0${normalizedWallet}\0${since.getTime()}\0${night_since.getTime()}`;
+			const nowMs = now();
+			const cached = cache.get(cacheKey);
+			if (cached && nowMs < cached.expiresAtMs) {
+				return cached.value;
+			}
 			const readFn =
 				input.readAttributed ??
 				(await import("@/adapters/server/db/wallet-rewards-payouts"))
 					.readAttributedRewardsIncome;
-			const income = await readFn(input.sql, {
+			const income = await readFn(input.getSql(), {
 				billingAccountId: input.billingAccountId,
-				walletAddress: wallet_address,
+				walletAddress: normalizedWallet,
 				algorithmId: algorithm_id,
 				since,
 				nightSince: night_since,
 			});
-			return {
+			const value = {
 				totalUsd: income.totalUsd,
 				nightUsd: income.nightUsd,
-				complete: true,
+				complete: true as const,
 			};
+			if (cache.size >= MAX_CACHE_ENTRIES) {
+				for (const [k, entry] of cache) {
+					if (nowMs >= entry.expiresAtMs) cache.delete(k);
+				}
+				if (cache.size >= MAX_CACHE_ENTRIES) {
+					const oldestKey = cache.keys().next().value;
+					if (oldestKey !== undefined) cache.delete(oldestKey);
+				}
+			}
+			cache.set(cacheKey, {
+				expiresAtMs: now() + cacheTtlMs,
+				value,
+			});
+			return value;
 		},
 		onRewardsIncomeError: (error) => {
 			const nowMs = now();

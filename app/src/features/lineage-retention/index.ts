@@ -11,6 +11,7 @@
  */
 
 export {
+	type AdvanceDryRunWalkOptions,
 	advanceDryRunWalk,
 	DRY_RUN_MIN_WINDOW_ROWS,
 	DRY_RUN_REFRESH_MS,

@@ -15,6 +15,7 @@ import type { LoggerPort } from "@cogni/poly-market-provider";
 import {
 	METAR_LOCK_ALGORITHM_ID,
 	type MetarLockControlPolicy,
+	PolyAlgorithmSlateSchema,
 } from "@cogni/poly-node-contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -2242,6 +2243,108 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			});
 		} finally {
 			await control.stop();
+		}
+	});
+
+	it("strips changedAt from slateDigest so unchanged polls emit zero writes (bug.5382)", async () => {
+		let slateWrites = 0;
+		const writtenSlates: Array<Record<string, unknown>> = [];
+		const db = {
+			execute: vi.fn(async (query: unknown) => {
+				const text = JSON.stringify(query);
+				if (text.includes("with target as")) {
+					slateWrites += 1;
+					writtenSlates.push({ text });
+					return [{ row_exists: true, updated: true }];
+				}
+				return [];
+			}),
+		} as unknown as Database;
+		const readDb = {
+			$client: async () => [
+				{
+					billing_account_id: "acct-1",
+					environment: "preview",
+					algorithm_id: METAR_LOCK_ALGORITHM_ID,
+					desired_enabled: 1,
+					revision: 1,
+					enabled_revision: 1,
+					config: makePolicy(),
+					risk_start: new Date(BASE_NOW_MS - 10_000),
+					updated_at: new Date(BASE_NOW_MS),
+				},
+			],
+		} as unknown as Database;
+		const baseSlate = {
+			counts: { candidates: 2, eligible: 2, prepared: 0, active: 1 },
+			items: [],
+		};
+		let report:
+			| ((s: ReturnType<typeof PolyAlgorithmSlateSchema.parse>) => void)
+			| undefined;
+		const handle = startMetarLockControlRuntime({
+			db,
+			readDb,
+			environment: "preview",
+			leaderEpoch: 1,
+			buildSha: IMPL_REV,
+			current: () => true,
+			ledger: {} as never,
+			recoveryModes: async () => ["paper"],
+			inferRealizedFillSource: () => "paper_order_receipt",
+			supportsTradeLookup: () => false,
+			supportsSimulatorLost: () => true,
+			executor: async () => ({
+				cancelOrderWithOutcome: async () => ({ status: "canceled" as const }),
+				getOrder: async () => ({ status: "not_found" as const }),
+			}),
+			bootLane: async (_control, helpers) => {
+				report = helpers.reportSlate;
+				return { stop: async () => {} };
+			},
+			emit: vi.fn(),
+			intervalMs: 600_000,
+			now: () => BASE_NOW_MS,
+		});
+		try {
+			await vi.waitFor(() => {
+				expect(report).toBeDefined();
+			});
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					...baseSlate,
+					changedAt: new Date(BASE_NOW_MS).toISOString(),
+				}),
+			);
+			await vi.waitFor(() => {
+				expect(slateWrites).toBe(1);
+			});
+
+			// Identical slate content with a later changedAt must emit 0 additional writes.
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					...baseSlate,
+					changedAt: new Date(BASE_NOW_MS + 60_000).toISOString(),
+				}),
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			expect(slateWrites).toBe(1);
+
+			// Real content change writes once with the updated changedAt.
+			const changedIso = new Date(BASE_NOW_MS + 120_000).toISOString();
+			report?.(
+				PolyAlgorithmSlateSchema.parse({
+					counts: { candidates: 3, eligible: 2, prepared: 0, active: 1 },
+					items: [],
+					changedAt: changedIso,
+				}),
+			);
+			await vi.waitFor(() => {
+				expect(slateWrites).toBe(2);
+			});
+			expect(writtenSlates.at(-1)?.text).toContain(changedIso);
+		} finally {
+			await handle.stop();
 		}
 	});
 });

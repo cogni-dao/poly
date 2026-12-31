@@ -19,6 +19,8 @@ import {
   makeWrapPublicRoute,
   type WrapPublicRouteDeps,
 } from "@/bootstrap/http/wrapPublicRoute";
+import { wrapRouteHandlerWithLogging } from "@/bootstrap/http/wrapRouteHandlerWithLogging";
+import { currentCaller } from "@/shared/observability/pool-caller";
 
 // Mock container to avoid env validation issues
 vi.mock("@/bootstrap/container", () => ({
@@ -235,6 +237,61 @@ describe("makeWrapPublicRoute - Rate Limit Bypass", () => {
       expect(response.headers.get("Cache-Control")).toBe(
         "public, max-age=120, stale-while-revalidate=600"
       );
+    });
+  });
+
+  describe("pool caller propagation (bug.5382)", () => {
+    it("tags wrapPublicRoute handlers with http:<routeId> and resets afterwards", async () => {
+      const wrapPublicRoute = makeWrapPublicRoute({
+        rateLimitBypass: {
+          enabled: true,
+          headerName: "x-stack-test",
+          headerValue: "1",
+        },
+        rateLimiter: limiter,
+        DEPLOY_ENVIRONMENT: "test",
+      });
+      let seen = "";
+      const wrapped = wrapPublicRoute(
+        { routeId: "public.treasury.snapshot" },
+        async () => {
+          seen = currentCaller();
+          return NextResponse.json({ ok: true });
+        }
+      );
+
+      expect(currentCaller()).toBe("unlabeled");
+      await wrapped(createRequest({ "x-stack-test": "1" }));
+      expect(seen).toBe("http:public.treasury.snapshot");
+      expect(currentCaller()).toBe("unlabeled");
+    });
+
+    it("tags both getSessionUser and handler in wrapRouteHandlerWithLogging", async () => {
+      let authCaller = "";
+      let handlerCaller = "";
+      const wrapped = wrapRouteHandlerWithLogging(
+        {
+          routeId: "graphs.run.internal",
+          auth: {
+            mode: "required",
+            getSessionUser: async () => {
+              authCaller = currentCaller();
+              return { id: "user-1" } as never;
+            },
+          },
+        },
+        async () => {
+          handlerCaller = currentCaller();
+          return NextResponse.json({ ok: true });
+        }
+      );
+
+      expect(currentCaller()).toBe("unlabeled");
+      const res = await wrapped(createRequest());
+      expect(res.status).toBe(200);
+      expect(authCaller).toBe("http:graphs.run.internal");
+      expect(handlerCaller).toBe("http:graphs.run.internal");
+      expect(currentCaller()).toBe("unlabeled");
     });
   });
 });

@@ -127,6 +127,11 @@ export const DRY_RUN_STALLED_TICK_DEADLINE_MS = 30_000;
 export const BACKLOG_WINDOW_DAYS = 7;
 /** The delete-mode window-check walk restarts at most once per this interval, from its start. */
 export const WINDOW_WALK_REFRESH_MS = 24 * 60 * 60 * 1000;
+/** Delete-mode window-check cap per tick (bug.5382): 2 windows / 4 s budget. */
+export const WINDOW_WALK_MAX_WINDOWS_PER_TICK = 2;
+export const WINDOW_WALK_BUDGET_MS = 4_000;
+/** Default inter-statement pause wired by the scheduled retention job (bug.5382). */
+export const RETENTION_JOB_INTER_STATEMENT_PAUSE_MS = 300;
 const BEGINNING = WALK_BEGINNING;
 const END = WALK_END;
 
@@ -307,6 +312,59 @@ export function sampleHourEdgeStatement(
     WHERE s.billing_account_id = ${billingAccountId}
       AND s.created_at > ${after}::timestamptz
       AND s.created_at < ${cutoff}`;
+}
+
+export interface SampleHourEdgeInput {
+	billingAccountId: string;
+	after: string;
+}
+
+export interface SampleCursorUpsert {
+	billingAccountId: string;
+	hourCursor: string | null;
+	resetAt: string;
+}
+
+/** Batch probe for the oldest aged snapshot hour per account after its cursor (bug.5382). */
+export function sampleHourEdgesStatement(
+	entries: ReadonlyArray<SampleHourEdgeInput>,
+): SQL {
+	const payload = JSON.stringify(
+		entries.map((entry) => ({
+			billing_account_id: entry.billingAccountId,
+			after: entry.after,
+		})),
+	);
+	return sql`SELECT v.billing_account_id AS account,
+      (date_trunc('hour', e.min_created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::text AS hour_start
+    FROM jsonb_to_recordset(${payload}::jsonb) AS v(billing_account_id text, after timestamptz)
+    CROSS JOIN LATERAL (
+      SELECT min(s.created_at) AS min_created_at
+      FROM poly_algorithm_input_snapshots s
+      WHERE s.billing_account_id = v.billing_account_id
+        AND s.created_at > v.after
+        AND s.created_at < ${cutoff}
+    ) e`;
+}
+
+/** Batch upsert for changed sample hour cursors; unchanged rows emit zero updates (bug.5382). */
+export function upsertSampleCursorsStatement(
+	entries: ReadonlyArray<SampleCursorUpsert>,
+): SQL {
+	const payload = JSON.stringify(
+		entries.map((entry) => ({
+			billing_account_id: entry.billingAccountId,
+			hour_cursor: entry.hourCursor,
+			reset_at: entry.resetAt,
+		})),
+	);
+	return sql`INSERT INTO poly_retention_hour_cursors AS c
+      (billing_account_id, hour_cursor, reset_at, updated_at)
+    SELECT v.billing_account_id, v.hour_cursor, v.reset_at, now()
+    FROM jsonb_to_recordset(${payload}::jsonb) AS v(billing_account_id text, hour_cursor timestamptz, reset_at timestamptz)
+    ON CONFLICT (billing_account_id) DO UPDATE
+    SET hour_cursor = EXCLUDED.hour_cursor, reset_at = EXCLUDED.reset_at, updated_at = now()
+    WHERE (c.hour_cursor, c.reset_at) IS DISTINCT FROM (EXCLUDED.hour_cursor, EXCLUDED.reset_at)`;
 }
 
 /** Every stored per-account hour cursor (bug.5125); one small read when the job starts. */
@@ -703,6 +761,14 @@ export interface LineageRetentionStore extends DryRunStore {
 	pruneRuns(target: RunTarget, limit: number): Promise<number>;
 	/** Every stored per-account hour cursor, read once when the delete job starts. */
 	loadSampleCursors(): Promise<StoredSampleCursor[]>;
+	/** Batch-probe each account's oldest aged snapshot hour after its cursor (bug.5382). */
+	sampleHourEdges(
+		entries: ReadonlyArray<SampleHourEdgeInput>,
+	): Promise<Map<string, string | null>>;
+	/** Batch-upsert changed sample hour cursors (empty-account daily resets, bug.5382). */
+	upsertSampleCursors(
+		entries: ReadonlyArray<SampleCursorUpsert>,
+	): Promise<void>;
 	/**
 	 * One replay-sample hour batch for an account: the UTC hour of the oldest aged snapshot
 	 * after `after`, its runs and its deletable snapshots, in one transaction. `done` means
@@ -785,6 +851,24 @@ export function createLineageRetentionStore(
 						: String(r.hour_cursor),
 				resetAtMs: Number(r.reset_at_ms),
 			}));
+		},
+		async sampleHourEdges(entries) {
+			const edges = new Map<string, string | null>();
+			if (entries.length === 0) return edges;
+			const rows = await run(sampleHourEdgesStatement(entries));
+			for (const r of rows) {
+				edges.set(
+					String(r.account),
+					r.hour_start === null || r.hour_start === undefined
+						? null
+						: String(r.hour_start),
+				);
+			}
+			return edges;
+		},
+		async upsertSampleCursors(entries) {
+			if (entries.length === 0) return;
+			await run(upsertSampleCursorsStatement(entries));
 		},
 		async pruneSampleHour(
 			billingAccountId,
@@ -1022,6 +1106,8 @@ export interface SampleCursors {
 	failures: Map<string, number>;
 	/** When each account's cursor last reset (`reset_at`). */
 	resetAtMs: Map<string, number>;
+	/** Last persisted `(hourCursor, resetAtIso)` per account to avoid redundant cursor writes (bug.5382). */
+	persisted: Map<string, { hourCursor: string; resetAtIso: string }>;
 	/** False until the stored cursors are read; the first delete tick reads them once. */
 	loaded: boolean;
 }
@@ -1034,6 +1120,7 @@ export function newSampleCursors(): SampleCursors {
 		positions: new Map(),
 		failures: new Map(),
 		resetAtMs: new Map(),
+		persisted: new Map(),
 		loaded: false,
 	};
 }
@@ -1045,6 +1132,10 @@ export interface LineageRetentionDeps {
 	now?: () => number;
 	/** Injectable for tests; the default yields one macrotask. */
 	yieldToEventLoop?: () => Promise<void>;
+	/** Injectable timer seam for inter-statement pacing (tests). */
+	sleep?: (ms: number) => Promise<void>;
+	/** Inter-statement pause in ms between consecutive DB statements (default 0 in core). */
+	interStatementPauseMs?: number;
 	deadlineMs?: number;
 	/** Delete mode only: per-account hour cursors the job keeps across ticks. */
 	sampleCursors?: SampleCursors;
@@ -1055,12 +1146,23 @@ export interface LineageRetentionDeps {
 	 * runs no window check.
 	 */
 	windowWalk?: DryRunWalk;
+	/** Delete mode only: max window-check windows per tick (default 2). */
+	windowWalkMaxWindows?: number;
+	/** Delete mode only: max wall-clock ms for window-check per tick (default 4_000). */
+	windowWalkBudgetMs?: number;
 	runsPerTick?: number;
 	snapshotsPerTick?: number;
 }
 
 function defaultYield(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve));
+}
+
+function defaultSleep(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		timer.unref?.();
+	});
 }
 
 /** Postgres error code when present (drizzle wraps the driver error in `cause`), else the error name. */
@@ -1090,6 +1192,8 @@ export async function pruneUnreferencedPositionGapLineage(
 ): Promise<LineageRetentionResult> {
 	const now = deps.now ?? Date.now;
 	const yieldToEventLoop = deps.yieldToEventLoop ?? defaultYield;
+	const pauseMs = deps.interStatementPauseMs ?? 0;
+	const sleep = deps.sleep ?? defaultSleep;
 	const deadlineMs =
 		deps.deadlineMs ??
 		(deps.mode === "dry_run"
@@ -1128,6 +1232,15 @@ export async function pruneUnreferencedPositionGapLineage(
 		result.hitDeadline = true;
 		return true;
 	};
+	let ranStatement = false;
+	const pauseBeforeNext = async (stopped: () => boolean): Promise<boolean> => {
+		if (ranStatement && pauseMs > 0) {
+			await sleep(pauseMs);
+			if (stopped()) return false;
+		}
+		ranStatement = true;
+		return true;
+	};
 	/** Run one unit; false means the unit must be dropped for this tick. */
 	async function unit<T>(
 		work: () => Promise<T>,
@@ -1160,6 +1273,7 @@ export async function pruneUnreferencedPositionGapLineage(
 			resetDryRunWalk(walk);
 		}
 		const missing = await deps.store.missingIndexes();
+		ranStatement = true;
 		if (missing.length > 0) {
 			result.skippedMissingIndexes = missing;
 			return result;
@@ -1177,7 +1291,10 @@ export async function pruneUnreferencedPositionGapLineage(
 			}
 			result.phaseMs.discovery = now() - discoveryStart;
 			const windowsBefore = walk.windows;
-			await advanceDryRunWalk(deps.store, walk, pastDeadline);
+			await advanceDryRunWalk(deps.store, walk, pastDeadline, {
+				interStatementPauseMs: pauseMs,
+				sleep,
+			});
 			// A tick that finished no window (and the walk is not done) falls back to the short deadline.
 			walk.stalled = walk.windows === windowsBefore && !isWalkDone(walk);
 			await unit(
@@ -1211,10 +1328,15 @@ export async function pruneUnreferencedPositionGapLineage(
 				() => deps.store.loadSampleCursors(),
 				(stored) => {
 					for (const c of stored) {
+						const resetAtIso = new Date(c.resetAtMs).toISOString();
 						if (c.hourCursor !== BEGINNING) {
 							cursors.positions.set(c.billingAccountId, c.hourCursor);
 						}
 						cursors.resetAtMs.set(c.billingAccountId, c.resetAtMs);
+						cursors.persisted.set(c.billingAccountId, {
+							hourCursor: c.hourCursor,
+							resetAtIso,
+						});
 					}
 					cursors.loaded = true;
 				},
@@ -1230,7 +1352,79 @@ export async function pruneUnreferencedPositionGapLineage(
 			cursors.resetAtMs.set(account, now());
 		}
 		let snapshotsLeft = deps.snapshotsPerTick ?? SNAPSHOTS_PER_TICK;
-		let activeAccounts = cursors.loaded ? accounts : [];
+		let activeAccounts: string[] = [];
+		if (
+			cursors.loaded &&
+			accounts.length > 0 &&
+			!hourPhaseOver() &&
+			!pastDeadline()
+		) {
+			if (await pauseBeforeNext(() => hourPhaseOver() || pastDeadline())) {
+				const probeEntries: SampleHourEdgeInput[] = accounts.map((account) => ({
+					billingAccountId: account,
+					after: cursors.positions.get(account) ?? BEGINNING,
+				}));
+				let edges: Map<string, string | null> | null = null;
+				const probeStart = now();
+				const probed = await unit(
+					() => deps.store.sampleHourEdges(probeEntries),
+					(value) => {
+						edges = value;
+					},
+				);
+				result.phaseMs.snapshots += now() - probeStart;
+				result.snapshotStatements += 1;
+				if (probed && edges !== null) {
+					const foundEdges = edges as Map<string, string | null>;
+					const cursorsToUpsert: SampleCursorUpsert[] = [];
+					for (const account of accounts) {
+						const hourStart = foundEdges.get(account) ?? null;
+						if (hourStart !== null) {
+							activeAccounts.push(account);
+							continue;
+						}
+						const desiredCursor = cursors.positions.get(account) ?? BEGINNING;
+						const desiredResetAtIso = new Date(
+							cursors.resetAtMs.get(account) ?? now(),
+						).toISOString();
+						const prev = cursors.persisted.get(account);
+						if (
+							!prev ||
+							prev.hourCursor !== desiredCursor ||
+							prev.resetAtIso !== desiredResetAtIso
+						) {
+							cursorsToUpsert.push({
+								billingAccountId: account,
+								hourCursor: desiredCursor === BEGINNING ? null : desiredCursor,
+								resetAt: desiredResetAtIso,
+							});
+						}
+					}
+					if (
+						cursorsToUpsert.length > 0 &&
+						!hourPhaseOver() &&
+						!pastDeadline() &&
+						(await pauseBeforeNext(() => hourPhaseOver() || pastDeadline()))
+					) {
+						const upsertStart = now();
+						const upserted = await unit(
+							() => deps.store.upsertSampleCursors(cursorsToUpsert),
+							() => undefined,
+						);
+						result.phaseMs.snapshots += now() - upsertStart;
+						result.snapshotStatements += 1;
+						if (upserted) {
+							for (const entry of cursorsToUpsert) {
+								cursors.persisted.set(entry.billingAccountId, {
+									hourCursor: entry.hourCursor ?? BEGINNING,
+									resetAtIso: entry.resetAt,
+								});
+							}
+						}
+					}
+				}
+			}
+		}
 		while (
 			snapshotsLeft > 0 &&
 			activeAccounts.length > 0 &&
@@ -1240,6 +1434,9 @@ export async function pruneUnreferencedPositionGapLineage(
 			const next: string[] = [];
 			for (const account of activeAccounts) {
 				if (snapshotsLeft <= 0 || hourPhaseOver() || pastDeadline()) break;
+				if (!(await pauseBeforeNext(() => hourPhaseOver() || pastDeadline()))) {
+					break;
+				}
 				const limit = Math.min(SNAPSHOT_BATCH_LIMIT, snapshotsLeft);
 				const after = cursors.positions.get(account) ?? BEGINNING;
 				// An hour that failed three times in a row is skipped, so it cannot starve the account.
@@ -1273,6 +1470,10 @@ export async function pruneUnreferencedPositionGapLineage(
 					);
 					continue;
 				}
+				cursors.persisted.set(account, {
+					hourCursor: got === null ? after : got.nextAfter,
+					resetAtIso: resetAt,
+				});
 				cursors.failures.delete(account);
 				if (skipHour) result.sampleHoursSkipped += 1;
 				if (got === null || got.hourStart === null) continue;
@@ -1294,7 +1495,10 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 		// Runs with no snapshot: the small leftover pass, with whatever time is left.
 		const targetStart = now();
-		const targets = pastDeadline() ? [] : await deps.store.runTargets();
+		const targets =
+			!pastDeadline() && (await pauseBeforeNext(pastDeadline))
+				? await deps.store.runTargets()
+				: [];
 		result.phaseMs.discovery += now() - targetStart;
 		result.targetsSeen = targets.length;
 
@@ -1304,6 +1508,7 @@ export async function pruneUnreferencedPositionGapLineage(
 			const next: RunTarget[] = [];
 			for (const target of activeTargets) {
 				if (runsLeft <= 0 || pastDeadline()) break;
+				if (!(await pauseBeforeNext(pastDeadline))) break;
 				const limit = Math.min(RUN_BATCH_LIMIT, runsLeft);
 				let deleted = 0;
 				const stmtStart = now();
@@ -1328,9 +1533,14 @@ export async function pruneUnreferencedPositionGapLineage(
 		}
 
 		// Window check (task.1791071055): the rest of the deadline advances a resumable walk over
-		// every account's snapshots. It never sets `hitDeadline`, which reports the delete work.
-		// Every walk statement checks this first, so none starts past the deadline.
-		const walkOver = () => now() - startedAt >= deadlineMs;
+		// every account's snapshots, capped per tick in delete mode (bug.5382). It never sets
+		// `hitDeadline`, which reports the delete work.
+		const walkMaxWindows =
+			deps.windowWalkMaxWindows ?? WINDOW_WALK_MAX_WINDOWS_PER_TICK;
+		const walkBudgetMs = deps.windowWalkBudgetMs ?? WINDOW_WALK_BUDGET_MS;
+		const walkStartedAt = now();
+		const walkOver = () =>
+			now() - startedAt >= deadlineMs || now() - walkStartedAt >= walkBudgetMs;
 		const ww = deps.windowWalk;
 		if (ww && !walkOver()) {
 			if (
@@ -1341,12 +1551,23 @@ export async function pruneUnreferencedPositionGapLineage(
 				resetDryRunWalk(ww);
 			}
 			if (ww.completedAtMs === null) {
+				let ready = true;
 				if (ww.units === null) {
-					// Snapshot units only: the backlog count needs no run windows.
-					const frozen = await deps.store.walkCutoff();
-					startDryRunWalk(ww, [], accounts, now(), frozen);
+					if (await pauseBeforeNext(walkOver)) {
+						// Snapshot units only: the backlog count needs no run windows.
+						const frozen = await deps.store.walkCutoff();
+						startDryRunWalk(ww, [], accounts, now(), frozen);
+					} else {
+						ready = false;
+					}
 				}
-				await advanceDryRunWalk(deps.store, ww, walkOver);
+				if (ready && !walkOver() && (await pauseBeforeNext(walkOver))) {
+					await advanceDryRunWalk(deps.store, ww, walkOver, {
+						maxWindows: walkMaxWindows,
+						interStatementPauseMs: pauseMs,
+						sleep,
+					});
+				}
 				if (isWalkDone(ww)) {
 					ww.completedAtMs = now();
 					result.windowWalkCompletedAtMs = ww.completedAtMs;

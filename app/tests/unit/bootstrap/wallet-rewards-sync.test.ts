@@ -61,12 +61,12 @@ function row(over: Partial<PolymarketActivityV2> = {}): PolymarketActivityV2 {
 }
 
 function stubSql(handler: (query: string, params: unknown[]) => unknown): Sql {
-	const tx = {
-		unsafe: vi.fn(async (query: string, params: unknown[] = []) =>
-			handler(query, params),
-		),
-	};
+	const unsafe = vi.fn(async (query: string, params: unknown[] = []) =>
+		handler(query, params),
+	);
+	const tx = { unsafe };
 	return {
+		unsafe,
 		begin: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
 	} as unknown as Sql;
 }
@@ -345,6 +345,7 @@ describe("wallet-rewards-payouts SQL invariants", () => {
 		expect(failSql).not.toContain("synced_through = EXCLUDED");
 		expect(failSql).toContain("source_complete = false");
 
+		const beginBefore = vi.mocked(sql.begin).mock.calls.length;
 		const noSync = await readAttributedRewardsIncome(sql, {
 			billingAccountId: "acct-paper",
 			walletAddress: WALLET,
@@ -353,6 +354,7 @@ describe("wallet-rewards-payouts SQL invariants", () => {
 			nightSince: new Date("2026-12-26T12:00:00Z"),
 		});
 		expect(noSync).toEqual({ hasSyncRow: false, totalUsd: 0, nightUsd: 0 });
+		expect(vi.mocked(sql.begin).mock.calls.length).toBe(beginBefore);
 		expect(queries.at(-1)).toContain("mode = 'live'");
 	});
 });

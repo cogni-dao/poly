@@ -360,7 +360,8 @@ order by c.updated_at desc limit 100`;
 		readonly observedRevision: number;
 		readonly slate: PolyAlgorithmSlate;
 	}): Promise<void> {
-		const slateDigest = hashCanonical(args.slate);
+		const { changedAt: _changedAt, ...digestableSlate } = args.slate;
+		const slateDigest = hashCanonical(digestableSlate);
 		const key = `${args.billingAccountId}:${args.observedRevision}`;
 		if (lastSlateDigest.get(key) === slateDigest) {
 			pendingSlates.delete(args.billingAccountId);

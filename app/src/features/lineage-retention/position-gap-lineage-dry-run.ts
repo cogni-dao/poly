@@ -261,6 +261,22 @@ function addGroups(walk: DryRunWalk, account: string, groups: DryRunGroup[]) {
 	walk.perAccount.set(account, acct);
 }
 
+export interface AdvanceDryRunWalkOptions {
+	/** Maximum number of windows to complete during this call (unlimited when omitted). */
+	maxWindows?: number;
+	/** Delay inserted between consecutive DB statements during this call (default 0). */
+	interStatementPauseMs?: number;
+	/** Injectable timer seam for tests. */
+	sleep?: (ms: number) => Promise<void>;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		timer.unref?.();
+	});
+}
+
 /**
  * Take windows until every unit is done or `shouldStop` says the tick is out of time; it is
  * checked before every statement, so no statement starts past the deadline. A
@@ -271,19 +287,35 @@ export async function advanceDryRunWalk(
 	store: DryRunStore,
 	walk: DryRunWalk,
 	shouldStop: () => boolean,
+	options?: AdvanceDryRunWalkOptions,
 ): Promise<void> {
 	if (walk.units === null || walk.cutoff === null) return;
 	const cutoffAt = walk.cutoff;
+	const maxWindows = options?.maxWindows;
+	const pauseMs = options?.interStatementPauseMs ?? 0;
+	const sleep = options?.sleep ?? defaultSleep;
 	// A new tick retries every unit that failed in the last one.
 	for (const u of walk.units) u.failed = false;
 	walk.failedCode = null;
 	let failuresInRow = 0;
+	let windowsThisCall = 0;
+	let ranStatement = false;
+	const pauseBeforeStatement = async (): Promise<boolean> => {
+		if (ranStatement && pauseMs > 0) {
+			await sleep(pauseMs);
+			if (shouldStop()) return false;
+		}
+		ranStatement = true;
+		return true;
+	};
 	for (;;) {
 		if (shouldStop()) return;
+		if (maxWindows !== undefined && windowsThisCall >= maxWindows) return;
 		const unit = walk.units.find((u) => !u.done && !u.failed);
 		if (!unit) return;
 		try {
 			if (unit.kind === "runs") {
+				if (!(await pauseBeforeStatement())) return;
 				const boundary = await store.runWindowBoundary(
 					unit.target,
 					unit.after,
@@ -292,6 +324,7 @@ export async function advanceDryRunWalk(
 				);
 				// The boundary query may have crossed the deadline: never start the count after it.
 				if (shouldStop()) return;
+				if (!(await pauseBeforeStatement())) return;
 				const w = await store.dryRunRuns(
 					unit.target,
 					unit.after,
@@ -303,11 +336,13 @@ export async function advanceDryRunWalk(
 				walk.keptRunsReferenced += w.keptReferenced;
 				walk.keptRunsNewest += w.keptNewest;
 				walk.windows += 1;
+				windowsThisCall += 1;
 				failuresInRow = 0;
 				unit.failures = 0;
 				if (boundary === null) unit.done = true;
 				else unit.after = boundary;
 			} else {
+				if (!(await pauseBeforeStatement())) return;
 				const boundary = await store.snapshotWindowBoundary(
 					unit.billingAccountId,
 					unit.after,
@@ -315,6 +350,7 @@ export async function advanceDryRunWalk(
 					cutoffAt,
 				);
 				if (shouldStop()) return;
+				if (!(await pauseBeforeStatement())) return;
 				const w = await store.dryRunSnapshots(
 					unit.billingAccountId,
 					unit.after,
@@ -327,6 +363,7 @@ export async function advanceDryRunWalk(
 				walk.keptSnapshotsRun += w.keptRun;
 				walk.eligibleOver7d += w.eligibleOver7d;
 				walk.windows += 1;
+				windowsThisCall += 1;
 				failuresInRow = 0;
 				unit.failures = 0;
 				if (boundary === null) unit.done = true;
