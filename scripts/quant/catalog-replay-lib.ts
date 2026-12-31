@@ -5620,9 +5620,12 @@ export async function runCatalogReplay(
 					...sellGuardFactsFor(arm, m, v3Cfg),
 				};
 				const v3Plan = planV3Intelligent(v3Input, v3Cfg);
-				const rk = v3Plan.detail
-					? `${v3Plan.reason}:${v3Plan.detail}`
-					: v3Plan.reason;
+				const rk =
+					v3Plan.reason === "external_fair_stale"
+						? v3Plan.reason
+						: v3Plan.detail
+							? `${v3Plan.reason}:${v3Plan.detail}`
+							: v3Plan.reason;
 				arm.refusedByReason[rk] = (arm.refusedByReason[rk] ?? 0) + 1;
 				arm.plans += 1;
 				if (v3Plan.diagnostics.hedgeCapBound) arm.hedgeCapBound += 1;

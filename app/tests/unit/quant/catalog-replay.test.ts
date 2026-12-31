@@ -6237,10 +6237,13 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 			),
 		).toBe(true);
 		expect(
+			armV3?.result.refusedByReason.external_fair_stale,
+		).toBeGreaterThanOrEqual(1);
+		expect(
 			Object.keys(armV3?.result.refusedByReason ?? {}).some((k) =>
-				k.startsWith("external_fair_stale"),
+				k.startsWith("external_fair_stale:"),
 			),
-		).toBe(true);
+		).toBe(false);
 
 		const sellPlaced = placedReqs.filter((r) => r.side === "SELL");
 		expect(sellPlaced).toHaveLength(1);
@@ -6359,6 +6362,168 @@ describe("task.1791071404 Kalshi externalFair, plan.takes CANCEL_THEN_TAKE, and 
 		expect(
 			Object.hasOwn(merged.arms[1]?.takesRefusedByReason ?? {}, "__proto__"),
 		).toBe(false);
+	});
+
+	it("collapses multi-tick v3 external_fair_stale reasons with distinct age_ms into one key (bug.5380)", async () => {
+		const v3Resolved = resolveReplayConfig(
+			"poly-maker-intelligent,maxFeedAgeMs=5000",
+		);
+		let curMs = BASE_MS;
+		const client: CatalogReplayClient = {
+			async advance(untilMs: number): Promise<CatalogAdvanceResponse> {
+				curMs = untilMs;
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					instrument_updates: 2,
+					book_resets: 0,
+					tape_gap_count: 0,
+					read_error_count: 0,
+					subscribed: [
+						`${COND}-${TOK_A}.POLYMARKET`,
+						`${COND}-${TOK_B}.POLYMARKET`,
+					],
+					books: {
+						[`${COND}-${TOK_A}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 40,
+							ask_size: 77,
+							epoch: 1,
+						},
+						[`${COND}-${TOK_B}.POLYMARKET`]: {
+							bid: 0.48,
+							ask: 0.52,
+							bid_size: 40,
+							ask_size: 40,
+							epoch: 1,
+						},
+					},
+					open_orders: { "arm-0": { status: 200, orders: [] } },
+					fills: { "arm-0": { status: 200, cursor: 0, events: [] } },
+				};
+			},
+			async state(): Promise<CatalogStateResponse> {
+				return {
+					now_ns: curMs * 1_000_000,
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					exhausted: false,
+					subscribed: [],
+					books: {},
+				};
+			},
+			async commandsBatch(
+				cmds: readonly CatalogBatchCommand[],
+			): Promise<CatalogBatchCommandsResponse> {
+				return {
+					boot_id: "root-a",
+					paperBootId: "111111111111",
+					results: cmds.map((cmd, i) => ({
+						index: i,
+						op: cmd.op,
+						status: cmd.op === "cancel" ? 204 : 200,
+						boot_id: "111111111111",
+						...(cmd.op === "place_maker"
+							? {
+									body: {
+										order_id: `arm-0-${i}`,
+										client_order_id: cmd.request.client_order_id,
+										status: "open",
+										filled_size_usdc: 0,
+										submitted_at: new Date(curMs).toISOString(),
+										bootId: "111111111111",
+										attributes: {
+											tokenId: cmd.request.token_id,
+											price: cmd.request.limit_price,
+											originalSize:
+												cmd.request.size_usdc / cmd.request.limit_price,
+											sizeMatched: 0,
+											side: cmd.request.side,
+										},
+									},
+								}
+							: {}),
+					})),
+				};
+			},
+			async placeMaker(req: PlaceMakerRequest): Promise<PaperOrderReceipt> {
+				throw new Error(`unexpected unbatched placeMaker ${req.side}`);
+			},
+			async cancel(): Promise<boolean> {
+				return true;
+			},
+			async orders(): Promise<PaperOrderReceipt[]> {
+				return [];
+			},
+			async history(): Promise<PaperHistoryRow[]> {
+				return [];
+			},
+			async balance(): Promise<PaperBalanceResponse> {
+				return {
+					cash: 1_000,
+					free: 1_000,
+					locked: 0,
+					starting_balance: 1_000,
+				};
+			},
+		};
+		const dummyPlanner = {
+			gameStateKey: marketMakerGameStateKey,
+			plan(_input: MarketMakerInput): MarketMakerPlan {
+				throw new Error("v3 arm should not invoke v2 planner");
+			},
+		};
+		const report = await runCatalogReplay(
+			client,
+			{
+				...mkMeta({
+					winnerTokenId: TOK_A,
+					closed: true,
+					endDateIso: "2026-12-29T00:00:00Z",
+				}),
+				endMs: BASE_MS + 25_000,
+				externalSignals: {
+					[KALSHI_ORDERBOOK_STREAM_KEY]: {
+						[COND]: [
+							{
+								atMs: BASE_MS + 5_000,
+								obsTimeMs: BASE_MS + 4_900,
+								payload: {
+									micro_price: 0.5,
+									best_bid: 0.49,
+									best_ask: 0.51,
+									inverted: true,
+								},
+							},
+						],
+					},
+				},
+			},
+			[
+				{
+					spec: "poly-maker-intelligent,maxFeedAgeMs=5000",
+					config: v3Resolved.config,
+					hash: v3Resolved.hash,
+				},
+			],
+			dummyPlanner,
+			{
+				cycleMs: 5_000,
+				startingBalanceUsdc: 1_000,
+				markoutsMs: [60_000],
+				useBatchedIpc: true,
+			},
+		);
+		const arm = report.arms[0];
+		expect(arm?.result.refusedByReason.external_fair_stale).toBe(4);
+		expect(
+			Object.keys(arm?.result.refusedByReason ?? {}).filter(
+				(k) => k.startsWith("external_fair_stale:") || k.includes("age_ms="),
+			),
+		).toEqual([]);
 	});
 
 	it("keeps HoldingState on full SELL to zero shares, records sellOverfillAnomalies without negative shares/cost, and skips SELL orders in rewards scoring", async () => {

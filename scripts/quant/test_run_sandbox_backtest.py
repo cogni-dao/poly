@@ -1100,10 +1100,11 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertIsNone(sum_uint["catalogArms"])
 
             oversized_file_body = " " * (10 * 1024 * 1024 + 10)
-            rc_10m, st_10m, sum_10m, _ = run_catalog(tmp, "77777777-8888-4888-8888-888888888888", write_custom_json_body=oversized_file_body)
+            rc_10m, st_10m, sum_10m, info_10m = run_catalog(tmp, "77777777-8888-4888-8888-888888888888", write_custom_json_body=oversized_file_body)
             self.assertEqual(rc_10m, 0, msg=st_10m)
             assert sum_10m is not None
             self.assertIsNone(sum_10m["catalogArms"])
+            self.assertIn("[backtest] WARNING: catalogArms rejected (json_too_large)", info_10m["stderr"])
             run_dir_10m = tmp / "backtest" / "runs" / "77777777-8888-4888-8888-888888888888"
             self.assertFalse((run_dir_10m / "catalog-detail.json.gz").exists())
             self.assertFalse((run_dir_10m / "catalog-fills.json.gz").exists())
@@ -1257,7 +1258,7 @@ class TestRunSandboxBacktest(unittest.TestCase):
             self.assertFalse((stale_dir / "catalog-detail.json.gz").exists())
             self.assertFalse((stale_dir / "catalog-fills.json.gz").exists())
 
-            # 5b. Optional mechanism telemetry survives projection and rolls up high-cardinality one_sided_book/crossed_book tokenIds.
+            # 5b. Optional mechanism telemetry survives projection and rolls up high-cardinality one_sided_book/crossed_book/external_fair_stale keys.
             base_arm = {
                 "spec": "RN1_V2_AT_BB",
                 "hash": "b" * 64,
@@ -1272,10 +1273,43 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 "feesUsdc": 0.0,
                 "makerRebateUsdc": 0.12,
             }
+            sample_event_nets = [{"eventSlug": "kx-kalshi-2026-12-30", "net": 1.5, "settledMarkets": 1, "markets": 1, "fills": 1}]
+            sample_markets = [{
+                "conditionId": "0x" + "a" * 64,
+                "eventSlug": "kx-kalshi-2026-12-30",
+                "slug": "kx-kalshi-2026-12-30",
+                "sport": None,
+                "marketType": "binary",
+                "negRisk": False,
+                "volumeUsd": 1200.0,
+                "liquidityUsd": 300.0,
+                "settled": True,
+                "winnerTokenId": "201",
+                "fills": 1,
+                "costUsdc": 2.4,
+                "valueUsdc": 3.9,
+                "netUsdc": 1.5,
+                "feesUsdc": 0.0,
+                "makerRebateUsdc": 0.12,
+                "held": [],
+                "markout60sMeanCents": -0.5,
+                "markout300sMeanCents": -0.2,
+            }]
+            sample_fills = [{
+                "t": 1766200005000,
+                "conditionId": "0x" + "a" * 64,
+                "tokenId": "201",
+                "price": 0.48,
+                "shares": 5.0,
+                "markout60sCents": -0.5,
+                "markout300sCents": -0.2,
+            }]
+            exec_model_fixture = {"placeLatencyMs": 120, "cancelLatencyMs": 80, "frameCheckMs": 500}
             tok1 = "1" * 77
             tok2 = "2" * 77
             tok3 = "3" * 78
             rich_body = json.dumps({
+                "executionModel": exec_model_fixture,
                 "arms": [
                     {
                         **base_arm,
@@ -1288,14 +1322,28 @@ class TestRunSandboxBacktest(unittest.TestCase):
                             f"one_sided_book:{tok1}": 3,
                             f"one_sided_book:{tok2}": 4,
                             f"crossed_book:{tok3}": 2,
+                            "external_fair_stale:external_fair age_ms=5001 max_feed_age_ms=5000": 5,
+                            "external_fair_stale:external_fair age_ms=12345 max_feed_age_ms=5000": 6,
+                            "external_fair_stale:external_fair": 2,
                         },
+                        "eventNets": sample_event_nets,
+                        "markets": sample_markets,
+                        "fills": sample_fills,
                     },
-                    {**base_arm, "spec": "LEGACY_NO_OPTIONAL"},
-                ]
+                    {
+                        **base_arm,
+                        "spec": "LEGACY_NO_OPTIONAL",
+                        "eventNets": [],
+                        "markets": [],
+                        "fills": [],
+                    },
+                ],
             })
-            rc_rich, st_rich, sum_rich, _ = run_catalog(tmp, "77777777-9999-4999-8999-999999999991", write_custom_json_body=rich_body)
+            rich_rid = "77777777-9999-4999-8999-999999999991"
+            rc_rich, st_rich, sum_rich, _ = run_catalog(tmp, rich_rid, write_custom_json_body=rich_body)
             self.assertEqual(rc_rich, 0, msg=st_rich)
             assert sum_rich is not None
+            self.assertEqual(sum_rich["executionModel"], exec_model_fixture)
             self.assertEqual(sum_rich["catalogArms"][0]["cycles"], 1000)
             self.assertEqual(sum_rich["catalogArms"][0]["postOnlyRejects"], 5)
             self.assertEqual(sum_rich["catalogArms"][0]["hedgeCapBound"], 19)
@@ -1306,22 +1354,63 @@ class TestRunSandboxBacktest(unittest.TestCase):
                     "depth_collapse_pause": 7,
                     "one_sided_book": 7,
                     "crossed_book": 2,
+                    "external_fair_stale": 13,
                 },
             )
             self.assertNotIn("cycles", sum_rich["catalogArms"][1])
             self.assertNotIn("refusedByReason", sum_rich["catalogArms"][1])
+            rich_dir = tmp / "backtest" / "runs" / rich_rid
+            rich_det_gz = rich_dir / "catalog-detail.json.gz"
+            rich_fills_gz = rich_dir / "catalog-fills.json.gz"
+            self.assertTrue(rich_det_gz.is_file())
+            self.assertTrue(rich_fills_gz.is_file())
+            rich_det = json.loads(gzip.decompress(rich_det_gz.read_bytes()).decode("utf-8"))
+            self.assertEqual(rich_det["schemaVersion"], 1)
+            self.assertEqual(rich_det["arms"][0]["eventNets"], sample_event_nets)
+            self.assertEqual(len(rich_det["arms"][0]["markets"]), 1)
+            rich_fills = json.loads(gzip.decompress(rich_fills_gz.read_bytes()).decode("utf-8"))
+            self.assertEqual(rich_fills["schemaVersion"], 1)
+            self.assertEqual(len(rich_fills["arms"][0]["fills"]), 1)
+
+            # 5b-ii. 100 distinct external_fair_stale keys (> MAX_REASON_KEYS=64) roll up into one key without wiping artifacts.
+            hc_rid = "77777777-9999-4999-8999-999999999992"
+            hc_body = json.dumps({
+                "executionModel": exec_model_fixture,
+                "arms": [{
+                    **base_arm,
+                    "spec": "V3_HIGH_CARD",
+                    "refusedByReason": {
+                        f"external_fair_stale:external_fair age_ms={5001 + i} max_feed_age_ms=5000": 1
+                        for i in range(100)
+                    },
+                    "eventNets": sample_event_nets,
+                    "markets": sample_markets,
+                    "fills": sample_fills,
+                }],
+            })
+            rc_hc, st_hc, sum_hc, _ = run_catalog(tmp, hc_rid, write_custom_json_body=hc_body)
+            self.assertEqual(rc_hc, 0, msg=st_hc)
+            assert sum_hc is not None
+            self.assertIsNotNone(sum_hc["catalogArms"])
+            self.assertEqual(sum_hc["catalogArms"][0]["refusedByReason"], {"external_fair_stale": 100})
+            self.assertEqual(sum_hc["executionModel"], exec_model_fixture)
+            hc_dir = tmp / "backtest" / "runs" / hc_rid
+            self.assertTrue((hc_dir / "catalog-detail.json.gz").is_file())
+            self.assertTrue((hc_dir / "catalog-fills.json.gz").is_file())
 
             # 5c. Fail-closed on rollup sum overflow, >64-char unknown key, >64 keys after rollup, bad/forbidden keys, and unsafe hedgeCapBound.
-            bad_telemetry_bodies = [
-                json.dumps({"arms": [{**base_arm, "refusedByReason": {f"one_sided_book:{tok1}": (1 << 53) - 1, f"one_sided_book:{tok2}": 1}}]}),
-                json.dumps({"arms": [{**base_arm, "refusedByReason": {"x" * 65: 1}}]}),
-                json.dumps({"arms": [{**base_arm, "refusedByReason": {f"r{i}": 1 for i in range(65)}}]}),
-                json.dumps({"arms": [{**base_arm, "refusedByReason": {"quoted": -1}}]}),
-                json.dumps({"arms": [{**base_arm, "refusedByReason": {"__proto__": 1}}]}),
-                json.dumps({"arms": [{**base_arm, "hedgeCapBound": 1 << 53}]}),
+            untrusted_sentinel = "untrusted_secret_key_"
+            bad_telemetry_cases = [
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {f"one_sided_book:{tok1}": (1 << 53) - 1, f"one_sided_book:{tok2}": 1}}]}), "reason_sum_overflow"),
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {"external_fair_stale:external_fair age_ms=5001 max_feed_age_ms=5000": (1 << 53) - 1, "external_fair_stale:external_fair age_ms=5002 max_feed_age_ms=5000": 1}}]}), "reason_sum_overflow"),
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {untrusted_sentinel + "z" * 50: 1}}]}), "reason_key_len_exceeded"),
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {f"r{i}": 1 for i in range(65)}}]}), "reason_keys_exceeded"),
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {"quoted": -1}}]}), "reason_count_invalid"),
+                (json.dumps({"arms": [{**base_arm, "refusedByReason": {"__proto__": 1}}]}), "reason_key_forbidden"),
+                (json.dumps({"arms": [{**base_arm, "hedgeCapBound": 1 << 53}]}), "invalid_arm_optional_int"),
             ]
-            for idx, body in enumerate(bad_telemetry_bodies):
-                rc_bad, st_bad, sum_bad, _ = run_catalog(
+            for idx, (body, expected_reason) in enumerate(bad_telemetry_cases):
+                rc_bad, st_bad, sum_bad, info_bad = run_catalog(
                     tmp,
                     f"77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa{idx}",
                     write_custom_json_body=body,
@@ -1329,6 +1418,9 @@ class TestRunSandboxBacktest(unittest.TestCase):
                 self.assertEqual(rc_bad, 0, msg=st_bad)
                 assert sum_bad is not None
                 self.assertIsNone(sum_bad["catalogArms"], msg=f"case {idx} should fail closed")
+                self.assertIn(f"[backtest] WARNING: catalogArms rejected ({expected_reason})", info_bad["stderr"], msg=f"case {idx}")
+                self.assertNotIn(untrusted_sentinel, info_bad["stderr"], msg=f"case {idx} must not echo untrusted key")
+                self.assertNotIn("__proto__", info_bad["stderr"], msg=f"case {idx} must not echo forbidden key")
 
             # 6. Failing catalog-replay.ts still stops sidecar and marks replay_failed.
             rc_fail, st_fail, sum_fail, info_fail = run_catalog(tmp, "77777777-4444-4444-8444-444444444444", fail_replay=True)

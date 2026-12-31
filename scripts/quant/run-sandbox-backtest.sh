@@ -1912,7 +1912,7 @@ MAX_HASH_LEN = 128
 MAX_STR_LEN = 256
 MAX_REASON_KEYS = 64
 MAX_REASON_KEY_LEN = 64
-ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:")
+ROLLUP_REASON_PREFIXES = ("one_sided_book:", "crossed_book:", "external_fair_stale:")
 FORBIDDEN_REASON_KEYS = ("__proto__", "constructor", "prototype")
 path, detail_out, fills_out, exec_model_out = sys.argv[1:5]
 def write_exec_model(val):
@@ -1922,6 +1922,10 @@ def write_exec_model(val):
             fh.write("\n")
     except Exception:
         pass
+def reject_catalog(reason):
+    sys.stderr.write(f"[backtest] WARNING: catalogArms rejected ({reason})\n")
+    print("null")
+    sys.exit(0)
 def fin(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
@@ -1970,9 +1974,10 @@ try:
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
-            print("null")
-            sys.exit(0)
+        if not stat.S_ISREG(st.st_mode):
+            reject_catalog("json_not_regular")
+        if st.st_size > MAX_BYTES:
+            reject_catalog("json_too_large")
         chunks = []
         remaining = MAX_BYTES + 1
         while remaining > 0:
@@ -1983,14 +1988,12 @@ try:
             remaining -= len(buf)
         raw = b"".join(chunks)
         if len(raw) > MAX_BYTES:
-            print("null")
-            sys.exit(0)
+            reject_catalog("json_too_large")
     finally:
         os.close(fd)
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("arms"), list):
-        print("null")
-        sys.exit(0)
+        reject_catalog("invalid_root")
     exec_model = None
     raw_em = data.get("executionModel")
     if isinstance(raw_em, dict):
@@ -2008,8 +2011,7 @@ try:
                 "frameCheckMs": fc,
             }
     if len(data["arms"]) > MAX_ARMS:
-        print("null")
-        sys.exit(0)
+        reject_catalog("arms_limit_exceeded")
     out = []
     detail_arms = []
     fills_arms = []
@@ -2019,8 +2021,7 @@ try:
     saw_fills = False
     for arm in data["arms"]:
         if not isinstance(arm, dict):
-            print("null")
-            sys.exit(0)
+            reject_catalog("invalid_arm")
         spec = arm.get("spec")
         arm_hash = arm.get("hash")
         if (
@@ -2029,15 +2030,13 @@ try:
             or len(spec) > MAX_SPEC_LEN
             or len(arm_hash) > MAX_HASH_LEN
         ):
-            print("null")
-            sys.exit(0)
+            reject_catalog("invalid_arm_identity")
         counts = {
             k: nn_int(arm.get(k))
             for k in ("fillsCount", "marketsWithFills", "settledMarkets", "totalMarkets", "unsettledMarkets")
         }
         if any(v is None for v in counts.values()):
-            print("null")
-            sys.exit(0)
+            reject_catalog("invalid_arm_counts")
         entry = {
             "spec": spec,
             "hash": arm_hash,
@@ -2052,8 +2051,7 @@ try:
             if opt_k in arm and arm[opt_k] is not None:
                 v = nn_int(arm[opt_k])
                 if v is None:
-                    print("null")
-                    sys.exit(0)
+                    reject_catalog("invalid_arm_optional_int")
                 entry[opt_k] = v
         for opt_fk in ("modeledRewardsUsdc", "modeledGrossRewardsUsdc"):
             if opt_fk in arm:
@@ -2063,39 +2061,34 @@ try:
                 else:
                     cf = fin(fv)
                     if cf is None:
-                        print("null")
-                        sys.exit(0)
+                        reject_catalog("invalid_arm_optional_float")
                     entry[opt_fk] = cf
         if "refusedByReason" in arm and arm["refusedByReason"] is not None:
             raw_reasons = arm["refusedByReason"]
             if not isinstance(raw_reasons, dict):
-                print("null")
-                sys.exit(0)
+                reject_catalog("reason_map_invalid")
             cleaned_reasons = {}
             for rk, rv in raw_reasons.items():
                 if not isinstance(rk, str) or len(rk) < 1 or rk in FORBIDDEN_REASON_KEYS:
-                    print("null")
-                    sys.exit(0)
+                    reject_catalog("reason_key_forbidden")
                 iv = nn_int(rv)
                 if iv is None:
-                    print("null")
-                    sys.exit(0)
+                    reject_catalog("reason_count_invalid")
                 out_key = rk
                 for prefix in ROLLUP_REASON_PREFIXES:
                     if rk.startswith(prefix):
                         out_key = prefix[:-1]
                         break
-                if len(out_key) < 1 or len(out_key) > MAX_REASON_KEY_LEN or out_key in FORBIDDEN_REASON_KEYS:
-                    print("null")
-                    sys.exit(0)
+                if out_key in FORBIDDEN_REASON_KEYS:
+                    reject_catalog("reason_key_forbidden")
+                if len(out_key) < 1 or len(out_key) > MAX_REASON_KEY_LEN:
+                    reject_catalog("reason_key_len_exceeded")
                 total = cleaned_reasons.get(out_key, 0) + iv
                 if total > MAX_SAFE_INT:
-                    print("null")
-                    sys.exit(0)
+                    reject_catalog("reason_sum_overflow")
                 cleaned_reasons[out_key] = total
             if len(cleaned_reasons) > MAX_REASON_KEYS:
-                print("null")
-                sys.exit(0)
+                reject_catalog("reason_keys_exceeded")
             entry["refusedByReason"] = cleaned_reasons
         out.append(entry)
 
@@ -2238,6 +2231,7 @@ try:
     print(json.dumps(out))
 except Exception:
     write_exec_model(None)
+    sys.stderr.write("[backtest] WARNING: catalogArms rejected (parse_error)\n")
     print("null")
 ' "$CATALOG_JSON_OUT" "$CATALOG_DETAIL_GZ" "$CATALOG_FILLS_GZ" "$CATALOG_EXEC_MODEL_FILE" > "$CATALOG_ARMS_FILE"
   else
