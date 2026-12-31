@@ -22,7 +22,10 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REFRESH_STALE_MS = 5 * 60 * 1000;
 const REFRESH_TIMEOUT_MS = 8_000;
 const LIVE_TIMEOUT_MS = 30_000;
+const MAX_INFLIGHT = 6;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+let cacheEpoch = 0;
 
 process.stdout.on("error", (err) => {
 	if (err && err.code === "EPIPE") process.exit(0);
@@ -204,7 +207,8 @@ function readCache(mcpUrl) {
 	}
 }
 
-function writeCacheAtomic(mcpUrl, patch) {
+function writeCacheAtomic(mcpUrl, patch, expectedEpoch) {
+	if (expectedEpoch !== undefined && expectedEpoch !== cacheEpoch) return;
 	let tmp = null;
 	let created = false;
 	try {
@@ -242,6 +246,7 @@ function writeCacheAtomic(mcpUrl, patch) {
 }
 
 function invalidateCache(mcpUrl) {
+	cacheEpoch += 1;
 	try {
 		const p = cachePathFor(mcpUrl);
 		if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -328,6 +333,7 @@ async function postUpstream(cfg, rawLine, timeoutMs = LIVE_TIMEOUT_MS) {
 let refreshInFlight = null;
 function scheduleRefresh(cfg) {
 	if (refreshInFlight) return refreshInFlight;
+	const epoch = cacheEpoch;
 	refreshInFlight = (async () => {
 		try {
 			const initReq = JSON.stringify({
@@ -351,10 +357,14 @@ function scheduleRefresh(cfg) {
 			const listRes = await postUpstream(cfg, listReq, REFRESH_TIMEOUT_MS);
 			const listResult = listRes.payloads.find((p) => p?.result)?.result;
 			if (initResult && listResult) {
-				writeCacheAtomic(cfg.mcpUrl, {
-					initializeResult: initResult,
-					toolsListResult: listResult,
-				});
+				writeCacheAtomic(
+					cfg.mcpUrl,
+					{
+						initializeResult: initResult,
+						toolsListResult: listResult,
+					},
+					epoch,
+				);
 			}
 			return Boolean(initResult && listResult);
 		} catch {
@@ -407,16 +417,55 @@ if (process.argv.includes("--warm")) {
 	process.exit(ok ? 0 : 1);
 }
 
-let writeQueue = Promise.resolve();
+let inflightCount = 0;
+const pendingLive = [];
+let allDoneWaiters = [];
 let stdinClosed = false;
 
-async function handleLiveMessage(rawLine, msg) {
+function notifyIfDrained() {
+	if (inflightCount === 0 && pendingLive.length === 0) {
+		const waiters = allDoneWaiters;
+		allDoneWaiters = [];
+		for (const resolve of waiters) resolve();
+	}
+}
+
+function waitForLiveDrain() {
+	if (inflightCount === 0 && pendingLive.length === 0) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => {
+		allDoneWaiters.push(resolve);
+	});
+}
+
+function pumpQueue() {
+	while (inflightCount < MAX_INFLIGHT && pendingLive.length > 0) {
+		const task = pendingLive.shift();
+		inflightCount += 1;
+		Promise.resolve()
+			.then(task)
+			.catch(() => {})
+			.finally(() => {
+				inflightCount -= 1;
+				pumpQueue();
+				notifyIfDrained();
+			});
+	}
+}
+
+function enqueueLive(rawLine, msg) {
+	pendingLive.push(() => handleLiveMessage(rawLine, msg));
+	pumpQueue();
+}
+
+function tryHandleLocal(msg) {
 	const hasId =
 		msg && Object.hasOwn(msg, "id") && msg.id !== null && msg.id !== undefined;
 	const method = msg?.method;
 
 	if (method === "notifications/initialized") {
-		return;
+		return true;
 	}
 
 	if (method === "initialize" && hasId) {
@@ -433,7 +482,7 @@ async function handleLiveMessage(rawLine, msg) {
 			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
 				scheduleRefresh(activeConfig);
 			}
-			return;
+			return true;
 		}
 	}
 
@@ -448,9 +497,18 @@ async function handleLiveMessage(rawLine, msg) {
 			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
 				scheduleRefresh(activeConfig);
 			}
-			return;
+			return true;
 		}
 	}
+
+	return false;
+}
+
+async function handleLiveMessage(rawLine, msg) {
+	const hasId =
+		msg && Object.hasOwn(msg, "id") && msg.id !== null && msg.id !== undefined;
+	const method = msg?.method;
+	const epoch = cacheEpoch;
 
 	try {
 		const { error, payloads } = await postUpstream(
@@ -473,9 +531,17 @@ async function handleLiveMessage(rawLine, msg) {
 		}
 		for (const p of payloads) {
 			if (method === "initialize" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { initializeResult: p.result });
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ initializeResult: p.result },
+					epoch,
+				);
 			} else if (method === "tools/list" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { toolsListResult: p.result });
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ toolsListResult: p.result },
+					epoch,
+				);
 			} else if (method === "tools/call" && p?.error?.code === -32601) {
 				invalidateCache(activeConfig.mcpUrl);
 			}
@@ -512,13 +578,28 @@ rl.on("line", (line) => {
 		handleInert(msg);
 		return;
 	}
-	writeQueue = writeQueue.then(() => handleLiveMessage(trimmed, msg));
+	if (tryHandleLocal(msg)) return;
+	enqueueLive(trimmed, msg);
 });
 rl.on("close", () => {
 	stdinClosed = true;
-	writeQueue
-		.then(() => refreshInFlight || undefined)
-		.finally(() => {
-			if (stdinClosed) process.exit(0);
-		});
+	(async () => {
+		try {
+			while (inflightCount > 0 || pendingLive.length > 0 || refreshInFlight) {
+				if (inflightCount > 0 || pendingLive.length > 0) {
+					await waitForLiveDrain();
+				}
+				if (refreshInFlight) {
+					await refreshInFlight;
+				}
+			}
+		} finally {
+			if (stdinClosed) {
+				if (process.stdout.destroyed || process.stdout.writableEnded) {
+					process.exit(0);
+				}
+				process.stdout.end(() => process.exit(0));
+			}
+		}
+	})();
 });

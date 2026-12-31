@@ -46,6 +46,9 @@ jobs:
       - name: Reject retired operations bearer tokens
         run: bash scripts/ci/tests/no-legacy-ops-token.test.sh
 
+      - name: Verify cogni-mcp-bridge concurrency and safety
+        run: node --test scripts/ci/tests/cogni-mcp-bridge.test.mjs
+
   unit-shard:
     runs-on: ubuntu-latest
     strategy:

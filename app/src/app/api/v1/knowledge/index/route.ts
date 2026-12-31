@@ -11,10 +11,11 @@
  * @public
  */
 
+import { KnowledgeBusyError } from "@cogni/knowledge-store";
 import {
-  KnowledgeIndexQuerySchema,
-  KnowledgeIndexResponseSchema,
-  type KnowledgeIndexRow,
+	KnowledgeIndexQuerySchema,
+	KnowledgeIndexResponseSchema,
+	type KnowledgeIndexRow,
 } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -25,63 +26,113 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export const GET = wrapRouteHandlerWithLogging(
-  {
-    routeId: "knowledge.index",
-    auth: { mode: "required", getSessionUser },
-  },
-  async (_ctx, request, sessionUser) => {
-    if (!sessionUser) {
-      return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-    }
+	{
+		routeId: "knowledge.index",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		if (!sessionUser) {
+			return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+		}
 
-    const port = getContainer().knowledgeStorePort;
-    if (!port) {
-      return NextResponse.json(
-        { error: "knowledge store not configured" },
-        { status: 503 }
-      );
-    }
+		const port = getContainer().knowledgeStorePort;
+		if (!port) {
+			return NextResponse.json(
+				{ error: "knowledge store not configured" },
+				{ status: 503 },
+			);
+		}
 
-    const url = new URL(request.url);
-    const parsed = KnowledgeIndexQuerySchema.safeParse({
-      domain: url.searchParams.get("domain") ?? undefined,
-      limit: url.searchParams.get("limit")
-        ? Number(url.searchParams.get("limit"))
-        : undefined,
-      q: url.searchParams.get("q") ?? undefined,
-    });
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: "invalid query", issues: parsed.error.issues },
-        { status: 400 }
-      );
-    }
-    const { domain, limit, q } = parsed.data;
+		const url = new URL(request.url);
+		const parsed = KnowledgeIndexQuerySchema.safeParse({
+			domain: url.searchParams.get("domain") ?? undefined,
+			limit: url.searchParams.get("limit")
+				? Number(url.searchParams.get("limit"))
+				: undefined,
+			q: url.searchParams.get("q") ?? undefined,
+		});
+		if (!parsed.success) {
+			return NextResponse.json(
+				{ error: "invalid query", issues: parsed.error.issues },
+				{ status: 400 },
+			);
+		}
+		const { domain, limit, q } = parsed.data;
+		const startedAt = Date.now();
+		const listIndex =
+			typeof port.listKnowledgeIndex === "function"
+				? port.listKnowledgeIndex.bind(port)
+				: undefined;
+		const source: "index" | "fallback" = listIndex ? "index" : "fallback";
 
-    const allDomains = await port.listDomains();
-    const targets = domain
-      ? allDomains.filter((candidate) => candidate === domain)
-      : allDomains;
-    const perDomain = await Promise.all(
-      targets.map((target) =>
-        port.listKnowledge(target, { limit, ...(q ? { q } : {}) })
-      )
-    );
+		let allDomains: string[];
+		let items: KnowledgeIndexRow[];
+		let total: number;
+		try {
+			allDomains = await port.listDomains();
+			if (domain && !allDomains.includes(domain)) {
+				items = [];
+				total = 0;
+			} else if (listIndex) {
+				const matched = await listIndex({
+					...(domain ? { domain } : {}),
+					...(q ? { q } : {}),
+					limit: Number.MAX_SAFE_INTEGER,
+					useWhenOnly: true,
+				});
+				total = matched.length;
+				items = matched.slice(0, limit).map((row) => ({
+					id: row.id,
+					domain: row.domain,
+					entryType: row.entryType ?? "finding",
+					useWhen: row.useWhen ?? null,
+				}));
+			} else {
+				const targets = domain
+					? allDomains.filter((candidate) => candidate === domain)
+					: allDomains;
+				const perDomain = await Promise.all(
+					targets.map((target) =>
+						port.listKnowledge(target, { limit, ...(q ? { q } : {}) }),
+					),
+				);
+				const all = perDomain.flat();
+				total = all.length;
+				items = all.slice(0, limit).map((row) => ({
+					id: row.id,
+					domain: row.domain,
+					entryType: row.entryType ?? "finding",
+					useWhen: row.useWhen ?? null,
+				}));
+			}
+		} catch (err) {
+			if (err instanceof KnowledgeBusyError) {
+				return NextResponse.json(
+					{ error: err.message, retryable: true },
+					{ status: 503, headers: { "Retry-After": "2" } },
+				);
+			}
+			throw err;
+		}
 
-    const all = perDomain.flat();
-    const items: KnowledgeIndexRow[] = all.slice(0, limit).map((row) => ({
-      id: row.id,
-      domain: row.domain,
-      entryType: row.entryType ?? "finding",
-      useWhen: row.useWhen ?? null,
-    }));
+		ctx.log.info(
+			{
+				domainScoped: domain !== undefined,
+				qPresent: q !== undefined,
+				source,
+				total,
+				returned: items.length,
+				durationMs: Date.now() - startedAt,
+			},
+			"knowledge.index_success",
+		);
 
-    return NextResponse.json(
-      KnowledgeIndexResponseSchema.parse({
-        items,
-        domains: allDomains,
-        total: all.length,
-      })
-    );
-  }
+		return NextResponse.json(
+			KnowledgeIndexResponseSchema.parse({
+				items,
+				domains: allDomains,
+				total,
+			}),
+		);
+	},
 );
