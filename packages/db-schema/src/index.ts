@@ -11,6 +11,11 @@
  * @public
  */
 
+// Goal-metric evidence tables are defined once in @cogni-dao/metrics; migrations stay node-local.
+export {
+	metricObservations,
+	metricRefreshCursors,
+} from "@cogni-dao/metrics/schema";
 export * from "./ai";
 export * from "./ai-threads";
 export * from "./attribution";
@@ -21,14 +26,15 @@ export * from "./billing";
 export * from "./connections";
 export * from "./copy-trade";
 export * from "./db-storage-samples";
-export * from "./position-gap";
 export * from "./identity";
 export * from "./market-delta";
 export * from "./poly-account-settlement";
 export * from "./poly-merge-jobs";
 export * from "./poly-redeem-jobs";
+export * from "./position-gap";
 export * from "./profile";
 export * from "./refs";
+export * from "./research-runs";
 export * from "./scheduling";
 export * from "./trader-activity";
 export * from "./twin-replay-orders";
@@ -36,8 +42,3 @@ export * from "./wallet-connections";
 export * from "./wallet-grants";
 export * from "./wallet-rewards";
 export * from "./work-item-leases";
-// Goal-metric evidence tables are defined once in @cogni-dao/metrics; migrations stay node-local.
-export {
-  metricObservations,
-  metricRefreshCursors,
-} from "@cogni-dao/metrics/schema";

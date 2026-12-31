@@ -4,11 +4,11 @@
 /**
  * Module: `@bootstrap/jobs/backtest-reconciler.job`
  * Purpose: Lightweight leader-only job that closes unpolled finished backtest runs in
- *   `poly_backtest_runs`, runs a one-time boot seed from `listRuns(50)` when this
- *   environment has zero rows, and prunes rows older than 90 days in bounded batches
- *   (task.1791071317).
- * Scope: Wiring and cadence only. `adapters/server/db/backtest-runs.ts` owns SQL;
- *   `SandboxBacktestCapability` owns execd HTTP calls.
+ *   `poly_backtest_runs` (task.1791071317) and research runs in `poly_research_runs`
+ *   (task.1791071447), runs one-time boot seeds from `listRuns(50)` when an environment
+ *   has zero rows, and prunes expired rows in bounded `ctid LIMIT 500` batches.
+ * Scope: Wiring and cadence only. `adapters/server/db/{backtest,research}-runs.ts` own SQL;
+ *   `Sandbox{Backtest,Research}Capability` own execd HTTP calls.
  * Invariants:
  *   - LEADER_ONLY_SEAM: started only on the job-leader pod; stops on leadership loss.
  *   - ONE_RUNNING_POLL_PER_TICK: reconciles at most 1 `running` row per 5-minute tick
@@ -38,7 +38,17 @@ import {
 	pruneBacktestRuns,
 	upsertBacktestRun,
 } from "@/adapters/server/db/backtest-runs";
+import {
+	buildResearchRunRowFromStatus,
+	hasResearchRunForEnv,
+	listRunningResearchRunIds,
+	markResearchRunLost,
+	pruneResearchRuns,
+	RESEARCH_RUN_RETENTION_DAYS,
+	upsertResearchRun,
+} from "@/adapters/server/db/research-runs";
 import type { SandboxBacktestCapability } from "@/bootstrap/capabilities/sandbox-backtest";
+import type { SandboxResearchCapability } from "@/bootstrap/capabilities/sandbox-research";
 import { failureFields } from "@/shared/observability/db-error-fields";
 import { EVENT_NAMES } from "@/shared/observability/events";
 
@@ -52,6 +62,7 @@ export interface BacktestReconcilerDeps {
 	readonly capability: () => SandboxBacktestCapability | null;
 	/** True when `capability().getRunStatus` already persists terminal runs via a recorder. */
 	readonly capabilityPersistsStatus?: boolean;
+	readonly researchCapability?: () => SandboxResearchCapability | null;
 	readonly logger: LoggerPort;
 	readonly pollMs?: number;
 	readonly firstDelayMs?: number;
@@ -67,6 +78,8 @@ export function startBacktestReconcilerJob(
 	let stopped = false;
 	let seeded = false;
 	const seededIds = new Set<string>();
+	let researchSeeded = false;
+	const researchSeededIds = new Set<string>();
 
 	async function tick(): Promise<void> {
 		if (stopped || running) return;
@@ -159,6 +172,100 @@ export function startBacktestReconcilerJob(
 							error_code: fields.errorCode ?? fields.errorName,
 						},
 						"backtest reconciler tick failed; will retry",
+					);
+				}
+			}
+
+			if (!stopped) {
+				try {
+					const researchCap = deps.researchCapability?.() ?? null;
+					if (researchCap) {
+						if (!researchSeeded) {
+							const hasAnyResearch = await hasResearchRunForEnv(
+								deps.sql,
+								deps.environment,
+							);
+							if (hasAnyResearch && researchSeededIds.size === 0) {
+								researchSeeded = true;
+							} else {
+								const listed = await researchCap.listRuns(50);
+								if (listed.ok) {
+									let allSucceeded = true;
+									for (const item of listed.data.runs) {
+										if (stopped) return;
+										if (researchSeededIds.has(item.runId)) continue;
+										const status = await researchCap.getRunStatus(item.runId);
+										if (status.ok) {
+											await upsertResearchRun(
+												deps.sql,
+												buildResearchRunRowFromStatus({
+													environment: deps.environment,
+													status: status.data,
+												}),
+											);
+											researchSeededIds.add(item.runId);
+										} else if (status.error === "not_found") {
+											researchSeededIds.add(item.runId);
+										} else {
+											allSucceeded = false;
+										}
+									}
+									if (allSucceeded) researchSeeded = true;
+								}
+							}
+						}
+
+						const runningResearchIds = await listRunningResearchRunIds(
+							deps.sql,
+							deps.environment,
+							2,
+						);
+						for (const nextResearchId of runningResearchIds) {
+							if (stopped) return;
+							const status = await researchCap.getRunStatus(nextResearchId);
+							if (status.ok && status.data.status !== "running") {
+								await upsertResearchRun(
+									deps.sql,
+									buildResearchRunRowFromStatus({
+										environment: deps.environment,
+										status: status.data,
+									}),
+								);
+							} else if (!status.ok && status.error === "not_found") {
+								await markResearchRunLost(deps.sql, {
+									environment: deps.environment,
+									runId: nextResearchId,
+								});
+							}
+						}
+					}
+
+					const researchCutoffIso = new Date(
+						Date.now() - RESEARCH_RUN_RETENTION_DAYS * DAY_MS,
+					).toISOString();
+					const prunedResearch = await pruneResearchRuns(
+						deps.sql,
+						researchCutoffIso,
+					);
+					if (prunedResearch > 0) {
+						log.info(
+							{
+								event: "poly.research_runs.pruned",
+								deleted: prunedResearch,
+								cutoffIso: researchCutoffIso,
+							},
+							"pruned expired research run rows",
+						);
+					}
+				} catch (err: unknown) {
+					const fields = failureFields(err);
+					log.warn(
+						{
+							event: EVENT_NAMES.POLY_RESEARCH_PERSIST_FAILED,
+							error_code: fields.errorCode ?? fields.errorName,
+							table: "poly_research_runs",
+						},
+						"research run reconciler tick failed; will retry",
 					);
 				}
 			}

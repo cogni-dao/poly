@@ -3,19 +3,22 @@
 
 /**
  * Module: `@bootstrap/backtest-runtime`
- * Purpose: Process-wide singleton composition for hosted sandbox backtest execution
- *   and durable `poly_backtest_runs` recording (task.1791071317).
- * Scope: Wires `createSandboxBacktestCapability` to `getServiceDb().$client` via
- *   `processSingleton` so concurrent Next.js bundle graphs share one launch mutex
- *   and one recorder. Keeps `drizzle.service-client` out of route handlers.
+ * Purpose: Process-wide singleton composition for hosted sandbox backtest and research
+ *   execution plus durable `poly_backtest_runs` (task.1791071317) and `poly_research_runs`
+ *   (task.1791071447) recording.
+ * Scope: Wires `createSandboxBacktestCapability` and `createSandboxResearchCapability`
+ *   to `getServiceDb().$client` via `processSingleton` so concurrent Next.js bundle graphs
+ *   share launch locks and recorders. Keeps `drizzle.service-client` out of route handlers.
  * Invariants:
- *   - ONE_PER_PROCESS: held via `processSingleton("poly.sandbox-backtest", ...)`.
- *   - FAIL_SOFT_RECORDER: persistence errors log `poly.backtest.persist_failed` inside
- *     `sandbox-backtest.ts` and never fail backtest HTTP endpoints.
- *   - SERVICE_POOL_ONLY: `poly_backtest_runs` is RLS-forced service-only.
+ *   - ONE_PER_PROCESS: held via `processSingleton("poly.sandbox-backtest", ...)` and
+ *     `processSingleton("poly.sandbox-research", ...)`.
+ *   - FAIL_SOFT_RECORDER: persistence errors log `poly.backtest.persist_failed` or
+ *     `poly.research.persist_failed` and never fail backtest/research HTTP endpoints.
+ *   - SERVICE_POOL_ONLY: `poly_backtest_runs` and `poly_research_runs` are RLS-forced service-only.
  * Side-effects: lazy service DB access on record; singleton registry entry.
- * Links: src/adapters/server/db/backtest-runs.ts,
- *   src/bootstrap/capabilities/sandbox-backtest.ts, work/items/task.1791071317
+ * Links: src/adapters/server/db/backtest-runs.ts, src/adapters/server/db/research-runs.ts,
+ *   src/bootstrap/capabilities/sandbox-backtest.ts, src/bootstrap/capabilities/sandbox-research.ts,
+ *   work/items/task.1791071317, work/items/task.1791071447
  * @public
  */
 
@@ -30,12 +33,24 @@ import {
 } from "@/adapters/server/db/backtest-runs";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import {
+	buildResearchRunRowFromStart,
+	buildResearchRunRowFromStatus,
+	getPersistedResearchRun,
+	listPersistedResearchRuns,
+	markResearchRunStopped,
+	type PersistedResearchRunRow,
+	type ResearchRunGetOptions,
+	type ResearchRunListFilters,
+	upsertResearchRun,
+} from "@/adapters/server/db/research-runs";
+import {
 	type BacktestRunRecorder,
 	createSandboxBacktestCapability,
 	type SandboxBacktestCapability,
 } from "@/bootstrap/capabilities/sandbox-backtest";
 import {
 	createSandboxResearchCapability,
+	type ResearchRunRecorder,
 	type SandboxResearchCapability,
 } from "@/bootstrap/capabilities/sandbox-research";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
@@ -110,6 +125,31 @@ export async function getPersistedBacktestRunForEnv(
 	});
 }
 
+export function createServiceResearchRunRecorder(
+	environment: string,
+): ResearchRunRecorder {
+	return {
+		async onStart({ input, response }) {
+			const row = buildResearchRunRowFromStart({
+				environment,
+				input,
+				response,
+			});
+			await upsertResearchRun(getServiceDb().$client, row);
+		},
+		async onStatus({ status }) {
+			const row = buildResearchRunRowFromStatus({ environment, status });
+			await upsertResearchRun(getServiceDb().$client, row);
+		},
+		async onStop({ runId }) {
+			await markResearchRunStopped(getServiceDb().$client, {
+				environment,
+				runId,
+			});
+		},
+	};
+}
+
 /**
  * Return the process-wide `SandboxResearchCapability` (or null when sandbox env is absent).
  * Only caches non-null instances so tests or late env setup are not frozen at null.
@@ -119,6 +159,34 @@ export function getSharedSandboxResearchCapability(): SandboxResearchCapability 
 	if (!env.SANDBOX_EXECD_TOKEN) return null;
 	if (!resolveSandboxWorkspaceOrigin(env, getNodeName())) return null;
 	return processSingleton(RESEARCH_SINGLETON_KEY, () =>
-		createSandboxResearchCapability(env),
+		createSandboxResearchCapability(env, {
+			recorder: createServiceResearchRunRecorder(
+				env.DEPLOY_ENVIRONMENT ?? "unknown",
+			),
+		}),
 	);
+}
+
+/** Read up to `limit` newest persisted research runs for this environment (metadata + summary). */
+export async function listPersistedResearchRunsForEnv(
+	filters: Omit<ResearchRunListFilters, "environment">,
+): Promise<PersistedResearchRunRow[]> {
+	const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unknown";
+	return listPersistedResearchRuns(getServiceDb().$client, {
+		...filters,
+		environment,
+	});
+}
+
+/** Read one persisted research run (full, metadata-only, or SQL `#>` projection). */
+export async function getPersistedResearchRunForEnv(
+	runId: string,
+	opts?: Omit<ResearchRunGetOptions, "environment" | "runId">,
+): Promise<PersistedResearchRunRow | null> {
+	const environment = serverEnv().DEPLOY_ENVIRONMENT ?? "unknown";
+	return getPersistedResearchRun(getServiceDb().$client, {
+		environment,
+		runId,
+		...(opts ?? {}),
+	});
 }

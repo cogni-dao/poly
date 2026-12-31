@@ -5,7 +5,7 @@
 ## Metadata
 
 - **Owners:** @cogni-dao
-- **Last reviewed:** 2026-12-18
+- **Last reviewed:** 2026-12-31
 - **Status:** stable
 
 ## Purpose
@@ -88,6 +88,7 @@ pnpm --filter @cogni/db-schema build
 ## Notes
 
 - `polyMakerRuntimeState` reserves expiring eligibility records. The nullable stop columns on `polyAlgorithmObservations` preserve prior candidate data.
+- `polyResearchRuns` (`src/research-runs.ts`, task.1791071447) stores bounded 90-day hosted research run facts (`ENABLE + FORCE RLS` service-only, no policy; `result_json <= 262144 B`, `summary_json` object `<= 8192 B`, `args` array `<= 8192 B`).
 
 - bug.5054: active legacy resting uniqueness is `(billing_account_id, target_id, market_id, attributes.token_id)`; a CHECK rejects missing/non-string/empty active mirror token identity before migration replaces the old guard. Fixed paper qualification fixtures retain a single empty-token slot; Position-gap v3 cohort uniqueness is unchanged.
 

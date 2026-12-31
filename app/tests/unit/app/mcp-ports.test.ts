@@ -18,6 +18,8 @@ import {
 	PolyAlgorithmsArgsSchema,
 	PolyMakerStatusArgsSchema,
 	PolyPortfolioSnapshotArgsSchema,
+	PolyResearchRunReadArgsSchema,
+	PolyResearchRunsListArgsSchema,
 	polyMcpExtraTools,
 } from "@/app/api/v1/mcp/_ports";
 import { authorityToolRecords } from "@/bootstrap/agent-authority";
@@ -138,6 +140,8 @@ describe("Poly MCP host ports & authority parity", () => {
 			"poly_portfolio_snapshot",
 			"poly_algorithms",
 			"poly_maker_status",
+			"poly_research_runs_list",
+			"poly_research_run_read",
 			"knowledge_contribution_status",
 		]);
 		for (const tool of tools) {
@@ -285,5 +289,83 @@ describe("Poly MCP host ports & authority parity", () => {
 				log: { info: () => undefined, warn: () => undefined },
 			}),
 		).not.toThrow();
+	});
+
+	it("research MCP tools delegate list and run read (with params.runId + projections) as read-only", async () => {
+		const seen: Array<{ url: string; runId?: string }> = [];
+		const tools = polyMcpExtraTools({
+			researchRunsList: async (req) => {
+				seen.push({ url: req.url });
+				return NextResponse.json({ runs: [], note: "ok" }, { status: 200 });
+			},
+			researchRunRead: async (req, context) => {
+				const resolved = await context?.params;
+				seen.push({ url: req.url, runId: resolved?.runId });
+				return NextResponse.json({ runId: resolved?.runId }, { status: 200 });
+			},
+		});
+
+		const listTool = tools.find((t) => t.name === "poly_research_runs_list");
+		const readTool = tools.find((t) => t.name === "poly_research_run_read");
+		expect(listTool?.authority).toBeUndefined();
+		expect(readTool?.authority).toBeUndefined();
+		expect(listTool?.annotations?.readOnlyHint).toBe(true);
+		expect(readTool?.annotations?.readOnlyHint).toBe(true);
+
+		expect(
+			PolyResearchRunsListArgsSchema.safeParse({
+				limit: 100,
+				workItemId: "task.1791071447",
+			}).success,
+		).toBe(true);
+		expect(
+			PolyResearchRunsListArgsSchema.safeParse({ limit: 101 }).success,
+		).toBe(false);
+		expect(
+			PolyResearchRunReadArgsSchema.safeParse({ runId: "not-a-uuid" }).success,
+		).toBe(false);
+		expect(
+			PolyResearchRunReadArgsSchema.safeParse({
+				runId: ACCOUNT_ID,
+				fields: "meta",
+			}).success,
+		).toBe(true);
+
+		const ctx = {
+			caller: { userId: "u1", via: "bearer" as const },
+			request: new Request("https://poly.example/api/v1/mcp", {
+				method: "POST",
+				headers: {
+					authorization: "Bearer tok",
+					"content-type": "application/json",
+				},
+			}),
+		};
+		await listTool?.run(
+			{ limit: 10, workItemId: "task.1791071447", label: "smoke" },
+			ctx,
+		);
+		await readTool?.run(
+			{ runId: ACCOUNT_ID, path: "nested.items.1", includeOutput: false },
+			ctx,
+		);
+		await readTool?.run(
+			{ runId: ACCOUNT_ID, fields: "meta", includeOutput: true },
+			ctx,
+		);
+
+		expect(seen).toEqual([
+			{
+				url: "https://poly.example/api/v1/poly/backtest/research?limit=10&label=smoke&workItemId=task.1791071447",
+			},
+			{
+				url: `https://poly.example/api/v1/poly/backtest/research/${ACCOUNT_ID}?path=nested.items.1`,
+				runId: ACCOUNT_ID,
+			},
+			{
+				url: `https://poly.example/api/v1/poly/backtest/research/${ACCOUNT_ID}?fields=meta&include=output`,
+				runId: ACCOUNT_ID,
+			},
+		]);
 	});
 });
