@@ -385,6 +385,7 @@ export function startWeatherParityQuoteJob(
 						return fn({
 							billing_account_id: tenant.billing_account_id,
 							created_by_user_id: tenant.created_by_user_id,
+							mode: deps.executionMode,
 							algorithm_id: WEATHER_PARITY_RUNTIME_ALGORITHM_ID,
 							market_id: marketId,
 							token_id: tokenId,

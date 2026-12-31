@@ -1310,17 +1310,22 @@ export interface OrderLedger {
 	}): Promise<ReadonlySet<string>>;
 
 	/**
-	 * Immutable earliest BUY fill timestamp (ms epoch) for `(account, algorithm, market, token)`.
-	 * Queries `poly_order_trades.match_time` and falls back to immutable `poly_copy_trade_fills.observed_at`
+	 * Immutable earliest BUY fill timestamp (ms epoch) for `(account, mode, algorithm, market, token)`.
+	 * Queries `poly_order_trades.match_time` first and falls back to immutable `poly_copy_trade_fills.observed_at`
 	 * (never `last_fill_increase_ms` / `updated_at`), so partial fills cannot reset exit hold timers.
+	 * Mode-scoped explicitly because `service_read` bypasses RLS.
 	 */
 	readFirstEntryFilledAtMs?(args: {
 		billing_account_id: string;
 		created_by_user_id: string;
+		mode: LedgerMode;
 		algorithm_id: string;
 		market_id: string;
 		token_id: string;
-	}): Promise<number | null>;
+	}): Promise<{
+		readonly tsMs: number;
+		readonly source: "trade_match" | "order_observed";
+	} | null>;
 
 	/** Cross-tenant candidate scan + single-row provenance writers for self-healing fee provenance (bug.5162). */
 	listLiveFillsMissingFeeProvenance?(

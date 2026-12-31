@@ -108,10 +108,21 @@ export interface WeatherParityRuntimeDeps {
 	readonly plannerDigest?: string;
 	readonly facts: WeatherParityFactsFeed;
 	readonly readMarketExposure: () => Promise<readonly MarketExposureRow[]>;
-	/** Immutable persisted MIN BUY fill timestamp (ms epoch) for `(account, condition, token)`. */
+	/**
+	 * Immutable persisted MIN BUY fill timestamp (ms epoch) for `(account, mode, condition, token)`.
+	 * Accepts either a raw `number` (treated as `"trade_match"`) or tagged `{ tsMs, source }`
+	 * so `"order_observed"` intent time never overwrites an observed in-session fill timestamp.
+	 */
 	readonly readFirstEntryFilledAtMs?: (args: {
 		readonly tokenId: string;
-	}) => Promise<number | null>;
+	}) => Promise<
+		| number
+		| {
+				readonly tsMs: number;
+				readonly source: "trade_match" | "order_observed";
+		  }
+		| null
+	>;
 	/** Guard-computed remaining capacity USD for this slot. */
 	readonly slotCapacityUsd: () => number | null;
 	readonly onDecisionReason?: (
@@ -403,8 +414,24 @@ export function createWeatherParityRuntime(
 		}
 		for (const tokenId of heldTokenIds) {
 			try {
-				const dbMinMs = await deps.readFirstEntryFilledAtMs({ tokenId });
-				recordEarlierTimestamp(firstEntryFilledAtMsByToken, tokenId, dbMinMs);
+				const raw = await deps.readFirstEntryFilledAtMs({ tokenId });
+				if (raw === null) continue;
+				if (typeof raw === "number") {
+					recordEarlierTimestamp(firstEntryFilledAtMsByToken, tokenId, raw);
+				} else if (raw.source === "trade_match") {
+					recordEarlierTimestamp(
+						firstEntryFilledAtMsByToken,
+						tokenId,
+						raw.tsMs,
+					);
+				} else if (!firstEntryFilledAtMsByToken.has(tokenId)) {
+					// Intent-placement observed_at fallback is used only when no fill time is known yet.
+					recordEarlierTimestamp(
+						firstEntryFilledAtMsByToken,
+						tokenId,
+						raw.tsMs,
+					);
+				}
 			} catch {
 				// Fail closed if DB timestamp cannot be read and no earlier timestamp is cached.
 			}

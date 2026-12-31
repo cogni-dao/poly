@@ -541,10 +541,12 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 		expect(parityScanner).toBeDefined();
 	});
 
-	it("threads dynamic guard slotCapacityUsd through startWeatherParityLane and respects maxEventCostUsd", async () => {
+	it("threads dynamic guard slotCapacityUsd through startWeatherParityLane across polls (including 0 on non-admit) and respects maxEventCostUsd", async () => {
 		const nowMs = Date.parse("2026-12-31T14:00:00Z");
 		const capGetters: Array<() => number | null> = [];
 		const started: string[] = [];
+		let verdictKind: "admit" | "freeze" = "admit";
+		let remainingUsd = 20;
 		const cand = (id: string): WeatherParitySlotCandidate => ({
 			conditionId: id,
 			rank: 1,
@@ -592,14 +594,14 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 			guard: {
 				refuseBeforeRead: () => null,
 				read: async () => ({}),
-				readingArrived: () => ({ kind: "admit" as const }),
+				readingArrived: () => ({ kind: verdictKind }),
 				readFailed: () => ({ kind: "admit" as const }),
 				recordHalt: () => {},
 				haltReason: () => null,
 				slotCapUsd: () => 20,
 				scopedCapacityUsd: () => ({
 					allowed: true,
-					remainingUsd: 20,
+					remainingUsd,
 					assignmentRemainingUsd: 40,
 					marketOpenCostUsd: 0,
 					eventOpenCostUsd: 0,
@@ -623,7 +625,166 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 		await lane.pollNow();
 		expect(started).toEqual(["0x1"]);
 		expect(capGetters[0]?.()).toBe(15);
+
+		// Subsequent poll shrinks remaining capacity dynamically on the live slotState object.
+		remainingUsd = 7.5;
+		await lane.pollNow();
+		expect(capGetters[0]?.()).toBe(7.5);
+
+		// Non-admit guard verdict drops active slot capacity to 0.
+		verdictKind = "freeze";
+		await lane.pollNow();
+		expect(capGetters[0]?.()).toBe(0);
 		await lane.stop();
+	});
+
+	it("does not overwrite an observed in-session BUY fill time with an order_observed fallback", async () => {
+		const fillMs = Date.parse("2026-12-31T13:00:00Z");
+		const earlierIntentMs = Date.parse("2026-12-31T01:00:00Z");
+		const nowMs = Date.parse("2026-12-31T14:00:00Z");
+		let exposureRows: MarketExposureRow[] = [
+			{
+				target_id: TARGET_ID,
+				algorithm_id: WEATHER_PARITY_RUNTIME_ALGORITHM_ID,
+				token_id: YES_TOKEN,
+				executed_shares: 10,
+				executed_usdc: 3.1,
+				open_orders: 0,
+			},
+		];
+		const runtime = createWeatherParityRuntime({
+			assignment: {
+				assignmentId: "weather-parity:preview",
+				billingAccountId: ACCOUNT_ID,
+				createdByUserId: USER_ID,
+				conditionId: COND_ID,
+				yesTokenId: YES_TOKEN,
+				noTokenId: NO_TOKEN,
+				config: DEFAULT_WEATHER_PARITY_CONFIG,
+			},
+			targetId: TARGET_ID,
+			implementationRevision: REVISION,
+			facts: {
+				current: () =>
+					makeFacts({
+						yesBook: { bestBid: 0.4, bestAsk: 0.44 },
+						noBook: { bestBid: 0.56, bestAsk: 0.6 },
+						yesBookObservedAtMs: nowMs,
+						noBookObservedAtMs: nowMs,
+					}),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			readMarketExposure: async () => exposureRows,
+			readFirstEntryFilledAtMs: async () => ({
+				tsMs: earlierIntentMs,
+				source: "order_observed",
+			}),
+			slotCapacityUsd: () => 20,
+			now: () => nowMs,
+		});
+
+		// First learn actual fillMs in-session via ownFills.
+		const d1 = await runtime.decide({
+			correlationId: "in-session-fill",
+			nowMs,
+			ownOrders: [],
+			ownFills: [
+				{
+					clientOrderId: "coid-1",
+					tokenId: YES_TOKEN,
+					side: "BUY",
+					shares: 10,
+					price: 0.31,
+					observedAtMs: fillMs,
+					recordedAtMs: fillMs,
+				},
+			],
+		});
+		expect(d1.reason).toBe("exit_quote_placed");
+
+		// Now refreshAccount receives an earlier intent-placement order_observed timestamp (13h ago).
+		// It MUST NOT overwrite fillMs (1h ago) -> still within 12h exit window!
+		exposureRows = [...exposureRows];
+		await runtime.refreshAccount();
+		const d2 = await runtime.decide({
+			correlationId: "after-refresh",
+			nowMs,
+			ownOrders: [],
+		});
+		expect(d2.reason).toBe("exit_quote_placed");
+	});
+
+	it("threads executionMode into readFirstEntryFilledAtMs so live/paper fills stay isolated", async () => {
+		const { startWeatherParityQuoteJob } = await import(
+			"@/bootstrap/jobs/weather-parity-quote.job"
+		);
+		const readFirstEntryFilledAtMs = vi.fn(async () => null);
+		const job = startWeatherParityQuoteJob({
+			assignment: {
+				assignmentId: "weather-parity:preview",
+				billingAccountId: ACCOUNT_ID,
+				createdByUserId: USER_ID,
+				conditionId: COND_ID,
+				yesTokenId: YES_TOKEN,
+				noTokenId: NO_TOKEN,
+				config: DEFAULT_WEATHER_PARITY_CONFIG,
+			},
+			facts: {
+				current: () => makeFacts(),
+				subscribe: () => () => {},
+				stop: () => {},
+			},
+			ledger: {
+				forTenant: () => ({
+					marketExposure: async () => [],
+				}),
+				readMakerMarketExposure: async () => [
+					{
+						target_id: TARGET_ID,
+						algorithm_id: WEATHER_PARITY_RUNTIME_ALGORITHM_ID,
+						token_id: YES_TOKEN,
+						executed_shares: 10,
+						executed_usdc: 3.1,
+						open_orders: 0,
+					},
+				],
+				readFirstEntryFilledAtMs,
+				findOpenForMakerMarket: async () => [],
+				findPendingFillMarkers: async () => [],
+				isMakerOrderSettled: async () => true,
+				insertQuotePending: async () => {},
+				markOrderId: async () => {},
+				markError: async () => {},
+				markCanceled: async () => {},
+				updateStatus: async () => {},
+				recordMakerCancelAck: async () => {},
+			} as never,
+			decisionWriter: {
+				write: async () => {},
+			} as never,
+			venue: {
+				placeOrder: async () => {
+					throw new Error("unused");
+				},
+				cancelOrder: async () => ({ status: "canceled" }),
+				getOrder: async () => ({ status: "not_found" }),
+			},
+			executionMode: "paper",
+			implementationRevision: REVISION,
+			slotCapacityUsd: () => 20,
+			logger: makeLogger(),
+		});
+		await new Promise((r) => setTimeout(r, 25));
+		expect(readFirstEntryFilledAtMs).toHaveBeenCalledWith(
+			expect.objectContaining({
+				billing_account_id: ACCOUNT_ID,
+				mode: "paper",
+				algorithm_id: "poly.weather-parity",
+				token_id: YES_TOKEN,
+			}),
+		);
+		await job.stop();
 	});
 
 	it("polls poly.weather-parity strictly on control-runtime using readDb and writes observations on db", async () => {

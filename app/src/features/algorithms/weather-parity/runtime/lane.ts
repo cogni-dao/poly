@@ -484,9 +484,14 @@ export function startWeatherParityLane(
 						);
 					}
 				}
-				const slotState = {
+				const slotState: {
+					readonly candidate: WeatherParitySlotCandidate;
+					handle: WeatherParitySlotHandle | null;
+					readonly reservedUsd: number;
+					slotCapacityUsd: number | null;
+				} = {
 					candidate,
-					handle: null as WeatherParitySlotHandle | null,
+					handle: null,
 					reservedUsd: minOrderCostUsd,
 					slotCapacityUsd: effectiveMaxCostUsd,
 				};
@@ -494,19 +499,24 @@ export function startWeatherParityLane(
 					const handle = await deps.startSlot({
 						candidate,
 						effectiveMaxCostUsd,
-						getSlotCapacityUsd: () => slotState.slotCapacityUsd,
+						getSlotCapacityUsd: () =>
+							activeSlots.get(candidate.conditionId)?.slotCapacityUsd ??
+							slotState.slotCapacityUsd,
 					});
 					if (stopped || !isCurrent()) {
 						await handle.stop();
 						break;
 					}
 					slotState.handle = handle;
-					activeSlots.set(candidate.conditionId, {
-						candidate,
-						handle,
-						reservedUsd: minOrderCostUsd,
-						slotCapacityUsd: effectiveMaxCostUsd,
-					});
+					activeSlots.set(
+						candidate.conditionId,
+						slotState as {
+							readonly candidate: WeatherParitySlotCandidate;
+							readonly handle: WeatherParitySlotHandle;
+							readonly reservedUsd: number;
+							slotCapacityUsd: number | null;
+						},
+					);
 					reservations.push({
 						keys: candKeys,
 						unfilledUsd: minOrderCostUsd,

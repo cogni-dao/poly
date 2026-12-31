@@ -184,7 +184,7 @@ describe("parseKalshiBracketBoundsF and parseKalshiWeatherEventsResponse", () =>
 		).toBeNull();
 	});
 
-	it("rejects KDFW!=KDAL mismatch, missing rules_primary, drops ask<bid and spread>0.18, and keeps unique (lo,hi)", () => {
+	it("rejects KDFW!=KDAL mismatch, event/market rules conflict, missing rules_primary, duplicate (lo,hi), and drops ask<bid and spread>0.18", () => {
 		const res = parseKalshiWeatherEventsResponse({
 			seriesTicker: "KXHIGHTDAL",
 			stationIcao: "KDFW",
@@ -202,6 +202,42 @@ describe("parseKalshiBracketBoundsF and parseKalshiWeatherEventsResponse", () =>
 								cap_strike: 61,
 								yes_bid_dollars: "0.40",
 								yes_ask_dollars: "0.44",
+							},
+						],
+					},
+					{
+						// Event rules say KDAL while market rules say KDFW -> fail closed!
+						event_ticker: "KXHIGHTDAL-26DEC29",
+						rules_primary: "Highest temperature at Dallas Love Field.",
+						markets: [
+							{
+								rules_primary:
+									"Highest temperature at Dallas/Fort Worth International Airport (KDFW).",
+								strike_type: "between",
+								floor_strike: 60,
+								cap_strike: 61,
+								yes_bid_dollars: "0.40",
+								yes_ask_dollars: "0.44",
+							},
+						],
+					},
+					{
+						// Duplicate (lo, hi) in one event -> fail closed (reject entire event)!
+						event_ticker: "KXHIGHTDAL-26DEC28",
+						rules_primary:
+							"Highest temperature at Dallas/Fort Worth International Airport (KDFW).",
+						markets: [
+							{
+								strike_type: "less_or_equal",
+								cap_strike: 59,
+								yes_bid_dollars: "0.20",
+								yes_ask_dollars: "0.24",
+							},
+							{
+								strike_type: "less_or_equal",
+								cap_strike: 59,
+								yes_bid_dollars: "0.21",
+								yes_ask_dollars: "0.23",
 							},
 						],
 					},
@@ -227,13 +263,6 @@ describe("parseKalshiBracketBoundsF and parseKalshiWeatherEventsResponse", () =>
 								cap_strike: 59,
 								yes_bid_dollars: "0.20",
 								yes_ask_dollars: "0.24",
-							},
-							{
-								// Duplicate (lo, hi) ignored
-								strike_type: "less_or_equal",
-								cap_strike: 59,
-								yes_bid_dollars: "0.21",
-								yes_ask_dollars: "0.23",
 							},
 							{
 								// Spread > 0.18 dropped
@@ -272,7 +301,7 @@ describe("parseKalshiBracketBoundsF and parseKalshiWeatherEventsResponse", () =>
 			},
 		});
 
-		expect(res.rejectedMismatchCount).toBe(2);
+		expect(res.rejectedMismatchCount).toBe(4);
 		expect(res.matchedEvents).toBe(1);
 		const ladder = res.ladders[0];
 		expect(ladder?.localDateIso).toBe("2027-01-01");
@@ -448,6 +477,54 @@ describe("createKalshiWeatherFeed pacing, backoff, bounds, and lifecycle", () =>
 		clockMs += 120_000;
 		await vi.advanceTimersByTimeAsync(120_000);
 		expect(fetchFn).toHaveBeenCalledTimes(3);
+		feed.close();
+	});
+
+	it("applies host-level 429 cooldown across all series and floors Retry-After: 0 at minSpacingMs", async () => {
+		vi.useFakeTimers();
+		let clockMs = Date.parse("2026-12-31T14:00:00Z");
+		vi.setSystemTime(clockMs);
+		const fetchFn = vi.fn(async () =>
+			makeJsonResponse({}, { status: 429, headers: { "retry-after": "0" } }),
+		);
+		const { logger } = createTestLogger();
+		const feed = createKalshiWeatherFeed({
+			logger,
+			fetchFn: fetchFn as typeof fetch,
+			now: () => clockMs,
+			sleepFn: async (ms) => {
+				clockMs += ms;
+			},
+		});
+		const subMia = feed.subscribe(
+			{
+				stationIcao: "KMIA",
+				temperatureMode: "daily_high",
+				dayStartUtcMs: Date.parse("2026-12-31T05:00:00Z"),
+			},
+			() => {},
+		);
+		const subLax = feed.subscribe(
+			{
+				stationIcao: "KLAX",
+				temperatureMode: "daily_high",
+				dayStartUtcMs: Date.parse("2026-12-31T08:00:00Z"),
+			},
+			() => {},
+		);
+		await vi.advanceTimersByTimeAsync(10);
+		// First 429 pauses the entire host (KLAX must NOT fire immediately!).
+		expect(fetchFn).toHaveBeenCalledTimes(1);
+		// Advancing less than minSpacingMs (850ms) stays paused.
+		clockMs += 500;
+		await vi.advanceTimersByTimeAsync(500);
+		expect(fetchFn).toHaveBeenCalledTimes(1);
+		// Advancing past minSpacingMs allows next request.
+		clockMs += 400;
+		await vi.advanceTimersByTimeAsync(400);
+		expect(fetchFn).toHaveBeenCalledTimes(2);
+		subMia.stop();
+		subLax.stop();
 		feed.close();
 	});
 });

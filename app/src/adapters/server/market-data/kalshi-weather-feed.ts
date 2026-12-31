@@ -466,7 +466,16 @@ export function parseKalshiWeatherEventsResponse(args: {
 		if (rawMarkets.length === 0) continue;
 
 		const eventRulesPrimary =
-			typeof event.rules_primary === "string" ? event.rules_primary : null;
+			typeof event.rules_primary === "string" && event.rules_primary.trim()
+				? event.rules_primary.trim()
+				: null;
+		if (eventRulesPrimary !== null) {
+			const eventIcao = extractKalshiRulesPrimaryIcao(eventRulesPrimary);
+			if (eventIcao === null || eventIcao !== expectedIcao) {
+				rejectedMismatchCount += 1;
+				continue;
+			}
+		}
 		const firstMarketRules = rawMarkets.find(
 			(m) => typeof m?.rules_primary === "string" && m.rules_primary.trim(),
 		)?.rules_primary as string | undefined;
@@ -510,6 +519,7 @@ export function parseKalshiWeatherEventsResponse(args: {
 
 		const seenBounds = new Set<string>();
 		const brackets: KalshiWeatherBracket[] = [];
+		let hasDuplicateBracket = false;
 		for (const market of rawMarkets) {
 			if (!market || typeof market !== "object") continue;
 			const quote = parseKalshiMarketQuote(market);
@@ -517,7 +527,10 @@ export function parseKalshiWeatherEventsResponse(args: {
 			const bounds = parseKalshiBracketBoundsF(market);
 			if (!bounds) continue;
 			const key = bracketKey(bounds.lo, bounds.hi);
-			if (seenBounds.has(key)) continue;
+			if (seenBounds.has(key)) {
+				hasDuplicateBracket = true;
+				break;
+			}
 			seenBounds.add(key);
 			brackets.push({
 				lo: bounds.lo,
@@ -527,6 +540,10 @@ export function parseKalshiWeatherEventsResponse(args: {
 			});
 		}
 
+		if (hasDuplicateBracket) {
+			rejectedMismatchCount += 1;
+			continue;
+		}
 		if (brackets.length === 0) continue;
 		brackets.sort((a, b) => {
 			const aLo = a.lo ?? Number.NEGATIVE_INFINITY;
@@ -596,21 +613,26 @@ function parseRetryAfterMs(
 	nowMs: number,
 	fallbackMs: number,
 	maxBackoffMs: number,
+	minBackoffMs: number,
 ): number {
+	const floor = Math.min(maxBackoffMs, Math.max(0, minBackoffMs));
 	if (header) {
 		const trimmed = header.trim();
 		if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
 			const seconds = Number(trimmed);
 			if (Number.isFinite(seconds) && seconds >= 0) {
-				return Math.min(maxBackoffMs, Math.max(0, Math.round(seconds * 1_000)));
+				return Math.min(
+					maxBackoffMs,
+					Math.max(floor, Math.round(seconds * 1_000)),
+				);
 			}
 		}
 		const dateMs = Date.parse(trimmed);
 		if (Number.isFinite(dateMs)) {
-			return Math.min(maxBackoffMs, Math.max(0, dateMs - nowMs));
+			return Math.min(maxBackoffMs, Math.max(floor, dateMs - nowMs));
 		}
 	}
-	return Math.min(maxBackoffMs, Math.max(0, fallbackMs));
+	return Math.min(maxBackoffMs, Math.max(floor, fallbackMs));
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -680,6 +702,7 @@ export function createKalshiWeatherFeed(
 	let loopTimer: ReturnType<typeof setTimeout> | null = null;
 	let loopInFlight = false;
 	let lastRequestStartMs: number | null = null;
+	let hostBackoffUntilMs = 0;
 	let rrCursor = 0;
 
 	const clearScheduled = () => {
@@ -747,7 +770,9 @@ export function createKalshiWeatherFeed(
 					now(),
 					fallbackBackoff,
 					maxBackoffMs,
+					minSpacingMs,
 				);
+				hostBackoffUntilMs = Math.max(hostBackoffUntilMs, now() + waitMs);
 				applyErrorBackoff(entry, waitMs);
 				await res.body?.cancel().catch(() => undefined);
 				return;
@@ -829,6 +854,10 @@ export function createKalshiWeatherFeed(
 			while (!closed && seriesMap.size > 0) {
 				const entries = [...seriesMap.values()];
 				const ts = now();
+				if (ts < hostBackoffUntilMs) {
+					scheduleNext(Math.max(10, hostBackoffUntilMs - ts));
+					return;
+				}
 				let target: SeriesCacheEntry | null = null;
 				let earliestWakeMs = Number.POSITIVE_INFINITY;
 

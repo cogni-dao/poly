@@ -4926,10 +4926,14 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 		async readFirstEntryFilledAtMs(args: {
 			billing_account_id: string;
 			created_by_user_id: string;
+			mode: LedgerMode;
 			algorithm_id: string;
 			market_id: string;
 			token_id: string;
-		}): Promise<number | null> {
+		}): Promise<{
+			readonly tsMs: number;
+			readonly source: "trade_match" | "order_observed";
+		} | null> {
 			if (!args.billing_account_id || !args.created_by_user_id) {
 				throw new Error("tenant_context_required");
 			}
@@ -4951,6 +4955,7 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
               ON f.billing_account_id = t.billing_account_id
               AND f.order_id = t.order_id
             WHERE f.billing_account_id = ${args.billing_account_id}
+              AND f.mode = ${args.mode}
               AND f.algorithm_id = ${args.algorithm_id}
               AND f.market_id = ${args.market_id}
               AND f.attributes->>'token_id' = ${args.token_id}
@@ -4976,11 +4981,12 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 									polyCopyTradeFills.billingAccountId,
 									args.billing_account_id,
 								),
+								eq(polyCopyTradeFills.mode, args.mode),
 								eq(polyCopyTradeFills.algorithmId, args.algorithm_id),
 								eq(polyCopyTradeFills.marketId, args.market_id),
 								sql`${polyCopyTradeFills.attributes}->>'token_id' = ${args.token_id}`,
 								isBuySideSql,
-								notPositionTerminal,
+								sql`(${polyCopyTradeFills.positionLifecycle} IS NULL OR ${polyCopyTradeFills.positionLifecycle} IN ('unresolved','open','closing'))`,
 								sql`(COALESCE(${polyCopyTradeFills.shares}, 0) > 0 OR ${polyCopyTradeFills.status} IN ('filled', 'partial') OR CASE WHEN ${polyCopyTradeFills.attributes}->>'filled_size_usdc' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${polyCopyTradeFills.attributes}->>'filled_size_usdc')::numeric ELSE 0 END > 0 OR ${tradeJoin})`,
 							),
 						);
@@ -4988,12 +4994,16 @@ export function createOrderLedger(deps: OrderLedgerDeps): OrderLedger {
 					if (!first) return null;
 					const tradeMs =
 						first.minTradeMs !== null ? Number(first.minTradeMs) : Number.NaN;
-					if (Number.isFinite(tradeMs) && tradeMs > 0) return tradeMs;
+					if (Number.isFinite(tradeMs) && tradeMs > 0) {
+						return { tsMs: tradeMs, source: "trade_match" };
+					}
 					const obsMs =
 						first.minObservedMs !== null
 							? Number(first.minObservedMs)
 							: Number.NaN;
-					return Number.isFinite(obsMs) && obsMs > 0 ? obsMs : null;
+					return Number.isFinite(obsMs) && obsMs > 0
+						? { tsMs: obsMs, source: "order_observed" }
+						: null;
 				},
 				"guard",
 			);
