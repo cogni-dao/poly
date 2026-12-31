@@ -63,7 +63,12 @@ jobs:
         run: node scripts/quant/capture-game.test.mjs
 
       - name: Verify backtest dataset manifests
-        run: pnpm exec tsx scripts/quant/verify-dataset-manifests.ts
+        run: |
+          if [ ! -d node_modules ] && [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "Skipping manifest check (docs-only PR skipped pnpm install)."
+          else
+            pnpm exec tsx scripts/quant/verify-dataset-manifests.ts
+          fi
 
       # The backtest's tape converter (task.1791071242) ran in no CI lane; its pytest needs only these three libraries.
       - name: Planner replay tape converter tests
