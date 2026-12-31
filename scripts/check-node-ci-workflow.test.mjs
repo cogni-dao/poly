@@ -23,6 +23,7 @@ const ACTION = ".github/actions/node-ci/action.yml";
 const HAS_ACTION = existsSync(join(REPO_ROOT, ACTION));
 const PUBLISH = ".github/workflows/publish-packages.yml";
 const HAS_PUBLISH = existsSync(join(REPO_ROOT, PUBLISH));
+const HAS_SHARDED_GATES = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yaml"), "utf8").includes("unit-shard:");
 const FILES = [
   ".github/workflows/ci.yaml",
   ...(HAS_ACTION ? [ACTION] : []),
@@ -491,11 +492,91 @@ const CASES = [
     expectExit: 1,
     expectMatch: /required check "unit" must be emitted by exactly one job; found 0/,
   },
+  // task.1791071443. Sharded bare-gate policy checks (Poly ci.yaml).
+  {
+    name: "sharded unit gate missing if: always() would skip on upstream failure",
+    mutate: edit(".github/workflows/ci.yaml", "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n    if: always()\n", "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /has `needs` without `if: always\(\)`|must declare `if: always\(\)`/,
+  },
+  {
+    name: "sharded unit gate with conditional if: would skip on upstream failure",
+    mutate: edit(".github/workflows/ci.yaml", "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n    if: always()\n", "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n    if: needs.unit-shard.result == 'success'\n"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /scores a skipped required check as SUCCESS/,
+  },
+  {
+    name: "incomplete unit shard matrix drops tests silently",
+    mutate: edit(".github/workflows/ci.yaml", '      matrix:\n        shard: ["1/3", "2/3", "3/3"]\n    steps:', '      matrix:\n        shard: ["1/3", "2/3"]\n    steps:'),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /complete shard partition/,
+  },
+  {
+    name: "duplicate component shard matrix drops shard 2/3 silently",
+    mutate: edit(".github/workflows/ci.yaml", '      matrix:\n        shard: ["1/3", "2/3", "3/3"]\n    env:', '      matrix:\n        shard: ["1/3", "1/3", "3/3"]\n    env:'),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /complete shard partition/,
+  },
+  {
+    name: "unit-shard must set fail-fast: false so every shard reports",
+    mutate: edit(".github/workflows/ci.yaml", "  unit-shard:\n    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: false\n", "  unit-shard:\n    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: true\n"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /fail-fast: false/,
+  },
+  {
+    name: "sharded worker job must not declare needs",
+    mutate: edit(".github/workflows/ci.yaml", "  unit-shard:\n    runs-on: ubuntu-latest\n", "  unit-shard:\n    runs-on: ubuntu-latest\n    needs: [static]\n"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must run in parallel/,
+  },
+  {
+    name: "sharded unit gate must not depend on another required lane",
+    mutate: edit(".github/workflows/ci.yaml", "needs: [unit-shard]", "needs: [static]"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must not depend on required lane/,
+  },
+  {
+    name: "dropping component-doltgres from component gate is rejected",
+    mutate: edit(".github/workflows/ci.yaml", "needs: [component-shard, component-doltgres]", "needs: [component-shard]"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /component_mode=doltgres|orphaned/,
+  },
+  {
+    name: "component gate must fail closed on needs.component-doltgres.result",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$COMPONENT_DOLTGRES_RESULT" != "success" ]; then',
+      '          if false; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /must fail closed on needs\.component-doltgres\.result/,
+  },
+  {
+    name: "component-shard must use component_mode: vitest, not all",
+    mutate: edit(".github/workflows/ci.yaml", "          component_mode: vitest\n", "          component_mode: all\n"),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /component_mode/,
+  },
 ];
 
 let failed = 0;
 let skipped = 0;
 for (const testCase of CASES) {
+  if (testCase.shardedOnly && !HAS_SHARDED_GATES) {
+    skipped += 1;
+    console.log(`skip ${testCase.name} (unsharded ci.yaml)`);
+    continue;
+  }
   if (testCase.mutate.needsPublish && !HAS_PUBLISH) {
     skipped += 1;
     console.log(`skip ${testCase.name} (template-only: no ${PUBLISH} in this repo)`);
