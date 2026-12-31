@@ -100,12 +100,7 @@ const FORBIDDEN_LIB_NAME_RE =
 
 const ORPHAN_GRANDFATHER: Readonly<
 	Record<string, { readonly item: string; readonly deadlineIso: string }>
-> = {
-	"crypto-fair-value-feed.ts": {
-		item: "story.5074",
-		deadlineIso: "2027-01-06T00:00:00.000Z",
-	},
-};
+> = {};
 
 function collectFilesRecursive(dir: string): string[] {
 	const out: string[] = [];
