@@ -27,7 +27,10 @@ import { createMakerControlStore } from "@/features/algorithms/market-maker/runt
 import { createAssignmentRiskReader } from "@/features/assignment-guards";
 import { timedLedgerOp } from "@/features/trading/ledger-timing";
 import { createMakerReadGate, type MakerReadMinuteSummary } from "@/features/trading";
-import { createOrderLedger } from "@/features/trading/order-ledger";
+import {
+	createOrderLedger,
+	MAX_ACCOUNT_BATCH_MARKETS,
+} from "@/features/trading/order-ledger";
 import { SELF_MANAGED_QUOTE_ALGORITHM_ID } from "@/features/trading/order-ledger.types";
 import {
   SERVICE_READ_TIMEOUT_SINK,
@@ -673,5 +676,255 @@ describe("guard exposure read: one statement, plan once per process (bug.5281)",
     expect(calls).toEqual(["idle-now", "after"]);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(calls).toEqual(["idle-now", "after"]);
+  });
+});
+
+describe("bug.5379 bounded account_batch chunking and GUARD_FIRST preemption", () => {
+  it("exports MAX_ACCOUNT_BATCH_MARKETS = 16", () => {
+    expect(MAX_ACCOUNT_BATCH_MARKETS).toBe(16);
+  });
+
+  it("splits 48 queued distinct markets into 3 chunks of 16 behind a width-1 gate", async () => {
+    const { logger, lines } = capturingLogger();
+    const held = deferred<unknown[]>();
+    const { ledger } = gatedLedger(1, (n) => (n === 1 ? () => held.promise : empty), logger);
+    const hold = ledger.readMakerMarketExposure?.({
+      billing_account_id: "blocker",
+      created_by_user_id: "user-blocker",
+      market_id: "prediction-market:polymarket:0xblocker",
+    });
+    const reads = Array.from({ length: 48 }, (_, i) =>
+      ledger.readMakerMarketExposure?.({
+        billing_account_id: "acct",
+        created_by_user_id: "user-acct",
+        market_id: `prediction-market:polymarket:0xm${String(i).padStart(2, "0")}`,
+      })
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    held.resolve([]);
+    await hold;
+    const results = await Promise.all(reads);
+    expect(results).toHaveLength(48);
+    expect(results.every((r) => Array.isArray(r) && r.length === 0)).toBe(true);
+    vi.setSystemTime(61_000);
+    await ledger.readMakerMarketExposure?.({
+      billing_account_id: "flush",
+      created_by_user_id: "user-flush",
+      market_id: "prediction-market:polymarket:0xflush",
+    });
+    const minutes = lines.filter((line) => line.event === "poly.maker_read_gate.minute");
+    expect(minutes).toHaveLength(1);
+    expect(minutes[0]?.ops).toMatchObject({
+      account_batch: {
+        statements: 4, // 1 blocker + 3 chunks of 16
+        members: 49,
+        max_batch: 16,
+      },
+    });
+  });
+
+	it("keeps co-queued exposure and open wants for the same market in one chunk and spills the 17th market", async () => {
+		const { logger, lines } = capturingLogger();
+		const held = deferred<unknown[]>();
+		const delay10 = () =>
+			new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 10));
+		const { ledger } = gatedLedger(
+			1,
+			(n) => (n === 1 ? () => held.promise : delay10),
+			logger,
+		);
+		const hold = ledger.readMakerMarketExposure?.({
+			billing_account_id: "blocker",
+			created_by_user_id: "user-blocker",
+			market_id: "prediction-market:polymarket:0xblocker",
+		});
+		const resolvedOrder: string[] = [];
+		const reqs: Promise<unknown>[] = [];
+		for (let i = 0; i < 17; i++) {
+			const mk = `prediction-market:polymarket:0xco${String(i).padStart(2, "0")}`;
+			const expReq = ledger.readMakerMarketExposure?.({
+				billing_account_id: "acct",
+				created_by_user_id: "user-acct",
+				market_id: mk,
+			});
+			if (!expReq) throw new Error("readMakerMarketExposure missing");
+			reqs.push(expReq.then(() => resolvedOrder.push(`e:${i}`)));
+			const openReq = ledger.findOpenForMakerMarket?.({
+				billing_account_id: "acct",
+				created_by_user_id: "user-acct",
+				target_id: "11111111-1111-4111-8111-111111111111",
+				market_id: mk,
+				token_ids: ["1001"],
+			});
+			if (!openReq) throw new Error("findOpenForMakerMarket missing");
+			reqs.push(openReq.then(() => resolvedOrder.push(`o:${i}`)));
+		}
+		await vi.advanceTimersByTimeAsync(0);
+		held.resolve([]);
+		await hold;
+		await vi.advanceTimersByTimeAsync(50);
+		await Promise.all(reqs);
+		// First 32 completions are both exposure+open of markets 0..15; last 2 are market 16 together.
+		expect(resolvedOrder.slice(-2).sort()).toEqual(["e:16", "o:16"]);
+		vi.setSystemTime(61_000);
+		const flush = ledger.readMakerMarketExposure?.({
+			billing_account_id: "flush",
+			created_by_user_id: "user-flush",
+			market_id: "prediction-market:polymarket:0xflush",
+		});
+		await vi.advanceTimersByTimeAsync(20);
+		await flush;
+		const minutes = lines.filter(
+			(line) => line.event === "poly.maker_read_gate.minute",
+		);
+		expect(minutes).toHaveLength(1);
+		expect(minutes[0]?.ops).toMatchObject({
+			account_batch: {
+				statements: 3, // 1 blocker + chunk1 (16 mkts = 32 members) + chunk2 (1 mkt = 2 members)
+				members: 35,
+				max_batch: 32,
+			},
+		});
+	});
+
+	it("lets a queued guard read preempt chunk 2 immediately after chunk 1 settles (GUARD_FIRST)", async () => {
+		const held = deferred<unknown[]>();
+		const chunk1 = deferred<unknown[]>();
+		const delay20 = () =>
+			new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 20));
+		const { ledger, guard } = gatedLedger(1, (n) => {
+			if (n === 1) return () => held.promise;
+			if (n === 2) return () => chunk1.promise;
+			return delay20;
+		});
+		const order: string[] = [];
+		const hold = ledger.readMakerMarketExposure?.({
+			billing_account_id: "blocker",
+			created_by_user_id: "user-blocker",
+			market_id: "prediction-market:polymarket:0xblocker",
+		});
+		const reads = Array.from({ length: 48 }, (_, i) => {
+			const req = ledger.readMakerMarketExposure?.({
+				billing_account_id: "acct",
+				created_by_user_id: "user-acct",
+				market_id: `prediction-market:polymarket:0xg${String(i).padStart(2, "0")}`,
+			});
+			if (!req) throw new Error("readMakerMarketExposure missing");
+			return req.then(() => {
+				if (i === 0) order.push("chunk1");
+				if (i === 16) order.push("chunk2");
+				if (i === 32) order.push("chunk3");
+			});
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		held.resolve([]);
+		await hold;
+		// Chunk 1 now holds the slot; enqueue the guard read while chunks 2 & 3 wait.
+		const g = settled(
+			guard("acct").then((v) => {
+				order.push("guard");
+				return v;
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(g.done).toBe(false);
+		chunk1.resolve([]);
+		await vi.advanceTimersByTimeAsync(20);
+		expect(g.done).toBe(true);
+		expect(g.error).toBeUndefined();
+		expect(g.at).toBe(120);
+		expect(order.slice(0, 2)).toEqual(["chunk1", "guard"]);
+		await vi.advanceTimersByTimeAsync(40);
+		await Promise.all(reads);
+		expect(order).toEqual(["chunk1", "guard", "chunk2", "chunk3"]);
+	});
+
+  it("isolates DB failures to the failing chunk while later chunks succeed", async () => {
+    const held = deferred<unknown[]>();
+    const { ledger } = gatedLedger(1, (n) => {
+      if (n === 1) return () => held.promise;
+      if (n === 2) return () => Promise.reject(new Error("chunk1_boom"));
+      return empty;
+    });
+    const hold = ledger.readMakerMarketExposure?.({
+      billing_account_id: "blocker",
+      created_by_user_id: "user-blocker",
+      market_id: "prediction-market:polymarket:0xblocker",
+    });
+    const reads = Array.from({ length: 33 }, (_, i) =>
+      settled(
+        ledger.readMakerMarketExposure?.({
+          billing_account_id: "acct",
+          created_by_user_id: "user-acct",
+          market_id: `prediction-market:polymarket:0xe${String(i).padStart(2, "0")}`,
+        }) as Promise<unknown>
+      )
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    held.resolve([]);
+    await hold;
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 16; i++) {
+      expect(reads[i]?.error).toMatchObject({ message: "chunk1_boom" });
+    }
+    for (let i = 16; i < 33; i++) {
+      expect(reads[i]?.error).toBeUndefined();
+      expect(reads[i]?.value).toEqual([]);
+    }
+  });
+
+  it("coalesces new arrivals during an in-flight chunk into the pending remainder without extra gate slots", async () => {
+    const { logger, lines } = capturingLogger();
+    const held = deferred<unknown[]>();
+    const chunk1 = deferred<unknown[]>();
+    const { ledger } = gatedLedger(
+      1,
+      (n) => {
+        if (n === 1) return () => held.promise;
+        if (n === 2) return () => chunk1.promise;
+        return empty;
+      },
+      logger
+    );
+    const hold = ledger.readMakerMarketExposure?.({
+      billing_account_id: "blocker",
+      created_by_user_id: "user-blocker",
+      market_id: "prediction-market:polymarket:0xblocker",
+    });
+    const first20 = Array.from({ length: 20 }, (_, i) =>
+      ledger.readMakerMarketExposure?.({
+        billing_account_id: "acct",
+        created_by_user_id: "user-acct",
+        market_id: `prediction-market:polymarket:0xc${String(i).padStart(2, "0")}`,
+      })
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    held.resolve([]);
+    await hold;
+    // Chunk 1 (0..15) is running; remainder holds 16..19. Queue 20..24 while chunk 1 is in flight.
+    const next5 = Array.from({ length: 5 }, (_, i) =>
+      ledger.readMakerMarketExposure?.({
+        billing_account_id: "acct",
+        created_by_user_id: "user-acct",
+        market_id: `prediction-market:polymarket:0xc${String(20 + i).padStart(2, "0")}`,
+      })
+    );
+    chunk1.resolve([]);
+    await Promise.all([...first20, ...next5]);
+    vi.setSystemTime(61_000);
+    await ledger.readMakerMarketExposure?.({
+      billing_account_id: "flush",
+      created_by_user_id: "user-flush",
+      market_id: "prediction-market:polymarket:0xflush",
+    });
+    const minutes = lines.filter((line) => line.event === "poly.maker_read_gate.minute");
+    expect(minutes).toHaveLength(1);
+    expect(minutes[0]?.ops).toMatchObject({
+      account_batch: {
+        statements: 3, // 1 blocker + chunk1 (16) + chunk2 (4 remainder + 5 coalesced = 9)
+        members: 26,
+        max_batch: 16,
+      },
+    });
   });
 });
