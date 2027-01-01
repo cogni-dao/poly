@@ -670,6 +670,86 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 		await lane.stop();
 	});
 
+	it("passes maxSlots > 24 to getCandidates, activates > 24 slots, and caps slate items at 24", async () => {
+		const { logger } = createTestLogger();
+		const slates: unknown[] = [];
+		const seenLimits: number[] = [];
+		const policy = MacroParityControlPolicySchema.parse({
+			market: { kind: "macro_parity_ranked_universe" },
+			config: {},
+			maxMarkets: 32,
+			risk: {
+				nightLossStopUsd: 500,
+				lossBudgetUsd: 1_000,
+				maxOpenCostUsd: 2_000,
+				maxMarketCostUsd: 50,
+				maxEventCostUsd: 1_500,
+			},
+		});
+		const candidates = Array.from({ length: 32 }, (_, idx) => ({
+			conditionId: `0x${String(idx + 1).padStart(64, "0")}`,
+			rank: idx + 1,
+			eventId: `ev-${idx % 4}`,
+			eventSlug: `macro-event-${idx % 4}`,
+			seriesTicker: (idx % 4 === 3
+				? "KXPAYROLLS"
+				: "KXCPIYOY") as MacroParityMarketFacts["seriesTicker"],
+			kalshiEventTicker: idx % 4 === 3 ? "KXPAYROLLS-26DEC" : "KXCPIYOY-27JAN",
+			bracketLabel: idx % 4 === 3 ? "0 to 25k" : "2.6%",
+			bracket:
+				idx % 4 === 3
+					? {
+							op: "between" as const,
+							lo10: 0,
+							hi10: 25000,
+							unit: "jobs" as const,
+						}
+					: { op: "eq" as const, lo10: 26, hi10: 26 },
+			yesTokenId: `yes-${idx}`,
+			noTokenId: `no-${idx}`,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			feeDescriptor: { r: 0.01, e: 1, to: true },
+			polyCloseUtcMs: CLOSE,
+			kalshiCloseUtcMs: CLOSE,
+			liquidityUsd: 10_000 - idx * 100,
+			spreadCents: 2,
+			question: `Macro market ${idx}`,
+			umaDisputed: false,
+			pendingReview: false,
+		}));
+		const lane = startMacroParityLane({
+			billingAccountId: "acct-1",
+			assignmentId: "macro-parity:staging",
+			policy,
+			guard: makeGuard(),
+			logger,
+			pollMs: 60_000,
+			now: () => NOW,
+			onSlate: (s) => slates.push(s),
+			getCandidates: async ({ limit }) => {
+				seenLimits.push(limit);
+				return {
+					selectorVersion: "macro-parity-ranker/v1",
+					scanComplete: true,
+					candidates: candidates.slice(0, limit),
+				};
+			},
+			startSlot: async () => ({ stop: async () => {} }),
+		});
+
+		await lane.pollNow();
+		expect(seenLimits[0]).toBe(32);
+		expect(lane.activeConditionIds().length).toBeGreaterThan(24);
+		expect(lane.activeConditionIds()).toHaveLength(32);
+		const parsedSlate = PolyAlgorithmSlateSchema.safeParse(slates[0]);
+		expect(parsedSlate.success).toBe(true);
+		expect(
+			(slates[0] as { items: unknown[] }).items.length,
+		).toBeLessThanOrEqual(24);
+		await lane.stop();
+	});
+
 	it("polls poly.macro-parity strictly on control-runtime using readDb", async () => {
 		const queries: string[] = [];
 		const readDb = {

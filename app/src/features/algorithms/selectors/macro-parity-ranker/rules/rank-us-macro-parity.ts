@@ -768,13 +768,14 @@ export function rankUsMacroParityMarkets(
 		});
 	}
 
-	surviving.sort((a, b) => {
+	type SurvivingRow = (typeof surviving)[number];
+	const compareRows = (a: SurvivingRow, b: SurvivingRow): number => {
 		if (a.sortLiquidity !== b.sortLiquidity) {
 			return b.sortLiquidity - a.sortLiquidity;
 		}
 		if (a.sortHours !== b.sortHours) return a.sortHours - b.sortHours;
 		return compareStrings(a.conditionId, b.conditionId);
-	});
+	};
 
 	const safeCap =
 		config.maxMarketsPerEvent !== null &&
@@ -782,42 +783,83 @@ export function rankUsMacroParityMarkets(
 		config.maxMarketsPerEvent >= 0
 			? Math.floor(config.maxMarketsPerEvent)
 			: null;
-	const eventCounts = new Map<string, number>();
-	if (safeCap !== null) {
-		for (const row of surviving) {
-			if (!row.held) continue;
-			const eventKey = row.eventId.trim().toLowerCase();
-			if (eventKey.length > 0) {
-				eventCounts.set(eventKey, (eventCounts.get(eventKey) ?? 0) + 1);
-			}
+
+	const grouped = new Map<string, SurvivingRow[]>();
+	for (const row of surviving) {
+		const eventKey =
+			row.eventId.trim().toLowerCase() ||
+			row.eventSlug.trim().toLowerCase() ||
+			row.conditionId.trim().toLowerCase();
+		const bucket = grouped.get(eventKey);
+		if (bucket) {
+			bucket.push(row);
+		} else {
+			grouped.set(eventKey, [row]);
 		}
 	}
 
-	const ranked: MacroParityRankedMarket[] = [];
-	for (const row of surviving) {
-		if (!row.held && safeCap !== null) {
-			const eventKey = row.eventId.trim().toLowerCase();
-			if (eventKey.length > 0) {
-				const count = eventCounts.get(eventKey) ?? 0;
+	const eventGroups: Array<{
+		readonly eventKey: string;
+		readonly rows: SurvivingRow[];
+	}> = [];
+	for (const [eventKey, groupRows] of grouped) {
+		groupRows.sort(compareRows);
+		let count = 0;
+		if (safeCap !== null) {
+			for (const row of groupRows) {
+				if (row.held) count += 1;
+			}
+		}
+		const admittedRows: SurvivingRow[] = [];
+		for (const row of groupRows) {
+			if (!row.held && safeCap !== null) {
 				if (count >= safeCap) {
 					excluded.max_markets_per_event += 1;
 					continue;
 				}
-				eventCounts.set(eventKey, count + 1);
+				count += 1;
 			}
+			admittedRows.push(row);
 		}
-		ranked.push({
-			conditionId: row.conditionId,
-			rank: ranked.length + 1,
-			eventId: row.eventId,
-			eventSlug: row.eventSlug,
-			seriesTicker: row.seriesTicker,
-			bracketLabel: row.bracketLabel,
-			parsedBracket: row.parsedBracket,
-			closeDeltaHours: row.closeDeltaHours,
-			hoursToClose: row.hoursToClose,
-			held: row.held,
-		});
+		if (admittedRows.length > 0) {
+			eventGroups.push({ eventKey, rows: admittedRows });
+		}
+	}
+
+	eventGroups.sort((a, b) => {
+		const topA = a.rows[0] as SurvivingRow;
+		const topB = b.rows[0] as SurvivingRow;
+		if (topA.sortLiquidity !== topB.sortLiquidity) {
+			return topB.sortLiquidity - topA.sortLiquidity;
+		}
+		if (topA.sortHours !== topB.sortHours)
+			return topA.sortHours - topB.sortHours;
+		return compareStrings(a.eventKey, b.eventKey);
+	});
+
+	let maxGroupLen = 0;
+	for (const group of eventGroups) {
+		if (group.rows.length > maxGroupLen) maxGroupLen = group.rows.length;
+	}
+
+	const ranked: MacroParityRankedMarket[] = [];
+	for (let round = 0; round < maxGroupLen; round += 1) {
+		for (const group of eventGroups) {
+			const row = group.rows[round];
+			if (!row) continue;
+			ranked.push({
+				conditionId: row.conditionId,
+				rank: ranked.length + 1,
+				eventId: row.eventId,
+				eventSlug: row.eventSlug,
+				seriesTicker: row.seriesTicker,
+				bracketLabel: row.bracketLabel,
+				parsedBracket: row.parsedBracket,
+				closeDeltaHours: row.closeDeltaHours,
+				hoursToClose: row.hoursToClose,
+				held: row.held,
+			});
+		}
 	}
 
 	const rankOf = new Map(

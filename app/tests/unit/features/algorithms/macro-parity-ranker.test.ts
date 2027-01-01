@@ -6,6 +6,7 @@ import {
 	DEFAULT_MACRO_PARITY_ALLOWED_SERIES,
 	isMacroEthicsBanned,
 	MACRO_PARITY_RANKER_ABSENT_VERSION,
+	MACRO_PARITY_RANKER_CONFIG,
 	MACRO_PARITY_RANKER_SELECTOR_ID,
 	MACRO_PARITY_RANKER_VERSION,
 	type MacroParityCandidateInput,
@@ -607,5 +608,99 @@ describe("macro-parity-ranker admission and versioning", () => {
 		});
 		expect(ranked.version).toBe("macro-parity-ranker/v1");
 		expect(ranked.live).toEqual(["0xcond-1"]);
+	});
+
+	it("round-robin interleaves events deterministically and preserves maxMarketsPerEvent + held", () => {
+		const cpiHigh = candidate({
+			conditionId: "0xcpi-1",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 10_000,
+		});
+		const cpiMid = candidate({
+			conditionId: "0xcpi-2",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 9_000,
+		});
+		const cpiTail = candidate({
+			conditionId: "0xcpi-3",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 8_000,
+		});
+		const cpiHeldTail = candidate({
+			conditionId: "0xcpi-held",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 50,
+			closed: true,
+		});
+		const nfpTop = candidate({
+			conditionId: "0xnfp-1",
+			eventId: "ev-nfp",
+			eventSlug: "how-many-jobs-added-in-december-20270108",
+			eventTitle: "How many jobs added in December?",
+			seriesTicker: "KXPAYROLLS",
+			bracketLabel: "0 to 25k",
+			question: "Will 0 to 25k jobs be added in December?",
+			liquidityUsd: 2_000,
+		});
+		const nfpSecond = candidate({
+			conditionId: "0xnfp-2",
+			eventId: "ev-nfp",
+			eventSlug: "how-many-jobs-added-in-december-20270108",
+			eventTitle: "How many jobs added in December?",
+			seriesTicker: "KXPAYROLLS",
+			bracketLabel: "25k-50k",
+			question: "Will 25k-50k jobs be added in December?",
+			liquidityUsd: 1_500,
+		});
+
+		const r1 = rankUsMacroParityMarkets({
+			markets: [cpiHigh, cpiMid, cpiTail, nfpTop, nfpSecond],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 5,
+			paperSlots: 0,
+		});
+		const r2 = rankUsMacroParityMarkets({
+			markets: [nfpSecond, cpiTail, nfpTop, cpiHigh, cpiMid],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 5,
+			paperSlots: 0,
+		});
+		// Lower-liquidity KXPAYROLLS top brackets rank ahead of CPI tail brackets (#2 and #4).
+		expect(r1.ranked.map((r) => r.conditionId)).toEqual([
+			"0xcpi-1",
+			"0xnfp-1",
+			"0xcpi-2",
+			"0xnfp-2",
+			"0xcpi-3",
+		]);
+		expect(r1).toEqual(r2);
+
+		// Preserves held and enforces maxMarketsPerEvent per event group.
+		const capped = rankUsMacroParityMarkets(
+			{
+				markets: [cpiHigh, cpiMid, cpiTail, cpiHeldTail, nfpTop, nfpSecond],
+				held: [{ conditionId: "0xcpi-held" }],
+				nowMs: NOW,
+				scanComplete: true,
+				liveSlots: 6,
+				paperSlots: 0,
+			},
+			{ ...MACRO_PARITY_RANKER_CONFIG, maxMarketsPerEvent: 2 },
+		);
+		expect(capped.ranked.map((r) => r.conditionId)).toEqual([
+			"0xcpi-1",
+			"0xnfp-1",
+			"0xcpi-held",
+			"0xnfp-2",
+		]);
+		expect(capped.excludedByReason.max_markets_per_event).toBe(2);
 	});
 });

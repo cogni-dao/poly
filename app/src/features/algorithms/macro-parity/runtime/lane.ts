@@ -338,7 +338,10 @@ export function startMacroParityLane(
 				version: selectorVersion,
 				held,
 				liveSlots: maxSlots,
-				limit: policy.market.kind === "condition" ? 50 : MAX_SLATE_ITEMS,
+				limit:
+					policy.market.kind === "condition"
+						? 50
+						: Math.max(MAX_SLATE_ITEMS, maxSlots),
 			});
 		} catch (error) {
 			deps.logger.warn(
