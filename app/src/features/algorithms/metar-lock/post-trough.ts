@@ -37,6 +37,7 @@ import {
 	type MetarLockObs,
 	type MetarLockOpenOrder,
 	type MetarLockTempUnit,
+	MIN_MAKER_BID_DEPTH_SHARES,
 } from "./planner/plan";
 
 export const METAR_DAILY_LOW_CODE_VERSION =
@@ -216,7 +217,9 @@ export function validBookTopDailyLow(
 		book.bestBid < 1 &&
 		book.bestAsk > 0 &&
 		book.bestAsk < 1 &&
-		book.bestAsk > book.bestBid + EPS
+		book.bestAsk > book.bestBid + EPS &&
+		(book.bidQueueAheadSh === undefined ||
+			(Number.isFinite(book.bidQueueAheadSh) && book.bidQueueAheadSh >= 0))
 	);
 }
 
@@ -898,6 +901,22 @@ export function planMetarDailyLowOrders(args: {
 			bestAsk: targetBook.bestAsk,
 		});
 	}
+	const requiredDepth = Math.max(
+		input.minOrderShares,
+		MIN_MAKER_BID_DEPTH_SHARES,
+	);
+	if (
+		targetBook.bidQueueAheadSh !== undefined &&
+		targetBook.bidQueueAheadSh < requiredDepth - EPS
+	) {
+		return skipPlan("skipped", "below_min_order", derived.signalKind, {
+			detail: "thin_top_bid_depth",
+			targetSide,
+			shares: config.sizeShares,
+			bidQueueAheadSh: targetBook.bidQueueAheadSh,
+			minBidDepthShares: requiredDepth,
+		});
+	}
 
 	const shares = config.sizeShares;
 	if (shares < input.minOrderShares - EPS) {
@@ -938,6 +957,9 @@ export function planMetarDailyLowOrders(args: {
 			lockAgeSec: Number(lockAgeSec.toFixed(1)),
 			limitPrice,
 			shares,
+			...(targetBook.bidQueueAheadSh !== undefined
+				? { bidQueueAheadSh: targetBook.bidQueueAheadSh }
+				: {}),
 		},
 	};
 }

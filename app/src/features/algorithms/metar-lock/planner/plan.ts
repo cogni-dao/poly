@@ -32,6 +32,7 @@ export const HARD_UPPER_TAIL_BAN_PRICE = 0.96;
 export const MAX_METAR_AGE_SEC = 4200;
 export const MAX_BOOK_AGE_SEC = 30;
 export const MAX_METAR_OBS_COUNT = 256;
+export const MIN_MAKER_BID_DEPTH_SHARES = 25;
 
 const EPS = 1e-9;
 const GLITCH_JUMP_TENTHS_C = 50;
@@ -258,7 +259,9 @@ function validBookTop(book: MetarLockBookTop | null): book is MetarLockBookTop {
 		book.bestBid < 1 &&
 		book.bestAsk > 0 &&
 		book.bestAsk < 1 &&
-		book.bestAsk > book.bestBid + EPS
+		book.bestAsk > book.bestBid + EPS &&
+		(book.bidQueueAheadSh === undefined ||
+			(Number.isFinite(book.bidQueueAheadSh) && book.bidQueueAheadSh >= 0))
 	);
 }
 
@@ -912,6 +915,22 @@ export function planMetarLockOrders(args: {
 				bestAsk: targetBook.bestAsk,
 			});
 		}
+		const requiredDepth = Math.max(
+			input.minOrderShares,
+			MIN_MAKER_BID_DEPTH_SHARES,
+		);
+		if (
+			targetBook.bidQueueAheadSh !== undefined &&
+			targetBook.bidQueueAheadSh < requiredDepth - EPS
+		) {
+			return skipPlan("skipped", "below_min_order", derived.signalKind, {
+				detail: "thin_top_bid_depth",
+				targetSide: derived.targetSide,
+				shares: config.sizeShares,
+				bidQueueAheadSh: targetBook.bidQueueAheadSh,
+				minBidDepthShares: requiredDepth,
+			});
+		}
 	} else {
 		const rawCross = Math.min(
 			config.maxEntryPrice,
@@ -984,6 +1003,9 @@ export function planMetarLockOrders(args: {
 			lockAgeSec: Number(lockAgeSec.toFixed(1)),
 			limitPrice,
 			shares,
+			...(targetBook.bidQueueAheadSh !== undefined
+				? { bidQueueAheadSh: targetBook.bidQueueAheadSh }
+				: {}),
 		},
 	};
 }
