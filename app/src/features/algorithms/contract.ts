@@ -28,6 +28,7 @@ export const ALGORITHM_FAMILY_IDS = [
 	"rewards-maker",
 	"metar-lock",
 	"weather-parity",
+	"macro-parity",
 ] as const;
 
 export type AlgorithmFamilyId = (typeof ALGORITHM_FAMILY_IDS)[number];
@@ -43,6 +44,8 @@ export const POLY_ALGORITHM_IDS = [
 	"poly.metar-lock",
 	// Independent (target-free) exact-ICAO shifted-Kalshi weather parity family, story.5077.
 	"poly.weather-parity",
+	// Independent (target-free) US macro Kalshi cumulative-survival parity family, story.5078.
+	"poly.macro-parity",
 ] as const;
 
 export type PolyAlgorithmId = (typeof POLY_ALGORITHM_IDS)[number];

@@ -28,6 +28,10 @@ import {
 	lateSettlePlugin,
 } from "./late-settle/definition";
 import {
+	macroParityDefinition,
+	macroParityPlugin,
+} from "./macro-parity/definition";
+import {
 	marketMakerDefinition,
 	marketMakerPlugin,
 } from "./market-maker/definition";
@@ -55,6 +59,10 @@ import {
 
 export * from "./contract";
 export type { LateSettleAlgorithmInput } from "./late-settle/definition";
+export {
+	MacroParityConfigSchema,
+	MacroParityInputSchema,
+} from "./macro-parity/definition";
 export { MarketMakerConfigSchema } from "./market-maker/definition";
 export {
 	MetarLockConfigSchema,
@@ -75,6 +83,7 @@ export const ALGORITHM_PLUGINS = Object.freeze({
 	"rewards-maker": rewardsMakerPlugin,
 	"metar-lock": metarLockPlugin,
 	"weather-parity": weatherParityPlugin,
+	"macro-parity": macroParityPlugin,
 } as const satisfies Record<AlgorithmFamilyId, AlgorithmPlugin>);
 
 export const ALGORITHM_DEFINITIONS = Object.freeze({
@@ -85,6 +94,7 @@ export const ALGORITHM_DEFINITIONS = Object.freeze({
 	"poly.metar-lock": metarLockDefinition as RegisteredAlgorithmDefinition,
 	"poly.weather-parity":
 		weatherParityDefinition as RegisteredAlgorithmDefinition,
+	"poly.macro-parity": macroParityDefinition as RegisteredAlgorithmDefinition,
 } as const satisfies Record<PolyAlgorithmId, RegisteredAlgorithmDefinition>);
 
 export function getAlgorithmPlugin(

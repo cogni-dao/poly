@@ -670,9 +670,10 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		]);
 	});
 
-	it("pins the algorithm families to market-maker, late-settle, rewards-maker, metar-lock, and weather-parity; copy trading cannot return as a family (task.1791071283)", () => {
+	it("pins the algorithm families to market-maker, late-settle, rewards-maker, metar-lock, weather-parity, and macro-parity; copy trading cannot return as a family (task.1791071283)", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
+			"macro-parity",
 			"market-maker",
 			"metar-lock",
 			"rewards-maker",
@@ -680,6 +681,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		]);
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
+			"poly.macro-parity",
 			"poly.market-maker.two-sided",
 			"poly.metar-lock",
 			"poly.rewards-maker",
@@ -694,6 +696,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 				.sort(),
 		).toEqual([
 			"late-settle",
+			"macro-parity",
 			"market-maker",
 			"metar-lock",
 			"rewards-maker",
@@ -747,6 +750,15 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 		});
 		expect(getAlgorithmControlDescriptor("poly.weather-parity")).toMatchObject({
 			family: "weather-parity",
+			controlSurface: "account_algorithm_control",
+			capabilityIds: [
+				"poly.account.algorithms.v1",
+				"poly.account.algorithms-apply.v1",
+			],
+			supportsAccountWrite: true,
+		});
+		expect(getAlgorithmControlDescriptor("poly.macro-parity")).toMatchObject({
+			family: "macro-parity",
 			controlSurface: "account_algorithm_control",
 			capabilityIds: [
 				"poly.account.algorithms.v1",
@@ -841,7 +853,8 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 							family === "market-maker" ||
 							family === "metar-lock" ||
 							family === "rewards-maker" ||
-							family === "weather-parity",
+							family === "weather-parity" ||
+							family === "macro-parity",
 					}),
 					file,
 				).toEqual([]);
@@ -961,6 +974,7 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 			"planMetarLockOrders",
 			"planMetarDailyLowOrders",
 			"planWeatherParityOrders",
+			"planMacroParityOrders",
 		];
 		const checkRoots = [
 			...ALGORITHM_FAMILY_IDS.map((f) =>
@@ -1167,6 +1181,23 @@ describe("Poly algorithm plugin layout and AST enforcement", () => {
 							readFlatDirBuffers([
 								path.join(ALGORITHMS_DIR, "weather-parity/planner"),
 								path.join(SELECTORS_DIR, "weather-parity-ranker/rules"),
+							]),
+						),
+					pattern: /^sha256:[a-f0-9]{64}$/,
+				},
+			],
+			"macro-parity": [
+				{
+					exportName: "MACRO_PARITY_PLANNER_DIGEST",
+					file: path.join(
+						ALGORITHMS_DIR,
+						"macro-parity/runtime/planner-digest.ts",
+					),
+					compute: () =>
+						computeSha256ContentDigest(
+							readFlatDirBuffers([
+								path.join(ALGORITHMS_DIR, "macro-parity/planner"),
+								path.join(SELECTORS_DIR, "macro-parity-ranker/rules"),
 							]),
 						),
 					pattern: /^sha256:[a-f0-9]{64}$/,

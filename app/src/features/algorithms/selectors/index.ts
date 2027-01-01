@@ -13,6 +13,7 @@
  * @public
  */
 
+export * from "./macro-parity-ranker";
 export * from "./market-classifier";
 export * from "./market-ranker";
 export * from "./metar-weather-ranker";

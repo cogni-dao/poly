@@ -18,6 +18,7 @@ import {
 	POLY_ALGORITHM_IDS,
 	type PolyAlgorithmId,
 } from "@/features/algorithms";
+import { DEFAULT_MACRO_PARITY_CONFIG } from "@/features/algorithms/macro-parity";
 import {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	type MarketMakerInput,
@@ -161,11 +162,55 @@ function weatherParityInput() {
 	};
 }
 
+function macroParityInput() {
+	return {
+		conditionId: "condition-mp-1",
+		eventId: "event-mp-1",
+		eventSlug: "january-inflation-us-annual-2027",
+		bracketLabel: "2.6%",
+		seriesTicker: "KXCPIYOY" as const,
+		bracket: { op: "eq" as const, lo10: 26, hi10: 26 },
+		yesTokenId: "yes-mp-1",
+		noTokenId: "no-mp-1",
+		tickSize: 0.01,
+		minOrderShares: 5,
+		polyCloseUtcMs: NOW + 10 * 24 * 3_600_000,
+		kalshiCloseUtcMs: NOW + 10 * 24 * 3_600_000,
+		referenceCurve: {
+			seriesTicker: "KXCPIYOY" as const,
+			eventTicker: "KXCPIYOY-27JAN",
+			strikes: [
+				{ k10: 25, yesBid: 0.68, yesAsk: 0.72 },
+				{ k10: 26, yesBid: 0.43, yesAsk: 0.47 },
+			],
+			observedAtMs: NOW - 10_000,
+			receiptAtMs: NOW - 5_000,
+		},
+		feeDescriptor: { r: 0.01, e: 1, to: true },
+		heldTokenId: null,
+		heldShares: 0,
+		yesShares: 0,
+		noShares: 0,
+		nowMs: NOW,
+		acceptingOrders: true,
+		umaDisputed: false,
+		pendingReview: false,
+		yesBook: { bestBid: 0.17, bestAsk: 0.19 },
+		noBook: { bestBid: 0.81, bestAsk: 0.83 },
+		yesBookObservedAtMs: NOW - 1_000,
+		noBookObservedAtMs: NOW - 1_000,
+		openOrders: [],
+		firstEntryFilledAtMs: null,
+		slotCapacityUsd: 100,
+	};
+}
+
 function familyConfig(id: PolyAlgorithmId) {
 	if (id === "poly.market-maker.two-sided") return DEFAULT_MARKET_MAKER_CONFIG;
 	if (id === "poly.rewards-maker") return DEFAULT_REWARDS_MAKER_CONFIG;
 	if (id === "poly.metar-lock") return DEFAULT_METAR_LOCK_CONFIG;
 	if (id === "poly.weather-parity") return DEFAULT_WEATHER_PARITY_CONFIG;
+	if (id === "poly.macro-parity") return DEFAULT_MACRO_PARITY_CONFIG;
 	return lateSettleConfig();
 }
 
@@ -181,12 +226,14 @@ function evaluate(id: PolyAlgorithmId) {
 						? metarLockInput()
 						: id === "poly.weather-parity"
 							? weatherParityInput()
-							: {
-									nowMs: NOW,
-									candidates: [],
-									committedCashUsdc: 0,
-									tailHistory: { entered: 0, toZero: 0 },
-								},
+							: id === "poly.macro-parity"
+								? macroParityInput()
+								: {
+										nowMs: NOW,
+										candidates: [],
+										committedCashUsdc: 0,
+										tailHistory: { entered: 0, toZero: 0 },
+									},
 		config: familyConfig(id),
 		implementationRevision: IMPLEMENTATION_REVISION,
 		assignmentId: "assignment-1",
@@ -216,6 +263,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		expect(registry).toContain('from "./rewards-maker/definition"');
 		expect(registry).toContain('from "./metar-lock/definition"');
 		expect(registry).toContain('from "./weather-parity/definition"');
+		expect(registry).toContain('from "./macro-parity/definition"');
 		expect(registry).not.toContain("copy-trade");
 		expect(registry).not.toMatch(
 			/from ["'](?:@\/)?(?:adapters|bootstrap|app|features\/trading)/,
@@ -225,9 +273,10 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 	});
 
-	it("registers exactly the five current families once", () => {
+	it("registers exactly the six current families once", () => {
 		expect([...ALGORITHM_FAMILY_IDS].sort()).toEqual([
 			"late-settle",
+			"macro-parity",
 			"market-maker",
 			"metar-lock",
 			"rewards-maker",
@@ -238,6 +287,7 @@ describe("Poly AlgorithmDefinition conformance", () => {
 		);
 		expect([...POLY_ALGORITHM_IDS].sort()).toEqual([
 			"poly.late-settle",
+			"poly.macro-parity",
 			"poly.market-maker.two-sided",
 			"poly.metar-lock",
 			"poly.rewards-maker",
