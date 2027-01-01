@@ -883,6 +883,15 @@ export function planMacroParityOrders(args: {
 	const minEdge = config.minEdgeCents / 100;
 	const cancelEdge = config.cancelEdgeCents / 100;
 
+	const effectiveYesAsk = Math.min(
+		input.yesBook.bestAsk,
+		1 - input.noBook.bestBid,
+	);
+	const effectiveNoAsk = Math.min(
+		input.noBook.bestAsk,
+		1 - input.yesBook.bestBid,
+	);
+
 	const staleDynamicOrders = (orders: readonly MacroParityOpenOrder[]) => {
 		if (config.executionMode === "diagnostic_cross") return orders;
 		return orders.filter((order) => {
@@ -899,17 +908,14 @@ export function planMacroParityOrders(args: {
 			}
 			if (order.tokenId === input.yesTokenId) {
 				if (!config.allowYesEntry) return true;
-				if (
-					order.price >=
-					(input.yesBook as MacroParityBookTop).bestAsk - EPS
-				) {
+				if (order.price >= effectiveYesAsk - EPS) {
 					return true;
 				}
 				return fairYesLow - order.price < cancelEdge - EPS;
 			}
 			if (order.tokenId === input.noTokenId) {
 				if (!config.allowNoEntry) return true;
-				if (order.price >= (input.noBook as MacroParityBookTop).bestAsk - EPS) {
+				if (order.price >= effectiveNoAsk - EPS) {
 					return true;
 				}
 				return fairNoLow - order.price < cancelEdge - EPS;
@@ -947,7 +953,7 @@ export function planMacroParityOrders(args: {
 				const limYTicks = Math.min(
 					bidFloorTicks,
 					priceToFloorTicks(fairYesLow - minEdge, scale),
-					priceToCeilTicks(input.yesBook.bestAsk, scale) - 1,
+					priceToCeilTicks(effectiveYesAsk, scale) - 1,
 				);
 				const limY = ticksToPrice(limYTicks, scale);
 				if (inPriceBand(limYTicks, limY)) {
@@ -972,7 +978,7 @@ export function planMacroParityOrders(args: {
 				const limNTicks = Math.min(
 					bidFloorTicks,
 					priceToFloorTicks(fairNoLow - minEdge, scale),
-					priceToCeilTicks(input.noBook.bestAsk, scale) - 1,
+					priceToCeilTicks(effectiveNoAsk, scale) - 1,
 				);
 				const limN = ticksToPrice(limNTicks, scale);
 				if (inPriceBand(limNTicks, limN)) {

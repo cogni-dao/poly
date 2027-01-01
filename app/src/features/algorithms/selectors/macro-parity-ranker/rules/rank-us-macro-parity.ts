@@ -233,12 +233,37 @@ function cleanBracketText(raw: string): string {
 		.trim();
 }
 
+function isValidRangeToMatch(match: RegExpExecArray | null): boolean {
+	if (match?.[1] === undefined || match?.[2] === undefined) return false;
+	const left = Number(match[1]);
+	const right = Number(match[2]);
+	if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
+	if (left >= 1900 || right >= 1900) return false;
+	if (Math.abs(left) > 100 || Math.abs(right) > 100) return false;
+	return true;
+}
+
 function parseSingleBracketText(raw: string): ParsedMacroBracket | null {
 	const text = cleanBracketText(raw);
 	if (!text) return null;
 
-	const rangeMatch = RANGE_BETWEEN_RE.exec(text) ?? RANGE_TO_RE.exec(text);
+	const rangeBetween = RANGE_BETWEEN_RE.exec(text);
+	const rangeTo = RANGE_TO_RE.exec(text);
+	const rangeMatch =
+		rangeBetween ?? (isValidRangeToMatch(rangeTo) ? rangeTo : null);
 	if (rangeMatch?.[1] !== undefined && rangeMatch[2] !== undefined) {
+		const rawLo = Number(rangeMatch[1]);
+		const rawHi = Number(rangeMatch[2]);
+		if (
+			!Number.isFinite(rawLo) ||
+			!Number.isFinite(rawHi) ||
+			rawLo >= 1900 ||
+			rawHi >= 1900 ||
+			Math.abs(rawLo) > 100 ||
+			Math.abs(rawHi) > 100
+		) {
+			return null;
+		}
 		let lo = toExactTenths(rangeMatch[1]);
 		let hi = toExactTenths(rangeMatch[2]);
 		if (lo === null || hi === null || lo === hi) return null;
@@ -320,10 +345,10 @@ export function parseMacroBracketOp(
 	bracketLabel: string,
 	question?: string | null,
 ): ParsedMacroBracket | null {
-	return (
-		parseSingleBracketText(bracketLabel) ??
-		(question ? parseSingleBracketText(question) : null)
-	);
+	if (bracketLabel.trim().length > 0) {
+		return parseSingleBracketText(bracketLabel);
+	}
+	return question ? parseSingleBracketText(question) : null;
 }
 
 /** Returns true when text triggers any Poly ethics-ban keyword or phrase. */

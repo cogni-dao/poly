@@ -72,3 +72,15 @@ export function weatherParityTargetId(conditionId: string): string {
 		POLY_TARGET_WALLET_NAMESPACE,
 	);
 }
+
+/**
+ * Ledger `target_id` of the US macro Kalshi survival-curve parity family (story.5078).
+ * Disjoint from `marketMakerTargetId`, `rewardsMakerTargetId`, `metarLockTargetId`,
+ * and `weatherParityTargetId` so families never collide under `one_open_per_market_token`.
+ */
+export function macroParityTargetId(conditionId: string): string {
+	return uuidv5(
+		`poly.macro-parity:${conditionId.toLowerCase()}`,
+		POLY_TARGET_WALLET_NAMESPACE,
+	);
+}

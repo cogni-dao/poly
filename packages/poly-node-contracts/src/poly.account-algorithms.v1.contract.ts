@@ -25,11 +25,13 @@ export const MARKET_MAKER_ALGORITHM_ID = "poly.market-maker.two-sided" as const;
 export const REWARDS_MAKER_ALGORITHM_ID = "poly.rewards-maker" as const;
 export const METAR_LOCK_ALGORITHM_ID = "poly.metar-lock" as const;
 export const WEATHER_PARITY_ALGORITHM_ID = "poly.weather-parity" as const;
+export const MACRO_PARITY_ALGORITHM_ID = "poly.macro-parity" as const;
 export const PolyAccountAlgorithmIdSchema = z.enum([
 	MARKET_MAKER_ALGORITHM_ID,
 	REWARDS_MAKER_ALGORITHM_ID,
 	METAR_LOCK_ALGORITHM_ID,
 	WEATHER_PARITY_ALGORITHM_ID,
+	MACRO_PARITY_ALGORITHM_ID,
 ]);
 export type PolyAccountAlgorithmId = z.infer<
 	typeof PolyAccountAlgorithmIdSchema
@@ -670,6 +672,113 @@ export const PolyAccountAlgorithmsConfigureWeatherParityInputSchema = z
 	})
 	.strict();
 
+export const MACRO_PARITY_MAX_LIVE_SLOTS = 32;
+export const MACRO_PARITY_MAX_KALSHI_STRIKES = 64;
+export const MACRO_PARITY_HARD_UPPER_TAIL_BAN_PRICE = 0.96;
+
+export const MacroParityPlannerConfigSchema = z
+	.object({
+		executionMode: z
+			.enum(["maker_only", "diagnostic_cross"])
+			.default("maker_only"),
+		useConservativeKalshiBounds: z.boolean().default(true),
+		minEdgeCents: z.number().finite().nonnegative().default(2),
+		cancelEdgeCents: z.number().finite().nonnegative().default(1),
+		maxKalshiStrikeSpreadCents: z.number().finite().positive().default(6),
+		minKalshiStrikes: z
+			.number()
+			.int()
+			.min(2)
+			.max(MACRO_PARITY_MAX_KALSHI_STRIKES)
+			.default(2),
+		maxPolySpreadCents: z.number().finite().positive().default(18),
+		minEntryPrice: z.number().finite().gt(0).max(0.95).default(0.05),
+		maxEntryPrice: z
+			.number()
+			.finite()
+			.gt(0)
+			.lt(MACRO_PARITY_HARD_UPPER_TAIL_BAN_PRICE)
+			.default(0.95),
+		minLeadTimeSec: z.number().finite().nonnegative().default(3_600),
+		maxCloseDeltaHours: z.number().finite().nonnegative().default(48),
+		maxFeedAgeSec: z.number().finite().positive().default(600),
+		maxQuoteHoldSec: z.number().finite().positive().default(3_600),
+		sizeShares: z.number().finite().positive().default(25),
+		allowYesEntry: z.boolean().default(true),
+		allowNoEntry: z.boolean().default(true),
+		enablePassiveExit: z.boolean().default(false),
+		crossSlippageCents: z.number().finite().nonnegative().default(0),
+		maxTakerFeeRate: z.number().finite().nonnegative().default(0.02),
+		minTopBookShares: z.number().finite().nonnegative().default(5),
+	})
+	.strict()
+	.superRefine((cfg, ctx) => {
+		if (cfg.minEntryPrice >= cfg.maxEntryPrice) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["maxEntryPrice"],
+				message: "maxEntryPrice must be strictly greater than minEntryPrice",
+			});
+		}
+		if (cfg.cancelEdgeCents > cfg.minEdgeCents) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["cancelEdgeCents"],
+				message: "cancelEdgeCents must be less than or equal to minEdgeCents",
+			});
+		}
+	});
+export type MacroParityPlannerConfig = z.infer<
+	typeof MacroParityPlannerConfigSchema
+>;
+
+export const MacroParityMarketSelectorSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("macro_parity_ranked_universe"),
+			version: z.string().trim().min(1).max(64).optional(),
+		})
+		.strict(),
+	z
+		.object({
+			kind: z.literal("condition"),
+			conditionId: z.string().min(1).max(128),
+		})
+		.strict(),
+]);
+export type MacroParityMarketSelectorConfig = z.infer<
+	typeof MacroParityMarketSelectorSchema
+>;
+
+export const MacroParityControlPolicySchema = z
+	.object({
+		market: MacroParityMarketSelectorSchema,
+		config: MacroParityPlannerConfigSchema,
+		maxMarkets: z.number().int().min(1).max(MACRO_PARITY_MAX_LIVE_SLOTS),
+		risk: MarketMakerRiskPolicySchema,
+	})
+	.strict();
+export type MacroParityControlPolicy = z.infer<
+	typeof MacroParityControlPolicySchema
+>;
+
+export const PolyAccountAlgorithmsConfigureMacroParityInputSchema = z
+	.object({
+		billing_account_id: z.string().min(1).max(128),
+		algorithm_id: z.literal(MACRO_PARITY_ALGORITHM_ID),
+		action: z.literal("configure"),
+		expected_revision: z.number().int().nonnegative(),
+		idempotency_key: z.string().min(1).max(128),
+		config: MacroParityControlPolicySchema,
+		canary_start_ms: z
+			.number()
+			.int()
+			.nonnegative()
+			.max(8_640_000_000_000_000)
+			.optional(),
+	})
+	.strict();
+
 export const PolyAccountAlgorithmsConfigureRewardsInputSchema = z
 	.object({
 		billing_account_id: z.string().min(1).max(128),
@@ -733,6 +842,7 @@ export const PolyAccountAlgorithmsApplyInputSchema = z.discriminatedUnion(
 			PolyAccountAlgorithmsConfigureRewardsInputSchema,
 			PolyAccountAlgorithmsConfigureMetarLockInputSchema,
 			PolyAccountAlgorithmsConfigureWeatherParityInputSchema,
+			PolyAccountAlgorithmsConfigureMacroParityInputSchema,
 		]),
 		PolyAccountAlgorithmsEnableInputSchema,
 		PolyAccountAlgorithmsDisableInputSchema,

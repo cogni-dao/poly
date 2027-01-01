@@ -51,7 +51,8 @@ export function isValidPlannerDigest(
 	if (
 		algorithmId === "poly.rewards-maker" ||
 		algorithmId === "poly.metar-lock" ||
-		algorithmId === "poly.weather-parity"
+		algorithmId === "poly.weather-parity" ||
+		algorithmId === "poly.macro-parity"
 	) {
 		return REWARDS_MAKER_PLANNER_DIGEST_RE.test(value);
 	}

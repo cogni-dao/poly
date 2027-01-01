@@ -10,6 +10,7 @@
  * @public
  */
 
+export { isPostOnlyIntent, isTakerOptIn } from "../post-only.js";
 export {
 	createPolymarketActivitySource,
 	type NextFillsResult,
