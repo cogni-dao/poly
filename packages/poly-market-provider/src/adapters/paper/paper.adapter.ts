@@ -541,7 +541,9 @@ export class PaperAdapter implements MarketProviderPort {
 				price === undefined ||
 				!(price <= intent.limit_price + 1e-9) ||
 				fee === undefined ||
-				!(fee >= 0)
+				!(fee >= 0) ||
+				(receipt.attributes?.post_only !== undefined &&
+					receipt.attributes.post_only !== false)
 			) {
 				throw new PaperAdapterError("paper taker receipt invalid", {
 					error_code: "paper_sidecar_unavailable",
@@ -549,6 +551,10 @@ export class PaperAdapter implements MarketProviderPort {
 					operation: "placeOrder",
 				});
 			}
+			return {
+				...receipt,
+				attributes: { ...(receipt.attributes ?? {}), post_only: false },
+			};
 		}
 		return receipt;
 	}

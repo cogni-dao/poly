@@ -913,6 +913,88 @@ describe("paper taker fill-or-kill (task.1791071183)", () => {
 		});
 	});
 
+	it("stamps post_only: false on taker receipts and rejects contradictory values (subtask.5030)", async () => {
+		const withBoot = (body: unknown, id: string) =>
+			new Response(JSON.stringify(body), {
+				status: 200,
+				headers: { "content-type": "application/json", "x-paper-boot-id": id },
+			});
+		const fetchOmitted = vi
+			.fn()
+			.mockResolvedValueOnce(
+				withBoot({ takerFok: "fok-max-price-v1" }, "0123456789ab"),
+			)
+			.mockResolvedValueOnce(withBoot(filled, "0123456789ab"));
+		const stamped = await new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl: fetchOmitted,
+			bootPins: new Map(),
+		}).placeOrder(taker());
+		expect(stamped.attributes).toMatchObject({
+			tokenId: "tok-1",
+			placement: "market_fok",
+			taker: true,
+			post_only: false,
+			paper_boot_id: "0123456789ab",
+			paper_segment: 0,
+		});
+
+		const fetchUndefinedAttrs = vi
+			.fn()
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(
+				jsonResponse({ ...filled, attributes: undefined }),
+			);
+		const withoutAttrs = await new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl: fetchUndefinedAttrs,
+		}).placeOrder(taker());
+		expect(withoutAttrs.attributes).toEqual({ post_only: false });
+
+		const fetchExplicitFalse = vi
+			.fn()
+			.mockResolvedValueOnce(capable())
+			.mockResolvedValueOnce(
+				jsonResponse({
+					...filled,
+					attributes: { ...filled.attributes, post_only: false },
+				}),
+			);
+		const explicitFalse = await new PaperAdapter({
+			...PAPER_ACCOUNT_CONFIG,
+			fetchImpl: fetchExplicitFalse,
+		}).placeOrder(taker());
+		expect(explicitFalse.attributes).toMatchObject({
+			tokenId: "tok-1",
+			placement: "market_fok",
+			taker: true,
+			post_only: false,
+		});
+
+		for (const badPostOnly of [true, "true", "false", null, 0]) {
+			const fetchBad = vi
+				.fn()
+				.mockResolvedValueOnce(capable())
+				.mockResolvedValueOnce(
+					jsonResponse({
+						...filled,
+						attributes: { ...filled.attributes, post_only: badPostOnly },
+					}),
+				);
+			const adapter = new PaperAdapter({
+				...PAPER_ACCOUNT_CONFIG,
+				fetchImpl: fetchBad,
+			});
+			await expect(adapter.placeOrder(taker())).rejects.toMatchObject({
+				details: {
+					error_code: "paper_sidecar_unavailable",
+					reason: "taker_receipt_invalid",
+					operation: "placeOrder",
+				},
+			});
+		}
+	});
+
 	it("keeps a market_fok order without the opt-in on /place-order", async () => {
 		const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(filled));
 		const adapter = new PaperAdapter({ ...PAPER_ACCOUNT_CONFIG, fetchImpl });
