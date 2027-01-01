@@ -159,10 +159,11 @@ export interface MacroParityRankResult {
 
 const EPS = 1e-9;
 
-const BLOCKED_MACRO_TOPIC_RE = /\b(?:kxgdp|gdp|kxfed|fed|fomc)\b/i;
+const BLOCKED_MACRO_TOPIC_RE =
+	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?)\b/i;
 
 const FOREIGN_OR_NON_NFP_TOPIC_RE =
-	/\b(?:canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|taiwan|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|updown)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
+	/\b(?:canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|singaporean|taiwan|taiwanese|greece|greek|romania|romanian|denmark|danish|ireland|irish|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|filipino|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|up[\s/-]*down)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])|(?:^|[^a-z0-9])(?:non|ex)[\s-]*(?:u\.?s\.?a?\.?|usa|united\s+states)(?![a-z0-9])/i;
 
 const MOM_SERIES: ReadonlySet<string> = new Set([
 	"KXCPI",
@@ -170,9 +171,10 @@ const MOM_SERIES: ReadonlySet<string> = new Set([
 	"KXPCECORE",
 ]);
 const YOY_SERIES: ReadonlySet<string> = new Set(["KXCPIYOY", "KXCPICOREYOY"]);
-const YOY_TOPIC_RE = /\b(?:yoy|year[\s-]over[\s-]year|annual|12[\s-]month)\b/i;
+const YOY_TOPIC_RE =
+	/\b(?:yoy|y\/y|annual|year[\s-]+over[\s-]+year|12[\s-]+month)\b/i;
 const MOM_TOPIC_RE =
-	/\b(?:mom|month[\s-]over[\s-]month|monthly|1[\s-]month)\b/i;
+	/\b(?:mom|m\/m|monthly|month[\s-]+over[\s-]+month|1[\s-]+month)\b/i;
 
 const PAYROLLS_UNEMPLOYMENT_RE = /\bunemployment\b/i;
 
@@ -714,7 +716,8 @@ export function rankUsMacroParityMarkets(
 				.replace(/[-_]+/g, " ");
 			const hasPeriodMismatch =
 				(MOM_SERIES.has(seriesTicker) && YOY_TOPIC_RE.test(topicText)) ||
-				(YOY_SERIES.has(seriesTicker) && MOM_TOPIC_RE.test(topicText));
+				(YOY_SERIES.has(seriesTicker) && MOM_TOPIC_RE.test(topicText)) ||
+				(seriesTicker === "KXPCECORE" && !MOM_TOPIC_RE.test(topicText));
 			if (
 				blockedSet.has(seriesTicker) ||
 				BLOCKED_MACRO_TOPIC_RE.test(topicText) ||

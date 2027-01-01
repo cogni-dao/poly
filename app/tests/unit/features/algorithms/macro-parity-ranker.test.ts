@@ -773,4 +773,169 @@ describe("macro-parity-ranker admission and versioning", () => {
 		]);
 		expect(capped.excludedByReason.max_markets_per_event).toBe(2);
 	});
+
+	it("enforces R3 non-US, demonym, up/down, federal reserve, and KXPCECORE period hardenings", () => {
+		const rejected = [
+			candidate({
+				conditionId: "0xr3-non-us-cpi",
+				seriesTicker: "KXCPI",
+				eventSlug: "non-us-cpi-mom-jan-2027",
+				eventTitle: "Non-US CPI MoM",
+			}),
+			candidate({
+				conditionId: "0xr3-non-us-dot",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "non-u.s.-inflation-jan-2027",
+				eventTitle: "Non-U.S. inflation",
+			}),
+			candidate({
+				conditionId: "0xr3-non-us-u3",
+				seriesTicker: "KXU3",
+				eventSlug: "non-us-unemployment-rate-jan-2027",
+				eventTitle: "Non-US Unemployment Rate",
+			}),
+			candidate({
+				conditionId: "0xr3-ex-us-jobs",
+				seriesTicker: "KXPAYROLLS",
+				eventSlug: "ex-us-jobs-added-jan-2027",
+				eventTitle: "Ex-US Jobs Added",
+				bracketLabel: "0 to 25k",
+			}),
+			candidate({
+				conditionId: "0xr3-non-usa",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "non-usa-inflation-jan-2027",
+				eventTitle: "Non-USA Inflation",
+			}),
+			candidate({
+				conditionId: "0xr3-updown",
+				seriesTicker: "KXU3",
+				eventSlug: "us-unemployment-up-down-jan-2027",
+				eventTitle: "US Unemployment up/down January 2027",
+			}),
+			candidate({
+				conditionId: "0xr3-pce-unlabeled",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "us-core-pce-december-2026",
+				eventTitle: "US Core PCE December 2026",
+				question: "Will US Core PCE be 0.2% in December 2026?",
+				bracketLabel: "0.2%",
+			}),
+			candidate({
+				conditionId: "0xr3-pce-12m",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "us-core-pce-12-month-december-2026",
+				eventTitle: "US Core PCE 12-month December 2026",
+				question: "Will US Core PCE be 2.6% in December 2026?",
+				bracketLabel: "2.6%",
+			}),
+			candidate({
+				conditionId: "0xr3-cpi-yy",
+				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-y-y-jan-2027",
+				eventTitle: "US CPI y/y January 2027",
+				question: "Will US CPI y/y be 2.6% in January 2027?",
+			}),
+			candidate({
+				conditionId: "0xr3-greek",
+				seriesTicker: "KXCPI",
+				eventSlug: "greek-cpi-mom-jan-2027",
+				eventTitle: "Greek CPI MoM",
+			}),
+			candidate({
+				conditionId: "0xr3-danish",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "danish-annual-inflation-2027",
+				eventTitle: "Danish Annual Inflation",
+			}),
+			candidate({
+				conditionId: "0xr3-singaporean",
+				seriesTicker: "KXCPI",
+				eventSlug: "singaporean-cpi-mom-2027",
+				eventTitle: "Singaporean CPI MoM",
+			}),
+			candidate({
+				conditionId: "0xr3-taiwanese",
+				seriesTicker: "KXCPI",
+				eventSlug: "taiwanese-cpi-mom-2027",
+				eventTitle: "Taiwanese CPI MoM",
+			}),
+			candidate({
+				conditionId: "0xr3-romanian",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "romanian-annual-inflation-2027",
+				eventTitle: "Romanian Annual Inflation",
+			}),
+			candidate({
+				conditionId: "0xr3-irish",
+				seriesTicker: "KXU3",
+				eventSlug: "irish-unemployment-rate-2027",
+				eventTitle: "Irish Unemployment Rate",
+			}),
+			candidate({
+				conditionId: "0xr3-filipino",
+				seriesTicker: "KXCPI",
+				eventSlug: "filipino-cpi-mom-2027",
+				eventTitle: "Filipino CPI MoM",
+			}),
+			candidate({
+				conditionId: "0xr3-fed-reserve",
+				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-mom-jan-2027",
+				eventTitle: "US CPI MoM after Federal Reserve meeting",
+			}),
+			candidate({
+				conditionId: "0xr3-rate-cut",
+				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-mom-rate-cut-jan-2027",
+				eventTitle: "US CPI MoM rate cut",
+			}),
+			candidate({
+				conditionId: "0xr3-rate-hikes",
+				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-mom-rate-hikes-jan-2027",
+				eventTitle: "US CPI MoM rate hikes",
+			}),
+		];
+		const accepted = [
+			candidate({
+				conditionId: "0xr3-ok-pce-mm",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "us-core-pce-m-m-dec-2026",
+				eventTitle: "Core PCE m/m December 2026",
+				question: "Will US Core PCE m/m be 0.2% in December 2026?",
+				bracketLabel: "0.2%",
+			}),
+			candidate({
+				conditionId: "0xr3-ok-pce-1m",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "us-core-pce-1-month-dec-2026",
+				eventTitle: "Core PCE 1-month December 2026",
+				question: "Will US Core PCE 1-month be 0.2% in December 2026?",
+				bracketLabel: "0.2%",
+			}),
+			candidate({
+				conditionId: "0xr3-ok-index-us",
+				seriesTicker: "KXCPI",
+				eventSlug: "consumer-price-index-us-cpi-mom-jan-2027",
+				eventTitle: "Consumer Price Index US CPI MoM January 2027",
+				question: "Will US CPI MoM be 0.3% in January 2027?",
+				bracketLabel: "0.3%",
+			}),
+		];
+		const res = rankUsMacroParityMarkets({
+			markets: [...rejected, ...accepted],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 5,
+			paperSlots: 0,
+		});
+		expect(res.ranked.map((r) => r.conditionId)).toEqual([
+			"0xr3-ok-index-us",
+			"0xr3-ok-pce-1m",
+			"0xr3-ok-pce-mm",
+		]);
+		expect(res.excludedByReason.blocked_series).toBe(rejected.length);
+	});
 });

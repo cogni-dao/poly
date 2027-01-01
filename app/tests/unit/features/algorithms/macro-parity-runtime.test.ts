@@ -1125,4 +1125,542 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 			item: { ym: "2026-12", pairKey: "KXPAYROLLS|2026-12" },
 		});
 	});
+
+	it("shares one maxEventCostUsd cap per UTC release date across CPI series and admits other release dates cleanly", async () => {
+		const { logger, info } = createTestLogger();
+		const cpiDay = Date.parse("2027-01-13T13:30:00.000Z");
+		const jobsDay = Date.parse("2027-01-08T13:30:00.000Z");
+		const policy = MacroParityControlPolicySchema.parse({
+			market: { kind: "macro_parity_ranked_universe" },
+			config: { sizeShares: 25, maxEntryPrice: 0.8 }, // minOrderCostUsd = 20
+			maxMarkets: 6,
+			risk: {
+				nightLossStopUsd: 200,
+				lossBudgetUsd: 500,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 45,
+				maxEventCostUsd: 45,
+			},
+		});
+		const makeCand = (
+			idx: number,
+			seriesTicker: MacroParityMarketFacts["seriesTicker"],
+			closeMs: number,
+		) => ({
+			conditionId: `0x${String(idx).padStart(64, "a")}`,
+			rank: idx,
+			eventId: `ev-${idx}`,
+			eventSlug: `macro-event-${idx}`,
+			seriesTicker,
+			kalshiEventTicker: `${seriesTicker}-27JAN`,
+			bracketLabel: seriesTicker === "KXPAYROLLS" ? "0 to 25k" : "2.6%",
+			bracket:
+				seriesTicker === "KXPAYROLLS"
+					? {
+							op: "between" as const,
+							lo10: 0,
+							hi10: 25000,
+							unit: "jobs" as const,
+						}
+					: { op: "eq" as const, lo10: 26, hi10: 26 },
+			yesTokenId: `yes-${idx}`,
+			noTokenId: `no-${idx}`,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			feeDescriptor: { r: 0.01, e: 1, to: true },
+			polyCloseUtcMs: closeMs,
+			kalshiCloseUtcMs: closeMs,
+			liquidityUsd: 10_000 - idx * 100,
+			spreadCents: 2,
+			question: `Macro ${seriesTicker}`,
+			umaDisputed: false,
+			pendingReview: false,
+		});
+		const candidates = [
+			makeCand(1, "KXCPIYOY", cpiDay),
+			makeCand(2, "KXCPI", cpiDay),
+			makeCand(3, "KXCPICOREYOY", cpiDay),
+			makeCand(4, "KXCPICORE", cpiDay),
+			makeCand(5, "KXPAYROLLS", jobsDay),
+			makeCand(6, "KXU3", jobsDay),
+		];
+		const getters = new Map<string, () => number | null>();
+		const lane = startMacroParityLane({
+			billingAccountId: "acct-1",
+			assignmentId: "macro-parity:staging",
+			policy,
+			guard: makeGuard({
+				slotCapUsd: () => 50,
+				read: async () =>
+					({
+						openCostUsd: 0,
+						openCostByConditionUsd: {},
+						realizedPnlUsd: 0,
+						unrealizedPnlUsd: 0,
+						dailyLossUsd: 0,
+						eventGroupByKey: {},
+					}) as unknown as Awaited<ReturnType<AssignmentRiskGuard["read"]>>,
+			}),
+			logger,
+			pollMs: 60_000,
+			now: () => NOW,
+			getCandidates: async () => ({
+				selectorVersion: "macro-parity-ranker/v1",
+				scanComplete: true,
+				candidates,
+			}),
+			startSlot: async ({ candidate, getSlotCapacityUsd }) => {
+				getters.set(candidate.conditionId, getSlotCapacityUsd);
+				return { stop: async () => {} };
+			},
+		});
+
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([
+			candidates[0]?.conditionId,
+			candidates[1]?.conditionId,
+			candidates[4]?.conditionId,
+			candidates[5]?.conditionId,
+		]);
+		const lastLog = [...info].reverse()[0];
+		expect(lastLog?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 2,
+		});
+		expect(getters.get(candidates[0]?.conditionId ?? "")?.()).toBe(25);
+		expect(getters.get(candidates[1]?.conditionId ?? "")?.()).toBe(25);
+		expect(getters.get(candidates[4]?.conditionId ?? "")?.()).toBe(25);
+		expect(getters.get(candidates[5]?.conditionId ?? "")?.()).toBe(25);
+		await lane.stop();
+	});
+
+	it("fails closed on missing, invalid, negative, unmapped openCostByConditionUsd and clusterKey === null", async () => {
+		const { logger, info } = createTestLogger();
+		const cpiDay = Date.parse("2027-01-13T13:30:00.000Z");
+		const policy = MacroParityControlPolicySchema.parse({
+			market: { kind: "macro_parity_ranked_universe" },
+			config: { sizeShares: 25, maxEntryPrice: 0.8 }, // minOrderCostUsd = 20
+			maxMarkets: 4,
+			risk: {
+				nightLossStopUsd: 200,
+				lossBudgetUsd: 500,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 45,
+				maxEventCostUsd: 45,
+			},
+		});
+		const condA = `0x${"1".repeat(64)}`;
+		const condB = `0x${"2".repeat(64)}`;
+		const condNull = `0x${"3".repeat(64)}`;
+		const candA = {
+			conditionId: condA,
+			rank: 1,
+			eventId: "ev-a",
+			eventSlug: "ev-a",
+			seriesTicker: "KXCPIYOY" as const,
+			kalshiEventTicker: "KXCPIYOY-27JAN",
+			bracketLabel: "2.6%",
+			bracket: { op: "eq" as const, lo10: 26, hi10: 26 },
+			yesTokenId: "yes-a",
+			noTokenId: "no-a",
+			tickSize: 0.01,
+			minOrderShares: 5,
+			feeDescriptor: { r: 0.01, e: 1, to: true },
+			polyCloseUtcMs: cpiDay,
+			kalshiCloseUtcMs: cpiDay,
+			liquidityUsd: 10_000,
+			spreadCents: 2,
+			question: "CPI A",
+			umaDisputed: false,
+			pendingReview: false,
+		};
+		const candB = {
+			...candA,
+			conditionId: condB,
+			rank: 2,
+			eventId: "ev-b",
+			eventSlug: "ev-b",
+			yesTokenId: "yes-b",
+			noTokenId: "no-b",
+		};
+		const candNull = {
+			...candA,
+			conditionId: condNull,
+			rank: 3,
+			eventId: "ev-null",
+			eventSlug: "ev-null",
+			yesTokenId: "yes-n",
+			noTokenId: "no-n",
+			polyCloseUtcMs: Number.NaN,
+			kalshiCloseUtcMs: Number.NaN,
+		};
+		let reading: Record<string, unknown> = {
+			openCostUsd: 30,
+			realizedPnlUsd: 0,
+			unrealizedPnlUsd: 0,
+			dailyLossUsd: 0,
+			eventGroupByKey: {},
+		};
+		let currentCandidates = [candA];
+		const getters = new Map<string, () => number | null>();
+		const lane = startMacroParityLane({
+			billingAccountId: "acct-1",
+			assignmentId: "macro-parity:staging",
+			policy,
+			guard: makeGuard({
+				slotCapUsd: () => 50,
+				read: async () =>
+					reading as unknown as Awaited<
+						ReturnType<AssignmentRiskGuard["read"]>
+					>,
+			}),
+			logger,
+			pollMs: 60_000,
+			now: () => NOW,
+			getCandidates: async () => ({
+				selectorVersion: "macro-parity-ranker/v1",
+				scanComplete: true,
+				candidates: currentCandidates,
+			}),
+			startSlot: async ({ candidate, getSlotCapacityUsd }) => {
+				getters.set(candidate.conditionId, getSlotCapacityUsd);
+				return { stop: async () => {} };
+			},
+		});
+
+		// Missing openCostByConditionUsd falls back to openCostUsd as unmapped (45 - 30 = 15 < 20).
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([]);
+		expect([...info].reverse()[0]?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 1,
+		});
+
+		// Missing openCostByConditionUsd + non-finite openCostUsd fails closed.
+		reading = { ...reading, openCostUsd: Number.NaN };
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([]);
+		expect([...info].reverse()[0]?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 1,
+		});
+
+		// Valid empty map admits candA, rejects candNull (clusterKey === null).
+		reading = {
+			...reading,
+			openCostUsd: 0,
+			openCostByConditionUsd: {},
+		};
+		currentCandidates = [candA, candNull];
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([condA]);
+		expect([...info].reverse()[0]?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 1,
+		});
+		expect(getters.get(condA)?.()).toBe(45);
+
+		// Mixed-case openCostByConditionUsd + unknown unmapped entry reduce remaining capacity.
+		reading = {
+			...reading,
+			openCostUsd: 30,
+			openCostByConditionUsd: {
+				[condA.toUpperCase()]: 10,
+				[`0x${"f".repeat(64)}`]: 20,
+			},
+		};
+		currentCandidates = [candA, candB];
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([condA]);
+		expect([...info].reverse()[0]?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 1,
+		});
+		expect(getters.get(condA)?.()).toBe(15);
+
+		// Non-finite entry fails closed: clamps active slot capacity to 0 and skips new starts.
+		reading = {
+			...reading,
+			openCostUsd: 0,
+			openCostByConditionUsd: { [condA]: Number.NaN },
+		};
+		await lane.pollNow();
+		expect(getters.get(condA)?.()).toBe(0);
+		expect(lane.activeConditionIds()).toEqual([condA]);
+		expect([...info].reverse()[0]?.fields.skipped_by_cap).toEqual({
+			release_cluster_cost_cap: 1,
+		});
+
+		// Negative entry also fails closed.
+		reading = {
+			...reading,
+			openCostUsd: 0,
+			openCostByConditionUsd: { [condA]: -1 },
+		};
+		await lane.pollNow();
+		expect(getters.get(condA)?.()).toBe(0);
+
+		// Active slot with clusterKey === null clamps capacity to 0.
+		reading = {
+			...reading,
+			openCostUsd: 0,
+			openCostByConditionUsd: {},
+		};
+		candA.polyCloseUtcMs = Number.NaN;
+		await lane.pollNow();
+		expect(getters.get(condA)?.()).toBe(0);
+		await lane.stop();
+	});
+
+	it("does not consume cluster reservation on thrown startSlot and shrinks sibling active slot capacity on same-poll start", async () => {
+		const { logger } = createTestLogger();
+		const cpiDay = Date.parse("2027-01-13T13:30:00.000Z");
+		const policy = MacroParityControlPolicySchema.parse({
+			market: { kind: "macro_parity_ranked_universe" },
+			config: { sizeShares: 25, maxEntryPrice: 0.8 }, // minOrderCostUsd = 20
+			maxMarkets: 4,
+			risk: {
+				nightLossStopUsd: 200,
+				lossBudgetUsd: 500,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 45,
+				maxEventCostUsd: 45,
+			},
+		});
+		const makeCand = (id: string, rank: number) => ({
+			conditionId: id,
+			rank,
+			eventId: `ev-${rank}`,
+			eventSlug: `ev-${rank}`,
+			seriesTicker: "KXCPIYOY" as const,
+			kalshiEventTicker: "KXCPIYOY-27JAN",
+			bracketLabel: "2.6%",
+			bracket: { op: "eq" as const, lo10: 26, hi10: 26 },
+			yesTokenId: `yes-${rank}`,
+			noTokenId: `no-${rank}`,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			feeDescriptor: { r: 0.01, e: 1, to: true },
+			polyCloseUtcMs: cpiDay,
+			kalshiCloseUtcMs: cpiDay,
+			liquidityUsd: 10_000 - rank * 100,
+			spreadCents: 2,
+			question: `CPI ${rank}`,
+			umaDisputed: false,
+			pendingReview: false,
+		});
+		const candA = makeCand(`0x${"4".repeat(64)}`, 1);
+		const candFail = makeCand(`0x${"5".repeat(64)}`, 2);
+		const candB = makeCand(`0x${"6".repeat(64)}`, 3);
+		let currentCandidates = [candA];
+		const getters = new Map<string, () => number | null>();
+		const lane = startMacroParityLane({
+			billingAccountId: "acct-1",
+			assignmentId: "macro-parity:staging",
+			policy,
+			guard: makeGuard({
+				slotCapUsd: () => 50,
+				read: async () =>
+					({
+						openCostUsd: 0,
+						openCostByConditionUsd: {},
+						realizedPnlUsd: 0,
+						unrealizedPnlUsd: 0,
+						dailyLossUsd: 0,
+						eventGroupByKey: {},
+					}) as unknown as Awaited<ReturnType<AssignmentRiskGuard["read"]>>,
+			}),
+			logger,
+			pollMs: 60_000,
+			now: () => NOW,
+			getCandidates: async () => ({
+				selectorVersion: "macro-parity-ranker/v1",
+				scanComplete: true,
+				candidates: currentCandidates,
+			}),
+			startSlot: async ({ candidate, getSlotCapacityUsd }) => {
+				if (candidate.conditionId === candFail.conditionId) {
+					throw new Error("boom");
+				}
+				getters.set(candidate.conditionId, getSlotCapacityUsd);
+				return { stop: async () => {} };
+			},
+		});
+
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([candA.conditionId]);
+		expect(getters.get(candA.conditionId)?.()).toBe(45);
+
+		currentCandidates = [candA, candFail, candB];
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toEqual([
+			candA.conditionId,
+			candB.conditionId,
+		]);
+		expect(getters.get(candA.conditionId)?.()).toBe(25);
+		expect(getters.get(candB.conditionId)?.()).toBe(25);
+		await lane.stop();
+	});
+
+	it("preserves ABSENT_IS_OLD when risk.maxEventCostUsd is undefined", async () => {
+		const { logger } = createTestLogger();
+		const cpiDay = Date.parse("2027-01-13T13:30:00.000Z");
+		const policy = MacroParityControlPolicySchema.parse({
+			market: { kind: "macro_parity_ranked_universe" },
+			config: { sizeShares: 25, maxEntryPrice: 0.8 },
+			maxMarkets: 4,
+			risk: {
+				nightLossStopUsd: 200,
+				lossBudgetUsd: 500,
+				maxOpenCostUsd: 200,
+				maxMarketCostUsd: 50,
+			},
+		});
+		const cands = [1, 2, 3].map((idx) => ({
+			conditionId: `0x${String(idx).padStart(64, "7")}`,
+			rank: idx,
+			eventId: `ev-${idx}`,
+			eventSlug: `ev-${idx}`,
+			seriesTicker: "KXCPIYOY" as const,
+			kalshiEventTicker: "KXCPIYOY-27JAN",
+			bracketLabel: "2.6%",
+			bracket: { op: "eq" as const, lo10: 26, hi10: 26 },
+			yesTokenId: `yes-${idx}`,
+			noTokenId: `no-${idx}`,
+			tickSize: 0.01,
+			minOrderShares: 5,
+			feeDescriptor: { r: 0.01, e: 1, to: true },
+			polyCloseUtcMs: cpiDay,
+			kalshiCloseUtcMs: cpiDay,
+			liquidityUsd: 10_000,
+			spreadCents: 2,
+			question: `CPI ${idx}`,
+			umaDisputed: false,
+			pendingReview: false,
+		}));
+		const lane = startMacroParityLane({
+			billingAccountId: "acct-1",
+			assignmentId: "macro-parity:staging",
+			policy,
+			guard: makeGuard({
+				slotCapUsd: () => 50,
+				read: async () =>
+					({
+						openCostUsd: Number.NaN,
+						realizedPnlUsd: 0,
+						unrealizedPnlUsd: 0,
+						dailyLossUsd: 0,
+						eventGroupByKey: {},
+					}) as unknown as Awaited<ReturnType<AssignmentRiskGuard["read"]>>,
+			}),
+			logger,
+			pollMs: 60_000,
+			now: () => NOW,
+			getCandidates: async () => ({
+				selectorVersion: "macro-parity-ranker/v1",
+				scanComplete: true,
+				candidates: cands,
+			}),
+			startSlot: async () => ({ stop: async () => {} }),
+		});
+
+		await lane.pollNow();
+		expect(lane.activeConditionIds()).toHaveLength(3);
+		await lane.stop();
+	});
+
+	it("enforces R3 scanner topic, word-boundary, and period regex hardenings", () => {
+		for (const blocked of [
+			{ eventSlug: "non-us-cpi-mom-jan-2027", eventTitle: "Non-US CPI MoM" },
+			{
+				eventSlug: "non-u.s.-inflation-jan-2027",
+				eventTitle: "Non-U.S. inflation",
+			},
+			{
+				eventSlug: "non-us-unemployment-rate-jan-2027",
+				eventTitle: "Non-US Unemployment Rate",
+			},
+			{
+				eventSlug: "ex-us-jobs-added-jan-2027",
+				eventTitle: "Ex-US Jobs Added",
+			},
+			{
+				eventSlug: "non-usa-inflation-jan-2027",
+				eventTitle: "Non-USA Inflation",
+			},
+			{
+				eventSlug: "us-unemployment-rate-up-down-jan-2027",
+				eventTitle: "US Unemployment Rate up/down January 2027",
+			},
+			{
+				eventSlug: "core-pce-12-month-dec-2026",
+				eventTitle: "US Core PCE 12-month December 2026",
+			},
+			{ eventSlug: "greek-cpi-mom-jan-2027", eventTitle: "Greek CPI MoM" },
+			{
+				eventSlug: "danish-inflation-annual-2027",
+				eventTitle: "Danish Annual Inflation",
+			},
+			{
+				eventSlug: "singaporean-cpi-mom-2027",
+				eventTitle: "Singaporean CPI MoM",
+			},
+			{
+				eventSlug: "taiwanese-cpi-mom-2027",
+				eventTitle: "Taiwanese CPI MoM",
+			},
+			{
+				eventSlug: "romanian-inflation-annual-2027",
+				eventTitle: "Romanian Annual Inflation",
+			},
+			{
+				eventSlug: "irish-unemployment-rate-2027",
+				eventTitle: "Irish Unemployment Rate",
+			},
+			{
+				eventSlug: "filipino-cpi-mom-2027",
+				eventTitle: "Filipino CPI MoM",
+			},
+			{
+				eventSlug: "focus-inflation-annual-2027",
+				eventTitle: "Focus annual inflation 2027",
+			},
+			{
+				eventSlug: "federal-reserve-cpi-mom-2027",
+				eventTitle: "Federal Reserve CPI MoM",
+			},
+			{
+				eventSlug: "cpi-mom-rate-hikes-2027",
+				eventTitle: "US CPI MoM after rate hikes",
+			},
+		]) {
+			expect(classifyPolyMacroSeries(blocked), blocked.eventTitle).toBeNull();
+		}
+
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "u.s.-inflation-annual-2027",
+				eventTitle: "u.s. inflation annual 2027",
+			}),
+		).toBe("KXCPIYOY");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "u.s.a.-inflation-monthly-2027",
+				eventTitle: "u.s.a. inflation monthly 2027",
+			}),
+		).toBe("KXCPI");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "consumer-price-index-us-cpi-mom-jan-2027",
+				eventTitle: "Consumer Price Index US CPI MoM January 2027",
+			}),
+		).toBe("KXCPI");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "core-pce-m-m-dec-2026",
+				eventTitle: "Core PCE m/m December 2026",
+			}),
+		).toBe("KXPCECORE");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "core-pce-1-month-dec-2026",
+				eventTitle: "Core PCE 1-month December 2026",
+			}),
+		).toBe("KXPCECORE");
+	});
 });

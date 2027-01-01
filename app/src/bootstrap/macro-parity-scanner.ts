@@ -61,7 +61,12 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 
 const BLOCKED_TOPIC_RE =
-	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|taiwan|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|updown)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
+	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|singaporean|taiwan|taiwanese|greece|greek|romania|romanian|denmark|danish|ireland|irish|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|filipino|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|up[\s/-]*down)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])|(?:^|[^a-z0-9])(?:non|ex)[\s-]*(?:u\.?s\.?a?\.?|usa|united\s+states)(?![a-z0-9])/i;
+
+const YOY_TOPIC_RE =
+	/\b(?:yoy|y\/y|annual|year[\s-]+over[\s-]+year|12[\s-]+month)\b/i;
+const MOM_TOPIC_RE =
+	/\b(?:mom|m\/m|monthly|month[\s-]+over[\s-]+month|1[\s-]+month)\b/i;
 
 const MONTH_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
 	january: "01",
@@ -206,10 +211,8 @@ export function classifyPolyMacroSeries(args: {
 	if (BLOCKED_TOPIC_RE.test(text)) return null;
 
 	const isCore = /\bcore\b/i.test(text);
-	const isYoy = /\b(?:yoy|y\/y|annual|year[\s-]+over[\s-]+year)\b/i.test(text);
-	const isMom = /\b(?:mom|m\/m|monthly|month[\s-]+over[\s-]+month)\b/i.test(
-		text,
-	);
+	const isYoy = YOY_TOPIC_RE.test(text);
+	const isMom = MOM_TOPIC_RE.test(text);
 
 	if (/\b(?:core\s+pce|pce\s+core)\b/i.test(text)) {
 		if (isYoy || !isMom) return null;
@@ -227,7 +230,9 @@ export function classifyPolyMacroSeries(args: {
 	const hasCpi = /\bcpi\b/i.test(text);
 	const hasUsInflation =
 		/\binflation\b/i.test(text) &&
-		/\b(?:u\.?s\.?a?|united\s+states)\b/i.test(text);
+		/(?:^|[^a-z0-9])(?:u\.s\.a?\.?|usa?|united\s+states)(?![a-z0-9])/i.test(
+			text,
+		);
 	if (hasCpi || hasUsInflation) {
 		if (isYoy && isMom) return null;
 		if (isCore) {
