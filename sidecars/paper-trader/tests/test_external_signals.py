@@ -19,9 +19,10 @@ from recorder import MARKER_KINDS, _row_nbytes, TABLE_MARKERS
 
 
 class _FakeResponse:
-    def __init__(self, body: bytes, status_code: int = 200) -> None:
+    def __init__(self, body: bytes, status_code: int = 200, headers: dict[str, str] | None = None) -> None:
         self._body = body
         self.status_code = status_code
+        self.headers = headers or {}
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -736,3 +737,428 @@ def test_deribit_options_source_single_digit_expiry_otm_strikes_and_isolation() 
         raise AssertionError("expected oversized Deribit payload failure")
     except RuntimeError as exc:
         assert "deribit_options_all_failed" in str(exc)
+
+
+def test_kalshi_parity_quotes_env_urls_and_series_constants() -> None:
+    assert ext.kalshi_quotes_enabled({}) is True
+    assert ext.kalshi_quotes_enabled({"PAPER_RECORD_KALSHI_QUOTES": "1"}) is True
+    for off in ("0", "false", "FALSE", "no", "off"):
+        assert ext.kalshi_quotes_enabled({"PAPER_RECORD_KALSHI_QUOTES": off}) is False
+        assert ext.KalshiParityQuotesSignalSource.from_environ({"PAPER_RECORD_KALSHI_QUOTES": off}) == (
+            None,
+            "disabled_by_env",
+        )
+    assert ext.kalshi_quotes_enabled({"PAPER_RECORD_EXTERNAL_SIGNALS": "off"}) is False
+    assert ext.KalshiParityQuotesSignalSource.from_environ({"PAPER_RECORD_EXTERNAL_SIGNALS": "off"}) == (
+        None,
+        "disabled_by_env",
+    )
+
+    src, reason = ext.KalshiParityQuotesSignalSource.from_environ({})
+    assert src is not None and reason == ""
+    assert src.name == "kalshi_rest_quotes"
+    assert src.signal_type == "parity_quote"
+    assert src.poll_seconds == 30.0
+    assert src.macro_batch_size == 4
+    assert src.weather_batch_size == 3
+    assert src.request_spacing_s == 0.90
+    assert src.per_request_timeout_s == 5.0
+    assert src.batch_deadline_s == 12.0
+    assert src.max_response_bytes == ext.DEFAULT_MAX_RESPONSE_BYTES
+
+    for bad_url in (
+        "http://api.elections.kalshi.com/trade-api/v2",
+        "https://api.elections.kalshi.com/trade-api/v2?status=open",
+        "https://api.elections.kalshi.com/trade-api/v2#frag",
+        "https://user:pass@api.elections.kalshi.com/trade-api/v2",
+        "https://:443",
+    ):
+        assert ext.KalshiParityQuotesSignalSource.from_environ({"KALSHI_REST_URL": bad_url}) == (
+            None,
+            "invalid_config",
+        )
+    ok_src, ok_reason = ext.KalshiParityQuotesSignalSource.from_environ(
+        {"KALSHI_REST_URL": "https://api.elections.kalshi.com/trade-api/v2/"}
+    )
+    assert ok_src is not None and ok_reason == ""
+    assert ok_src.base_url == "https://api.elections.kalshi.com/trade-api/v2"
+
+    assert len(ext.KALSHI_MACRO_SERIES) == 7
+    assert ext.KALSHI_MACRO_SERIES == (
+        "KXCPI",
+        "KXCPICORE",
+        "KXCPICOREYOY",
+        "KXCPIYOY",
+        "KXPAYROLLS",
+        "KXPCECORE",
+        "KXU3",
+    )
+    assert len(ext.KALSHI_WEATHER_SERIES) == 30
+    all_series = ext.KALSHI_MACRO_SERIES + ext.KALSHI_WEATHER_SERIES
+    assert len(set(all_series)) == 37
+    assert src.active_keys(None) == list(all_series)
+
+
+def test_kalshi_parity_quotes_parsing_dedupe_and_marker_size() -> None:
+    t0 = 1798597800000  # exact 5-min boundary (divisible by 300_000)
+    raw = json.dumps(
+        {
+            "cursor": "",
+            "markets": [
+                {
+                    "ticker": "KXCPI-27JAN-T0.3",
+                    "event_ticker": "KXCPI-27JAN",
+                    "status": "active",
+                    "yes_bid_dollars": "0.42",
+                    "yes_ask_dollars": "0.4400",
+                    "no_bid_dollars": "0.56",
+                    "no_ask_dollars": "0.58",
+                    "last_price_dollars": "0.43",
+                    "volume_24h_fp": "123.5",
+                    "open_interest_fp": "456.0",
+                    "close_time": "2027-01-13T13:30:00Z",
+                },
+                # One-sided open market (ask=0.0 allowed; never /100).
+                {
+                    "ticker": "KXHIGHMIA-27JAN02-B80",
+                    "event_ticker": "KXHIGHMIA-27JAN02",
+                    "status": "OPEN",
+                    "yes_bid_dollars": "0.05",
+                    "yes_ask_dollars": "0.00",
+                    "no_bid_dollars": "0.00",
+                    "no_ask_dollars": "0.95",
+                },
+                # Closed status rejected.
+                {
+                    "ticker": "KXCPI-26DEC-T0.2",
+                    "status": "closed",
+                    "yes_bid_dollars": "0.99",
+                    "yes_ask_dollars": "1.00",
+                },
+                # All-zero / missing prices rejected.
+                {
+                    "ticker": "KXCPI-27JAN-T9.9",
+                    "status": "active",
+                    "yes_bid_dollars": "0.0",
+                    "yes_ask_dollars": "0",
+                    "no_bid_dollars": None,
+                    "no_ask_dollars": "",
+                    "last_price_dollars": "0.00",
+                },
+                # Crossed YES BBO rejected.
+                {
+                    "ticker": "KXCPI-27JAN-CROSSY",
+                    "status": "active",
+                    "yes_bid_dollars": "0.60",
+                    "yes_ask_dollars": "0.55",
+                },
+                # Crossed NO BBO rejected.
+                {
+                    "ticker": "KXCPI-27JAN-CROSSN",
+                    "status": "active",
+                    "yes_bid_dollars": "0.40",
+                    "yes_ask_dollars": "0.45",
+                    "no_bid_dollars": "0.61",
+                    "no_ask_dollars": "0.59",
+                },
+                # Cent-scaled (> 1.0) values rejected rather than divided by 100.
+                {
+                    "ticker": "KXCPI-27JAN-CENTS",
+                    "status": "active",
+                    "yes_bid_dollars": "42",
+                    "yes_ask_dollars": "44",
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+    recs, truncated = ext._parse_kalshi_markets_records(raw, series="KXCPI", receipt_time_ms=t0)
+    assert truncated is False
+    assert [r.entity_key for r in recs] == ["KXCPI-27JAN-T0.3", "KXHIGHMIA-27JAN02-B80"]
+    r0, r1 = recs
+    assert r0.obs_time_ms is None
+    assert r0.condition_id == ""
+    assert r0.payload == {
+        "s": "KXCPI",
+        "ev": "KXCPI-27JAN",
+        "tk": "KXCPI-27JAN-T0.3",
+        "yb": 0.42,
+        "ya": 0.44,
+        "nb": 0.56,
+        "na": 0.58,
+        "lp": 0.43,
+        "v24": 123.5,
+        "oi": 456.0,
+        "ct": "2027-01-13T13:30:00Z",
+    }
+    assert r1.payload["lp"] is None and r1.payload["v24"] is None and r1.payload["oi"] is None and r1.payload["ct"] is None
+    assert len(r0.to_marker_detail()) + 128 <= 600
+    assert _row_nbytes(TABLE_MARKERS, {"detail": r0.to_marker_detail()}) <= 600
+
+    # Normalized float formatting + trade-only lp change dedupes inside same 5m hb_bucket.
+    raw_same_bucket = json.dumps(
+        {
+            "markets": [
+                {
+                    "ticker": "KXCPI-27JAN-T0.3",
+                    "event_ticker": "KXCPI-27JAN",
+                    "status": "active",
+                    "yes_bid_dollars": 0.42,
+                    "yes_ask_dollars": 0.44,
+                    "no_bid_dollars": 0.5600,
+                    "no_ask_dollars": 0.5800,
+                    "last_price_dollars": 0.44,
+                }
+            ]
+        }
+    ).encode("utf-8")
+    same_recs, _ = ext._parse_kalshi_markets_records(raw_same_bucket, series="KXCPI", receipt_time_ms=t0 + 60_000)
+    assert same_recs[0].dedupe_key == r0.dedupe_key
+    next_recs, _ = ext._parse_kalshi_markets_records(raw_same_bucket, series="KXCPI", receipt_time_ms=t0 + 300_000)
+    assert next_recs[0].dedupe_key != r0.dedupe_key
+
+
+def test_kalshi_parity_quotes_rotation_deadline_truncation_and_manager() -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    def _series_from_url(url: str) -> str:
+        return parse_qs(urlparse(url).query)["series_ticker"][0]
+
+    def _ok_body(series: str, *, cursor: str = "") -> bytes:
+        return json.dumps(
+            {
+                "cursor": cursor,
+                "markets": [
+                    {
+                        "ticker": f"{series}-T1",
+                        "event_ticker": series,
+                        "status": "active",
+                        "yes_bid_dollars": "0.40",
+                        "yes_ask_dollars": "0.42",
+                        "no_bid_dollars": "0.58",
+                        "no_ask_dollars": "0.60",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+    # 10 ticks sweep all 7 macro series in 2 ticks and all 30 weather series in 10 ticks.
+    seen_calls: list[list[str]] = []
+    macro_seen: set[str] = set()
+    weather_seen: set[str] = set()
+    mono_t = [100.0]
+    src = ext.KalshiParityQuotesSignalSource(
+        request_spacing_s=0.0,
+        wall_ms=lambda: 1798597800000,
+        mono=lambda: mono_t[0],
+    )
+    all_keys = src.active_keys(None)
+
+    async def run_rotation() -> None:
+        for tick in range(10):
+            batch: list[str] = []
+
+            def responder(url: str) -> _FakeResponse:
+                s = _series_from_url(url)
+                batch.append(s)
+                cur = "next_page" if tick == 0 and s == "KXCPI" else ""
+                return _FakeResponse(_ok_body(s, cursor=cur), status_code=200)
+
+            async with _FakeClient(responder) as client:
+                recs, ok = await src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+            assert len(recs) == 7 and len(ok) == 7
+            seen_calls.append(batch)
+            macro_seen.update(s for s in batch if s in ext.KALSHI_MACRO_SERIES)
+            weather_seen.update(s for s in batch if s in ext.KALSHI_WEATHER_SERIES)
+            if tick == 1:
+                assert macro_seen == set(ext.KALSHI_MACRO_SERIES)
+
+    asyncio.run(run_rotation())
+    assert weather_seen == set(ext.KALSHI_WEATHER_SERIES)
+    assert src.truncated_series_count == 1
+    assert seen_calls[0][:4] == list(ext.KALSHI_MACRO_SERIES[:4])
+    assert seen_calls[0][4:] == list(ext.KALSHI_WEATHER_SERIES[:3])
+    assert seen_calls[1][4:] == list(ext.KALSHI_WEATHER_SERIES[3:6])
+
+    # Deadline abort before spacing sleep keeps unattempted series at cursor front.
+    dl_mono = [0.0]
+    dl_src = ext.KalshiParityQuotesSignalSource(
+        request_spacing_s=0.90,
+        batch_deadline_s=1.50,
+        wall_ms=lambda: 1798597800000,
+        mono=lambda: dl_mono[0],
+    )
+    dl_calls: list[str] = []
+
+    def dl_responder(url: str) -> _FakeResponse:
+        s = _series_from_url(url)
+        dl_calls.append(s)
+        # First request consumes 0.8s, leaving 0.7s <= request_spacing_s (0.90s).
+        dl_mono[0] += 0.80
+        return _FakeResponse(_ok_body(s), status_code=200)
+
+    async def run_deadline() -> None:
+        async with _FakeClient(dl_responder) as client:
+            recs, ok = await dl_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+            assert len(recs) == 1 and ok == {"KXCPI"}
+        assert dl_calls == ["KXCPI"]
+        assert dl_src._macro_cursor == 1
+        assert dl_src._weather_cursor == 0
+
+    asyncio.run(run_deadline())
+
+    # ExternalSignalManager integration: emits markers, warms succeeded_series, enforces byte cap.
+    mgr_src = ext.KalshiParityQuotesSignalSource(
+        request_spacing_s=0.0,
+        wall_ms=lambda: 1798597800000,
+        mono=lambda: 50.0,
+    )
+    rec_store = _FakeRecorder()
+    mgr = ext.ExternalSignalManager(
+        sources=[mgr_src],
+        slate=_FakeSlate([]),
+        recorder=rec_store,
+        client_factory=lambda: _FakeClient(lambda url: _FakeResponse(_ok_body(_series_from_url(url)), 200)),
+        wall_ms=lambda: 1798597800000,
+        mono=lambda: 50.0,
+    )
+    res = asyncio.run(mgr.poll_once(mgr_src))
+    assert res["active_keys"] == 37
+    assert res["warmed_keys"] == 7
+    assert res["emitted"] == 7
+    assert len(rec_store.markers) == 7
+    mkind, mcid, mjson = rec_store.markers[0]
+    assert mkind == "external_signal" and mcid == ""
+    parsed = json.loads(mjson)
+    assert parsed["provider"] == "kalshi_rest_quotes" and parsed["signal_type"] == "parity_quote"
+    assert len(mjson) + 128 <= 600
+    assert mgr.status()["sources"]["kalshi_rest_quotes:parity_quote"]["warm_keys"] == 7
+
+
+def test_kalshi_parity_quotes_429_cooldown_errors_and_timeout() -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    def _series_from_url(url: str) -> str:
+        return parse_qs(urlparse(url).query)["series_ticker"][0]
+
+    def _ok_body(series: str) -> bytes:
+        return json.dumps(
+            {
+                "markets": [
+                    {
+                        "ticker": f"{series}-T1",
+                        "status": "open",
+                        "yes_bid_dollars": "0.50",
+                        "yes_ask_dollars": "0.52",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+    # 429 breaks immediately, clamps Retry-After [10, 600] (default 60), advances past attempted only.
+    assert ext._parse_numeric_retry_after_s(None) == 60.0
+    assert ext._parse_numeric_retry_after_s({"Retry-After": "2"}) == 10.0
+    assert ext._parse_numeric_retry_after_s({"retry-after": "9999"}) == 600.0
+    assert ext._parse_numeric_retry_after_s({"Retry-After": "45"}) == 45.0
+
+    clock = [100.0]
+    rl_src = ext.KalshiParityQuotesSignalSource(
+        request_spacing_s=0.0,
+        wall_ms=lambda: 1798597800000,
+        mono=lambda: clock[0],
+    )
+    all_keys = rl_src.active_keys(None)
+    rl_calls: list[str] = []
+
+    def rl_responder(url: str) -> _FakeResponse:
+        s = _series_from_url(url)
+        rl_calls.append(s)
+        if s == "KXCPICORE":
+            return _FakeResponse(b"limited", status_code=429, headers={"Retry-After": "45"})
+        return _FakeResponse(_ok_body(s), status_code=200)
+
+    async def run_429() -> None:
+        async with _FakeClient(rl_responder) as client:
+            recs, ok = await rl_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+        assert len(recs) == 1 and ok == {"KXCPI"}
+        assert rl_calls == ["KXCPI", "KXCPICORE"]
+        assert rl_src._macro_cursor == 2
+        assert rl_src._weather_cursor == 0
+        assert rl_src._cooldown_until_mono == 145.0
+
+        # Active cooldown returns ([], set()) with zero HTTP calls and without raising.
+        rl_calls.clear()
+        clock[0] = 120.0
+        async with _FakeClient(rl_responder) as client:
+            c_recs, c_ok = await rl_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+        assert c_recs == [] and c_ok == set() and rl_calls == []
+
+        # After cooldown expires, skipped series (KXCPICOREYOY) is attempted first.
+        clock[0] = 146.0
+        async with _FakeClient(lambda url: (rl_calls.append(_series_from_url(url)) or _FakeResponse(_ok_body(_series_from_url(url)), 200))) as client:
+            a_recs, a_ok = await rl_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+        assert len(a_recs) == 7 and len(a_ok) == 7
+        assert rl_calls[0] == "KXCPICOREYOY"
+
+    asyncio.run(run_429())
+
+    # 429 on very first series returns ([], set()) without raising RuntimeError.
+    rl0_src = ext.KalshiParityQuotesSignalSource(request_spacing_s=0.0, mono=lambda: 10.0)
+
+    async def run_429_first() -> None:
+        async with _FakeClient(lambda _u: _FakeResponse(b"limited", status_code=429)) as client:
+            recs, ok = await rl0_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+        assert recs == [] and ok == set()
+        assert rl0_src._cooldown_until_mono == 70.0
+
+    asyncio.run(run_429_first())
+
+    # Non-429 total failure raises RuntimeError; partial failure returns (records, succeeded).
+    err_src = ext.KalshiParityQuotesSignalSource(request_spacing_s=0.0, mono=lambda: 10.0)
+
+    async def run_all_fail() -> None:
+        async with _FakeClient(lambda _u: _FakeResponse(b"boom", status_code=503)) as client:
+            await err_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+
+    with pytest.raises(RuntimeError, match="kalshi_quotes_failed:"):
+        asyncio.run(run_all_fail())
+    # Cursor still advances past broken batch so rotation never wedges.
+    assert err_src._macro_cursor == 4 and err_src._weather_cursor == 3
+
+    part_src = ext.KalshiParityQuotesSignalSource(request_spacing_s=0.0, mono=lambda: 10.0)
+
+    async def run_partial() -> None:
+        def part_resp(url: str) -> _FakeResponse:
+            s = _series_from_url(url)
+            if s == "KXCPI":
+                return _FakeResponse(b"err", status_code=500)
+            return _FakeResponse(_ok_body(s), status_code=200)
+
+        async with _FakeClient(part_resp) as client:
+            return await part_src.fetch(all_keys, client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+
+    p_recs, p_ok = asyncio.run(run_partial())
+    assert len(p_recs) == 6 and "KXCPI" not in p_ok and "KXCPICORE" in p_ok
+
+    # Per-request timeout aborts hung series within per_request_timeout_s.
+    class _SlowResponse(_FakeResponse):
+        async def __aenter__(self) -> _SlowResponse:
+            await asyncio.sleep(2.0)
+            return self
+
+    t_src = ext.KalshiParityQuotesSignalSource(
+        request_spacing_s=0.0,
+        per_request_timeout_s=0.08,
+        batch_deadline_s=5.0,
+        mono=ext.time.monotonic,
+    )
+
+    async def run_timeout() -> None:
+        start = ext.time.monotonic()
+        with pytest.raises(RuntimeError, match="kalshi_quotes_failed:1"):
+            async with _FakeClient(lambda _u: _SlowResponse(b"{}")) as client:
+                await t_src.fetch(["KXCPI"], client, cold_keys=set(), max_bytes=ext.DEFAULT_MAX_RESPONSE_BYTES)
+        elapsed = ext.time.monotonic() - start
+        assert elapsed < 0.8
+
+    asyncio.run(run_timeout())

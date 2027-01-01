@@ -79,6 +79,47 @@ _DERIBIT_MONTHS = {
     "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
 }
 
+DEFAULT_KALSHI_QUOTES_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+KALSHI_QUOTES_POLL_SECONDS = 30.0
+KALSHI_QUOTES_MACRO_BATCH_SIZE = 4
+KALSHI_QUOTES_WEATHER_BATCH_SIZE = 3
+KALSHI_QUOTES_REQUEST_SPACING_S = 0.90
+KALSHI_QUOTES_PER_REQUEST_TIMEOUT_S = 5.0
+KALSHI_QUOTES_BATCH_DEADLINE_S = 12.0
+KALSHI_QUOTES_LIMIT = 200
+KALSHI_QUOTES_HEARTBEAT_MS = 300_000
+KALSHI_QUOTES_DEFAULT_RETRY_AFTER_S = 60.0
+KALSHI_QUOTES_MIN_RETRY_AFTER_S = 10.0
+KALSHI_QUOTES_MAX_RETRY_AFTER_S = 600.0
+# Copied verbatim from app/src/features/algorithms/macro-parity/planner/plan.ts (MACRO_PARITY_ALLOWED_SERIES).
+KALSHI_MACRO_SERIES = (
+    "KXCPI",
+    "KXCPICORE",
+    "KXCPICOREYOY",
+    "KXCPIYOY",
+    "KXPAYROLLS",
+    "KXPCECORE",
+    "KXU3",
+)
+# Copied verbatim from app/src/adapters/server/market-data/kalshi-weather-feed.ts (KALSHI_US_WEATHER_SERIES_MAP).
+KALSHI_WEATHER_SERIES = (
+    "KXHIGHMIA", "KXLOWTMIA",
+    "KXHIGHLAX", "KXLOWTLAX",
+    "KXHIGHPHIL", "KXLOWTPHIL",
+    "KXHIGHTDC", "KXLOWTDC",
+    "KXHIGHDEN", "KXLOWTDEN",
+    "KXHIGHAUS", "KXLOWTAUS",
+    "KXHIGHTATL", "KXLOWTATL",
+    "KXHIGHTBOS", "KXLOWTBOS",
+    "KXHIGHTDAL", "KXLOWTDAL",
+    "KXHIGHTHOU", "KXLOWTHOU",
+    "KXHIGHTLV", "KXLOWTLV",
+    "KXHIGHTSEA", "KXLOWTSEA",
+    "KXHIGHTSFO", "KXLOWTSFO",
+    "KXHIGHTPHX", "KXLOWTPHX",
+    "KXHIGHTMIN", "KXLOWTMIN",
+)
+
 _ICAO_RE = re.compile(r"^[A-Z]{4}$")
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 _METAR_PREFIX_RE = re.compile(r"^(?:METAR|SPECI)\s+", re.IGNORECASE)
@@ -103,6 +144,13 @@ def binance_signals_enabled(environ: Mapping[str, str]) -> bool:
 
 def deribit_signals_enabled(environ: Mapping[str, str]) -> bool:
     raw = (environ.get("PAPER_RECORD_DERIBIT_SIGNALS") or "").strip().lower()
+    return raw not in _DISABLED_VALUES
+
+
+def kalshi_quotes_enabled(environ: Mapping[str, str]) -> bool:
+    if not external_signals_enabled(environ):
+        return False
+    raw = (environ.get("PAPER_RECORD_KALSHI_QUOTES") or "").strip().lower()
     return raw not in _DISABLED_VALUES
 
 
@@ -967,6 +1015,340 @@ class DeribitOptionsSignalSource:
                 release_glibc_memory()
         if errors and not succeeded:
             raise RuntimeError(f"deribit_options_all_failed:{errors}")
+        return records, succeeded
+
+
+def _fmt_q(val: Optional[float]) -> str:
+    return f"{val:.4f}" if val is not None else ""
+
+
+def _parse_kalshi_unit_price(raw: Any) -> Optional[float]:
+    val = _parse_finite_num(raw)
+    if val is None or val < 0.0 or val > 1.0:
+        return None
+    return val
+
+
+def _parse_kalshi_nonneg_float(raw: Any) -> Optional[float]:
+    val = _parse_finite_num(raw)
+    if val is None or val < 0.0:
+        return None
+    return val
+
+
+def _parse_numeric_retry_after_s(
+    headers: Any,
+    *,
+    default_s: float = KALSHI_QUOTES_DEFAULT_RETRY_AFTER_S,
+    min_s: float = KALSHI_QUOTES_MIN_RETRY_AFTER_S,
+    max_s: float = KALSHI_QUOTES_MAX_RETRY_AFTER_S,
+) -> float:
+    raw: Any = None
+    if headers is not None and callable(getattr(headers, "get", None)):
+        raw = headers.get("retry-after")
+        if raw is None:
+            raw = headers.get("Retry-After")
+    val = _parse_finite_num(raw)
+    if val is None:
+        return default_s
+    return min(max_s, max(min_s, val))
+
+
+async def _read_bounded_bytes_with_status(
+    client: Any,
+    url: str,
+    max_bytes: int,
+    *,
+    label: str = "kalshi_rest_quotes",
+) -> tuple[int, bytes, Any]:
+    """Stream HTTP GET while preserving status code and headers for 429 handling."""
+    async with client.stream("GET", url) as response:
+        status_code = int(getattr(response, "status_code", 200))
+        headers = getattr(response, "headers", None)
+        if status_code >= 400:
+            return status_code, b"", headers
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{label}_response_exceeds_{max_bytes}")
+            chunks.append(chunk)
+        return status_code, b"".join(chunks), headers
+
+
+def _parse_kalshi_markets_records(
+    raw_bytes: bytes,
+    *,
+    series: str,
+    receipt_time_ms: int,
+) -> tuple[list[ExternalSignalRecord], bool]:
+    body = json.loads(raw_bytes)
+    if not isinstance(body, dict):
+        raise ValueError("kalshi_markets_payload_not_dict")
+    markets = body.get("markets")
+    if not isinstance(markets, list):
+        raise ValueError("kalshi_markets_not_list")
+    raw_cursor = body.get("cursor")
+    truncated = bool(raw_cursor.strip() if isinstance(raw_cursor, str) else raw_cursor)
+    hb_bucket = receipt_time_ms // KALSHI_QUOTES_HEARTBEAT_MS
+    out: list[ExternalSignalRecord] = []
+    for item in markets:
+        if not isinstance(item, dict):
+            continue
+        raw_status = item.get("status")
+        if not isinstance(raw_status, str) or raw_status.strip().lower() not in ("open", "active"):
+            continue
+        raw_ticker = item.get("ticker")
+        if not isinstance(raw_ticker, str):
+            continue
+        ticker = raw_ticker.strip()
+        if not ticker:
+            continue
+        raw_ev = item.get("event_ticker")
+        event_ticker = raw_ev.strip() if isinstance(raw_ev, str) else ""
+        yb = _parse_kalshi_unit_price(item.get("yes_bid_dollars"))
+        ya = _parse_kalshi_unit_price(item.get("yes_ask_dollars"))
+        nb = _parse_kalshi_unit_price(item.get("no_bid_dollars"))
+        na = _parse_kalshi_unit_price(item.get("no_ask_dollars"))
+        lp = _parse_kalshi_unit_price(item.get("last_price_dollars"))
+        if all(v is None or v == 0.0 for v in (yb, ya, nb, na, lp)):
+            continue
+        if yb is not None and ya is not None and yb > 0.0 and ya > 0.0 and yb > ya + 1e-9:
+            continue
+        if nb is not None and na is not None and nb > 0.0 and na > 0.0 and nb > na + 1e-9:
+            continue
+        v24 = _parse_kalshi_nonneg_float(item.get("volume_24h_fp"))
+        oi = _parse_kalshi_nonneg_float(item.get("open_interest_fp"))
+        raw_ct = item.get("close_time")
+        ct = raw_ct.strip() if isinstance(raw_ct, str) and raw_ct.strip() else None
+        dedupe_key = f"kalshi_q:{ticker}:{_fmt_q(yb)}:{_fmt_q(ya)}:{_fmt_q(nb)}:{_fmt_q(na)}:{hb_bucket}"
+        payload: dict[str, Any] = {
+            "s": series,
+            "ev": event_ticker,
+            "tk": ticker,
+            "yb": yb,
+            "ya": ya,
+            "nb": nb,
+            "na": na,
+            "lp": lp,
+            "v24": v24,
+            "oi": oi,
+            "ct": ct,
+        }
+        out.append(
+            ExternalSignalRecord(
+                provider="kalshi_rest_quotes",
+                signal_type="parity_quote",
+                entity_key=ticker,
+                obs_time_ms=None,
+                receipt_time_ms=receipt_time_ms,
+                dedupe_key=dedupe_key,
+                payload=payload,
+                condition_id="",
+            )
+        )
+    return out, truncated
+
+
+class KalshiParityQuotesSignalSource:
+    """Provider #5: unauthenticated public Kalshi REST v2 `/markets` quotes for
+    macro (7 series, 4/tick) and US weather (30 series, 3/tick) parity tracking."""
+
+    name = "kalshi_rest_quotes"
+    signal_type = "parity_quote"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_KALSHI_QUOTES_BASE_URL,
+        poll_seconds: float = KALSHI_QUOTES_POLL_SECONDS,
+        macro_batch_size: int = KALSHI_QUOTES_MACRO_BATCH_SIZE,
+        weather_batch_size: int = KALSHI_QUOTES_WEATHER_BATCH_SIZE,
+        request_spacing_s: float = KALSHI_QUOTES_REQUEST_SPACING_S,
+        per_request_timeout_s: float = KALSHI_QUOTES_PER_REQUEST_TIMEOUT_S,
+        batch_deadline_s: float = KALSHI_QUOTES_BATCH_DEADLINE_S,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        wall_ms: Optional[Callable[[], int]] = None,
+        mono: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.poll_seconds = float(poll_seconds)
+        self.macro_batch_size = max(1, int(macro_batch_size))
+        self.weather_batch_size = max(1, int(weather_batch_size))
+        self.request_spacing_s = max(0.0, float(request_spacing_s))
+        self.per_request_timeout_s = max(0.01, float(per_request_timeout_s))
+        self.batch_deadline_s = max(0.01, float(batch_deadline_s))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self._wall_ms = wall_ms or (lambda: int(time.time() * 1_000))
+        self._mono = mono or time.monotonic
+        self._macro_cursor = 0
+        self._weather_cursor = 0
+        self._cooldown_until_mono = 0.0
+        self.truncated_series_count = 0
+
+    @classmethod
+    def from_environ(cls, environ: Mapping[str, str]) -> tuple[Optional[KalshiParityQuotesSignalSource], str]:
+        if not kalshi_quotes_enabled(environ):
+            return None, "disabled_by_env"
+        base_url = (environ.get("KALSHI_REST_URL") or DEFAULT_KALSHI_QUOTES_BASE_URL).strip().rstrip("/")
+        if not _valid_https_url(base_url):
+            return None, "invalid_config"
+        return cls(base_url=base_url), ""
+
+    def active_keys(self, slate: Any) -> list[str]:
+        del slate
+        return list(KALSHI_MACRO_SERIES + KALSHI_WEATHER_SERIES)
+
+    async def fetch(
+        self,
+        keys: list[str],
+        client: Any,
+        *,
+        cold_keys: set[str],
+        max_bytes: int,
+    ) -> tuple[list[ExternalSignalRecord], set[str]]:
+        del cold_keys
+        if not keys:
+            return [], set()
+        now_mono = self._mono()
+        if now_mono < self._cooldown_until_mono:
+            return [], set()
+
+        keys_set = set(keys)
+        macro_pool = [s for s in KALSHI_MACRO_SERIES if s in keys_set]
+        weather_pool = [s for s in KALSHI_WEATHER_SERIES if s in keys_set]
+        macro_start = self._macro_cursor % len(macro_pool) if macro_pool else 0
+        weather_start = self._weather_cursor % len(weather_pool) if weather_pool else 0
+        macro_pick = [
+            macro_pool[(macro_start + i) % len(macro_pool)]
+            for i in range(min(len(macro_pool), self.macro_batch_size))
+        ]
+        weather_pick = [
+            weather_pool[(weather_start + i) % len(weather_pool)]
+            for i in range(min(len(weather_pool), self.weather_batch_size))
+        ]
+        batch = [("macro", s) for s in macro_pick] + [("weather", s) for s in weather_pick]
+        if not batch:
+            return [], set()
+
+        deadline_mono = now_mono + self.batch_deadline_s
+        bound = min(max_bytes, self.max_response_bytes)
+        records: list[ExternalSignalRecord] = []
+        succeeded: set[str] = set()
+        errors = 0
+        hit_rate_limit = False
+        attempted_any = False
+        macro_attempted = 0
+        weather_attempted = 0
+
+        try:
+            for pool_kind, series in batch:
+                remaining = deadline_mono - self._mono()
+                if remaining <= 0.0:
+                    break
+                if attempted_any and self.request_spacing_s > 0.0:
+                    if remaining <= self.request_spacing_s:
+                        break
+                    await asyncio.sleep(self.request_spacing_s)
+                    remaining = deadline_mono - self._mono()
+                    if remaining <= 0.0:
+                        break
+
+                attempted_any = True
+                if pool_kind == "macro":
+                    macro_attempted += 1
+                else:
+                    weather_attempted += 1
+
+                qs = urlencode({"series_ticker": series, "status": "open", "limit": KALSHI_QUOTES_LIMIT})
+                url = f"{self.base_url}/markets?{qs}"
+                req_timeout = min(self.per_request_timeout_s, remaining)
+                raw: Optional[bytes] = None
+                try:
+                    status_code, raw, headers = await asyncio.wait_for(
+                        _read_bounded_bytes_with_status(client, url, bound, label=self.name),
+                        timeout=req_timeout,
+                    )
+                    if status_code == 429:
+                        retry_after_s = _parse_numeric_retry_after_s(headers)
+                        self._cooldown_until_mono = self._mono() + retry_after_s
+                        hit_rate_limit = True
+                        log.warning(
+                            "kalshi parity quotes rate limited",
+                            extra={
+                                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                "provider": self.name,
+                                "signal_type": self.signal_type,
+                                "series": series,
+                                "status": 429,
+                                "retry_after_s": retry_after_s,
+                            },
+                        )
+                        break
+                    if status_code >= 400:
+                        errors += 1
+                        log.warning(
+                            "kalshi parity quotes series failed",
+                            extra={
+                                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                "provider": self.name,
+                                "signal_type": self.signal_type,
+                                "series": series,
+                                "status": status_code,
+                                "error": f"http_{status_code}",
+                            },
+                        )
+                        continue
+                    receipt_ms = self._wall_ms()
+                    parsed, truncated = await asyncio.to_thread(
+                        _parse_kalshi_markets_records,
+                        raw,
+                        series=series,
+                        receipt_time_ms=receipt_ms,
+                    )
+                    raw = None
+                    if truncated:
+                        self.truncated_series_count += 1
+                        log.warning(
+                            "kalshi parity quotes series truncated",
+                            extra={
+                                "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                                "provider": self.name,
+                                "signal_type": self.signal_type,
+                                "series": series,
+                                "truncated_series_count": self.truncated_series_count,
+                                "error": "cursor_truncated",
+                            },
+                        )
+                    records.extend(parsed)
+                    succeeded.add(series)
+                except Exception as exc:  # noqa: BLE001 - isolate per-series failures
+                    errors += 1
+                    log.warning(
+                        "kalshi parity quotes series failed",
+                        extra={
+                            "event": EVENT_EXTERNAL_SIGNAL_FAILED,
+                            "provider": self.name,
+                            "signal_type": self.signal_type,
+                            "series": series,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc)[:160],
+                        },
+                    )
+                finally:
+                    raw = None
+
+            if macro_pool:
+                self._macro_cursor = (macro_start + macro_attempted) % len(macro_pool)
+            if weather_pool:
+                self._weather_cursor = (weather_start + weather_attempted) % len(weather_pool)
+        finally:
+            gc.collect()
+            release_glibc_memory()
+
+        if errors > 0 and not succeeded and not hit_rate_limit:
+            raise RuntimeError(f"kalshi_quotes_failed:{errors}")
         return records, succeeded
 
 

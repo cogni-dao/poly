@@ -819,6 +819,18 @@ def create_app(
                                 "reason": deribit_reason,
                             },
                         )
+                    kalshi_q_src, kalshi_q_reason = external_signals_mod.KalshiParityQuotesSignalSource.from_environ(os.environ)
+                    if kalshi_q_src is not None:
+                        poll_sources.append(kalshi_q_src)
+                    else:
+                        log.info(
+                            "kalshi parity quotes signal disabled",
+                            extra={
+                                "event": external_signals_mod.EVENT_EXTERNAL_SIGNAL_DISABLED,
+                                "provider": "kalshi_rest_quotes",
+                                "reason": kalshi_q_reason,
+                            },
+                        )
                     the_ext_signals = external_signals_mod.ExternalSignalManager(
                         sources=poll_sources,
                         stream_sources=[kalshi_orderbook_mod.KalshiOrderbookSignalSource.from_environ(os.environ)],
