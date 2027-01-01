@@ -103,9 +103,22 @@ export interface MacroParityLaneHandle {
 
 const DEFAULT_POLL_MS = 60_000;
 const MAX_SLATE_ITEMS = 24;
+const MAX_UTC_MS = 8.64e15;
 
 function effectiveCloseMs(candidate: MacroParitySlotCandidate): number {
 	return Math.min(candidate.polyCloseUtcMs, candidate.kalshiCloseUtcMs);
+}
+
+function normalizeConditionKey(conditionId: string): string {
+	return conditionId.trim().toLowerCase();
+}
+
+function releaseDateClusterKey(
+	candidate: MacroParitySlotCandidate,
+): string | null {
+	const ms = effectiveCloseMs(candidate);
+	if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_UTC_MS) return null;
+	return `utc-day:${new Date(ms).toISOString().slice(0, 10)}`;
 }
 
 function buildSlate(args: {
@@ -386,6 +399,56 @@ export function startMacroParityLane(
 
 		const effectiveSlotCap = deps.guard.slotCapUsd(minOrderCostUsd, maxSlots);
 		const skippedByCap: Record<string, number> = {};
+		const releaseClusterCapUsd = policy.risk.maxEventCostUsd;
+		const conditionToCluster = new Map<string, string | null>();
+		const clusterOpenMap = new Map<string, number>();
+		const reservedByCluster = new Map<string, number>();
+		const unfilledBySlot = new Map<string, number>();
+		let unmappedClusterOpenCostUsd = 0;
+		let clusterOpenInvalid = false;
+
+		if (releaseClusterCapUsd !== undefined) {
+			for (const entry of activeSlots.values()) {
+				const normKey = normalizeConditionKey(entry.candidate.conditionId);
+				if (!conditionToCluster.has(normKey)) {
+					conditionToCluster.set(
+						normKey,
+						releaseDateClusterKey(entry.candidate),
+					);
+				}
+			}
+			for (const candidate of snapshot.candidates) {
+				const normKey = normalizeConditionKey(candidate.conditionId);
+				if (!conditionToCluster.has(normKey)) {
+					conditionToCluster.set(normKey, releaseDateClusterKey(candidate));
+				}
+			}
+			const openByCond = guardReading?.openCostByConditionUsd;
+			if (guardReading === null || openByCond === undefined) {
+				unmappedClusterOpenCostUsd =
+					guardReading !== null && Number.isFinite(guardReading.openCostUsd)
+						? Math.max(0, guardReading.openCostUsd)
+						: releaseClusterCapUsd;
+			} else {
+				for (const [rawCond, rawUsd] of Object.entries(openByCond)) {
+					if (
+						typeof rawUsd !== "number" ||
+						!Number.isFinite(rawUsd) ||
+						rawUsd < 0
+					) {
+						clusterOpenInvalid = true;
+						break;
+					}
+					if (rawUsd === 0) continue;
+					const ck = conditionToCluster.get(normalizeConditionKey(rawCond));
+					if (ck == null) {
+						unmappedClusterOpenCostUsd += rawUsd;
+					} else {
+						clusterOpenMap.set(ck, (clusterOpenMap.get(ck) ?? 0) + rawUsd);
+					}
+				}
+			}
+		}
 
 		const groupMap = guardReading?.eventGroupByKey;
 		const reservations: EventReservation[] = [];
@@ -412,6 +475,17 @@ export function startMacroParityLane(
 				}
 			} else {
 				entry.slotCapacityUsd = 0;
+			}
+			if (releaseClusterCapUsd !== undefined) {
+				const normKey = normalizeConditionKey(entry.candidate.conditionId);
+				unfilledBySlot.set(normKey, unfilledUsd);
+				const clusterKey = conditionToCluster.get(normKey) ?? null;
+				if (clusterKey !== null && unfilledUsd > 0) {
+					reservedByCluster.set(
+						clusterKey,
+						(reservedByCluster.get(clusterKey) ?? 0) + unfilledUsd,
+					);
+				}
 			}
 			reservations.push({
 				keys: canonicalEventKeys(
@@ -486,6 +560,39 @@ export function startMacroParityLane(
 						);
 					}
 				}
+				let candidateClusterKey: string | null = null;
+				if (releaseClusterCapUsd !== undefined) {
+					candidateClusterKey =
+						conditionToCluster.get(
+							normalizeConditionKey(candidate.conditionId),
+						) ?? null;
+					const clusterOpen =
+						candidateClusterKey !== null
+							? (clusterOpenMap.get(candidateClusterKey) ?? 0)
+							: 0;
+					const clusterReserved =
+						candidateClusterKey !== null
+							? (reservedByCluster.get(candidateClusterKey) ?? 0)
+							: 0;
+					const clusterRemainingAfterReserve =
+						releaseClusterCapUsd -
+						clusterOpen -
+						unmappedClusterOpenCostUsd -
+						clusterReserved;
+					if (
+						clusterOpenInvalid ||
+						candidateClusterKey === null ||
+						clusterRemainingAfterReserve + 1e-6 < minOrderCostUsd
+					) {
+						skippedByCap.release_cluster_cost_cap =
+							(skippedByCap.release_cluster_cost_cap ?? 0) + 1;
+						continue;
+					}
+					effectiveMaxCostUsd = Math.min(
+						effectiveMaxCostUsd,
+						clusterRemainingAfterReserve,
+					);
+				}
 				const slotState: {
 					readonly candidate: MacroParitySlotCandidate;
 					handle: MacroParitySlotHandle | null;
@@ -519,6 +626,20 @@ export function startMacroParityLane(
 							slotCapacityUsd: number | null;
 						},
 					);
+					if (
+						releaseClusterCapUsd !== undefined &&
+						candidateClusterKey !== null
+					) {
+						reservedByCluster.set(
+							candidateClusterKey,
+							(reservedByCluster.get(candidateClusterKey) ?? 0) +
+								minOrderCostUsd,
+						);
+						unfilledBySlot.set(
+							normalizeConditionKey(candidate.conditionId),
+							minOrderCostUsd,
+						);
+					}
 					reservations.push({
 						keys: candKeys,
 						unfilledUsd: minOrderCostUsd,
@@ -536,6 +657,37 @@ export function startMacroParityLane(
 						"macro-parity slot start failed",
 					);
 				}
+			}
+		}
+
+		if (releaseClusterCapUsd !== undefined) {
+			for (const entry of activeSlots.values()) {
+				const normKey = normalizeConditionKey(entry.candidate.conditionId);
+				const clusterKey = conditionToCluster.get(normKey) ?? null;
+				if (
+					guardVerdict.kind !== "admit" ||
+					clusterOpenInvalid ||
+					clusterKey === null
+				) {
+					entry.slotCapacityUsd = 0;
+					continue;
+				}
+				const clusterOpen = clusterOpenMap.get(clusterKey) ?? 0;
+				const otherReserved = Math.max(
+					0,
+					(reservedByCluster.get(clusterKey) ?? 0) -
+						(unfilledBySlot.get(normKey) ?? 0),
+				);
+				const clusterRemainingForSlot =
+					releaseClusterCapUsd -
+					clusterOpen -
+					unmappedClusterOpenCostUsd -
+					otherReserved;
+				const currentCap = entry.slotCapacityUsd ?? 0;
+				entry.slotCapacityUsd = Math.max(
+					0,
+					Math.min(currentCap, clusterRemainingForSlot),
+				);
 			}
 		}
 
