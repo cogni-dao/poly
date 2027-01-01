@@ -78,6 +78,21 @@ export interface WeatherParitySources {
 	close(): Promise<void>;
 }
 
+/**
+ * Pure mapper converting a BookTop snapshot to `WeatherParityBookTop`.
+ * Returns `null` if `bestBidSize` is not a number so callers fail closed as
+ * `"malformed"` instead of omitting `bidQueueAheadSh`; preserves raw numbers
+ * (`NaN`, `Infinity`, `< 0`) so schema/planner validation fails closed.
+ */
+export function mapWeatherParityBookTop(
+	bestBid: number,
+	bestAsk: number,
+	bestBidSize: unknown,
+): WeatherParityBookTop | null {
+	if (typeof bestBidSize !== "number") return null;
+	return { bestBid, bestAsk, bidQueueAheadSh: bestBidSize };
+}
+
 export function createWeatherParitySources(args: {
 	readonly logger: LoggerPort;
 	readonly now?: () => number;
@@ -128,10 +143,26 @@ export function createWeatherParitySources(args: {
 				if (tokenId !== init.yesTokenId && tokenId !== init.noTokenId) return;
 				const isYes = tokenId === init.yesTokenId;
 				if (read.status === "available") {
-					const book = {
-						bestBid: read.top.bestBid,
-						bestAsk: read.top.bestAsk,
-					};
+					const book = mapWeatherParityBookTop(
+						read.top.bestBid,
+						read.top.bestAsk,
+						read.top.bestBidSize,
+					);
+					if (book === null) {
+						if (isYes) {
+							yesBookGen += 1;
+							yesBook = null;
+							yesBookAtMs = null;
+							yesBookUnavailableReason = "malformed";
+						} else {
+							noBookGen += 1;
+							noBook = null;
+							noBookAtMs = null;
+							noBookUnavailableReason = "malformed";
+						}
+						notify(read.top.receivedAtWallMs);
+						return;
+					}
 					if (isYes) {
 						yesBookGen += 1;
 						yesBook = book;
@@ -182,15 +213,39 @@ export function createWeatherParitySources(args: {
 				const atMs = now();
 				let changed = false;
 				if (nextYes !== null && yesBookGen === startYesGen) {
-					yesBook = { bestBid: nextYes.bestBid, bestAsk: nextYes.bestAsk };
-					yesBookAtMs = atMs;
-					yesBookUnavailableReason = null;
+					const mappedYes = mapWeatherParityBookTop(
+						nextYes.bestBid,
+						nextYes.bestAsk,
+						nextYes.bestBidShares,
+					);
+					if (mappedYes === null) {
+						yesBookGen += 1;
+						yesBook = null;
+						yesBookAtMs = null;
+						yesBookUnavailableReason = "malformed";
+					} else {
+						yesBook = mappedYes;
+						yesBookAtMs = atMs;
+						yesBookUnavailableReason = null;
+					}
 					changed = true;
 				}
 				if (nextNo !== null && noBookGen === startNoGen) {
-					noBook = { bestBid: nextNo.bestBid, bestAsk: nextNo.bestAsk };
-					noBookAtMs = atMs;
-					noBookUnavailableReason = null;
+					const mappedNo = mapWeatherParityBookTop(
+						nextNo.bestBid,
+						nextNo.bestAsk,
+						nextNo.bestBidShares,
+					);
+					if (mappedNo === null) {
+						noBookGen += 1;
+						noBook = null;
+						noBookAtMs = null;
+						noBookUnavailableReason = "malformed";
+					} else {
+						noBook = mappedNo;
+						noBookAtMs = atMs;
+						noBookUnavailableReason = null;
+					}
 					changed = true;
 				}
 				if (changed) notify(atMs);
