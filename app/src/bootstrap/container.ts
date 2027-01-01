@@ -4766,6 +4766,7 @@ function createContainer(): Container {
 					macroParityRuntimeModule,
 					macroParityJobModule,
 					macroParityScannerModule,
+					polymarketAdapterModule,
 					selectorsModule,
 					guardModule,
 					gammaModule,
@@ -4776,6 +4777,7 @@ function createContainer(): Container {
 					import("@/features/algorithms/macro-parity/runtime"),
 					import("@/bootstrap/jobs/macro-parity-quote.job"),
 					import("@/bootstrap/macro-parity-scanner"),
+					import("@cogni/poly-market-provider/adapters/polymarket"),
 					import("@/features/algorithms/selectors"),
 					import("@/features/assignment-guards"),
 					import("@/adapters/server/market-data/gamma-live-game"),
@@ -5060,7 +5062,8 @@ function createContainer(): Container {
 											if (
 												!allowDiagnosticCross &&
 												(intent.attributes?.light_leg_take === true ||
-													intent.attributes?.placement === "market_fok")
+													intent.attributes?.placement === "market_fok" ||
+													polymarketAdapterModule.isTakerOptIn(intent))
 											) {
 												return Promise.reject(
 													new Error("macro_parity_diagnostic_cross_disallowed"),

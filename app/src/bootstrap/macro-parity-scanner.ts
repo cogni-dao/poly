@@ -613,7 +613,8 @@ export function createMacroParityUniverseSource(args?: {
 
 						for (const m of ev.markets ?? []) {
 							const conditionId = m.conditionId?.trim() ?? "";
-							if (!conditionId || seenConditions.has(conditionId)) continue;
+							const condKey = conditionId.toLowerCase();
+							if (!conditionId || seenConditions.has(condKey)) continue;
 							const question = m.question?.trim() ?? "";
 							const marketSeries = classifyPolyMacroSeries({
 								eventSlug,
@@ -646,7 +647,7 @@ export function createMacroParityUniverseSource(args?: {
 							const umaMany = parseUmaStatuses(m.umaResolutionStatuses);
 							const liquidityUsd =
 								toFiniteNumber(m.liquidityNum) ?? toFiniteNumber(m.liquidity);
-							seenConditions.add(conditionId);
+							seenConditions.add(condKey);
 							items.push({
 								conditionId,
 								eventId,
@@ -756,7 +757,7 @@ export function createMacroParityScannerService(args: {
 
 			const byId = new Map<string, MacroParityUniverseItem>();
 			for (const item of universe.items) {
-				byId.set(item.conditionId, item);
+				byId.set(item.conditionId.toLowerCase(), item);
 			}
 
 			const ranked = rankMacroParityAtVersion(resolved, {
@@ -793,7 +794,7 @@ export function createMacroParityScannerService(args: {
 
 			const candidates: MacroParityRankedCandidate[] = [];
 			for (const entry of ranked.ranked.slice(0, Math.max(0, req.limit))) {
-				const item = byId.get(entry.conditionId);
+				const item = byId.get(entry.conditionId.toLowerCase());
 				if (!item) continue;
 				const paired = kalshiByPair.get(item.pairKey);
 				if (!paired) continue;

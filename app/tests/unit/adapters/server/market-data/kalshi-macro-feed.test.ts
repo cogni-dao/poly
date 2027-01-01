@@ -428,4 +428,87 @@ describe("createKalshiMacroFeed pacing, cooldown, and bounds", () => {
 		expect(out.has("KXCPIYOY|2027-01")).toBe(false);
 		feed.close();
 	});
+
+	it("serializes concurrent refreshSeries calls through a global spacing mutex with zero duplicate fetches", async () => {
+		const { logger } = createTestLogger();
+		let nowMs = 1_700_000_000_000;
+		let inFlight = 0;
+		let maxConcurrent = 0;
+		const starts: Array<{ series: string; atMs: number }> = [];
+		const sleeps: number[] = [];
+
+		const fetchFn: typeof fetch = vi.fn(async (url) => {
+			const match = /series_ticker=([^&]+)/.exec(String(url));
+			const series = match?.[1] ?? "UNKNOWN";
+			inFlight += 1;
+			maxConcurrent = Math.max(maxConcurrent, inFlight);
+			starts.push({ series, atMs: nowMs });
+			// Simulate async response time inside the mutex.
+			await Promise.resolve();
+			await Promise.resolve();
+			inFlight -= 1;
+			return makeJsonResponse({
+				events: [
+					{
+						event_ticker: `${series}-27JAN`,
+						series_ticker: series,
+						markets: [
+							{
+								strike_type: "greater",
+								floor_strike: 2.5,
+								yes_bid_dollars: "0.68",
+								yes_ask_dollars: "0.72",
+								close_time: "2027-02-12T13:29:00Z",
+							},
+							{
+								strike_type: "greater",
+								floor_strike: 2.6,
+								yes_bid_dollars: "0.43",
+								yes_ask_dollars: "0.47",
+								close_time: "2027-02-12T13:29:00Z",
+							},
+						],
+					},
+				],
+			});
+		});
+
+		const feed = createKalshiMacroFeed({
+			logger,
+			fetchFn,
+			now: () => nowMs,
+			sleepFn: async (ms) => {
+				sleeps.push(ms);
+				nowMs += ms;
+			},
+		});
+
+		const [a, b, c] = await Promise.all([
+			feed.refreshSeries(["KXCPIYOY", "KXU3"]),
+			feed.refreshSeries(["KXCPIYOY", "KXU3"]),
+			feed.refreshSeries(["KXPCECORE"]),
+		]);
+
+		expect(maxConcurrent).toBe(1);
+		expect(starts.map((s) => s.series).sort()).toEqual([
+			"KXCPIYOY",
+			"KXPCECORE",
+			"KXU3",
+		]);
+		for (let i = 1; i < starts.length; i += 1) {
+			const prev = starts[i - 1];
+			const curr = starts[i];
+			if (!prev || !curr) throw new Error("missing start timestamp");
+			expect(curr.atMs - prev.atMs).toBeGreaterThanOrEqual(
+				KALSHI_MACRO_MIN_REQUEST_SPACING_MS,
+			);
+		}
+		expect(
+			sleeps.every((ms) => ms >= KALSHI_MACRO_MIN_REQUEST_SPACING_MS),
+		).toBe(true);
+		expect(a.has("KXCPIYOY|2027-01")).toBe(true);
+		expect(b.has("KXU3|2027-01")).toBe(true);
+		expect(c.has("KXPCECORE|2027-01")).toBe(true);
+		feed.close();
+	});
 });

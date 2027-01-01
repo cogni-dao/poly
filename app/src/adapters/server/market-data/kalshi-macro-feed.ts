@@ -517,6 +517,42 @@ export function createKalshiMacroFeed(
 	let lastRequestStartMs: number | null = null;
 	let hostBackoffUntilMs = 0;
 	let rrCursor = 0;
+	let fetchChain: Promise<void> = Promise.resolve();
+
+	const runSerializedFetch = (
+		entry: SeriesCacheEntry,
+		shouldProceed: () => boolean,
+	): Promise<boolean> => {
+		const task = async (): Promise<boolean> => {
+			for (;;) {
+				if (closed || !shouldProceed()) return false;
+				const ts = now();
+				if (ts < hostBackoffUntilMs) return false;
+				if (ts < entry.backoffUntilMs) return false;
+				if (
+					entry.lastFetchedAtMs !== null &&
+					ts - entry.lastFetchedAtMs < refreshTtlMs
+				) {
+					return false;
+				}
+				if (lastRequestStartMs !== null) {
+					const elapsed = ts - lastRequestStartMs;
+					if (elapsed < minSpacingMs) {
+						await sleepFn(minSpacingMs - elapsed);
+						continue;
+					}
+				}
+				await fetchSeries(entry);
+				return true;
+			}
+		};
+		const result = fetchChain.then(task, task);
+		fetchChain = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
+	};
 
 	const getOrCreateEntry = (
 		seriesTicker: KalshiMacroSeriesTicker,
@@ -730,16 +766,8 @@ export function createKalshiMacroFeed(
 					return;
 				}
 
-				if (lastRequestStartMs !== null) {
-					const elapsed = now() - lastRequestStartMs;
-					if (elapsed < minSpacingMs) {
-						await sleepFn(minSpacingMs - elapsed);
-						if (closed || !hasActiveSubs()) return;
-					}
-				}
-
 				if (target.subs.size === 0) continue;
-				await fetchSeries(target);
+				await runSerializedFetch(target, () => target.subs.size > 0);
 			}
 		} finally {
 			loopInFlight = false;
@@ -842,24 +870,8 @@ export function createKalshiMacroFeed(
 			for (const ticker of unique) {
 				if (closed) break;
 				const entry = getOrCreateEntry(ticker);
-				const ts = now();
-				if (ts < hostBackoffUntilMs) break;
-				if (ts < entry.backoffUntilMs) continue;
-				if (
-					entry.lastFetchedAtMs !== null &&
-					ts - entry.lastFetchedAtMs < refreshTtlMs
-				) {
-					continue;
-				}
-				if (lastRequestStartMs !== null) {
-					const elapsed = now() - lastRequestStartMs;
-					if (elapsed < minSpacingMs) {
-						await sleepFn(minSpacingMs - elapsed);
-						if (closed) break;
-					}
-				}
+				await runSerializedFetch(entry, () => true);
 				if (now() < hostBackoffUntilMs) break;
-				await fetchSeries(entry);
 			}
 			return getCachedEventsByPairKey();
 		},
