@@ -4,8 +4,9 @@
 /**
  * Module: `@features/algorithms/macro-parity/planner/survival-pav`
  * Purpose: Pure Pool-Adjacent-Violators (PAV) isotonic non-increasing
- *   cumulative survival curve builder and exact `0.1%` integer-tenths bracket
- *   evaluators (midpoint and conservative bid/ask bounds) matching Probe C3.
+ *   cumulative survival curve builder and exact bracket evaluators (`0.1%`
+ *   integer-tenths for percentage series and exact integer-1000 jobs strikes
+ *   for `KXPAYROLLS`) matching Probe C3.
  * Scope: Pure. Zero imports, zero I/O, zero clocks, zero env reads.
  * Invariants:
  *   - MONOTONE_NON_INCREASING — `S(k10) = P(val > k10/10)` is non-increasing
@@ -27,10 +28,20 @@ export type MacroSurvivalBracketOp =
 	| "ge"
 	| "gt";
 
+export type MacroSurvivalBracketUnit = "tenths" | "jobs";
+
 export interface MacroSurvivalBracketSpec {
 	readonly op: MacroSurvivalBracketOp;
 	readonly lo10: number;
 	readonly hi10: number | null;
+	/**
+	 * Coordinate unit (`ABSENT_IS_OLD = "tenths"`).
+	 * - `"tenths"` / omitted: `0.1%` integer-tenths grid (`S(k10) = P(val > k10/10)`).
+	 * - `"jobs"`: exact integer-1000 NFP jobs grid (`S(k) = P(val > k)`).
+	 *   Known 1k tie-break: Poly `[0, 25k)` vs Kalshi greater `(0, 25k]`
+	 *   (`0/118` historical non-shutdown mismatches).
+	 */
+	readonly unit?: MacroSurvivalBracketUnit | undefined;
 }
 
 export interface MacroKalshiStrikeQuote {
@@ -195,7 +206,23 @@ export function buildMacroSurvivalCurve(
 	};
 }
 
+function isMultipleOf1000(v: number): boolean {
+	return Number.isFinite(v) && Number.isInteger(v) && Math.abs(v) % 1000 === 0;
+}
+
 function isValidBracketSpec(br: MacroSurvivalBracketSpec): boolean {
+	if (br.unit === "jobs") {
+		if (br.op === "eq") return false;
+		if (!isMultipleOf1000(br.lo10)) return false;
+		if (br.op === "between") {
+			return br.hi10 !== null && isMultipleOf1000(br.hi10) && br.hi10 > br.lo10;
+		}
+		if (br.op === "le" || br.op === "lt" || br.op === "ge" || br.op === "gt") {
+			return br.hi10 === null;
+		}
+		return false;
+	}
+	if (br.unit !== undefined && br.unit !== "tenths") return false;
 	if (!Number.isInteger(br.lo10)) return false;
 	if (br.op === "eq") {
 		return br.hi10 === br.lo10;
@@ -203,7 +230,50 @@ function isValidBracketSpec(br: MacroSurvivalBracketSpec): boolean {
 	if (br.op === "between") {
 		return br.hi10 !== null && Number.isInteger(br.hi10) && br.hi10 > br.lo10;
 	}
-	return br.hi10 === null;
+	if (br.op === "le" || br.op === "lt" || br.op === "ge" || br.op === "gt") {
+		return br.hi10 === null;
+	}
+	return false;
+}
+
+function normalizeStrikeKey(v: number): number {
+	return v === 0 ? 0 : v;
+}
+
+/**
+ * Resolves exact survival-curve strike keys for a validated bracket spec.
+ * - `"tenths"` / omitted: `lo10 - 1` / `hi10` offsets match `0.1%` discretization.
+ * - `"jobs"`: exact strike lookup (`between -> [lo, hi]`, `lt/le/gt/ge -> [lo]`),
+ *   zero `lo - 1000` fallback. Known 1k tie-break: Poly `[0, 25k)` vs Kalshi
+ *   greater `(0, 25k]` (`0/118` historical non-shutdown mismatches).
+ */
+function resolveBracketStrikePair(
+	br: MacroSurvivalBracketSpec,
+):
+	| { readonly kind: "diff"; readonly a: number; readonly b: number }
+	| { readonly kind: "le"; readonly a: number }
+	| { readonly kind: "ge"; readonly a: number }
+	| null {
+	if (br.unit === "jobs") {
+		const lo = normalizeStrikeKey(br.lo10);
+		if (br.op === "between") {
+			return { kind: "diff", a: lo, b: normalizeStrikeKey(br.hi10 as number) };
+		}
+		if (br.op === "le" || br.op === "lt") return { kind: "le", a: lo };
+		if (br.op === "ge" || br.op === "gt") return { kind: "ge", a: lo };
+		return null;
+	}
+	if (br.op === "eq") {
+		return { kind: "diff", a: br.lo10 - 1, b: br.lo10 };
+	}
+	if (br.op === "between") {
+		return { kind: "diff", a: br.lo10 - 1, b: br.hi10 as number };
+	}
+	if (br.op === "le") return { kind: "le", a: br.lo10 };
+	if (br.op === "lt") return { kind: "le", a: br.lo10 - 1 };
+	if (br.op === "ge") return { kind: "ge", a: br.lo10 - 1 };
+	if (br.op === "gt") return { kind: "ge", a: br.lo10 };
+	return null;
 }
 
 /** Evaluates a bracket probability from the PAV midpoint survival curve. */
@@ -214,59 +284,28 @@ export function evalBracketFromSurvival(
 	spdMap: ReadonlyMap<number, number>,
 ): MacroBracketMidEval | null {
 	if (!isValidBracketSpec(br)) return null;
+	const strikes = resolveBracketStrikePair(br);
+	if (strikes === null) return null;
 	const g = (k: number) => sMid.get(k);
 	const h = (k: number) => hsMap.get(k) ?? 0;
 	const sp = (k: number) => spdMap.get(k) ?? 0;
 
-	if (br.op === "eq") {
-		const a = br.lo10 - 1;
-		const b = br.lo10;
-		const sa = g(a);
-		const sb = g(b);
+	if (strikes.kind === "diff") {
+		const sa = g(strikes.a);
+		const sb = g(strikes.b);
 		if (sa === undefined || sb === undefined) return null;
 		return {
 			p: clamp01(sa - sb),
-			hs: h(a) + h(b),
-			maxSpd: Math.max(sp(a), sp(b)),
+			hs: h(strikes.a) + h(strikes.b),
+			maxSpd: Math.max(sp(strikes.a), sp(strikes.b)),
 		};
 	}
-	if (br.op === "between") {
-		const a = br.lo10 - 1;
-		const b = br.hi10 as number;
-		const sa = g(a);
-		const sb = g(b);
-		if (sa === undefined || sb === undefined) return null;
-		return {
-			p: clamp01(sa - sb),
-			hs: h(a) + h(b),
-			maxSpd: Math.max(sp(a), sp(b)),
-		};
+	const sa = g(strikes.a);
+	if (sa === undefined) return null;
+	if (strikes.kind === "le") {
+		return { p: clamp01(1 - sa), hs: h(strikes.a), maxSpd: sp(strikes.a) };
 	}
-	if (br.op === "le") {
-		const a = br.lo10;
-		const sa = g(a);
-		if (sa === undefined) return null;
-		return { p: clamp01(1 - sa), hs: h(a), maxSpd: sp(a) };
-	}
-	if (br.op === "lt") {
-		const a = br.lo10 - 1;
-		const sa = g(a);
-		if (sa === undefined) return null;
-		return { p: clamp01(1 - sa), hs: h(a), maxSpd: sp(a) };
-	}
-	if (br.op === "ge") {
-		const a = br.lo10 - 1;
-		const sa = g(a);
-		if (sa === undefined) return null;
-		return { p: clamp01(sa), hs: h(a), maxSpd: sp(a) };
-	}
-	if (br.op === "gt") {
-		const a = br.lo10;
-		const sa = g(a);
-		if (sa === undefined) return null;
-		return { p: clamp01(sa), hs: h(a), maxSpd: sp(a) };
-	}
-	return null;
+	return { p: clamp01(sa), hs: h(strikes.a), maxSpd: sp(strikes.a) };
 }
 
 /**
@@ -280,17 +319,17 @@ export function evalBracketConservative(
 	spdMap: ReadonlyMap<number, number>,
 ): MacroBracketConservativeEval | null {
 	if (!isValidBracketSpec(br)) return null;
+	const strikes = resolveBracketStrikePair(br);
+	if (strikes === null) return null;
 	const gb = (k: number) => sBid.get(k);
 	const ga = (k: number) => sAsk.get(k);
 	const sp = (k: number) => spdMap.get(k) ?? 0;
 
-	if (br.op === "eq") {
-		const a = br.lo10 - 1;
-		const b = br.lo10;
-		const ba = gb(a);
-		const aa = ga(a);
-		const bb = gb(b);
-		const ab = ga(b);
+	if (strikes.kind === "diff") {
+		const ba = gb(strikes.a);
+		const aa = ga(strikes.a);
+		const bb = gb(strikes.b);
+		const ab = ga(strikes.b);
 		if (
 			ba === undefined ||
 			aa === undefined ||
@@ -301,62 +340,17 @@ export function evalBracketConservative(
 		}
 		const pLow = clamp01(ba - ab);
 		const pHigh = Math.max(pLow, clamp01(aa - bb));
-		return { pLow, pHigh, maxSpd: Math.max(sp(a), sp(b)) };
+		return { pLow, pHigh, maxSpd: Math.max(sp(strikes.a), sp(strikes.b)) };
 	}
-	if (br.op === "between") {
-		const a = br.lo10 - 1;
-		const b = br.hi10 as number;
-		const ba = gb(a);
-		const aa = ga(a);
-		const bb = gb(b);
-		const ab = ga(b);
-		if (
-			ba === undefined ||
-			aa === undefined ||
-			bb === undefined ||
-			ab === undefined
-		) {
-			return null;
-		}
-		const pLow = clamp01(ba - ab);
-		const pHigh = Math.max(pLow, clamp01(aa - bb));
-		return { pLow, pHigh, maxSpd: Math.max(sp(a), sp(b)) };
-	}
-	if (br.op === "le") {
-		const a = br.lo10;
-		const ba = gb(a);
-		const aa = ga(a);
-		if (ba === undefined || aa === undefined) return null;
+	const ba = gb(strikes.a);
+	const aa = ga(strikes.a);
+	if (ba === undefined || aa === undefined) return null;
+	if (strikes.kind === "le") {
 		const pLow = clamp01(1 - aa);
 		const pHigh = Math.max(pLow, clamp01(1 - ba));
-		return { pLow, pHigh, maxSpd: sp(a) };
+		return { pLow, pHigh, maxSpd: sp(strikes.a) };
 	}
-	if (br.op === "lt") {
-		const a = br.lo10 - 1;
-		const ba = gb(a);
-		const aa = ga(a);
-		if (ba === undefined || aa === undefined) return null;
-		const pLow = clamp01(1 - aa);
-		const pHigh = Math.max(pLow, clamp01(1 - ba));
-		return { pLow, pHigh, maxSpd: sp(a) };
-	}
-	if (br.op === "ge") {
-		const a = br.lo10 - 1;
-		const ba = gb(a);
-		const aa = ga(a);
-		if (ba === undefined || aa === undefined) return null;
-		const pLow = clamp01(ba);
-		const pHigh = Math.max(pLow, clamp01(aa));
-		return { pLow, pHigh, maxSpd: sp(a) };
-	}
-	if (br.op === "gt") {
-		const a = br.lo10;
-		const ba = gb(a);
-		const aa = ga(a);
-		if (ba === undefined || aa === undefined) return null;
-		const pLow = clamp01(ba);
-		const pHigh = Math.max(pLow, clamp01(aa));
-		return { pLow, pHigh, maxSpd: sp(a) };
-	}
-	return null;
+	const pLow = clamp01(ba);
+	const pHigh = Math.max(pLow, clamp01(aa));
+	return { pLow, pHigh, maxSpd: sp(strikes.a) };
 }

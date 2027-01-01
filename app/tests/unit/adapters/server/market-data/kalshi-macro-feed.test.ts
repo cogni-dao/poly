@@ -3,8 +3,8 @@
 
 /**
  * Module: `@tests/unit/adapters/server/market-data/kalshi-macro-feed`
- * Purpose: Unit tests for the unauthenticated public Kalshi 6-series macro
- *   survival-curve adapter (`story.5078` / `subtask.5026`).
+ * Purpose: Unit tests for the unauthenticated public Kalshi 7-series macro
+ *   survival-curve adapter (`story.5078` / `subtask.5026` / `subtask.5027`).
  */
 
 import type { LoggerPort } from "@cogni/poly-market-provider";
@@ -62,12 +62,13 @@ afterEach(() => {
 });
 
 describe("kalshi-macro-feed whitelist and pure parsers", () => {
-	it("whitelists strictly the 6 verified BLS/BEA series", () => {
+	it("whitelists strictly the 7 verified BLS/BEA series", () => {
 		expect([...KALSHI_MACRO_ALLOWED_SERIES]).toEqual([
 			"KXCPI",
 			"KXCPICORE",
 			"KXCPICOREYOY",
 			"KXCPIYOY",
+			"KXPAYROLLS",
 			"KXPCECORE",
 			"KXU3",
 		]);
@@ -76,9 +77,12 @@ describe("kalshi-macro-feed whitelist and pure parsers", () => {
 		}
 		expect(isAllowedKalshiMacroSeries("KXGDP")).toBe(false);
 		expect(isAllowedKalshiMacroSeries("KXFED")).toBe(false);
-		expect(isAllowedKalshiMacroSeries("KXPAYROLLS")).toBe(false);
+		expect(isAllowedKalshiMacroSeries("KXPAYROLLS")).toBe(true);
 		expect(isAllowedKalshiMacroSeries("KXHIGHMIA")).toBe(false);
 		expect(kalshiMacroPairKey("kxcpiyoy", "2027-01")).toBe("KXCPIYOY|2027-01");
+		expect(kalshiMacroPairKey("kxpayrolls", "2026-12")).toBe(
+			"KXPAYROLLS|2026-12",
+		);
 	});
 
 	it("enforces Trap #16 dollar-string parsing and never divides integer cents by 100", () => {
@@ -165,6 +169,161 @@ describe("kalshi-macro-feed whitelist and pure parsers", () => {
 				floor_strike: 2.35,
 			}),
 		).toBeNull();
+	});
+
+	it("parses KXPAYROLLS-26DEC greater strikes as raw integer multiples of 1000 (never * 10)", () => {
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: -25000 },
+				"KXPAYROLLS",
+			),
+		).toBe(-25000);
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: "-0" },
+				"KXPAYROLLS",
+			),
+		).toBe(0);
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: 250000 },
+				"KXPAYROLLS",
+			),
+		).toBe(250000);
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: "25000.0" },
+				"KXPAYROLLS",
+			),
+		).toBe(25000);
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: 25500 },
+				"KXPAYROLLS",
+			),
+		).toBeNull();
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater", floor_strike: 25000.5 },
+				"KXPAYROLLS",
+			),
+		).toBeNull();
+		expect(
+			parseKalshiGreaterStrikeK10(
+				{ strike_type: "greater_or_equal", floor_strike: 25000 },
+				"KXPAYROLLS",
+			),
+		).toBeNull();
+
+		const parsed = parseKalshiMacroEventsResponse({
+			seriesTicker: "KXPAYROLLS",
+			receiptAtMs: 1_700_000_000_000,
+			body: {
+				events: [
+					{
+						event_ticker: "KXPAYROLLS-26DEC",
+						series_ticker: "KXPAYROLLS",
+						markets: [
+							{
+								strike_type: "greater",
+								floor_strike: 25000,
+								yes_bid_dollars: "0.58",
+								yes_ask_dollars: "0.62",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+							{
+								strike_type: "greater",
+								floor_strike: 0,
+								yes_bid_dollars: "0.78",
+								yes_ask_dollars: "0.82",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+							{
+								strike_type: "greater",
+								floor_strike: -25000,
+								yes_bid_dollars: "0.90",
+								yes_ask_dollars: "0.94",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+							{
+								strike_type: "greater_or_equal",
+								floor_strike: 50000,
+								yes_bid_dollars: "0.38",
+								yes_ask_dollars: "0.42",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+							{
+								strike_type: "greater",
+								floor_strike: 25500,
+								yes_bid_dollars: "0.50",
+								yes_ask_dollars: "0.54",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+						],
+					},
+				],
+			},
+		});
+		expect(parsed.matchedEvents).toBe(1);
+		expect(parsed.ignoredNonGreaterCount).toBe(2);
+		expect(parsed.curves[0]).toMatchObject({
+			seriesTicker: "KXPAYROLLS",
+			eventTicker: "KXPAYROLLS-26DEC",
+			ym: "2026-12",
+			pairKey: "KXPAYROLLS|2026-12",
+			strikes: [
+				{ k10: -25000, yesBid: 0.9, yesAsk: 0.94 },
+				{ k10: 0, yesBid: 0.78, yesAsk: 0.82 },
+				{ k10: 25000, yesBid: 0.58, yesAsk: 0.62 },
+			],
+		});
+	});
+
+	it("reports series_count: 7 when refreshing all allowed series", async () => {
+		const { logger, info } = createTestLogger();
+		let nowMs = 1_700_000_000_000;
+		const fetchFn: typeof fetch = vi.fn(async (url) => {
+			const match = /series_ticker=([^&]+)/.exec(String(url));
+			const series = match?.[1] ?? "UNKNOWN";
+			const isPayrolls = series === "KXPAYROLLS";
+			return makeJsonResponse({
+				events: [
+					{
+						event_ticker: `${series}-26DEC`,
+						series_ticker: series,
+						markets: [
+							{
+								strike_type: "greater",
+								floor_strike: isPayrolls ? 0 : 2.5,
+								yes_bid_dollars: "0.68",
+								yes_ask_dollars: "0.72",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+							{
+								strike_type: "greater",
+								floor_strike: isPayrolls ? 25000 : 2.6,
+								yes_bid_dollars: "0.43",
+								yes_ask_dollars: "0.47",
+								close_time: "2027-01-08T13:29:00Z",
+							},
+						],
+					},
+				],
+			});
+		});
+		const feed = createKalshiMacroFeed({
+			logger,
+			fetchFn,
+			now: () => nowMs,
+			sleepFn: async (ms) => {
+				nowMs += ms;
+			},
+		});
+		const byPair = await feed.refreshSeries();
+		expect(byPair.size).toBe(7);
+		expect(byPair.get("KXPAYROLLS|2026-12")?.strikes[1]?.k10).toBe(25000);
+		expect(info[info.length - 1]?.fields.series_count).toBe(7);
+		feed.close();
 	});
 
 	it("parses event year-month and rejects duplicates, non-matching series, and <2 strikes", () => {

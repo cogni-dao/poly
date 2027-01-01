@@ -5,13 +5,13 @@
  * Module: `@bootstrap/macro-parity-scanner`
  * Purpose: Process-singleton cached scanner paginating active Polymarket
  *   macro events from Gamma (`limit <= 50` with array guard), classifying
- *   strictly the 6 whitelisted BLS/BEA series (`KXCPIYOY`, `KXCPI`,
- *   `KXCPICOREYOY`, `KXCPICORE`, `KXPCECORE`, `KXU3`), hard-rejecting
- *   `KXGDP`/`KXFED`/ethics-banned topics, pairing with open Kalshi events by
- *   `series|ym`, fetching + caching live CLOB `/clob-markets/{conditionId}`
- *   `fd` fee descriptors (fail-closed on missing/error), and ranking complete
- *   universe snapshots strictly via `@/features/algorithms/selectors`
- *   (`rankMacroParityAtVersion`).
+ *   strictly the 7 whitelisted BLS/BEA series (`KXCPIYOY`, `KXCPI`,
+ *   `KXCPICOREYOY`, `KXCPICORE`, `KXPAYROLLS`, `KXPCECORE`, `KXU3`),
+ *   hard-rejecting `KXGDP`/`KXFED`/foreign/non-NFP/ethics-banned topics,
+ *   pairing with open Kalshi events by `series|ym`, fetching + caching live
+ *   CLOB `/clob-markets/{conditionId}` `fd` fee descriptors (fail-closed on
+ *   missing/error), and ranking complete universe snapshots strictly via
+ *   `@/features/algorithms/selectors` (`rankMacroParityAtVersion`).
  * Scope: Bootstrap composition root only. Zero Postgres connections. Zero
  *   direct imports of `@/features/algorithms/macro-parity/planner`.
  * Side-effects: outbound HTTP GET to Gamma `/events` and CLOB `/clob-markets`,
@@ -48,7 +48,7 @@ export const POLY_MACRO_PARITY_SCANNER_SERVICE_KEY =
 
 const DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com";
 const DEFAULT_CLOB_BASE_URL = "https://clob.polymarket.com";
-const DEFAULT_TAG_SLUGS = ["economy"] as const;
+const DEFAULT_TAG_SLUGS = ["economy", "jobs-report"] as const;
 const MAX_GAMMA_PAGE_SIZE = 50;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_PAGES = 10;
@@ -61,7 +61,7 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 
 const BLOCKED_TOPIC_RE =
-	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?)\b/i;
+	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|taiwan|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|updown)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
 
 const MONTH_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
 	january: "01",
@@ -92,7 +92,9 @@ const MONTH_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
 
 const ISO_YM_RE = /\b(20\d{2})-(0[1-9]|1[0-2])\b/g;
 const MONTH_YEAR_RE =
-	/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b[^0-9]{0,40}\b(20\d{2})\b/gi;
+	/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b[^0-9]{0,40}\b(20\d{2})(?!\d)/gi;
+const IN_MONTH_OPT_YEAR_RE =
+	/\bin-(january|february|march|april|may|june|july|august|september|october|november|december)(?:-(20\d{2})(?!\d))?\b/gi;
 
 const GammaMacroMarketSchema = z.object({
 	conditionId: z.string().optional(),
@@ -187,9 +189,10 @@ export interface MacroParityScannerService {
 }
 
 /**
- * Classifies a Polymarket macro event strictly into one of the 6 verified
+ * Classifies a Polymarket macro event strictly into one of the 7 verified
  * BLS/BEA series tickers. Hard-rejects ethics-banned topics, `KXGDP`/GDP,
- * and `KXFED`/FOMC/rate decisions.
+ * `KXFED`/FOMC/rate decisions, foreign countries, `jolts`, `recession`, and
+ * `trump`.
  */
 export function classifyPolyMacroSeries(args: {
 	readonly eventSlug: string;
@@ -209,12 +212,23 @@ export function classifyPolyMacroSeries(args: {
 	);
 
 	if (/\b(?:core\s+pce|pce\s+core)\b/i.test(text)) {
+		if (isYoy || !isMom) return null;
 		return "KXPCECORE";
+	}
+	if (
+		/\b(?:how\s+many\s+jobs\s+added|non[\s-]?farm\s+payrolls?)\b/i.test(text)
+	) {
+		if (/\bunemployment\b/i.test(text)) return null;
+		return "KXPAYROLLS";
 	}
 	if (/\b(?:unemployment\s+rate|u\s*3)\b/i.test(text)) {
 		return "KXU3";
 	}
-	if (/\bcpi\b|\binflation\b/i.test(text)) {
+	const hasCpi = /\bcpi\b/i.test(text);
+	const hasUsInflation =
+		/\binflation\b/i.test(text) &&
+		/\b(?:u\.?s\.?a?|united\s+states)\b/i.test(text);
+	if (hasCpi || hasUsInflation) {
 		if (isYoy && isMom) return null;
 		if (isCore) {
 			if (isYoy) return "KXCPICOREYOY";
@@ -230,13 +244,17 @@ export function classifyPolyMacroSeries(args: {
 
 /**
  * Extracts canonical release-period `YYYY-MM` from event title/slug/question.
- * Returns `null` when missing or ambiguous (multiple distinct `YYYY-MM`).
- * Never infers from `endDate` (BLS release date is in the following month).
+ * Explicit 4-digit years always win over `endDate`. Uses anchored
+ * `in-<month>(?:-(20\d{2})(?!\d))?` so 8-digit release suffixes like
+ * `-20270108` never parse as year `2027`. Falls back to `endDate` solely when
+ * a bare month appears with no explicit year (`mo === "12" && endMonth === "01"
+ * ? endYear - 1 : endYear`). Returns `null` when missing or ambiguous.
  */
 export function parsePolyMacroEventYm(args: {
 	readonly eventSlug: string;
 	readonly eventTitle?: string | null | undefined;
 	readonly question?: string | null | undefined;
+	readonly endDate?: string | null | undefined;
 }): string | null {
 	const sources = [args.eventTitle ?? "", args.eventSlug, args.question ?? ""];
 	for (const raw of sources) {
@@ -252,10 +270,44 @@ export function parsePolyMacroEventYm(args: {
 			const mm = monthName ? MONTH_NAME_MAP[monthName] : undefined;
 			if (mm && year) found.add(`${year}-${mm}`);
 		}
+		const hyphenated = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+		for (const m of hyphenated.matchAll(IN_MONTH_OPT_YEAR_RE)) {
+			const monthName = m[1]?.toLowerCase();
+			const year = m[2];
+			const mm = monthName ? MONTH_NAME_MAP[monthName] : undefined;
+			if (mm && year) found.add(`${year}-${mm}`);
+		}
 		if (found.size === 1) return [...found][0] ?? null;
 		if (found.size > 1) return null;
 	}
-	return null;
+
+	const endDateRaw = args.endDate?.trim() ?? "";
+	if (!endDateRaw) return null;
+	const endMs = Date.parse(endDateRaw);
+	if (!Number.isFinite(endMs)) return null;
+	const end = new Date(endMs);
+	const endYear = end.getUTCFullYear();
+	if (!Number.isInteger(endYear) || endYear < 2000 || endYear > 2100) {
+		return null;
+	}
+	const endMonth = String(end.getUTCMonth() + 1).padStart(2, "0");
+
+	const bareMonths = new Set<string>();
+	for (const raw of sources) {
+		const hyphenated = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+		if (!hyphenated) continue;
+		for (const m of hyphenated.matchAll(IN_MONTH_OPT_YEAR_RE)) {
+			if (m[2]) continue;
+			const monthName = m[1]?.toLowerCase();
+			const mm = monthName ? MONTH_NAME_MAP[monthName] : undefined;
+			if (mm) bareMonths.add(mm);
+		}
+	}
+	if (bareMonths.size !== 1) return null;
+	const mo = [...bareMonths][0];
+	if (!mo) return null;
+	const resolvedYear = mo === "12" && endMonth === "01" ? endYear - 1 : endYear;
+	return `${resolvedYear}-${mo}`;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -622,17 +674,22 @@ export function createMacroParityUniverseSource(args?: {
 								question,
 							});
 							if (marketSeries !== eventSeries) continue;
+							const closeRaw = m.endDate ?? m.endDateIso ?? ev.endDate ?? "";
+							const polyCloseUtcMs = Date.parse(closeRaw);
+							if (!Number.isFinite(polyCloseUtcMs)) continue;
+
 							const ym =
 								eventYm ??
-								parsePolyMacroEventYm({ eventSlug, eventTitle, question });
+								parsePolyMacroEventYm({
+									eventSlug,
+									eventTitle,
+									question,
+									endDate: closeRaw,
+								});
 							if (!ym) continue;
 
 							const tokenIds = parseTokenIds(m.clobTokenIds);
 							if (!tokenIds) continue;
-
-							const closeRaw = m.endDate ?? m.endDateIso ?? ev.endDate ?? "";
-							const polyCloseUtcMs = Date.parse(closeRaw);
-							if (!Number.isFinite(polyCloseUtcMs)) continue;
 
 							const bestBid = toFiniteNumber(m.bestBid);
 							const bestAsk = toFiniteNumber(m.bestAsk);
@@ -800,8 +857,18 @@ export function createMacroParityScannerService(args: {
 				if (!paired) continue;
 				const parsedBracket =
 					entry.parsedBracket ??
-					parseMacroBracketOp(item.bracketLabel, item.question);
+					parseMacroBracketOp(
+						item.bracketLabel,
+						item.question,
+						item.seriesTicker,
+					);
 				if (!parsedBracket) continue;
+				if (
+					item.seriesTicker === "KXPAYROLLS" &&
+					parsedBracket.unit !== "jobs"
+				) {
+					continue;
+				}
 				const feeDescriptor = await feeReader.read(item.conditionId);
 				candidates.push({
 					rank: entry.rank,

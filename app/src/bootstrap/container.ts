@@ -5003,6 +5003,9 @@ function createContainer(): Container {
 											op: c.parsedBracket.op,
 											lo10: c.parsedBracket.lo10,
 											hi10: c.parsedBracket.hi10,
+											...(c.parsedBracket.unit !== undefined
+												? { unit: c.parsedBracket.unit }
+												: {}),
 										},
 										yesTokenId: c.item.yesTokenId,
 										noTokenId: c.item.noTokenId,

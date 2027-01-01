@@ -6,6 +6,7 @@ import {
 	DEFAULT_MACRO_PARITY_ALLOWED_SERIES,
 	isMacroEthicsBanned,
 	MACRO_PARITY_RANKER_ABSENT_VERSION,
+	MACRO_PARITY_RANKER_CONFIG,
 	MACRO_PARITY_RANKER_SELECTOR_ID,
 	MACRO_PARITY_RANKER_VERSION,
 	type MacroParityCandidateInput,
@@ -167,18 +168,70 @@ describe("macro-parity-ranker bracket parser", () => {
 });
 
 describe("macro-parity-ranker admission and versioning", () => {
-	it("admits all 6 whitelisted BLS/BEA series and blocks KXGDP/KXFED/unknown", () => {
+	it("admits all 7 whitelisted BLS/BEA series and blocks KXGDP/KXFED/foreign/non-NFP", () => {
 		expect([...DEFAULT_MACRO_PARITY_ALLOWED_SERIES]).toEqual([
 			"KXCPI",
 			"KXCPICORE",
 			"KXCPICOREYOY",
 			"KXCPIYOY",
+			"KXPAYROLLS",
 			"KXPCECORE",
 			"KXU3",
 		]);
+		const seriesFixture = (seriesTicker: string, idx: number) => {
+			if (seriesTicker === "KXPAYROLLS") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "how-many-jobs-added-in-december-20270108",
+					eventTitle: "How many jobs added in December?",
+					bracketLabel: "0 to 25k",
+					question: "Will 0 to 25k jobs be added in December?",
+				});
+			}
+			if (seriesTicker === "KXCPI") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-cpi-mom-january-2027",
+					eventTitle: "US CPI Monthly January 2027",
+					question: "Will US CPI MoM be 2.6% in January 2027?",
+				});
+			}
+			if (seriesTicker === "KXCPICORE") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-core-cpi-mom-january-2027",
+					eventTitle: "US Core CPI Monthly January 2027",
+					question: "Will US Core CPI MoM be 2.6% in January 2027?",
+				});
+			}
+			if (seriesTicker === "KXPCECORE") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-core-pce-mom-december-2026",
+					eventTitle: "US Core PCE MoM December 2026",
+					question: "Will US Core PCE MoM be 0.2% in December 2026?",
+					bracketLabel: "0.2%",
+				});
+			}
+			if (seriesTicker === "KXU3") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-unemployment-rate-january-2027",
+					eventTitle: "US Unemployment Rate January 2027",
+					question: "Will US unemployment rate be 4.1% in January 2027?",
+					bracketLabel: "4.1%",
+				});
+			}
+			return candidate({ conditionId: `0xok-${idx}`, seriesTicker });
+		};
 		const markets = [
 			...DEFAULT_MACRO_PARITY_ALLOWED_SERIES.map((seriesTicker, idx) =>
-				candidate({ conditionId: `0xok-${idx}`, seriesTicker }),
+				seriesFixture(seriesTicker, idx),
 			),
 			candidate({
 				conditionId: "0xgdp-1",
@@ -200,11 +253,83 @@ describe("macro-parity-ranker admission and versioning", () => {
 			candidate({
 				conditionId: "0xfed-2",
 				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-mom-jan-2027",
+				eventTitle: "US CPI MoM January 2027",
 				question: "Will CPI be 2.6% after Fed meeting?",
 			}),
 			candidate({
 				conditionId: "0xunk-1",
+				seriesTicker: "KXUNKNOWN",
+			}),
+			candidate({
+				conditionId: "0xfor-ca",
+				seriesTicker: "KXU3",
+				eventSlug: "december-unemployment-rate-canada",
+				eventTitle: "Canada December Unemployment Rate",
+			}),
+			candidate({
+				conditionId: "0xfor-ca-underscore",
+				seriesTicker: "KXCPI",
+				eventSlug: "december_canada_cpi",
+				eventTitle: "December CPI",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-1",
+				seriesTicker: "KXU3",
+				eventSlug: "uk-dec-2026",
+				eventTitle: "U.K. Unemployment Rate December 2026",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-2",
+				seriesTicker: "KXCPI",
+				eventSlug: "macro-dec-2026",
+				eventTitle: "u.k. cpi",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-3",
+				seriesTicker: "KXCPI",
+				eventSlug: "u.k.-cpi-december-2026",
+				eventTitle: "December CPI",
+			}),
+			candidate({
+				conditionId: "0xfor-ar",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "december-2026-inflation-argentina-annual",
+				eventTitle: "Argentina Annual Inflation December 2026",
+			}),
+			candidate({
+				conditionId: "0xfor-mx",
+				seriesTicker: "KXU3",
+				eventSlug: "december-unemployment-rate-mexico",
+				eventTitle: "Mexico December Unemployment Rate",
+			}),
+			candidate({
+				conditionId: "0xperiod-pce-yoy",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "core-pce-yoy-december-2026",
+				eventTitle: "US Core PCE YoY December 2026",
+				question: "Will US Core PCE YoY be 3.3% in December 2026?",
+			}),
+			candidate({
+				conditionId: "0xperiod-cpi-mom",
+				seriesTicker: "KXCPICOREYOY",
+				eventSlug: "core-cpi-mom-december-2026",
+				eventTitle: "US Core CPI MoM December 2026",
+				question: "Will US Core CPI MoM be 0.3% in December 2026?",
+			}),
+			candidate({
+				conditionId: "0xjolts",
 				seriesTicker: "KXPAYROLLS",
+				eventSlug: "jolts-job-openings-november-2026",
+				eventTitle: "JOLTS Job Openings November 2026",
+				bracketLabel: "0 to 25k",
+			}),
+			candidate({
+				conditionId: "0xpay-unemp",
+				seriesTicker: "KXPAYROLLS",
+				eventSlug: "how-many-jobs-added-in-december-20270108",
+				eventTitle: "Unemployment and payrolls December",
+				bracketLabel: "0 to 25k",
 			}),
 		];
 		const res = rankUsMacroParityMarkets({
@@ -212,12 +337,198 @@ describe("macro-parity-ranker admission and versioning", () => {
 			held: [],
 			nowMs: NOW,
 			scanComplete: true,
-			liveSlots: 6,
+			liveSlots: 7,
 			paperSlots: 2,
 		});
-		expect(res.ranked).toHaveLength(6);
-		expect(res.excludedByReason.blocked_series).toBe(4);
+		expect(res.ranked).toHaveLength(7);
+		expect(res.excludedByReason.blocked_series).toBe(15);
 		expect(res.excludedByReason.unverified_series).toBe(1);
+	});
+
+	it("parses KXPAYROLLS-26DEC jobs brackets strictly and rejects ambiguous/missing/eq/stale candidates", () => {
+		expect(parseMacroBracketOp("<0", null, "KXPAYROLLS")).toEqual({
+			op: "lt",
+			lo10: 0,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [0],
+		});
+		expect(parseMacroBracketOp("<=0", null, "KXPAYROLLS")).toEqual({
+			op: "le",
+			lo10: 0,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [0],
+		});
+		expect(parseMacroBracketOp("0 or less", null, "KXPAYROLLS")).toEqual({
+			op: "le",
+			lo10: 0,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [0],
+		});
+		expect(parseMacroBracketOp("0 to 25k", null, "KXPAYROLLS")).toEqual({
+			op: "between",
+			lo10: 0,
+			hi10: 25000,
+			unit: "jobs",
+			neededK10: [0, 25000],
+		});
+		expect(
+			parseMacroBracketOp("between 0 and 25k", null, "KXPAYROLLS"),
+		).toEqual({
+			op: "between",
+			lo10: 0,
+			hi10: 25000,
+			unit: "jobs",
+			neededK10: [0, 25000],
+		});
+		expect(parseMacroBracketOp("-25k to 0", null, "KXPAYROLLS")).toEqual({
+			op: "between",
+			lo10: -25000,
+			hi10: 0,
+			unit: "jobs",
+			neededK10: [-25000, 0],
+		});
+		expect(parseMacroBracketOp("25k-50k", null, "KXPAYROLLS")).toEqual({
+			op: "between",
+			lo10: 25000,
+			hi10: 50000,
+			unit: "jobs",
+			neededK10: [25000, 50000],
+		});
+		expect(parseMacroBracketOp("250k+", null, "KXPAYROLLS")).toEqual({
+			op: "ge",
+			lo10: 250000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [250000],
+		});
+		expect(parseMacroBracketOp(">=250k", null, "KXPAYROLLS")).toEqual({
+			op: "ge",
+			lo10: 250000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [250000],
+		});
+		expect(parseMacroBracketOp(">250k", null, "KXPAYROLLS")).toEqual({
+			op: "gt",
+			lo10: 250000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [250000],
+		});
+		expect(parseMacroBracketOp("250k or more", null, "KXPAYROLLS")).toEqual({
+			op: "ge",
+			lo10: 250000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [250000],
+		});
+		expect(parseMacroBracketOp("-25k or more", null, "KXPAYROLLS")).toEqual({
+			op: "ge",
+			lo10: -25000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [-25000],
+		});
+		// Exact strike coordinates preserved (zero +/-5k or +/-50k rounding).
+		expect(parseMacroBracketOp("50k-55k", null, "KXPAYROLLS")).toEqual({
+			op: "between",
+			lo10: 50000,
+			hi10: 55000,
+			unit: "jobs",
+			neededK10: [50000, 55000],
+		});
+		// Ambiguous, unanchored trailing-zero, eq, reversed, and non-1000 labels strictly rejected.
+		for (const bad of [
+			"100-125",
+			"0-100",
+			"250+",
+			"200+",
+			"100+",
+			"50+",
+			"250+ jobs",
+			"250 or more",
+			"200 or more",
+			"300 or higher",
+			"300 or above",
+			"250,000.0+",
+			"10.0 or more",
+			"100 or less",
+			"50 or fewer",
+			"150 or lower",
+			"1.0 or less",
+			"25k-50k+ jobs",
+			"non-250k+",
+			"250k to 275k+",
+			"250k to 275k or more",
+			"250000+1",
+			"100k+50k",
+			"<250",
+			"<=100",
+			"at most 100",
+			"at least 250",
+			"less than 100",
+			"more than 250",
+			"25k",
+			"exactly 25k",
+			"= 25000",
+			"2.5k to 25k",
+			"50k to 25k",
+			"25k to 25k",
+			"2.6%",
+			"Other",
+		]) {
+			expect(parseMacroBracketOp(bad, null, "KXPAYROLLS"), bad).toBeNull();
+		}
+
+		// closeDeltaHours > 48 rejected for KXPAYROLLS-26DEC.
+		const nfpRes = rankUsMacroParityMarkets({
+			markets: [
+				candidate({
+					conditionId: "0xnfp-ok",
+					seriesTicker: "KXPAYROLLS",
+					eventSlug: "how-many-jobs-added-in-december-20270108",
+					eventTitle: "How many jobs added in December?",
+					bracketLabel: "0 to 25k",
+					question: "Will 0 to 25k jobs be added in December?",
+					kalshiCloseUtcMs: CLOSE + 48 * 3_600_000,
+				}),
+				candidate({
+					conditionId: "0xnfp-delta",
+					seriesTicker: "KXPAYROLLS",
+					eventSlug: "how-many-jobs-added-in-december-20270108",
+					eventTitle: "How many jobs added in December?",
+					bracketLabel: "0 to 25k",
+					question: "Will 0 to 25k jobs be added in December?",
+					kalshiCloseUtcMs: CLOSE + 49 * 3_600_000,
+				}),
+				candidate({
+					conditionId: "0xnfp-ambig",
+					seriesTicker: "KXPAYROLLS",
+					eventSlug: "how-many-jobs-added-in-december-20270108",
+					eventTitle: "How many jobs added in December?",
+					bracketLabel: "100-125",
+					question: "100-125",
+				}),
+			],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 3,
+			paperSlots: 0,
+		});
+		expect(nfpRes.ranked.map((r) => r.conditionId)).toEqual(["0xnfp-ok"]);
+		expect(nfpRes.ranked[0]?.parsedBracket).toEqual({
+			op: "between",
+			lo10: 0,
+			hi10: 25000,
+			unit: "jobs",
+			neededK10: [0, 25000],
+		});
+		expect(nfpRes.excludedByReason.release_schedule_mismatch).toBe(1);
+		expect(nfpRes.excludedByReason.unparseable_bracket).toBe(1);
 	});
 
 	it("hard-rejects all ethics-banned keywords without false-positiving benign text", () => {
@@ -367,5 +678,99 @@ describe("macro-parity-ranker admission and versioning", () => {
 		});
 		expect(ranked.version).toBe("macro-parity-ranker/v1");
 		expect(ranked.live).toEqual(["0xcond-1"]);
+	});
+
+	it("round-robin interleaves events deterministically and preserves maxMarketsPerEvent + held", () => {
+		const cpiHigh = candidate({
+			conditionId: "0xcpi-1",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 10_000,
+		});
+		const cpiMid = candidate({
+			conditionId: "0xcpi-2",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 9_000,
+		});
+		const cpiTail = candidate({
+			conditionId: "0xcpi-3",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 8_000,
+		});
+		const cpiHeldTail = candidate({
+			conditionId: "0xcpi-held",
+			eventId: "ev-cpi",
+			eventSlug: "december-cpi-yoy-2026",
+			liquidityUsd: 50,
+			closed: true,
+		});
+		const nfpTop = candidate({
+			conditionId: "0xnfp-1",
+			eventId: "ev-nfp",
+			eventSlug: "how-many-jobs-added-in-december-20270108",
+			eventTitle: "How many jobs added in December?",
+			seriesTicker: "KXPAYROLLS",
+			bracketLabel: "0 to 25k",
+			question: "Will 0 to 25k jobs be added in December?",
+			liquidityUsd: 2_000,
+		});
+		const nfpSecond = candidate({
+			conditionId: "0xnfp-2",
+			eventId: "ev-nfp",
+			eventSlug: "how-many-jobs-added-in-december-20270108",
+			eventTitle: "How many jobs added in December?",
+			seriesTicker: "KXPAYROLLS",
+			bracketLabel: "25k-50k",
+			question: "Will 25k-50k jobs be added in December?",
+			liquidityUsd: 1_500,
+		});
+
+		const r1 = rankUsMacroParityMarkets({
+			markets: [cpiHigh, cpiMid, cpiTail, nfpTop, nfpSecond],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 5,
+			paperSlots: 0,
+		});
+		const r2 = rankUsMacroParityMarkets({
+			markets: [nfpSecond, cpiTail, nfpTop, cpiHigh, cpiMid],
+			held: [],
+			nowMs: NOW,
+			scanComplete: true,
+			liveSlots: 5,
+			paperSlots: 0,
+		});
+		// Lower-liquidity KXPAYROLLS top brackets rank ahead of CPI tail brackets (#2 and #4).
+		expect(r1.ranked.map((r) => r.conditionId)).toEqual([
+			"0xcpi-1",
+			"0xnfp-1",
+			"0xcpi-2",
+			"0xnfp-2",
+			"0xcpi-3",
+		]);
+		expect(r1).toEqual(r2);
+
+		// Preserves held and enforces maxMarketsPerEvent per event group.
+		const capped = rankUsMacroParityMarkets(
+			{
+				markets: [cpiHigh, cpiMid, cpiTail, cpiHeldTail, nfpTop, nfpSecond],
+				held: [{ conditionId: "0xcpi-held" }],
+				nowMs: NOW,
+				scanComplete: true,
+				liveSlots: 6,
+				paperSlots: 0,
+			},
+			{ ...MACRO_PARITY_RANKER_CONFIG, maxMarketsPerEvent: 2 },
+		);
+		expect(capped.ranked.map((r) => r.conditionId)).toEqual([
+			"0xcpi-1",
+			"0xnfp-1",
+			"0xcpi-held",
+			"0xnfp-2",
+		]);
+		expect(capped.excludedByReason.max_markets_per_event).toBe(2);
 	});
 });

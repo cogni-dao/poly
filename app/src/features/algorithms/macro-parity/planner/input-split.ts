@@ -100,6 +100,9 @@ export function splitMacroParityInput(input: MacroParityInput): {
 				op: input.bracket.op,
 				lo10: input.bracket.lo10,
 				hi10: input.bracket.hi10,
+				...(input.bracket.unit !== undefined
+					? { unit: input.bracket.unit }
+					: {}),
 			},
 			yesTokenId: input.yesTokenId,
 			noTokenId: input.noTokenId,
@@ -163,6 +166,7 @@ export function joinMacroParityInput(
 			op: facts.bracket.op,
 			lo10: facts.bracket.lo10,
 			hi10: facts.bracket.hi10,
+			...(facts.bracket.unit !== undefined ? { unit: facts.bracket.unit } : {}),
 		},
 		yesTokenId: facts.yesTokenId,
 		noTokenId: facts.noTokenId,
