@@ -61,7 +61,7 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 
 const BLOCKED_TOPIC_RE =
-	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
+	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|europe|european|germany|german|france|french|italy|italian|spain|spanish|netherlands|dutch|switzerland|swiss|sweden|swedish|norway|norwegian|poland|polish|china|chinese|japan|japanese|south\s+korea|korea|korean|india|indian|indonesia|indonesian|australia|australian|new\s+zealand|argentina|argentinian|argentine|brazil|brazilian|mexico|mexican|south\s+africa|south\s+african|colombia|colombian|chile|chilean|peru|peruvian|turkey|turkish|russia|russian|saudi|uae|israel|israeli|nigeria|nigerian|egypt|egyptian|singapore|taiwan|hong\s+kong|vietnam|vietnamese|thailand|thai|philippines|philippine|malaysia|malaysian|pakistan|pakistani|ukraine|ukrainian|venezuela|venezuelan|jolts|recession|trump|updown)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
 
 const MONTH_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
 	january: "01",
@@ -212,6 +212,7 @@ export function classifyPolyMacroSeries(args: {
 	);
 
 	if (/\b(?:core\s+pce|pce\s+core)\b/i.test(text)) {
+		if (isYoy || !isMom) return null;
 		return "KXPCECORE";
 	}
 	if (
@@ -223,7 +224,11 @@ export function classifyPolyMacroSeries(args: {
 	if (/\b(?:unemployment\s+rate|u\s*3)\b/i.test(text)) {
 		return "KXU3";
 	}
-	if (/\bcpi\b|\binflation\b/i.test(text)) {
+	const hasCpi = /\bcpi\b/i.test(text);
+	const hasUsInflation =
+		/\binflation\b/i.test(text) &&
+		/\b(?:u\.?s\.?a?|united\s+states)\b/i.test(text);
+	if (hasCpi || hasUsInflation) {
 		if (isYoy && isMom) return null;
 		if (isCore) {
 			if (isYoy) return "KXCPICOREYOY";

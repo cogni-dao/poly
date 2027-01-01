@@ -178,18 +178,60 @@ describe("macro-parity-ranker admission and versioning", () => {
 			"KXPCECORE",
 			"KXU3",
 		]);
+		const seriesFixture = (seriesTicker: string, idx: number) => {
+			if (seriesTicker === "KXPAYROLLS") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "how-many-jobs-added-in-december-20270108",
+					eventTitle: "How many jobs added in December?",
+					bracketLabel: "0 to 25k",
+					question: "Will 0 to 25k jobs be added in December?",
+				});
+			}
+			if (seriesTicker === "KXCPI") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-cpi-mom-january-2027",
+					eventTitle: "US CPI Monthly January 2027",
+					question: "Will US CPI MoM be 2.6% in January 2027?",
+				});
+			}
+			if (seriesTicker === "KXCPICORE") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-core-cpi-mom-january-2027",
+					eventTitle: "US Core CPI Monthly January 2027",
+					question: "Will US Core CPI MoM be 2.6% in January 2027?",
+				});
+			}
+			if (seriesTicker === "KXPCECORE") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-core-pce-mom-december-2026",
+					eventTitle: "US Core PCE MoM December 2026",
+					question: "Will US Core PCE MoM be 0.2% in December 2026?",
+					bracketLabel: "0.2%",
+				});
+			}
+			if (seriesTicker === "KXU3") {
+				return candidate({
+					conditionId: `0xok-${idx}`,
+					seriesTicker,
+					eventSlug: "us-unemployment-rate-january-2027",
+					eventTitle: "US Unemployment Rate January 2027",
+					question: "Will US unemployment rate be 4.1% in January 2027?",
+					bracketLabel: "4.1%",
+				});
+			}
+			return candidate({ conditionId: `0xok-${idx}`, seriesTicker });
+		};
 		const markets = [
 			...DEFAULT_MACRO_PARITY_ALLOWED_SERIES.map((seriesTicker, idx) =>
-				seriesTicker === "KXPAYROLLS"
-					? candidate({
-							conditionId: `0xok-${idx}`,
-							seriesTicker,
-							eventSlug: "how-many-jobs-added-in-december-20270108",
-							eventTitle: "How many jobs added in December?",
-							bracketLabel: "0 to 25k",
-							question: "Will 0 to 25k jobs be added in December?",
-						})
-					: candidate({ conditionId: `0xok-${idx}`, seriesTicker }),
+				seriesFixture(seriesTicker, idx),
 			),
 			candidate({
 				conditionId: "0xgdp-1",
@@ -211,6 +253,8 @@ describe("macro-parity-ranker admission and versioning", () => {
 			candidate({
 				conditionId: "0xfed-2",
 				seriesTicker: "KXCPI",
+				eventSlug: "us-cpi-mom-jan-2027",
+				eventTitle: "US CPI MoM January 2027",
 				question: "Will CPI be 2.6% after Fed meeting?",
 			}),
 			candidate({
@@ -248,6 +292,32 @@ describe("macro-parity-ranker admission and versioning", () => {
 				eventTitle: "December CPI",
 			}),
 			candidate({
+				conditionId: "0xfor-ar",
+				seriesTicker: "KXCPIYOY",
+				eventSlug: "december-2026-inflation-argentina-annual",
+				eventTitle: "Argentina Annual Inflation December 2026",
+			}),
+			candidate({
+				conditionId: "0xfor-mx",
+				seriesTicker: "KXU3",
+				eventSlug: "december-unemployment-rate-mexico",
+				eventTitle: "Mexico December Unemployment Rate",
+			}),
+			candidate({
+				conditionId: "0xperiod-pce-yoy",
+				seriesTicker: "KXPCECORE",
+				eventSlug: "core-pce-yoy-december-2026",
+				eventTitle: "US Core PCE YoY December 2026",
+				question: "Will US Core PCE YoY be 3.3% in December 2026?",
+			}),
+			candidate({
+				conditionId: "0xperiod-cpi-mom",
+				seriesTicker: "KXCPICOREYOY",
+				eventSlug: "core-cpi-mom-december-2026",
+				eventTitle: "US Core CPI MoM December 2026",
+				question: "Will US Core CPI MoM be 0.3% in December 2026?",
+			}),
+			candidate({
 				conditionId: "0xjolts",
 				seriesTicker: "KXPAYROLLS",
 				eventSlug: "jolts-job-openings-november-2026",
@@ -271,7 +341,7 @@ describe("macro-parity-ranker admission and versioning", () => {
 			paperSlots: 2,
 		});
 		expect(res.ranked).toHaveLength(7);
-		expect(res.excludedByReason.blocked_series).toBe(11);
+		expect(res.excludedByReason.blocked_series).toBe(15);
 		expect(res.excludedByReason.unverified_series).toBe(1);
 	});
 

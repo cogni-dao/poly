@@ -803,10 +803,58 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 		).toBe("KXCPICORE");
 		expect(
 			classifyPolyMacroSeries({
+				eventSlug: "core-pce-mom-dec-2026",
+				eventTitle: "US Core PCE MoM December 2026",
+			}),
+		).toBe("KXPCECORE");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "core-pce-yoy-december-2026",
+				eventTitle: "US Core PCE YoY December 2026",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
 				eventSlug: "core-pce-dec-2026",
 				eventTitle: "US Core PCE December 2026",
 			}),
-		).toBe("KXPCECORE");
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "december-2026-inflation-argentina-annual",
+				eventTitle: "Argentina Annual Inflation December 2026",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "brazil-annual-inflation-2026",
+				eventTitle: "Brazil Annual Inflation 2026",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "december-unemployment-rate-mexico",
+				eventTitle: "Mexico December Unemployment Rate",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "indian-unemployment-rate-updown-in-december",
+				eventTitle: "Indian Unemployment Rate Up/Down in December",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "south-korean-sa-unemployment-updown-in-december",
+				eventTitle: "South Korean SA Unemployment Up/Down in December",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "december-2026-inflation-wakanda-annual",
+				eventTitle: "Wakanda Annual Inflation December 2026",
+			}),
+		).toBeNull();
 		expect(
 			classifyPolyMacroSeries({
 				eventSlug: "us-unemployment-rate-jan-2027",
