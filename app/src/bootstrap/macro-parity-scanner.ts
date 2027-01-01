@@ -61,7 +61,7 @@ const NON_NEG_INT_RE = /^[0-9]+$/;
 const CONDITION_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 
 const BLOCKED_TOPIC_RE =
-	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|u\.k\.|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b/i;
+	/\b(?:kxgdp|gdp|kxfed|fed|fomc|federal\s+reserve|rate\s+cuts?|rate\s+hikes?|canada|canadian|uk|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
 
 const MONTH_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
 	january: "01",
@@ -850,18 +850,20 @@ export function createMacroParityScannerService(args: {
 				if (!item) continue;
 				const paired = kalshiByPair.get(item.pairKey);
 				if (!paired) continue;
-				const rawParsedBracket =
+				const parsedBracket =
 					entry.parsedBracket ??
 					parseMacroBracketOp(
 						item.bracketLabel,
 						item.question,
 						item.seriesTicker,
 					);
-				if (!rawParsedBracket) continue;
-				const parsedBracket: ParsedMacroBracket =
-					item.seriesTicker === "KXPAYROLLS"
-						? { ...rawParsedBracket, unit: "jobs" }
-						: rawParsedBracket;
+				if (!parsedBracket) continue;
+				if (
+					item.seriesTicker === "KXPAYROLLS" &&
+					parsedBracket.unit !== "jobs"
+				) {
+					continue;
+				}
 				const feeDescriptor = await feeReader.read(item.conditionId);
 				candidates.push({
 					rank: entry.rank,

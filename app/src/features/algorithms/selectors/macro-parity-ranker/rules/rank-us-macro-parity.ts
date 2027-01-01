@@ -162,7 +162,7 @@ const EPS = 1e-9;
 const BLOCKED_MACRO_TOPIC_RE = /\b(?:kxgdp|gdp|kxfed|fed|fomc)\b/i;
 
 const FOREIGN_OR_NON_NFP_TOPIC_RE =
-	/\b(?:canada|canadian|uk|u\.k\.|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b/i;
+	/\b(?:canada|canadian|uk|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b|(?:^|[^a-z0-9])u\.k\.(?![a-z0-9])/i;
 
 const PAYROLLS_UNEMPLOYMENT_RE = /\bunemployment\b/i;
 
@@ -199,38 +199,48 @@ const EQ_INC_RE = /(?:increase\s+by|be)\s+(-?\d+(?:\.\d+)?)\s*%/i;
 // "100-125" and rejects percent-suffixed tokens.
 const JOBS_NUM_SRC =
 	"(?:[+-]?\\d+(?:\\.\\d+)?\\s*k|[-+]?\\d{4,}|[+-]?0)(?!\\d|\\.\\d|\\s*%|[a-z])";
+const JOBS_LEFT = "(?:^|\\s)";
+const JOBS_RIGHT = "(?=\\s|$|[?.!,])";
+const JOBS_NO_TRAILING_BOUND = "(?!\\s+(?:or\\b))";
+const PRECEDED_BY_RANGE_RE = /\b(?:to|and)\s*$/i;
 const JOBS_RANGE_BETWEEN_RE = new RegExp(
-	`\\bbetween\\s+\\(?(${JOBS_NUM_SRC})\\)?\\s+and\\s+\\(?(${JOBS_NUM_SRC})\\)?(?:\\s|$|[?.!,])`,
+	`${JOBS_LEFT}between\\s+\\(?(${JOBS_NUM_SRC})\\)?\\s+and\\s+\\(?(${JOBS_NUM_SRC})\\)?${JOBS_NO_TRAILING_BOUND}${JOBS_RIGHT}`,
 	"i",
 );
 const JOBS_RANGE_TO_RE = new RegExp(
-	`(?:^|\\s)\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:to|\\s-\\s|-)\\s*\\(?(${JOBS_NUM_SRC})\\)?(?:\\s|$|[?.!,])`,
+	`${JOBS_LEFT}\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:to|\\s-\\s|-)\\s*\\(?(${JOBS_NUM_SRC})\\)?${JOBS_NO_TRAILING_BOUND}${JOBS_RIGHT}`,
 	"i",
 );
-const JOBS_LE_SYM_RE = new RegExp(`(?:<=|≤)\\s*\\(?(${JOBS_NUM_SRC})\\)?`, "i");
+const JOBS_LE_SYM_RE = new RegExp(
+	`${JOBS_LEFT}(?:<=|≤)\\s*\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
+	"i",
+);
 const JOBS_LE_WORD_RE = new RegExp(
-	`\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or less|or lower|or below|or fewer)`,
+	`${JOBS_LEFT}\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or less|or lower|or below|or fewer)${JOBS_RIGHT}`,
 	"i",
 );
 const JOBS_LE_MOST_RE = new RegExp(
-	`\\bat most\\s+\\(?(${JOBS_NUM_SRC})\\)?`,
+	`${JOBS_LEFT}at most\\s+\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
 	"i",
 );
 const JOBS_LT_RE = new RegExp(
-	`(?:<|\\bless than\\b|\\bbelow\\b|\\bunder\\b|\\blower than\\b)\\s*\\(?(${JOBS_NUM_SRC})\\)?`,
+	`${JOBS_LEFT}(?:<|less than|below|under|lower than)\\s*\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
 	"i",
 );
-const JOBS_GE_SYM_RE = new RegExp(`(?:>=|≥)\\s*\\(?(${JOBS_NUM_SRC})\\)?`, "i");
+const JOBS_GE_SYM_RE = new RegExp(
+	`${JOBS_LEFT}(?:>=|≥)\\s*\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
+	"i",
+);
 const JOBS_GE_WORD_RE = new RegExp(
-	`\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or more|or higher|or above|\\+)`,
+	`${JOBS_LEFT}\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or more|or higher|or above|\\+)${JOBS_RIGHT}`,
 	"i",
 );
 const JOBS_GE_LEAST_RE = new RegExp(
-	`\\bat least\\s+\\(?(${JOBS_NUM_SRC})\\)?`,
+	`${JOBS_LEFT}at least\\s+\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
 	"i",
 );
 const JOBS_GT_RE = new RegExp(
-	`(?:>|\\bmore than\\b|\\babove\\b|\\bover\\b|\\bhigher than\\b|\\bgreater than\\b)\\s*\\(?(${JOBS_NUM_SRC})\\)?`,
+	`${JOBS_LEFT}(?:>|more than|above|over|higher than|greater than)\\s*\\(?(${JOBS_NUM_SRC})\\)?${JOBS_RIGHT}`,
 	"i",
 );
 
@@ -436,6 +446,7 @@ function parseJobsBracket(raw: string): ParsedMacroBracket | null {
 		JOBS_LE_WORD_RE.exec(text) ??
 		JOBS_LE_MOST_RE.exec(text);
 	if (leMatch?.[1] !== undefined) {
+		if (PRECEDED_BY_RANGE_RE.test(text.slice(0, leMatch.index))) return null;
 		const a = toExactJobs(leMatch[1]);
 		return a === null
 			? null
@@ -444,6 +455,7 @@ function parseJobsBracket(raw: string): ParsedMacroBracket | null {
 
 	const ltMatch = JOBS_LT_RE.exec(text);
 	if (ltMatch?.[1] !== undefined) {
+		if (PRECEDED_BY_RANGE_RE.test(text.slice(0, ltMatch.index))) return null;
 		const a = toExactJobs(ltMatch[1]);
 		return a === null
 			? null
@@ -455,6 +467,7 @@ function parseJobsBracket(raw: string): ParsedMacroBracket | null {
 		JOBS_GE_WORD_RE.exec(text) ??
 		JOBS_GE_LEAST_RE.exec(text);
 	if (geMatch?.[1] !== undefined) {
+		if (PRECEDED_BY_RANGE_RE.test(text.slice(0, geMatch.index))) return null;
 		const a = toExactJobs(geMatch[1]);
 		return a === null
 			? null
@@ -463,6 +476,7 @@ function parseJobsBracket(raw: string): ParsedMacroBracket | null {
 
 	const gtMatch = JOBS_GT_RE.exec(text);
 	if (gtMatch?.[1] !== undefined) {
+		if (PRECEDED_BY_RANGE_RE.test(text.slice(0, gtMatch.index))) return null;
 		const a = toExactJobs(gtMatch[1]);
 		return a === null
 			? null
@@ -685,7 +699,9 @@ export function rankUsMacroParityMarkets(
 				candidate.eventSlug,
 				candidate.eventTitle ?? "",
 				candidate.question ?? "",
-			].join(" ");
+			]
+				.join(" ")
+				.replace(/_+/g, " ");
 			if (
 				blockedSet.has(seriesTicker) ||
 				BLOCKED_MACRO_TOPIC_RE.test(topicText) ||

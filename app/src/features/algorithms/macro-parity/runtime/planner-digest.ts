@@ -20,4 +20,4 @@
  */
 
 export const MACRO_PARITY_PLANNER_DIGEST =
-	"sha256:5a8c08c5cbb11a778aea2d7d2e7b1b01ed3969afccbd2e1b98041b12d038ffaf";
+	"sha256:b9dcb9a8a90100d65b32172bda132f706eee9c81fe457204b80f99c74521f8dc";

@@ -747,6 +747,24 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 		).toBeNull();
 		expect(
 			classifyPolyMacroSeries({
+				eventSlug: "uk-unemployment-rate-dec-2026",
+				eventTitle: "U.K. Unemployment Rate December 2026",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "macro-dec-2026",
+				eventTitle: "u.k. cpi",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "u.k.-cpi-december-2026",
+				eventTitle: "December CPI",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
 				eventSlug: "jolts-job-openings-november-2026",
 				eventTitle: "JOLTS Job Openings November 2026",
 			}),

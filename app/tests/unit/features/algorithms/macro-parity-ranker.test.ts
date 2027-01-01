@@ -223,6 +223,30 @@ describe("macro-parity-ranker admission and versioning", () => {
 				eventTitle: "Canada December Unemployment Rate",
 			}),
 			candidate({
+				conditionId: "0xfor-ca-underscore",
+				seriesTicker: "KXCPI",
+				eventSlug: "december_canada_cpi",
+				eventTitle: "December CPI",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-1",
+				seriesTicker: "KXU3",
+				eventSlug: "uk-dec-2026",
+				eventTitle: "U.K. Unemployment Rate December 2026",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-2",
+				seriesTicker: "KXCPI",
+				eventSlug: "macro-dec-2026",
+				eventTitle: "u.k. cpi",
+			}),
+			candidate({
+				conditionId: "0xfor-uk-3",
+				seriesTicker: "KXCPI",
+				eventSlug: "u.k.-cpi-december-2026",
+				eventTitle: "December CPI",
+			}),
+			candidate({
 				conditionId: "0xjolts",
 				seriesTicker: "KXPAYROLLS",
 				eventSlug: "jolts-job-openings-november-2026",
@@ -246,7 +270,7 @@ describe("macro-parity-ranker admission and versioning", () => {
 			paperSlots: 2,
 		});
 		expect(res.ranked).toHaveLength(7);
-		expect(res.excludedByReason.blocked_series).toBe(7);
+		expect(res.excludedByReason.blocked_series).toBe(11);
 		expect(res.excludedByReason.unverified_series).toBe(1);
 	});
 
@@ -330,6 +354,13 @@ describe("macro-parity-ranker admission and versioning", () => {
 			unit: "jobs",
 			neededK10: [250000],
 		});
+		expect(parseMacroBracketOp("-25k or more", null, "KXPAYROLLS")).toEqual({
+			op: "ge",
+			lo10: -25000,
+			hi10: null,
+			unit: "jobs",
+			neededK10: [-25000],
+		});
 		// Exact strike coordinates preserved (zero +/-5k or +/-50k rounding).
 		expect(parseMacroBracketOp("50k-55k", null, "KXPAYROLLS")).toEqual({
 			op: "between",
@@ -338,10 +369,37 @@ describe("macro-parity-ranker admission and versioning", () => {
 			unit: "jobs",
 			neededK10: [50000, 55000],
 		});
-		// Ambiguous, eq, reversed, and non-1000 labels strictly rejected.
+		// Ambiguous, unanchored trailing-zero, eq, reversed, and non-1000 labels strictly rejected.
 		for (const bad of [
 			"100-125",
 			"0-100",
+			"250+",
+			"200+",
+			"100+",
+			"50+",
+			"250+ jobs",
+			"250 or more",
+			"200 or more",
+			"300 or higher",
+			"300 or above",
+			"250,000.0+",
+			"10.0 or more",
+			"100 or less",
+			"50 or fewer",
+			"150 or lower",
+			"1.0 or less",
+			"25k-50k+ jobs",
+			"non-250k+",
+			"250k to 275k+",
+			"250k to 275k or more",
+			"250000+1",
+			"100k+50k",
+			"<250",
+			"<=100",
+			"at most 100",
+			"at least 250",
+			"less than 100",
+			"more than 250",
 			"25k",
 			"exactly 25k",
 			"= 25000",
