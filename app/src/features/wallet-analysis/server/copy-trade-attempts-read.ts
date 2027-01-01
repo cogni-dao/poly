@@ -271,6 +271,19 @@ export function copyTradeAttemptsSelect(
       WHEN jsonb_typeof(d.intent->'plan'->'quotes') = 'array'
        AND jsonb_array_length(d.intent->'plan'->'quotes') = 1
       THEN NULLIF(d.intent->'plan'->'quotes'->0->>'tokenId', '')
+      ELSE NULL
+    END,
+    CASE
+      WHEN jsonb_typeof(d.intent->'orders') = 'array'
+       AND jsonb_array_length(d.intent->'orders') = 1
+      THEN NULLIF(d.intent->'orders'->0->>'token_id', '')
+      ELSE NULL
+    END,
+    CASE
+      WHEN jsonb_typeof(d.intent->'takes') = 'array'
+       AND jsonb_array_length(d.intent->'takes') = 1
+      THEN NULLIF(d.intent->'takes'->0->>'tokenId', '')
+      ELSE NULL
     END
   )`;
   return sql`
@@ -303,10 +316,53 @@ export function copyTradeAttemptsSelect(
       ${resolvedIntendedToken}                          AS intended_token_id,
       NULLIF(d.intent->>'limit_price', '')::numeric     AS intended_limit_price,
       NULLIF(d.intent->>'size_usdc', '')::numeric       AS intended_size_usdc,
-      NULLIF(btrim(d.intent->'plan'->>'detail'), '')    AS intended_detail,
-      d.intent->'plan'->'quotes'                        AS intended_quotes,
-      d.intent->'plan'->'cancels'                       AS intended_cancels,
-      NULLIF(d.intent->>'position_branch', '')          AS position_branch,
+      COALESCE(
+        NULLIF(btrim(d.intent->'plan'->>'detail'), ''),
+        NULLIF(btrim(d.intent->>'detail'), '')
+      )                                                 AS intended_detail,
+      COALESCE(
+        CASE
+          WHEN jsonb_typeof(d.intent->'plan'->'quotes') = 'array'
+           AND jsonb_array_length(d.intent->'plan'->'quotes') > 0
+          THEN d.intent->'plan'->'quotes'
+          ELSE NULL
+        END,
+        CASE
+          WHEN jsonb_typeof(d.intent->'orders') = 'array'
+           AND jsonb_array_length(d.intent->'orders') > 0
+          THEN d.intent->'orders'
+          ELSE NULL
+        END,
+        CASE
+          WHEN jsonb_typeof(d.intent->'takes') = 'array'
+           AND jsonb_array_length(d.intent->'takes') > 0
+          THEN d.intent->'takes'
+          ELSE NULL
+        END
+      )                                                 AS intended_quotes,
+      COALESCE(
+        CASE
+          WHEN jsonb_typeof(d.intent->'plan'->'cancels') = 'array'
+           AND jsonb_array_length(d.intent->'plan'->'cancels') > 0
+          THEN d.intent->'plan'->'cancels'
+          ELSE NULL
+        END,
+        CASE
+          WHEN jsonb_typeof(d.intent->'cancellations') = 'array'
+           AND jsonb_array_length(d.intent->'cancellations') > 0
+          THEN d.intent->'cancellations'
+          ELSE NULL
+        END
+      )                                                 AS intended_cancels,
+      COALESCE(
+        NULLIF(d.intent->>'position_branch', ''),
+        CASE
+          WHEN jsonb_typeof(d.intent->'orders') = 'array'
+           AND jsonb_array_length(d.intent->'orders') = 1
+          THEN NULLIF(d.intent->'orders'->0->>'position_branch', '')
+          ELSE NULL
+        END
+      )                                                 AS position_branch,
       NULLIF(d.intent->>'target_position_usdc', '')::numeric AS target_position_usdc,
       f.status                                          AS exec_status,
       f.order_id                                        AS exec_order_id,
@@ -533,7 +589,23 @@ function toResolution(
   };
 }
 
-function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
+function parseFiniteNonNegative(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) return null;
+    return value === 0 ? 0 : value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    return parsed === 0 ? 0 : parsed;
+  }
+  return null;
+}
+
+/** @internal Exported for unit tests. */
+export function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
   const parsed =
     typeof raw === "string"
       ? (() => {
@@ -547,27 +619,35 @@ function normalizeMakerQuotes(raw: unknown): PolyAttemptQuoteLeg[] {
   if (!Array.isArray(parsed)) return [];
   const legs: PolyAttemptQuoteLeg[] = [];
   for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const record = item as Record<string, unknown>;
-    const tokenId =
-      typeof record.tokenId === "string" ? record.tokenId.trim() : "";
-    const limitPrice = Number(record.limitPrice);
-    const shares = Number(record.shares);
-    if (
-      tokenId.length === 0 ||
-      !Number.isFinite(limitPrice) ||
-      limitPrice < 0 ||
-      !Number.isFinite(shares) ||
-      shares < 0
-    ) {
+    const isCanonicalOrder =
+      "token_id" in record ||
+      "limit_price" in record ||
+      "size_usdc" in record;
+    const rawTokenId = isCanonicalOrder ? record.token_id : record.tokenId;
+    const tokenId = typeof rawTokenId === "string" ? rawTokenId.trim() : "";
+    const limitPrice = parseFiniteNonNegative(
+      isCanonicalOrder ? record.limit_price : record.limitPrice,
+    );
+    const shares = parseFiniteNonNegative(record.shares);
+    if (tokenId.length === 0 || limitPrice === null || shares === null) {
       continue;
     }
-    const rawNotional = Number(record.sizeUsdc);
+    const rawSide = record.side;
+    const quoteSide: "BUY" | "SELL" | null =
+      rawSide === "BUY" || rawSide === "SELL"
+        ? rawSide
+        : !isCanonicalOrder && rawSide === undefined
+          ? "BUY"
+          : null;
+    if (quoteSide === null) continue;
+    const rawNotional = isCanonicalOrder ? record.size_usdc : record.sizeUsdc;
     const sizeUsdc =
-      Number.isFinite(rawNotional) && rawNotional >= 0
-        ? rawNotional
-        : Math.round(limitPrice * shares * 1_000_000) / 1_000_000;
-    const quoteSide = record.side === "SELL" ? "SELL" : "BUY";
+      rawNotional === undefined
+        ? Math.round(limitPrice * shares * 1_000_000) / 1_000_000
+        : parseFiniteNonNegative(rawNotional);
+    if (sizeUsdc === null) continue;
     const outcome =
       typeof record.outcome === "string" && record.outcome.trim().length > 0
         ? record.outcome.trim()
@@ -1315,8 +1395,30 @@ export function markout60sLookupQuery(
         d2.decided_at,
         d2.input_snapshot_id,
         (s.input_snapshot_id IS NOT NULL) AS snapshot_present,
-        tok.best_bid,
-        tok.best_ask
+        COALESCE(
+          tok.best_bid,
+          CASE
+            WHEN s.canonical_input->>'yesTokenId' = k.token_id
+             AND jsonb_typeof(d2.intent->'run_facts'->'yesBook'->'bestBid') = 'number'
+              THEN (d2.intent->'run_facts'->'yesBook'->>'bestBid')::double precision
+            WHEN s.canonical_input->>'noTokenId' = k.token_id
+             AND jsonb_typeof(d2.intent->'run_facts'->'noBook'->'bestBid') = 'number'
+              THEN (d2.intent->'run_facts'->'noBook'->>'bestBid')::double precision
+            ELSE NULL
+          END
+        ) AS best_bid,
+        COALESCE(
+          tok.best_ask,
+          CASE
+            WHEN s.canonical_input->>'yesTokenId' = k.token_id
+             AND jsonb_typeof(d2.intent->'run_facts'->'yesBook'->'bestAsk') = 'number'
+              THEN (d2.intent->'run_facts'->'yesBook'->>'bestAsk')::double precision
+            WHEN s.canonical_input->>'noTokenId' = k.token_id
+             AND jsonb_typeof(d2.intent->'run_facts'->'noBook'->'bestAsk') = 'number'
+              THEN (d2.intent->'run_facts'->'noBook'->>'bestAsk')::double precision
+            ELSE NULL
+          END
+        ) AS best_ask
       FROM poly_copy_trade_decisions d2
       LEFT JOIN poly_algorithm_input_snapshots s
         ON s.billing_account_id = ${accountId}
