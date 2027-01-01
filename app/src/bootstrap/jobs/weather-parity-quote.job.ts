@@ -218,8 +218,8 @@ export function createWeatherParitySources(args: {
 						nextYes.bestAsk,
 						nextYes.bestBidShares,
 					);
+					yesBookGen += 1;
 					if (mappedYes === null) {
-						yesBookGen += 1;
 						yesBook = null;
 						yesBookAtMs = null;
 						yesBookUnavailableReason = "malformed";
@@ -236,8 +236,8 @@ export function createWeatherParitySources(args: {
 						nextNo.bestAsk,
 						nextNo.bestBidShares,
 					);
+					noBookGen += 1;
 					if (mappedNo === null) {
-						noBookGen += 1;
 						noBook = null;
 						noBookAtMs = null;
 						noBookUnavailableReason = "malformed";

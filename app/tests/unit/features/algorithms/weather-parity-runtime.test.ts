@@ -861,7 +861,14 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 
 		let onBookListener: ((read: unknown) => void) | null = null;
 		let resolveSlowYes: ((value: unknown) => void) | null = null;
+		let slowYesPromise: Promise<unknown> | null = null;
 		let yesCall = 0;
+		let noCall = 0;
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 10; i += 1) {
+				await Promise.resolve();
+			}
+		};
 
 		vi.doMock("@cogni/poly-market-provider/adapters/polymarket", () => ({
 			createPolymarketWsClient: () => ({
@@ -902,9 +909,10 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 						};
 					}
 					if (yesCall === 2) {
-						return await new Promise((resolve) => {
+						slowYesPromise = new Promise((resolve) => {
 							resolveSlowYes = resolve;
 						});
+						return await slowYesPromise;
 					}
 					return {
 						bestBid: 0.4,
@@ -913,11 +921,28 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 						bestAskShares: 50,
 					};
 				}
+				noCall += 1;
+				if (noCall === 1) {
+					return {
+						bestBid: 0.56,
+						bestAsk: 0.6,
+						bestBidShares: 40,
+						bestAskShares: 40,
+					};
+				}
+				if (noCall === 2) {
+					return {
+						bestBid: 0.56,
+						bestAsk: 0.6,
+						bestBidShares: 99,
+						bestAskShares: 99,
+					};
+				}
 				return {
 					bestBid: 0.56,
 					bestAsk: 0.6,
-					bestBidShares: 40,
-					bestAskShares: 40,
+					bestBidShares: 45,
+					bestAskShares: 45,
 				};
 			}),
 		}));
@@ -954,6 +979,7 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 
 			// Initial REST load populates both books with bidQueueAheadSh.
 			await vi.advanceTimersByTimeAsync(0);
+			await flushMicrotasks();
 			expect(feed.current().yesBook).toEqual({
 				bestBid: 0.4,
 				bestAsk: 0.44,
@@ -984,28 +1010,44 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 			expect(feed.current().noBookUnavailableReason).toBe("malformed");
 			expect(notifications).toHaveLength(2);
 
-			// Trigger slow REST #2 on YES (stays in flight), then REST #3 returning non-number bestBidShares.
+			// Trigger slow REST #2 (YES hangs, NO returns stale 99), then REST #3 (YES malformed, NO valid 45).
 			await vi.advanceTimersByTimeAsync(15_000);
+			await flushMicrotasks();
 			expect(resolveSlowYes).not.toBeNull();
+			expect(slowYesPromise).not.toBeNull();
 			await vi.advanceTimersByTimeAsync(15_000);
+			await flushMicrotasks();
 
+			expect(yesCall).toBe(3);
+			expect(noCall).toBe(3);
 			expect(feed.current().yesBook).toBeNull();
 			expect(feed.current().yesBookObservedAtMs).toBeNull();
 			expect(feed.current().yesBookUnavailableReason).toBe("malformed");
+			expect(feed.current().noBook).toEqual({
+				bestBid: 0.56,
+				bestAsk: 0.6,
+				bidQueueAheadSh: 45,
+			});
 			const notifyCountAfterMalformed = notifications.length;
 			expect(notifyCountAfterMalformed).toBeGreaterThan(2);
 
-			// Resolving stale REST #2 MUST NOT overwrite malformed because REST #3 bumped yesBookGen.
+			// Resolving stale REST #2 MUST NOT overwrite YES malformed or newer valid NO (45)
+			// because REST #3 bumped both yesBookGen and noBookGen.
 			(resolveSlowYes as (value: unknown) => void)({
 				bestBid: 0.4,
 				bestAsk: 0.44,
 				bestBidShares: 99,
 				bestAskShares: 99,
 			});
-			await Promise.resolve();
-			await Promise.resolve();
+			await slowYesPromise;
+			await flushMicrotasks();
 			expect(feed.current().yesBook).toBeNull();
 			expect(feed.current().yesBookUnavailableReason).toBe("malformed");
+			expect(feed.current().noBook).toEqual({
+				bestBid: 0.56,
+				bestAsk: 0.6,
+				bidQueueAheadSh: 45,
+			});
 			expect(notifications).toHaveLength(notifyCountAfterMalformed);
 
 			feed.stop();

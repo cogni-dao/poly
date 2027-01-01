@@ -1280,7 +1280,8 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 		expect(echoedHold.diagnostics.bidQueueAheadSh).toBe(20);
 		expect(echoedHold.diagnostics.netEdgeCents).toBeCloseTo(13, 2);
 
-		// Deterministic tie-break on multiple preserved resting BUYs: highest price, then lowest orderId.
+		// Proves price tie-break selects 0.41 over 0.40 on a thin book;
+		// compareOrderIds is defensive determinism only since WeatherParityPlan does not emit kept orderIds.
 		const tieBreakHold = planWeatherParityOrders({
 			input: makeBaseInput({
 				referenceLadder: oscLadder,
@@ -1379,7 +1380,9 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 		});
 		expect(expiredResting.status).toBe("skipped");
 		expect(expiredResting.reason).toBe("book_one_sided");
+		expect(expiredResting.diagnostics.detail).toBe("thin_bid_depth");
 		expect(expiredResting.cancellations).toHaveLength(1);
+		expect(expiredResting.cancellations[0]?.orderId).toBe("self-buy-old");
 
 		// Asymmetric books: thin YES (<25) does not block deep NO (>=25).
 		const thinYesDeepNo = planWeatherParityOrders({
