@@ -140,6 +140,7 @@ const WeatherParityBookTopSchema = z
 	.object({
 		bestBid: finiteNumber,
 		bestAsk: finiteNumber,
+		bidQueueAheadSh: finiteNumber.nonnegative().optional(),
 	})
 	.strict();
 

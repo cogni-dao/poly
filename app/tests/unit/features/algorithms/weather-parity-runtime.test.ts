@@ -820,4 +820,244 @@ describe("weather-parity lane, shared scanner cache, control-runtime, and contra
 		expect(queries[0]).toContain("poly.weather-parity");
 		await handle.stop();
 	});
+
+	it("mapWeatherParityBookTop preserves raw numbers and returns null on non-number bestBidSize", async () => {
+		const { mapWeatherParityBookTop } = await import(
+			"@/bootstrap/jobs/weather-parity-quote.job"
+		);
+		expect(mapWeatherParityBookTop(0.4, 0.44, 0)).toEqual({
+			bestBid: 0.4,
+			bestAsk: 0.44,
+			bidQueueAheadSh: 0,
+		});
+		expect(mapWeatherParityBookTop(0.4, 0.44, 25)).toEqual({
+			bestBid: 0.4,
+			bestAsk: 0.44,
+			bidQueueAheadSh: 25,
+		});
+		const nanBook = mapWeatherParityBookTop(0.4, 0.44, Number.NaN);
+		expect(nanBook).not.toBeNull();
+		expect(Number.isNaN(nanBook?.bidQueueAheadSh)).toBe(true);
+		expect(mapWeatherParityBookTop(0.4, 0.44, -1)).toEqual({
+			bestBid: 0.4,
+			bestAsk: 0.44,
+			bidQueueAheadSh: -1,
+		});
+		expect(
+			mapWeatherParityBookTop(0.4, 0.44, Number.POSITIVE_INFINITY),
+		).toEqual({
+			bestBid: 0.4,
+			bestAsk: 0.44,
+			bidQueueAheadSh: Number.POSITIVE_INFINITY,
+		});
+		expect(mapWeatherParityBookTop(0.4, 0.44, undefined)).toBeNull();
+		expect(mapWeatherParityBookTop(0.4, 0.44, null)).toBeNull();
+		expect(mapWeatherParityBookTop(0.4, 0.44, "25")).toBeNull();
+	});
+
+	it("fails closed as malformed, bumps generation, and notifies on non-number WS or REST bestBidSize", async () => {
+		vi.useFakeTimers();
+		vi.resetModules();
+
+		let onBookListener: ((read: unknown) => void) | null = null;
+		let resolveSlowYes: ((value: unknown) => void) | null = null;
+		let slowYesPromise: Promise<unknown> | null = null;
+		let yesCall = 0;
+		let noCall = 0;
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 10; i += 1) {
+				await Promise.resolve();
+			}
+		};
+
+		vi.doMock("@cogni/poly-market-provider/adapters/polymarket", () => ({
+			createPolymarketWsClient: () => ({
+				onBook(cb: (read: unknown) => void) {
+					onBookListener = cb;
+					return () => {
+						onBookListener = null;
+					};
+				},
+				subscribeAsset() {},
+				unsubscribeAsset() {},
+				async close() {},
+			}),
+			createPolymarketTokenMetadataReader: () => ({
+				async read() {
+					return { status: "unavailable", reason: "stub" };
+				},
+			}),
+			PolymarketClobPublicClient: class {},
+		}));
+		vi.doMock("@/adapters/server/market-data/kalshi-weather-feed", () => ({
+			createKalshiWeatherFeed: () => ({
+				subscribe: () => ({ current: () => null, stop() {} }),
+				close() {},
+			}),
+		}));
+		vi.doMock("@/bootstrap/jobs/rest-book-top", () => ({
+			REST_BOOK_REFRESH_MS: 15_000,
+			fetchRestBookTop: vi.fn(async (tokenId: string) => {
+				if (tokenId === YES_TOKEN) {
+					yesCall += 1;
+					if (yesCall === 1) {
+						return {
+							bestBid: 0.4,
+							bestAsk: 0.44,
+							bestBidShares: 50,
+							bestAskShares: 50,
+						};
+					}
+					if (yesCall === 2) {
+						slowYesPromise = new Promise((resolve) => {
+							resolveSlowYes = resolve;
+						});
+						return await slowYesPromise;
+					}
+					return {
+						bestBid: 0.4,
+						bestAsk: 0.44,
+						bestBidShares: "25",
+						bestAskShares: 50,
+					};
+				}
+				noCall += 1;
+				if (noCall === 1) {
+					return {
+						bestBid: 0.56,
+						bestAsk: 0.6,
+						bestBidShares: 40,
+						bestAskShares: 40,
+					};
+				}
+				if (noCall === 2) {
+					return {
+						bestBid: 0.56,
+						bestAsk: 0.6,
+						bestBidShares: 99,
+						bestAskShares: 99,
+					};
+				}
+				return {
+					bestBid: 0.56,
+					bestAsk: 0.6,
+					bestBidShares: 45,
+					bestAskShares: 45,
+				};
+			}),
+		}));
+
+		try {
+			const { createWeatherParitySources } = await import(
+				"@/bootstrap/jobs/weather-parity-quote.job"
+			);
+			const nowMs = Date.parse("2026-12-31T14:00:00Z");
+			const sources = createWeatherParitySources({
+				logger: makeLogger(),
+				now: () => nowMs,
+			});
+			const feed = sources.createFeed({
+				conditionId: COND_ID,
+				eventId: "ev-mia-20261231",
+				eventSlug: "highest-temperature-in-miami-on-december-31-2026",
+				bracketLabel: "75-76°F",
+				stationIcao: "KMIA",
+				stationTimezone: "America/New_York",
+				temperatureMode: "daily_high",
+				unit: "F",
+				bracketMinInclusive: 75,
+				bracketMaxInclusive: 76,
+				yesTokenId: YES_TOKEN,
+				noTokenId: NO_TOKEN,
+				dayStartUtcMs: Date.parse("2026-12-31T05:00:00Z"),
+				dayEndUtcMs: Date.parse("2027-01-01T05:00:00Z"),
+				umaDisputed: false,
+				pendingReview: false,
+			});
+			const notifications: number[] = [];
+			feed.subscribe((atMs) => notifications.push(atMs));
+
+			// Initial REST load populates both books with bidQueueAheadSh.
+			await vi.advanceTimersByTimeAsync(0);
+			await flushMicrotasks();
+			expect(feed.current().yesBook).toEqual({
+				bestBid: 0.4,
+				bestAsk: 0.44,
+				bidQueueAheadSh: 50,
+			});
+			expect(feed.current().noBook).toEqual({
+				bestBid: 0.56,
+				bestAsk: 0.6,
+				bidQueueAheadSh: 40,
+			});
+			expect(notifications).toHaveLength(1);
+
+			// WS non-number bestBidSize on NO fails closed as malformed and notifies.
+			const emitBook = onBookListener as ((read: unknown) => void) | null;
+			expect(emitBook).not.toBeNull();
+			emitBook?.({
+				status: "available",
+				top: {
+					tokenId: NO_TOKEN,
+					bestBid: 0.56,
+					bestAsk: 0.6,
+					bestBidSize: undefined,
+					receivedAtWallMs: nowMs + 100,
+				},
+			});
+			expect(feed.current().noBook).toBeNull();
+			expect(feed.current().noBookObservedAtMs).toBeNull();
+			expect(feed.current().noBookUnavailableReason).toBe("malformed");
+			expect(notifications).toHaveLength(2);
+
+			// Trigger slow REST #2 (YES hangs, NO returns stale 99), then REST #3 (YES malformed, NO valid 45).
+			await vi.advanceTimersByTimeAsync(15_000);
+			await flushMicrotasks();
+			expect(resolveSlowYes).not.toBeNull();
+			expect(slowYesPromise).not.toBeNull();
+			await vi.advanceTimersByTimeAsync(15_000);
+			await flushMicrotasks();
+
+			expect(yesCall).toBe(3);
+			expect(noCall).toBe(3);
+			expect(feed.current().yesBook).toBeNull();
+			expect(feed.current().yesBookObservedAtMs).toBeNull();
+			expect(feed.current().yesBookUnavailableReason).toBe("malformed");
+			expect(feed.current().noBook).toEqual({
+				bestBid: 0.56,
+				bestAsk: 0.6,
+				bidQueueAheadSh: 45,
+			});
+			const notifyCountAfterMalformed = notifications.length;
+			expect(notifyCountAfterMalformed).toBeGreaterThan(2);
+
+			// Resolving stale REST #2 MUST NOT overwrite YES malformed or newer valid NO (45)
+			// because REST #3 bumped both yesBookGen and noBookGen.
+			(resolveSlowYes as (value: unknown) => void)({
+				bestBid: 0.4,
+				bestAsk: 0.44,
+				bestBidShares: 99,
+				bestAskShares: 99,
+			});
+			await slowYesPromise;
+			await flushMicrotasks();
+			expect(feed.current().yesBook).toBeNull();
+			expect(feed.current().yesBookUnavailableReason).toBe("malformed");
+			expect(feed.current().noBook).toEqual({
+				bestBid: 0.56,
+				bestAsk: 0.6,
+				bidQueueAheadSh: 45,
+			});
+			expect(notifications).toHaveLength(notifyCountAfterMalformed);
+
+			feed.stop();
+			await sources.close();
+		} finally {
+			vi.doUnmock("@cogni/poly-market-provider/adapters/polymarket");
+			vi.doUnmock("@/adapters/server/market-data/kalshi-weather-feed");
+			vi.doUnmock("@/bootstrap/jobs/rest-book-top");
+			vi.resetModules();
+			vi.useRealTimers();
+		}
+	});
 });

@@ -37,6 +37,7 @@ export const WEATHER_PARITY_CONFIG_CONTRACT =
 export const HARD_UPPER_TAIL_BAN_PRICE = 0.96;
 export const MAX_ENTRY_BOOK_SPREAD = 0.18;
 export const MAX_LADDER_BRACKETS = 64;
+export const MIN_WEATHER_PARITY_BID_DEPTH_SHARES = 25;
 
 const EPS = 1e-9;
 const ICAO_RE = /^[A-Z]{4}$/;
@@ -113,6 +114,7 @@ export const DEFAULT_WEATHER_PARITY_CONFIG: WeatherParityConfig = Object.freeze(
 export interface WeatherParityBookTop {
 	readonly bestBid: number;
 	readonly bestAsk: number;
+	readonly bidQueueAheadSh?: number | undefined;
 }
 
 export interface WeatherParityOpenOrder {
@@ -277,8 +279,67 @@ function isMalformedBook(book: WeatherParityBookTop): boolean {
 		!Number.isFinite(book.bestBid) ||
 		!Number.isFinite(book.bestAsk) ||
 		book.bestBid < 0 ||
-		book.bestAsk > 1
+		book.bestAsk > 1 ||
+		(book.bidQueueAheadSh !== undefined &&
+			(!Number.isFinite(book.bidQueueAheadSh) || book.bidQueueAheadSh < 0))
 	);
+}
+
+function findPreservedThinBookBuyOrder(args: {
+	readonly openSorted: readonly WeatherParityOpenOrder[];
+	readonly tokenId: string;
+	readonly limitPrice: number;
+	readonly bestAsk: number;
+	readonly nowMs: number;
+	readonly slotCapacityUsd: number | null;
+	readonly minOrderShares: number;
+	readonly config: WeatherParityConfig;
+}): WeatherParityOpenOrder | null {
+	const {
+		openSorted,
+		tokenId,
+		limitPrice,
+		bestAsk,
+		nowMs,
+		slotCapacityUsd,
+		minOrderShares,
+		config,
+	} = args;
+	if (
+		slotCapacityUsd === null ||
+		!Number.isFinite(slotCapacityUsd) ||
+		slotCapacityUsd <= 0
+	) {
+		return null;
+	}
+	const matches = openSorted.filter((o) => {
+		if (o.side !== "BUY" || o.tokenId !== tokenId) return false;
+		if (!(nowMs - o.placedAtMs <= config.maxQuoteHoldSec * 1_000)) return false;
+		if (!Number.isFinite(o.price) || o.price <= 0) return false;
+		if (o.price > limitPrice + EPS || o.price >= bestAsk - EPS) return false;
+		if (
+			o.price < config.minEntryPrice - EPS ||
+			o.price > config.maxEntryPrice + EPS ||
+			o.price >= HARD_UPPER_TAIL_BAN_PRICE - EPS
+		) {
+			return false;
+		}
+		const sharesAtOrder = Math.min(
+			config.sizeShares,
+			floorShares(slotCapacityUsd / o.price),
+		);
+		return (
+			Number.isFinite(sharesAtOrder) &&
+			sharesAtOrder >= minOrderShares - EPS &&
+			Math.abs(o.shares - sharesAtOrder) <= EPS
+		);
+	});
+	if (matches.length === 0) return null;
+	matches.sort((a, b) => {
+		if (Math.abs(b.price - a.price) > EPS) return b.price - a.price;
+		return compareOrderIds(a.orderId, b.orderId);
+	});
+	return matches[0] as WeatherParityOpenOrder;
 }
 
 function isOneSidedOrCrossedBook(book: WeatherParityBookTop): boolean {
@@ -836,7 +897,12 @@ export function planWeatherParityOrders(args: {
 		});
 	}
 
+	const requiredDepth = Math.max(
+		minOrderShares,
+		MIN_WEATHER_PARITY_BID_DEPTH_SHARES,
+	);
 	let edgePassedButOutOfBand = false;
+	let filteredByThinDepth = false;
 	const candidates: EntryCandidate[] = [];
 
 	if (config.allowYesEntry && yesTight) {
@@ -857,14 +923,42 @@ export function planWeatherParityOrders(args: {
 				limY <= config.maxEntryPrice + EPS &&
 				limY < HARD_UPPER_TAIL_BAN_PRICE - EPS;
 			if (inBand) {
-				candidates.push({
-					outcome: "YES",
-					tokenId: input.yesTokenId,
-					limitPrice: limY,
-					netEdge,
-					midEdge,
-					positionBranch: "entry_yes",
-				});
+				if (
+					input.yesBook.bidQueueAheadSh !== undefined &&
+					input.yesBook.bidQueueAheadSh < requiredDepth - EPS
+				) {
+					const preserved = findPreservedThinBookBuyOrder({
+						openSorted,
+						tokenId: input.yesTokenId,
+						limitPrice: limY,
+						bestAsk: input.yesBook.bestAsk,
+						nowMs: input.nowMs,
+						slotCapacityUsd: input.slotCapacityUsd,
+						minOrderShares,
+						config,
+					});
+					if (preserved !== null) {
+						candidates.push({
+							outcome: "YES",
+							tokenId: input.yesTokenId,
+							limitPrice: preserved.price,
+							netEdge: kBid - preserved.price,
+							midEdge,
+							positionBranch: "entry_yes",
+						});
+					} else {
+						filteredByThinDepth = true;
+					}
+				} else {
+					candidates.push({
+						outcome: "YES",
+						tokenId: input.yesTokenId,
+						limitPrice: limY,
+						netEdge,
+						midEdge,
+						positionBranch: "entry_yes",
+					});
+				}
 			} else {
 				edgePassedButOutOfBand = true;
 			}
@@ -890,14 +984,42 @@ export function planWeatherParityOrders(args: {
 				limN <= config.maxEntryPrice + EPS &&
 				limN < HARD_UPPER_TAIL_BAN_PRICE - EPS;
 			if (inBand) {
-				candidates.push({
-					outcome: "NO",
-					tokenId: input.noTokenId,
-					limitPrice: limN,
-					netEdge,
-					midEdge,
-					positionBranch: "entry_no",
-				});
+				if (
+					input.noBook.bidQueueAheadSh !== undefined &&
+					input.noBook.bidQueueAheadSh < requiredDepth - EPS
+				) {
+					const preserved = findPreservedThinBookBuyOrder({
+						openSorted,
+						tokenId: input.noTokenId,
+						limitPrice: limN,
+						bestAsk: input.noBook.bestAsk,
+						nowMs: input.nowMs,
+						slotCapacityUsd: input.slotCapacityUsd,
+						minOrderShares,
+						config,
+					});
+					if (preserved !== null) {
+						candidates.push({
+							outcome: "NO",
+							tokenId: input.noTokenId,
+							limitPrice: preserved.price,
+							netEdge: noFair - preserved.price,
+							midEdge,
+							positionBranch: "entry_no",
+						});
+					} else {
+						filteredByThinDepth = true;
+					}
+				} else {
+					candidates.push({
+						outcome: "NO",
+						tokenId: input.noTokenId,
+						limitPrice: limN,
+						netEdge,
+						midEdge,
+						positionBranch: "entry_no",
+					});
+				}
 			} else {
 				edgePassedButOutOfBand = true;
 			}
@@ -905,6 +1027,14 @@ export function planWeatherParityOrders(args: {
 	}
 
 	if (candidates.length === 0) {
+		if (filteredByThinDepth) {
+			return failCancelAll("skipped", "book_one_sided", openSorted, {
+				detail: "thin_bid_depth",
+				requiredDepth,
+				yesBidQueueAheadSh: input.yesBook.bidQueueAheadSh ?? null,
+				noBidQueueAheadSh: input.noBook.bidQueueAheadSh ?? null,
+			});
+		}
 		const reason: WeatherParityReason = edgePassedButOutOfBand
 			? "price_out_of_band"
 			: "no_edge";
@@ -954,6 +1084,7 @@ export function planWeatherParityOrders(args: {
 			input.nowMs - order.placedAtMs > config.maxQuoteHoldSec * 1_000,
 	);
 
+	const bestBook = best.outcome === "YES" ? input.yesBook : input.noBook;
 	return {
 		status: "ready",
 		reason: "entry_quote_placed",
@@ -980,6 +1111,9 @@ export function planWeatherParityOrders(args: {
 			shares,
 			tickSize: tick,
 			scale,
+			...(bestBook.bidQueueAheadSh !== undefined
+				? { bidQueueAheadSh: bestBook.bidQueueAheadSh }
+				: {}),
 		},
 	};
 }

@@ -18,6 +18,7 @@ import {
 	findMatchedBracketHalfSpread,
 	floorToTick,
 	joinWeatherParityInput,
+	MIN_WEATHER_PARITY_BID_DEPTH_SHARES,
 	planWeatherParityOrders,
 	probShifted,
 	splitWeatherParityInput,
@@ -1130,6 +1131,377 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 			positionBranch: "entry_no",
 		});
 	});
+
+	it("enforces fail-closed bidQueueAheadSh depth floor on entries, preserves matching resting BUYs, and leaves exits unblocked", () => {
+		expect(MIN_WEATHER_PARITY_BID_DEPTH_SHARES).toBe(25);
+
+		// Thin (<25) skips with book_one_sided / thin_bid_depth and serializes absent sibling as null.
+		const thinEntry = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: 24.9 },
+				noBook: { bestBid: 0.78, bestAsk: 0.8 },
+				openOrders: [
+					{
+						orderId: "open-1",
+						tokenId: "no-tok-1",
+						side: "BUY",
+						price: 0.78,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 1_000,
+					},
+				],
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(thinEntry.status).toBe("skipped");
+		expect(thinEntry.reason).toBe("book_one_sided");
+		expect(thinEntry.orders).toEqual([]);
+		expect(thinEntry.cancellations).toEqual([
+			{
+				orderId: "open-1",
+				reason: "book_one_sided",
+				tokenId: "no-tok-1",
+			},
+		]);
+		expect(thinEntry.diagnostics).toEqual({
+			detail: "thin_bid_depth",
+			requiredDepth: 25,
+			yesBidQueueAheadSh: 24.9,
+			noBidQueueAheadSh: null,
+		});
+
+		// requiredDepth respects minOrderShares when higher than 25.
+		const higherMinShares = planWeatherParityOrders({
+			input: makeBaseInput({
+				minOrderShares: 30,
+				yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: 28 },
+				noBook: { bestBid: 0.78, bestAsk: 0.8, bidQueueAheadSh: 28 },
+			}),
+			config: { ...DEFAULT_WEATHER_PARITY_CONFIG, sizeShares: 30 },
+		});
+		expect(higherMinShares.status).toBe("skipped");
+		expect(higherMinShares.reason).toBe("book_one_sided");
+		expect(higherMinShares.diagnostics).toEqual({
+			detail: "thin_bid_depth",
+			requiredDepth: 30,
+			yesBidQueueAheadSh: 28,
+			noBidQueueAheadSh: 28,
+		});
+
+		// Deep (>=25) places entry and emits diagnostics.bidQueueAheadSh.
+		const deepEntry = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: 25 },
+				noBook: { bestBid: 0.78, bestAsk: 0.8, bidQueueAheadSh: 25 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(deepEntry.status).toBe("ready");
+		expect(deepEntry.reason).toBe("entry_quote_placed");
+		expect(deepEntry.diagnostics.bidQueueAheadSh).toBe(25);
+
+		// ABSENT_IS_OLD: omitted bidQueueAheadSh places entry without diagnostics.bidQueueAheadSh.
+		const absentEntry = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.2, bestAsk: 0.22 },
+				noBook: { bestBid: 0.78, bestAsk: 0.8 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(absentEntry.status).toBe("ready");
+		expect(absentEntry.reason).toBe("entry_quote_placed");
+		expect("bidQueueAheadSh" in absentEntry.diagnostics).toBe(false);
+
+		// Self-improved top bid oscillation (CRITICAL #1 regression):
+		// pStar = 0.55 (unshifted highShiftF=0), halfSpread = 0.01 -> kBid = 0.54.
+		const oscConfig: WeatherParityConfig = {
+			...DEFAULT_WEATHER_PARITY_CONFIG,
+			highShiftF: 0,
+			sizeShares: 20,
+		};
+		const oscLadder = {
+			stationIcao: "KAUS",
+			temperatureMode: "daily_high" as const,
+			localDateIso: "2026-12-31",
+			unit: "F" as const,
+			brackets: makeStandardBrackets({
+				1: { mid: 0.55 },
+				2: { mid: 0.15 },
+				3: { mid: 0.1 },
+			}),
+			observedAtMs: BASE_NOW_MS - 30_000,
+			receiptAtMs: BASE_NOW_MS - 10_000,
+		};
+		const initialQuote = planWeatherParityOrders({
+			input: makeBaseInput({
+				referenceLadder: oscLadder,
+				yesBook: { bestBid: 0.4, bestAsk: 0.44, bidQueueAheadSh: 100 },
+				noBook: { bestBid: 0.56, bestAsk: 0.6, bidQueueAheadSh: 100 },
+				slotCapacityUsd: 100,
+			}),
+			config: oscConfig,
+		});
+		expect(initialQuote.status).toBe("ready");
+		expect(initialQuote.orders[0]).toMatchObject({
+			outcome: "YES",
+			side: "BUY",
+			limitPrice: 0.41,
+			shares: 20,
+		});
+
+		const echoedHold = planWeatherParityOrders({
+			input: makeBaseInput({
+				referenceLadder: oscLadder,
+				yesBook: { bestBid: 0.41, bestAsk: 0.44, bidQueueAheadSh: 20 },
+				noBook: { bestBid: 0.56, bestAsk: 0.59, bidQueueAheadSh: 100 },
+				slotCapacityUsd: 100,
+				openOrders: [
+					{
+						orderId: "self-buy-1",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.41,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
+			config: oscConfig,
+		});
+		expect(echoedHold.status).toBe("ready");
+		expect(echoedHold.reason).toBe("entry_quote_placed");
+		expect(echoedHold.orders[0]).toMatchObject({
+			outcome: "YES",
+			side: "BUY",
+			limitPrice: 0.41,
+			shares: 20,
+		});
+		expect(echoedHold.cancellations).toEqual([]);
+		expect(echoedHold.diagnostics.bidQueueAheadSh).toBe(20);
+		expect(echoedHold.diagnostics.netEdgeCents).toBeCloseTo(13, 2);
+
+		// Proves price tie-break selects 0.41 over 0.40 on a thin book;
+		// compareOrderIds is defensive determinism only since WeatherParityPlan does not emit kept orderIds.
+		const tieBreakHold = planWeatherParityOrders({
+			input: makeBaseInput({
+				referenceLadder: oscLadder,
+				yesBook: { bestBid: 0.41, bestAsk: 0.44, bidQueueAheadSh: 20 },
+				noBook: { bestBid: 0.56, bestAsk: 0.59, bidQueueAheadSh: 100 },
+				slotCapacityUsd: 100,
+				openOrders: [
+					{
+						orderId: "self-buy-b",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.41,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+					{
+						orderId: "self-buy-a",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.41,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+					{
+						orderId: "self-buy-low",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.4,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
+			config: oscConfig,
+		});
+		expect(tieBreakHold.status).toBe("ready");
+		expect(tieBreakHold.orders[0]?.limitPrice).toBe(0.41);
+		expect(tieBreakHold.cancellations).toEqual([
+			{
+				orderId: "self-buy-low",
+				reason: "entry_quote_placed",
+				tokenId: "yes-tok-1",
+			},
+		]);
+
+		// Mismatched shares on thin book (MAJOR #2 regression): cancels instead of replacing.
+		const mismatchedShares = planWeatherParityOrders({
+			input: makeBaseInput({
+				referenceLadder: oscLadder,
+				yesBook: { bestBid: 0.41, bestAsk: 0.44, bidQueueAheadSh: 20 },
+				noBook: { bestBid: 0.56, bestAsk: 0.59, bidQueueAheadSh: 100 },
+				slotCapacityUsd: 100,
+				openOrders: [
+					{
+						orderId: "self-buy-1",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.41,
+						shares: 10,
+						placedAtMs: BASE_NOW_MS - 5_000,
+					},
+				],
+			}),
+			config: oscConfig,
+		});
+		expect(mismatchedShares.status).toBe("skipped");
+		expect(mismatchedShares.reason).toBe("book_one_sided");
+		expect(mismatchedShares.orders).toEqual([]);
+		expect(mismatchedShares.cancellations).toEqual([
+			{
+				orderId: "self-buy-1",
+				reason: "book_one_sided",
+				tokenId: "yes-tok-1",
+			},
+		]);
+
+		// Expired resting order is NOT preserved on a thin book.
+		const expiredResting = planWeatherParityOrders({
+			input: makeBaseInput({
+				referenceLadder: oscLadder,
+				yesBook: { bestBid: 0.41, bestAsk: 0.44, bidQueueAheadSh: 20 },
+				noBook: { bestBid: 0.56, bestAsk: 0.59, bidQueueAheadSh: 100 },
+				slotCapacityUsd: 100,
+				openOrders: [
+					{
+						orderId: "self-buy-old",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.41,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - oscConfig.maxQuoteHoldSec * 1_000 - 1,
+					},
+				],
+			}),
+			config: oscConfig,
+		});
+		expect(expiredResting.status).toBe("skipped");
+		expect(expiredResting.reason).toBe("book_one_sided");
+		expect(expiredResting.diagnostics.detail).toBe("thin_bid_depth");
+		expect(expiredResting.cancellations).toHaveLength(1);
+		expect(expiredResting.cancellations[0]?.orderId).toBe("self-buy-old");
+
+		// Asymmetric books: thin YES (<25) does not block deep NO (>=25).
+		const thinYesDeepNo = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: 5 },
+				noBook: { bestBid: 0.58, bestAsk: 0.62, bidQueueAheadSh: 25 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(thinYesDeepNo.status).toBe("ready");
+		expect(thinYesDeepNo.reason).toBe("entry_quote_placed");
+		expect(thinYesDeepNo.orders[0]).toMatchObject({
+			outcome: "NO",
+			side: "BUY",
+			limitPrice: 0.59,
+			positionBranch: "entry_no",
+		});
+		expect(thinYesDeepNo.diagnostics.bidQueueAheadSh).toBe(25);
+
+		// Asymmetric malformed YES (NaN) + deep NO blocks all (invalid_input).
+		const malformedYesDeepNo = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: Number.NaN },
+				noBook: { bestBid: 0.58, bestAsk: 0.62, bidQueueAheadSh: 25 },
+				openOrders: [
+					{
+						orderId: "open-no",
+						tokenId: "no-tok-1",
+						side: "BUY",
+						price: 0.59,
+						shares: 20,
+						placedAtMs: BASE_NOW_MS - 1_000,
+					},
+				],
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(malformedYesDeepNo.status).toBe("blocked");
+		expect(malformedYesDeepNo.reason).toBe("invalid_input");
+		expect(malformedYesDeepNo.diagnostics.detail).toBe("malformed_entry_book");
+		expect(malformedYesDeepNo.cancellations).toHaveLength(1);
+
+		// Precedence: thin book with no edge -> no_edge; thin book out of band -> price_out_of_band.
+		const thinNoEdge = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.28, bestAsk: 0.3, bidQueueAheadSh: 5 },
+				noBook: { bestBid: 0.7, bestAsk: 0.72, bidQueueAheadSh: 5 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(thinNoEdge.reason).toBe("no_edge");
+
+		const thinOutOfBand = planWeatherParityOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.02, bestAsk: 0.04, bidQueueAheadSh: 5 },
+				noBook: { bestBid: 0.96, bestAsk: 0.98, bidQueueAheadSh: 5 },
+			}),
+			config: DEFAULT_WEATHER_PARITY_CONFIG,
+		});
+		expect(thinOutOfBand.reason).toBe("price_out_of_band");
+
+		// Exit path unblocked on thin bidQueueAheadSh: 0 or 5; malformed NaN / -1 / Infinity cancels all.
+		for (const depth of [0, 5]) {
+			const exitThin = planWeatherParityOrders({
+				input: makeBaseInput({
+					heldTokenId: "yes-tok-1",
+					heldShares: 10,
+					yesShares: 10,
+					yesBook: { bestBid: 0.38, bestAsk: 0.42, bidQueueAheadSh: depth },
+					firstEntryFilledAtMs: BASE_NOW_MS - 60_000,
+				}),
+				config: DEFAULT_WEATHER_PARITY_CONFIG,
+			});
+			expect(exitThin.status).toBe("ready");
+			expect(exitThin.reason).toBe("exit_quote_placed");
+			expect(exitThin.orders[0]?.side).toBe("SELL");
+		}
+		for (const badDepth of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+			const exitMalformed = planWeatherParityOrders({
+				input: makeBaseInput({
+					heldTokenId: "yes-tok-1",
+					heldShares: 10,
+					yesShares: 10,
+					yesBook: {
+						bestBid: 0.38,
+						bestAsk: 0.42,
+						bidQueueAheadSh: badDepth,
+					},
+					firstEntryFilledAtMs: BASE_NOW_MS - 60_000,
+					openOrders: [
+						{
+							orderId: "res-buy-1",
+							tokenId: "yes-tok-1",
+							side: "BUY",
+							price: 0.21,
+							shares: 10,
+							placedAtMs: BASE_NOW_MS - 10_000,
+						},
+						{
+							orderId: "res-sell-1",
+							tokenId: "yes-tok-1",
+							side: "SELL",
+							price: 0.4,
+							shares: 10,
+							placedAtMs: BASE_NOW_MS - 10_000,
+						},
+					],
+				}),
+				config: DEFAULT_WEATHER_PARITY_CONFIG,
+			});
+			expect(exitMalformed.status).toBe("blocked");
+			expect(exitMalformed.reason).toBe("invalid_input");
+			expect(exitMalformed.diagnostics.detail).toBe("malformed_exit_book");
+			expect(exitMalformed.cancellations.map((c) => c.orderId)).toEqual([
+				"res-buy-1",
+				"res-sell-1",
+			]);
+		}
+	});
 });
 
 describe("weather-parity contract, split/join, digest, trace, and naming", () => {
@@ -1213,6 +1585,26 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 		expect(WeatherParityInputSchema.safeParse(makeBaseInput()).success).toBe(
 			true,
 		);
+		expect(
+			WeatherParityInputSchema.safeParse(
+				makeBaseInput({
+					yesBook: { bestBid: 0.2, bestAsk: 0.22, bidQueueAheadSh: 0 },
+				}),
+			).success,
+		).toBe(true);
+		for (const badDepth of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(
+				WeatherParityInputSchema.safeParse(
+					makeBaseInput({
+						yesBook: {
+							bestBid: 0.2,
+							bestAsk: 0.22,
+							bidQueueAheadSh: badDepth,
+						},
+					}),
+				).success,
+			).toBe(false);
+		}
 
 		expect(WEATHER_PARITY_ALGORITHM_ID).toBe("poly.weather-parity");
 		expect(WEATHER_PARITY_CODE_VERSION).toBe("weather-parity/kalshi-cdf-shift");
@@ -1273,7 +1665,7 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 
 	it("pins golden planner digest and complies with naming rules", () => {
 		expect(WEATHER_PARITY_PLANNER_DIGEST).toBe(
-			"sha256:4c0b1695243b9a60fed6d936db7d91e80b2abc4336c208769785e95adb65980c",
+			"sha256:65c73e3d5bb12420c39c8e2e748d5f86cec7f6ecf5e5aa9a10d7c67eb92262ab",
 		);
 		const fileNames = [
 			...readdirSync(path.resolve("src/features/algorithms/weather-parity")),
