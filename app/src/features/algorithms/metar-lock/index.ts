@@ -54,6 +54,7 @@ export {
 	type MetarLockReason,
 	type MetarLockSignalKind,
 	type MetarLockTempUnit,
+	MIN_MAKER_BID_DEPTH_SHARES,
 	planMetarLockOrders,
 } from "./planner/plan";
 export {

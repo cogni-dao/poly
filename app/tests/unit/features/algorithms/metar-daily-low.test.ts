@@ -24,6 +24,7 @@ import {
 	type MetarDailyLowInput,
 	MetarDailyLowInputSchema,
 	MetarLockConfigSchema,
+	MIN_MAKER_BID_DEPTH_SHARES,
 	metarLockDefinition,
 	planMetarDailyLowOrders,
 	roundTenthsToWholeDailyLow,
@@ -98,8 +99,8 @@ function makeBaseInput(
 		nowMs: BASE_NOW_MS,
 		bookObservedAtMs: BASE_NOW_MS - 2_000,
 		metarReceiptAtMs: BASE_NOW_MS - 5_000,
-		yesBook: { bestBid: 0.91, bestAsk: 0.95, bidQueueAheadSh: 6 },
-		noBook: { bestBid: 0.92, bestAsk: 0.96, bidQueueAheadSh: 5 },
+		yesBook: { bestBid: 0.91, bestAsk: 0.95, bidQueueAheadSh: 26 },
+		noBook: { bestBid: 0.92, bestAsk: 0.96, bidQueueAheadSh: 25 },
 		openOrders: [],
 		contractKind: "daily_low",
 		...overrides,
@@ -700,10 +701,10 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 		expect("contract_mode_mismatch" in METAR_LOCK_REASON_CLASSES).toBe(false);
 		expect("recool_cancel" in METAR_LOCK_REASON_CLASSES).toBe(false);
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
+			"sha256:3aa9e5f42881f28ac43ef3829dda9599e0528e3a79893bf35c68d024a90320d7",
 		);
-		expect(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST).toMatch(
-			/^sha256:[a-f0-9]{64}$/,
+		expect(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST).toBe(
+			"sha256:7c79d18e496a66c3c534b7f342fe60f2ac117cbea3257a536ae2cc184a0aa9da",
 		);
 		expect(METAR_LOCK_POST_TROUGH_PLANNER_DIGEST).not.toBe(
 			METAR_LOCK_PLANNER_DIGEST,
@@ -984,5 +985,85 @@ describe("MetarDailyLow schemas, split/join, reason classes, and digests", () =>
 			},
 		});
 		expect(mismatchTrace?.summary.activeReasonClass).toBe("failure");
+	});
+
+	it("enforces fail-closed bidQueueAheadSh validity and maker depth floor while preserving ABSENT_IS_OLD and resting orders", () => {
+		const absent = planMetarDailyLowOrders({
+			input: makeBaseInput({ yesBook: { bestBid: 0.91, bestAsk: 0.95 } }),
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+		});
+		expect(absent.status).toBe("ready");
+		expect(absent.reason).toBe("lock_quote_placed");
+		expect("bidQueueAheadSh" in absent.diagnostics).toBe(false);
+
+		for (const thin of [0, MIN_MAKER_BID_DEPTH_SHARES - 0.1]) {
+			const res = planMetarDailyLowOrders({
+				input: makeBaseInput({
+					yesBook: { bestBid: 0.91, bestAsk: 0.95, bidQueueAheadSh: thin },
+				}),
+				config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			});
+			expect(res.status).toBe("skipped");
+			expect(res.reason).toBe("below_min_order");
+			expect(res.diagnostics).toMatchObject({
+				detail: "thin_top_bid_depth",
+				targetSide: "YES",
+				shares: DEFAULT_METAR_DAILY_LOW_CONFIG.sizeShares,
+				bidQueueAheadSh: thin,
+				minBidDepthShares: MIN_MAKER_BID_DEPTH_SHARES,
+			});
+			expect(res.orders).toEqual([]);
+		}
+
+		const atFloor = planMetarDailyLowOrders({
+			input: makeBaseInput({
+				yesBook: {
+					bestBid: 0.91,
+					bestAsk: 0.95,
+					bidQueueAheadSh: MIN_MAKER_BID_DEPTH_SHARES,
+				},
+			}),
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+		});
+		expect(atFloor.status).toBe("ready");
+		expect(atFloor.reason).toBe("lock_quote_placed");
+		expect(atFloor.diagnostics.bidQueueAheadSh).toBe(
+			MIN_MAKER_BID_DEPTH_SHARES,
+		);
+
+		const resting = [
+			{
+				orderId: "ord-low-1",
+				tokenId: "yes-low-1",
+				side: "BUY" as const,
+				price: 0.91,
+				shares: 5,
+				placedAtMs: BASE_NOW_MS - 10_000,
+			},
+		];
+		for (const bad of [Number.NaN, -1]) {
+			const res = planMetarDailyLowOrders({
+				input: makeBaseInput({
+					yesBook: { bestBid: 0.91, bestAsk: 0.95, bidQueueAheadSh: bad },
+					openOrders: resting,
+				}),
+				config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+			});
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.diagnostics.detail).toBe("invalid_target_book");
+			expect(res.orders).toEqual([]);
+		}
+
+		const thinnedWithResting = planMetarDailyLowOrders({
+			input: makeBaseInput({
+				yesBook: { bestBid: 0.91, bestAsk: 0.95, bidQueueAheadSh: 5 },
+				openOrders: resting,
+			}),
+			config: DEFAULT_METAR_DAILY_LOW_CONFIG,
+		});
+		expect(thinnedWithResting.status).toBe("skipped");
+		expect(thinnedWithResting.reason).toBe("already_placed");
+		expect(thinnedWithResting.cancellations).toEqual([]);
 	});
 });

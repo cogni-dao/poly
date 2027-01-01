@@ -101,6 +101,21 @@ function pickBookUnavailableReason(
 }
 
 /**
+ * Pure mapper converting a WS BookTop snapshot to `MetarLockBookTop`.
+ * Returns `null` if `bestBidSize` is not a number so callers fail closed as
+ * `"malformed"` instead of omitting `bidQueueAheadSh`; preserves raw numbers
+ * (`NaN`, `Infinity`, `< 0`) so schema/planner validation fails closed.
+ */
+export function mapMetarLockBookTop(
+	bestBid: number,
+	bestAsk: number,
+	bestBidSize: unknown,
+): MetarLockBookTop | null {
+	if (typeof bestBidSize !== "number") return null;
+	return { bestBid, bestAsk, bidQueueAheadSh: bestBidSize };
+}
+
+/**
  * Pure per-side book fact builder preserving independent YES/NO freshness and
  * unavailable reasons so one token going one-sided never masks the opposite side.
  */
@@ -193,10 +208,26 @@ export function createMetarLockSources(args: {
 				if (tokenId !== init.yesTokenId && tokenId !== init.noTokenId) return;
 				const isYes = tokenId === init.yesTokenId;
 				if (read.status === "available") {
-					const book = {
-						bestBid: read.top.bestBid,
-						bestAsk: read.top.bestAsk,
-					};
+					const book = mapMetarLockBookTop(
+						read.top.bestBid,
+						read.top.bestAsk,
+						read.top.bestBidSize,
+					);
+					if (book === null) {
+						if (isYes) {
+							yesBookGen += 1;
+							yesBook = null;
+							yesBookAtMs = null;
+							yesBookUnavailableReason = "malformed";
+						} else {
+							noBookGen += 1;
+							noBook = null;
+							noBookAtMs = null;
+							noBookUnavailableReason = "malformed";
+						}
+						notify(read.top.receivedAtWallMs);
+						return;
+					}
 					if (isYes) {
 						yesBookGen += 1;
 						yesBook = book;
@@ -247,13 +278,21 @@ export function createMetarLockSources(args: {
 				const atMs = now();
 				let changed = false;
 				if (nextYes !== null && yesBookGen === startYesGen) {
-					yesBook = { bestBid: nextYes.bestBid, bestAsk: nextYes.bestAsk };
+					yesBook = {
+						bestBid: nextYes.bestBid,
+						bestAsk: nextYes.bestAsk,
+						bidQueueAheadSh: nextYes.bestBidShares,
+					};
 					yesBookAtMs = atMs;
 					yesBookUnavailableReason = null;
 					changed = true;
 				}
 				if (nextNo !== null && noBookGen === startNoGen) {
-					noBook = { bestBid: nextNo.bestBid, bestAsk: nextNo.bestAsk };
+					noBook = {
+						bestBid: nextNo.bestBid,
+						bestAsk: nextNo.bestAsk,
+						bidQueueAheadSh: nextNo.bestBidShares,
+					};
 					noBookAtMs = atMs;
 					noBookUnavailableReason = null;
 					changed = true;

@@ -23,7 +23,10 @@ import {
 	extractDayMetarObservations,
 	parseMetarBracketBounds,
 } from "@/adapters/server/market-data/metar-weather-parser";
-import { deriveMetarLockBookFacts } from "@/bootstrap/jobs/metar-lock-quote.job";
+import {
+	deriveMetarLockBookFacts,
+	mapMetarLockBookTop,
+} from "@/bootstrap/jobs/metar-lock-quote.job";
 import {
 	DEFAULT_METAR_DAILY_LOW_CONFIG,
 	DEFAULT_METAR_LOCK_CONFIG,
@@ -473,8 +476,37 @@ describe("createMetarLockRuntime", () => {
 		expect(speci.record.detail).toBe("speci_ignored");
 
 		expect(METAR_LOCK_PLANNER_DIGEST).toBe(
-			"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
+			"sha256:3aa9e5f42881f28ac43ef3829dda9599e0528e3a79893bf35c68d024a90320d7",
 		);
+	});
+
+	it("mapMetarLockBookTop preserves raw numbers and returns null on non-number bestBidSize", () => {
+		expect(mapMetarLockBookTop(0.9, 0.92, 0)).toEqual({
+			bestBid: 0.9,
+			bestAsk: 0.92,
+			bidQueueAheadSh: 0,
+		});
+		expect(mapMetarLockBookTop(0.9, 0.92, 25)).toEqual({
+			bestBid: 0.9,
+			bestAsk: 0.92,
+			bidQueueAheadSh: 25,
+		});
+		const nanBook = mapMetarLockBookTop(0.9, 0.92, Number.NaN);
+		expect(nanBook).not.toBeNull();
+		expect(Number.isNaN(nanBook?.bidQueueAheadSh)).toBe(true);
+		expect(mapMetarLockBookTop(0.9, 0.92, -1)).toEqual({
+			bestBid: 0.9,
+			bestAsk: 0.92,
+			bidQueueAheadSh: -1,
+		});
+		expect(mapMetarLockBookTop(0.9, 0.92, Number.POSITIVE_INFINITY)).toEqual({
+			bestBid: 0.9,
+			bestAsk: 0.92,
+			bidQueueAheadSh: Number.POSITIVE_INFINITY,
+		});
+		expect(mapMetarLockBookTop(0.9, 0.92, undefined)).toBeNull();
+		expect(mapMetarLockBookTop(0.9, 0.92, null)).toBeNull();
+		expect(mapMetarLockBookTop(0.9, 0.92, "25")).toBeNull();
 	});
 
 	it("deriveMetarLockBookFacts preserves per-side freshness and priority order when both sides are unavailable", () => {
@@ -1768,7 +1800,7 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 			yesBookObservedAtMs: morningNowMs - 1_000,
 			noBookObservedAtMs: morningNowMs - 1_000,
 			metarReceiptAtMs: morningNowMs - 2_000,
-			yesBook: { bestBid: 0.9, bestAsk: 0.94, bidQueueAheadSh: 5 },
+			yesBook: { bestBid: 0.9, bestAsk: 0.94, bidQueueAheadSh: 25 },
 			noBook: { bestBid: 0.05, bestAsk: 0.1 },
 			contractKind: "daily_low",
 		});
@@ -2063,11 +2095,11 @@ describe("algorithm-control-handler multi-family dispatch & diagnostic_cross gua
 				METAR_LOCK_POST_TROUGH_PLANNER_DIGEST,
 			);
 			expect(lowEmit?.planner_digest).toBe(
-				"sha256:b0f4341582908d550ba1775b59a57b98f22a9b45944b632277976cf50f82694e",
+				"sha256:7c79d18e496a66c3c534b7f342fe60f2ac117cbea3257a536ae2cc184a0aa9da",
 			);
 			expect(highEmit?.planner_digest).toBe(METAR_LOCK_PLANNER_DIGEST);
 			expect(highEmit?.planner_digest).toBe(
-				"sha256:46e12857479fb31bfd1639ae99d5ff317cb2b9c9b0c7c260bb96213e91d38bf5",
+				"sha256:3aa9e5f42881f28ac43ef3829dda9599e0528e3a79893bf35c68d024a90320d7",
 			);
 
 			expect(

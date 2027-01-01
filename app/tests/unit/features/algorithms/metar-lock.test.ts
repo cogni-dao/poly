@@ -32,6 +32,7 @@ import {
 	MetarLockConfigSchema,
 	type MetarLockInput,
 	MetarLockInputSchema,
+	MIN_MAKER_BID_DEPTH_SHARES,
 	planMetarLockOrders,
 	splitMetarLockInput,
 } from "@/features/algorithms/metar-lock";
@@ -88,7 +89,7 @@ function makeBaseInput(
 		bookObservedAtMs: BASE_NOW_MS - 2_000,
 		metarReceiptAtMs: BASE_NOW_MS - 5_000,
 		yesBook: { bestBid: 0.08, bestAsk: 0.1, bidQueueAheadSh: 25 },
-		noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: 20 },
+		noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: 25 },
 		openOrders: [],
 		...overrides,
 	};
@@ -453,12 +454,12 @@ describe("metar-lock FSM, safety bands, cancel-first, and tick parity", () => {
 			}).reason,
 		).toBe("stale_book_fact");
 
-		expect(
-			planMetarLockOrders({
-				input: makeBaseInput({ minOrderShares: 25 }),
-				config: DEFAULT_METAR_LOCK_CONFIG,
-			}).reason,
-		).toBe("below_min_order");
+		const belowMin = planMetarLockOrders({
+			input: makeBaseInput({ minOrderShares: 25 }),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(belowMin.reason).toBe("below_min_order");
+		expect(belowMin.diagnostics.detail).toBeUndefined();
 	});
 
 	it("preserves exact tick parity at scale=100 (0.01) and scale=1000 (0.001)", () => {
@@ -1168,5 +1169,98 @@ describe("metar-lock per-side book freshness and split/join parity (story.5073)"
 		expect(evalBase.lineage.input_snapshot_id).toBe(
 			evalShifted.lineage.input_snapshot_id,
 		);
+	});
+
+	it("(e) enforces fail-closed bidQueueAheadSh validity and maker depth floor while preserving ABSENT_IS_OLD, resting orders, and diagnostic_cross", () => {
+		const absent = planMetarLockOrders({
+			input: makeBaseInput({ noBook: { bestBid: 0.9, bestAsk: 0.92 } }),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(absent.status).toBe("ready");
+		expect(absent.reason).toBe("lock_quote_placed");
+		expect("bidQueueAheadSh" in absent.diagnostics).toBe(false);
+
+		for (const thin of [0, MIN_MAKER_BID_DEPTH_SHARES - 0.1]) {
+			const res = planMetarLockOrders({
+				input: makeBaseInput({
+					noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: thin },
+				}),
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			});
+			expect(res.status).toBe("skipped");
+			expect(res.reason).toBe("below_min_order");
+			expect(res.diagnostics).toMatchObject({
+				detail: "thin_top_bid_depth",
+				targetSide: "NO",
+				shares: DEFAULT_METAR_LOCK_CONFIG.sizeShares,
+				bidQueueAheadSh: thin,
+				minBidDepthShares: MIN_MAKER_BID_DEPTH_SHARES,
+			});
+			expect(res.orders).toEqual([]);
+		}
+
+		const atFloor = planMetarLockOrders({
+			input: makeBaseInput({
+				noBook: {
+					bestBid: 0.9,
+					bestAsk: 0.92,
+					bidQueueAheadSh: MIN_MAKER_BID_DEPTH_SHARES,
+				},
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(atFloor.status).toBe("ready");
+		expect(atFloor.reason).toBe("lock_quote_placed");
+		expect(atFloor.diagnostics.bidQueueAheadSh).toBe(
+			MIN_MAKER_BID_DEPTH_SHARES,
+		);
+
+		const resting = [
+			{
+				orderId: "ord-high-1",
+				tokenId: "no-token-1",
+				side: "BUY" as const,
+				price: 0.9,
+				shares: 20,
+				placedAtMs: BASE_NOW_MS - 10_000,
+			},
+		];
+		for (const bad of [Number.NaN, -1]) {
+			const res = planMetarLockOrders({
+				input: makeBaseInput({
+					noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: bad },
+					openOrders: resting,
+				}),
+				config: DEFAULT_METAR_LOCK_CONFIG,
+			});
+			expect(res.status).toBe("blocked");
+			expect(res.reason).toBe("invalid_input");
+			expect(res.diagnostics.detail).toBe("invalid_target_book");
+			expect(res.orders).toEqual([]);
+		}
+
+		const thinnedWithResting = planMetarLockOrders({
+			input: makeBaseInput({
+				noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: 5 },
+				openOrders: resting,
+			}),
+			config: DEFAULT_METAR_LOCK_CONFIG,
+		});
+		expect(thinnedWithResting.status).toBe("skipped");
+		expect(thinnedWithResting.reason).toBe("already_placed");
+		expect(thinnedWithResting.cancellations).toEqual([]);
+
+		const diagCross = planMetarLockOrders({
+			input: makeBaseInput({
+				noBook: { bestBid: 0.9, bestAsk: 0.92, bidQueueAheadSh: 1 },
+			}),
+			config: {
+				...DEFAULT_METAR_LOCK_CONFIG,
+				executionMode: "diagnostic_cross",
+			},
+		});
+		expect(diagCross.status).toBe("ready");
+		expect(diagCross.reason).toBe("lock_quote_placed");
+		expect(diagCross.diagnostics.bidQueueAheadSh).toBe(1);
 	});
 });
