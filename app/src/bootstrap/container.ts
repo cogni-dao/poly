@@ -4751,6 +4751,382 @@ function createContainer(): Container {
 				);
 			}
 		})();
+		// poly.macro-parity control runtime (story.5078, subtask.5026). Leader
+		// only, sibling to weather-parity and metar-lock; shares the unauth
+		// Kalshi 6-series macro feed across scanner and slots with isolated
+		// paper-only diagnostic_cross hard-block at boot and placeOrder fence.
+		void (async () => {
+			const current = () => epoch === _jobsEpoch;
+			try {
+				if (!current() || !env.DEPLOY_ENVIRONMENT) return;
+				const deployEnvironment = env.DEPLOY_ENVIRONMENT;
+				const revision = env.APP_BUILD_SHA ?? env.COGNI_REPO_SHA;
+				if (!revision) return;
+				const [
+					macroParityRuntimeModule,
+					macroParityJobModule,
+					macroParityScannerModule,
+					selectorsModule,
+					guardModule,
+					gammaModule,
+					paperModule,
+					contractsModule,
+					rewardsIncomeModule,
+				] = await Promise.all([
+					import("@/features/algorithms/macro-parity/runtime"),
+					import("@/bootstrap/jobs/macro-parity-quote.job"),
+					import("@/bootstrap/macro-parity-scanner"),
+					import("@/features/algorithms/selectors"),
+					import("@/features/assignment-guards"),
+					import("@/adapters/server/market-data/gamma-live-game"),
+					import("@/features/paper-accounts"),
+					import("@cogni/poly-node-contracts"),
+					import("@/bootstrap/assignment-rewards-income"),
+				]);
+				if (!current()) return;
+				const providerLog =
+					log as unknown as import("@cogni/poly-market-provider").LoggerPort;
+				const kalshiFeed =
+					macroParityScannerModule.getSharedKalshiMacroFeed(providerLog);
+				const scanner =
+					macroParityScannerModule.getMacroParityScannerService(providerLog);
+				const gamma = processSingleton(
+					GAMMA_LIVE_GAME_CLIENT_KEY,
+					() => new gammaModule.GammaLiveGameClient(),
+				);
+				const macroParityControl = asCaller(
+					"macro-parity-control-runtime",
+					macroParityRuntimeModule.startMacroParityControlRuntime,
+				)({
+					db: serviceDb,
+					readDb: getServiceReadDb(),
+					environment: deployEnvironment,
+					leaderEpoch: epoch,
+					buildSha: revision,
+					current,
+					leaderSession: () => _jobLeaderSession?.() ?? null,
+					ledger: orderLedger,
+					recoveryModes: async (account) => {
+						const venue = await executionVenueResolver(account).catch(
+							() => null,
+						);
+						return venue
+							? [venue, venue === "live" ? "paper" : "live"]
+							: ["live", "paper"];
+					},
+					readOpenOrdersForMode: (account, mode, exec) => {
+						if (mode === "live") {
+							return (async () =>
+								(
+									await (
+										await import("@/bootstrap/poly-venue-open-orders")
+									).readVenueOpenOrders(account)
+								).orders.map((o) => ({ orderId: o.orderId })))();
+						}
+						return exec.listOpenOrders ? exec.listOpenOrders() : null;
+					},
+					inferRealizedFillSource: (mode, receipt) => {
+						const fillSource = receipt.attributes?.realizedFillSource;
+						if (
+							fillSource === "clob_associated_trades" ||
+							fillSource === "paper_order_receipt"
+						) {
+							return fillSource;
+						}
+						return mode === "paper" && fillSource === undefined
+							? "paper_order_receipt"
+							: undefined;
+					},
+					supportsTradeLookup: (mode, exec) =>
+						mode === "live" &&
+						typeof exec.getOrderFillsFromTrades === "function",
+					supportsSimulatorLost: (mode) => mode === "paper",
+					executor: (account, venue) =>
+						polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+							account,
+							venue,
+						),
+					emit: (fields, message) => log.info(fields, message),
+					emitWarn: (fields, message) => log.warn(fields, message),
+					bootLane: async (control, helpers) => {
+						const parsedPolicy =
+							contractsModule.MacroParityControlPolicySchema.safeParse(
+								control.config,
+							);
+						if (!parsedPolicy.success) return undefined;
+						const policy = parsedPolicy.data;
+						if (policy.market.kind === "macro_parity_ranked_universe") {
+							const resolvedSelector =
+								selectorsModule.resolveMacroParityRankerVersion(
+									policy.market.version,
+								);
+							if (!resolvedSelector) {
+								return undefined;
+							}
+						}
+						const { billingAccountId } = control;
+						const laneVenue = await executionVenueResolver(
+							billingAccountId,
+						).catch(() => null);
+						if (!current() || !laneVenue) return undefined;
+						const isDiagnosticCross =
+							policy.config.executionMode === "diagnostic_cross";
+						if (
+							isDiagnosticCross &&
+							(deployEnvironment === "production" || laneVenue !== "paper")
+						) {
+							log.warn(
+								{
+									event: EVENT_NAMES.POLY_MACRO_PARITY_CONTROL,
+									billing_account_id: billingAccountId,
+									environment: deployEnvironment,
+									lane_venue: laneVenue,
+									revision: control.revision,
+									phase: "diagnostic_cross_refused",
+								},
+								"macro-parity diagnostic_cross refused outside non-production paper venue",
+							);
+							return undefined;
+						}
+						const allowDiagnosticCross =
+							isDiagnosticCross &&
+							deployEnvironment !== "production" &&
+							laneVenue === "paper";
+						const createdByUserId =
+							await paperModule.createPaperTenantUserResolver({
+								db: serviceDb as unknown as Parameters<
+									typeof paperModule.createPaperTenantUserResolver
+								>[0]["db"],
+								kind:
+									laneVenue === "live"
+										? paperModule.LIVE_CONNECTION_KIND
+										: "paper",
+							})(billingAccountId);
+						if (!current() || !createdByUserId) return undefined;
+						const sources = macroParityJobModule.createMacroParitySources({
+							logger: providerLog,
+							kalshiFeed,
+						});
+						let executor: Awaited<
+							ReturnType<
+								typeof polyTradeExecutorFactory.getPolyTradeExecutorForVenue
+							>
+						>;
+						try {
+							executor =
+								await polyTradeExecutorFactory.getPolyTradeExecutorForVenue(
+									billingAccountId,
+									laneVenue,
+								);
+						} catch (error) {
+							await sources.close().catch(() => {});
+							throw error;
+						}
+						if (!current()) {
+							await sources.close().catch(() => {});
+							return undefined;
+						}
+						const decisionWriter = processSingleton(
+							DECISION_BATCH_WRITER_KEY,
+							() =>
+								createDecisionBatchWriter({
+									flush: (rows) => orderLedger.writeDecisionBatch(rows),
+									logger: providerLog,
+								}),
+						);
+						_decisionWriter = decisionWriter;
+						const guardLimits = {
+							...policy.risk,
+							startMs: control.riskStart.getTime(),
+						};
+						const guard = guardModule.createAssignmentRiskGuard({
+							limits: guardLimits,
+							read: guardModule.createAssignmentRiskReader({
+								limits: guardLimits,
+								algorithmId: contractsModule.MACRO_PARITY_ALGORITHM_ID,
+								...rewardsIncomeModule.createAssignmentRewardsIncomeDeps({
+									getSql: () => getServiceReadDb().$client,
+									billingAccountId,
+									walletAddress: executor.funderAddress,
+									logger: providerLog,
+								}),
+								exposureWindows: (args) =>
+									orderLedger.readMakerAlgorithmExposureWindows
+										? orderLedger.readMakerAlgorithmExposureWindows({
+												billing_account_id: billingAccountId,
+												created_by_user_id: createdByUserId,
+												...args,
+											})
+										: orderLedger
+												.forTenant({
+													billing_account_id: billingAccountId,
+													created_by_user_id: createdByUserId,
+												})
+												.algorithmExposureWindows(args),
+								readMarks: (conditionIds) => gamma.readMarkets(conditionIds),
+							}),
+						});
+						const assignmentId = `macro-parity:${deployEnvironment}`;
+						const laneHandle = macroParityRuntimeModule.startMacroParityLane({
+							billingAccountId,
+							assignmentId,
+							policy,
+							guard,
+							isCurrent: () => current() && helpers.isEnabled(),
+							logger: providerLog,
+							onSlate: helpers.reportSlate,
+							getCandidates: async ({ version, held, liveSlots, limit }) => {
+								const out = await scanner.getCandidates({
+									version,
+									held,
+									liveSlots,
+									limit,
+								});
+								if (!out.ok) return null;
+								return {
+									selectorVersion: out.snapshot.selectorVersion,
+									scanComplete: out.snapshot.scanComplete,
+									warnings: out.snapshot.warnings,
+									pagesFetched: out.snapshot.pagesFetched,
+									eventsScanned: out.snapshot.eventsScanned,
+									candidates: out.snapshot.candidates.map((c) => ({
+										conditionId: c.item.conditionId,
+										rank: c.rank,
+										eventId: c.item.eventId,
+										eventSlug: c.item.eventSlug,
+										seriesTicker: c.seriesTicker,
+										kalshiEventTicker: c.kalshiEventTicker,
+										bracketLabel: c.item.bracketLabel,
+										bracket: {
+											op: c.parsedBracket.op,
+											lo10: c.parsedBracket.lo10,
+											hi10: c.parsedBracket.hi10,
+										},
+										yesTokenId: c.item.yesTokenId,
+										noTokenId: c.item.noTokenId,
+										tickSize: c.item.tickSize,
+										minOrderShares: c.item.minOrderShares,
+										feeDescriptor: c.feeDescriptor,
+										polyCloseUtcMs: c.item.polyCloseUtcMs,
+										kalshiCloseUtcMs: c.kalshiCloseUtcMs,
+										liquidityUsd: c.item.liquidityUsd,
+										spreadCents: c.item.spreadCents,
+										question: c.item.question,
+										umaDisputed: c.item.umaDisputed,
+										pendingReview: c.item.pendingReview,
+									})),
+								};
+							},
+							startSlot: async ({ candidate, getSlotCapacityUsd }) => {
+								const facts = sources.createFeed({
+									conditionId: candidate.conditionId,
+									eventId: candidate.eventId,
+									eventSlug: candidate.eventSlug,
+									bracketLabel: candidate.bracketLabel,
+									seriesTicker: candidate.seriesTicker,
+									kalshiEventTicker: candidate.kalshiEventTicker,
+									bracket: candidate.bracket,
+									yesTokenId: candidate.yesTokenId,
+									noTokenId: candidate.noTokenId,
+									polyCloseUtcMs: candidate.polyCloseUtcMs,
+									kalshiCloseUtcMs: candidate.kalshiCloseUtcMs,
+									umaDisputed: candidate.umaDisputed,
+									pendingReview: candidate.pendingReview,
+									initialTickSize: candidate.tickSize,
+									initialMinOrderShares: candidate.minOrderShares,
+									initialFeeDescriptor: candidate.feeDescriptor,
+								});
+								const cancelOrders = executor.cancelOrdersWithOutcome;
+								const readTrades = executor.getOrderFillsFromTrades;
+								const slotJob = macroParityJobModule.startMacroParityQuoteJob({
+									assignment: {
+										assignmentId,
+										billingAccountId,
+										createdByUserId,
+										conditionId: candidate.conditionId,
+										yesTokenId: candidate.yesTokenId,
+										noTokenId: candidate.noTokenId,
+										config: policy.config,
+									},
+									facts,
+									ledger: orderLedger,
+									decisionWriter,
+									slotCapacityUsd: getSlotCapacityUsd,
+									allowDiagnosticCross,
+									plannerDigest:
+										macroParityRuntimeModule.MACRO_PARITY_PLANNER_DIGEST,
+									venue: {
+										placeOrder: (intent, dispatchFence) => {
+											if (
+												!allowDiagnosticCross &&
+												(intent.attributes?.light_leg_take === true ||
+													intent.attributes?.placement === "market_fok")
+											) {
+												return Promise.reject(
+													new Error("macro_parity_diagnostic_cross_disallowed"),
+												);
+											}
+											return executor.placeIntent(
+												{
+													...intent,
+													attributes: {
+														...intent.attributes,
+														control_revision: control.revision,
+													},
+												},
+												() =>
+													current() &&
+													helpers.isEnabled() &&
+													(dispatchFence?.() ?? true),
+											);
+										},
+										cancelOrder: (orderId) =>
+											executor.cancelOrderWithOutcome(orderId),
+										...(cancelOrders
+											? {
+													cancelOrders: (orderIds) => cancelOrders(orderIds),
+												}
+											: {}),
+										getOrder: (orderId) => executor.getOrder(orderId),
+										...(readTrades
+											? {
+													getOrderFillsFromTrades: (orderId, query) =>
+														readTrades(orderId, query),
+												}
+											: {}),
+									},
+									executionMode: laneVenue,
+									implementationRevision: revision,
+									logger: providerLog,
+								});
+								return {
+									stop: (mode) => slotJob.stop(mode),
+								};
+							},
+						});
+						return {
+							activeConditionIds: () => laneHandle.activeConditionIds(),
+							hasInitialPollCompleted: () =>
+								laneHandle.hasInitialPollCompleted(),
+							stop: async (mode) => {
+								await laneHandle.stop(mode);
+								await sources.close();
+							},
+						};
+					},
+				});
+				_marketMakerQuoteStops.push(() => macroParityControl.stop("handover"));
+			} catch (err: unknown) {
+				log.error(
+					{
+						event: EVENT_NAMES.POLY_MACRO_PARITY_CONTROL,
+						phase: "boot_failed",
+						error_code: err instanceof Error ? err.name : "unknown",
+					},
+					"macro-parity control runtime boot failed — continuing without it",
+				);
+			}
+		})();
 		}); // ─── end startBackgroundJobs ─────────────────────────────────────────
 
 	// Stop everything startBackgroundJobs started, including the per-tenant

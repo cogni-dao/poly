@@ -846,4 +846,87 @@ describe("macro-parity planner & contract", () => {
 		expect(traceInvalid.summary.configAvailable).toBe(false);
 		expect(traceInvalid.exitMechanism).toBe("none");
 	});
+
+	it("caps post-only quotes and cancels stale orders via cross-book complement asks", () => {
+		// YES book shows 0.17 / 0.22 while NO book bids 0.82 -> effectiveYesAsk = min(0.22, 0.18) = 0.18.
+		// Stale YES bid at 0.18 would cross the NO bid complement and must cancel; new YES bid caps at 0.17.
+		const desyncedYes = planMacroParityOrders({
+			input: baseInput({
+				yesBook: { bestBid: 0.17, bestAsk: 0.22 },
+				noBook: { bestBid: 0.82, bestAsk: 0.85 },
+				openOrders: [
+					{
+						orderId: "stale-cross-yes",
+						tokenId: "yes-tok-1",
+						side: "BUY",
+						price: 0.18,
+						shares: 25,
+						placedAtMs: NOW - 10_000,
+					},
+				],
+			}),
+			config: makeConfig({ minEdgeCents: 2, cancelEdgeCents: 1 }),
+		});
+		expect(desyncedYes.status).toBe("ready");
+		expect(desyncedYes.orders[0]).toMatchObject({
+			outcome: "YES",
+			side: "BUY",
+			limitPrice: 0.17,
+		});
+		expect(desyncedYes.cancellations).toEqual([
+			{
+				orderId: "stale-cross-yes",
+				reason: "cancel_open_orders",
+				tokenId: "yes-tok-1",
+			},
+		]);
+
+		// Symmetric NO complement check: NO book shows 0.72 / 0.78 while YES book bids 0.27 -> effectiveNoAsk = 0.73.
+		const desyncedNo = planMacroParityOrders({
+			input: baseInput({
+				// conservative fairYesHigh = 0.29 -> fairNoLow = 0.71
+				referenceCurve: {
+					seriesTicker: "KXCPIYOY",
+					eventTicker: "KXCPIYOY-27JAN",
+					strikes: [
+						{ k10: 25, yesBid: 0.68, yesAsk: 0.72 },
+						{ k10: 26, yesBid: 0.43, yesAsk: 0.47 },
+					],
+					observedAtMs: NOW - 10_000,
+					receiptAtMs: NOW - 5_000,
+				},
+				yesBook: { bestBid: 0.3, bestAsk: 0.35 },
+				noBook: { bestBid: 0.68, bestAsk: 0.75 },
+				openOrders: [
+					{
+						orderId: "stale-cross-no",
+						tokenId: "no-tok-1",
+						side: "BUY",
+						price: 0.7,
+						shares: 25,
+						placedAtMs: NOW - 10_000,
+					},
+				],
+			}),
+			config: makeConfig({
+				allowYesEntry: false,
+				allowNoEntry: true,
+				minEdgeCents: 2,
+				cancelEdgeCents: 1,
+			}),
+		});
+		expect(desyncedNo.status).toBe("ready");
+		expect(desyncedNo.orders[0]).toMatchObject({
+			outcome: "NO",
+			side: "BUY",
+			limitPrice: 0.68,
+		});
+		expect(desyncedNo.cancellations).toEqual([
+			{
+				orderId: "stale-cross-no",
+				reason: "cancel_open_orders",
+				tokenId: "no-tok-1",
+			},
+		]);
+	});
 });

@@ -1037,6 +1037,13 @@
       "when": 1798751850344,
       "tag": "0148_weather_parity_lineage",
       "breakpoints": true
+    },
+    {
+      "idx": 149,
+      "version": "7",
+      "when": 1798776755904,
+      "tag": "0149_macro_parity_lineage",
+      "breakpoints": true
     }
   ]
 }

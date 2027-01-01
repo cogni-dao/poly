@@ -3,12 +3,40 @@
 
 /**
  * Module: `@features/algorithms/macro-parity/runtime`
- * Purpose: Runtime barrel for `poly.macro-parity` (Slice 1 exports only
- *   `MACRO_PARITY_PLANNER_DIGEST`; Slice 2 attaches the live feed and lane).
+ * Purpose: Runtime barrel for `poly.macro-parity`.
  * Side-effects: none
  * Links: https://poly.cognidao.org/knowledge/poly-algorithm-plugin-layout,
- *   work/items/story.5078
+ *   work/items/story.5078, work/items/subtask.5026
  * @public
  */
 
-export { MACRO_PARITY_PLANNER_DIGEST } from "./planner-digest";
+export {
+	MACRO_PARITY_HEARTBEAT_INTERVAL_MS,
+	type MacroParityBootHelpers,
+	type MacroParityControlRow,
+	type MacroParityControlRuntimeDeps,
+	type MacroParityControlRuntimeHandle,
+	type MacroParityControlSql,
+	type MacroParityLaneControlHandle,
+	type MacroParityLeaderReader,
+	type MacroParityStopExecutor,
+	startMacroParityControlRuntime,
+} from "./control-runtime";
+export {
+	type MacroParityCandidatesSnapshot,
+	type MacroParityLaneDeps,
+	type MacroParityLaneHandle,
+	type MacroParitySlotCandidate,
+	type MacroParitySlotHandle,
+	startMacroParityLane,
+} from "./lane";
+export {
+	createMacroParityRuntime,
+	MACRO_PARITY_PLANNER_DIGEST,
+	MACRO_PARITY_RUNTIME_ALGORITHM_ID,
+	type MacroParityAssignment,
+	type MacroParityFactsFeed,
+	type MacroParityMarketFacts,
+	type MacroParityRuntime,
+	type MacroParityRuntimeDeps,
+} from "./runtime";

@@ -184,7 +184,9 @@ export type LedgerCancelReason =
 	/** story.5073: orphan recovery cancelled an order whose market left the active metar-lock lane. */
 	| "metar_lock_orphan_swept"
 	/** story.5077: orphan recovery cancelled an order whose market left the active weather-parity lane. */
-	| "weather_parity_orphan_swept";
+	| "weather_parity_orphan_swept"
+	/** story.5078: orphan recovery cancelled an order whose market left the active macro-parity lane. */
+	| "macro_parity_orphan_swept";
 
 /**
  * Algorithm family whose quote session owns and cancels its own resting
@@ -196,11 +198,13 @@ export const SELF_MANAGED_QUOTE_ALGORITHM_ID = "poly.market-maker.two-sided";
 export const REWARDS_MAKER_QUOTE_ALGORITHM_ID = "poly.rewards-maker";
 export const METAR_LOCK_QUOTE_ALGORITHM_ID = "poly.metar-lock";
 export const WEATHER_PARITY_QUOTE_ALGORITHM_ID = "poly.weather-parity";
+export const MACRO_PARITY_QUOTE_ALGORITHM_ID = "poly.macro-parity";
 export const SELF_MANAGED_QUOTE_ALGORITHM_IDS = [
 	SELF_MANAGED_QUOTE_ALGORITHM_ID,
 	REWARDS_MAKER_QUOTE_ALGORITHM_ID,
 	METAR_LOCK_QUOTE_ALGORITHM_ID,
 	WEATHER_PARITY_QUOTE_ALGORITHM_ID,
+	MACRO_PARITY_QUOTE_ALGORITHM_ID,
 ] as const;
 export function isSelfManagedQuoteAlgorithmId(
 	id: string | null | undefined,
@@ -209,7 +213,8 @@ export function isSelfManagedQuoteAlgorithmId(
 		id === SELF_MANAGED_QUOTE_ALGORITHM_ID ||
 		id === REWARDS_MAKER_QUOTE_ALGORITHM_ID ||
 		id === METAR_LOCK_QUOTE_ALGORITHM_ID ||
-		id === WEATHER_PARITY_QUOTE_ALGORITHM_ID
+		id === WEATHER_PARITY_QUOTE_ALGORITHM_ID ||
+		id === MACRO_PARITY_QUOTE_ALGORITHM_ID
 	);
 }
 export const SELF_MANAGED_SWEEP_AFTER_MINUTES = 10;
@@ -231,6 +236,8 @@ export const ALLOWED_QUOTE_POSITION_BRANCHES = new Set([
 	"metar_lock_diagnostic_cross",
 	"weather_parity_maker",
 	"weather_parity_exit",
+	"macro_parity_maker",
+	"macro_parity_exit",
 ]);
 
 /**

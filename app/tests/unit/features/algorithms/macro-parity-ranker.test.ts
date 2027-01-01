@@ -151,6 +151,18 @@ describe("macro-parity-ranker bracket parser", () => {
 		expect(parseMacroBracketOp("2.35%")).toBeNull();
 		expect(parseMacroBracketOp("2.3% to 2.3%")).toBeNull();
 		expect(parseMacroBracketOp("2025-2026")).toBeNull();
+		// Non-empty unparseable bracketLabel must refuse fallback to question.
+		expect(
+			parseMacroBracketOp("Other", "Will CPI be 2.6% in January 2027?"),
+		).toBeNull();
+		expect(
+			parseMacroBracketOp("Unchanged", "Will CPI increase by 0.2%?"),
+		).toBeNull();
+		// Guard RANGE_TO_RE against year-dash-percent and >100% bounds.
+		expect(parseMacroBracketOp("2027 - 2.6%")).toBeNull();
+		expect(parseMacroBracketOp("1999 - 3.0%")).toBeNull();
+		expect(parseMacroBracketOp("101% - 102%")).toBeNull();
+		expect(parseMacroBracketOp("105.0% to 106.0%")).toBeNull();
 	});
 });
 

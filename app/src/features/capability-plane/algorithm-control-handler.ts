@@ -3,7 +3,9 @@
 
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared/constants";
 import {
+	MACRO_PARITY_ALGORITHM_ID,
 	MAKER_OBSERVATION_TTL_MS,
+	MacroParityControlPolicySchema,
 	MarketMakerControlPolicySchema,
 	METAR_LOCK_ALGORITHM_ID,
 	MetarLockControlPolicySchema,
@@ -20,6 +22,7 @@ import type { z } from "zod";
 import { ALGORITHM_DEFINITIONS, hashCanonical } from "@/features/algorithms";
 import {
 	METAR_WEATHER_RANKER_DAILY_LOW_VERSION,
+	resolveMacroParityRankerVersion,
 	resolveMarketRankerVersion,
 	resolveMetarWeatherRankerVersion,
 	resolveRewardsRankerVersion,
@@ -64,6 +67,9 @@ function parseControlPolicyForAlgorithm(algorithmId: string, config: unknown) {
 	}
 	if (algorithmId === WEATHER_PARITY_ALGORITHM_ID) {
 		return WeatherParityControlPolicySchema.safeParse(config);
+	}
+	if (algorithmId === MACRO_PARITY_ALGORITHM_ID) {
+		return MacroParityControlPolicySchema.safeParse(config);
 	}
 	return MarketMakerControlPolicySchema.safeParse(config);
 }
@@ -144,13 +150,13 @@ async function rejectDiagnosticCrossOutsidePaperNonProd(
 	tx: AlgorithmWriteTx,
 	accountId: string,
 	environment: string,
+	familyLabel = "metar-lock",
 ): Promise<AlgorithmWriteResult | null> {
 	if (environment === "production") {
 		return {
 			status: "invalid_input",
 			code: "diagnostic_cross_blocked_on_production",
-			message:
-				"metar-lock diagnostic_cross (TAKER — PAYS FEE) is hard-blocked on production; use maker_only",
+			message: `${familyLabel} diagnostic_cross (TAKER — PAYS FEE) is hard-blocked on production; use maker_only`,
 		};
 	}
 	const connectionRows = (await tx.execute(
@@ -165,8 +171,7 @@ async function rejectDiagnosticCrossOutsidePaperNonProd(
 		return {
 			status: "invalid_input",
 			code: "diagnostic_cross_requires_paper_venue",
-			message:
-				"metar-lock diagnostic_cross (TAKER — PAYS FEE) requires an active paper-only wallet connection",
+			message: `${familyLabel} diagnostic_cross (TAKER — PAYS FEE) requires an active paper-only wallet connection`,
 		};
 	}
 	return null;
@@ -231,7 +236,9 @@ export function mapMakerControlRow(
 					? `metar-lock:${row.environment}`
 					: row.algorithm_id === WEATHER_PARITY_ALGORITHM_ID
 						? `weather-parity:${row.environment}`
-						: `market-maker:${row.environment}`,
+						: row.algorithm_id === MACRO_PARITY_ALGORITHM_ID
+							? `macro-parity:${row.environment}`
+							: `market-maker:${row.environment}`,
 		algorithmId: row.algorithm_id,
 		codeVersion:
 			(
@@ -567,6 +574,27 @@ const applyAlgorithmCommand = async (
 				code: "config_invalid",
 				message: "Unknown weather-parity selector version",
 			};
+		if (
+			input.config.market.kind === "macro_parity_ranked_universe" &&
+			!resolveMacroParityRankerVersion(input.config.market.version)
+		)
+			return {
+				status: "conflict",
+				code: "config_invalid",
+				message: "Unknown macro-parity selector version",
+			};
+		if (
+			input.algorithm_id === MACRO_PARITY_ALGORITHM_ID &&
+			input.config.config.executionMode === "diagnostic_cross"
+		) {
+			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+				tx,
+				accountId,
+				environment,
+				"macro-parity",
+			);
+			if (rejected) return rejected;
+		}
 		if (input.algorithm_id === METAR_LOCK_ALGORITHM_ID) {
 			const pairingRejected = validateMetarLockSelectorModePairing(
 				input.config,
@@ -910,6 +938,23 @@ const applyAlgorithmCommand = async (
 				);
 				if (rejected) return rejected;
 			}
+		}
+	}
+	if (input.algorithm_id === MACRO_PARITY_ALGORITHM_ID) {
+		const macroPolicy = MacroParityControlPolicySchema.safeParse(
+			control.config,
+		);
+		if (
+			macroPolicy.success &&
+			macroPolicy.data.config.executionMode === "diagnostic_cross"
+		) {
+			const rejected = await rejectDiagnosticCrossOutsidePaperNonProd(
+				tx,
+				accountId,
+				environment,
+				"macro-parity",
+			);
+			if (rejected) return rejected;
 		}
 	}
 	if (control.stop_status === "STOPPING" && control.observation_fresh)

@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 import type {
+	MACRO_PARITY_ALGORITHM_ID,
 	MARKET_MAKER_ALGORITHM_ID,
+	MacroParityControlPolicy,
 	MarketMakerControlPolicy,
 	METAR_LOCK_ALGORITHM_ID,
 	MetarLockControlPolicy,
@@ -129,6 +131,13 @@ export type ApplyAlgorithmActionInput =
 	  }
 	| {
 			billing_account_id: string;
+			algorithm_id: typeof MACRO_PARITY_ALGORITHM_ID;
+			action: "enable" | "disable";
+			expected_revision: number;
+			idempotency_key: string;
+	  }
+	| {
+			billing_account_id: string;
 			algorithm_id: typeof MARKET_MAKER_ALGORITHM_ID;
 			action: "configure";
 			expected_revision: number;
@@ -161,6 +170,15 @@ export type ApplyAlgorithmActionInput =
 			expected_revision: number;
 			idempotency_key: string;
 			config: WeatherParityControlPolicy;
+			canary_start_ms?: number;
+	  }
+	| {
+			billing_account_id: string;
+			algorithm_id: typeof MACRO_PARITY_ALGORITHM_ID;
+			action: "configure";
+			expected_revision: number;
+			idempotency_key: string;
+			config: MacroParityControlPolicy;
 			canary_start_ms?: number;
 	  };
 

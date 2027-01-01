@@ -119,6 +119,7 @@ const SUPPORTED_DECISION_ALGORITHMS = [
 	"poly.rewards-maker",
 	"poly.metar-lock",
 	"poly.weather-parity",
+	"poly.macro-parity",
 ] as const;
 
 /**
@@ -660,7 +661,8 @@ export async function getActiveMarketTraceForAccount(
 		resolvedAlgorithmId === "poly.market-maker.two-sided" ||
 		resolvedAlgorithmId === "poly.rewards-maker" ||
 		resolvedAlgorithmId === "poly.metar-lock" ||
-		resolvedAlgorithmId === "poly.weather-parity";
+		resolvedAlgorithmId === "poly.weather-parity" ||
+		resolvedAlgorithmId === "poly.macro-parity";
 	if (canQueryDecisions) {
 		const decisions = rowsOf<DecisionRow>(
 			await tx.execute(

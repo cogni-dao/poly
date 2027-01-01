@@ -438,6 +438,12 @@ export const polyCopyTradeFills = pgTable(
 			.where(
 				sql`${table.algorithmId} = 'poly.weather-parity' AND (${table.status} IN ('pending', 'open', 'partial', 'error') OR (${table.status} = 'canceled' AND (${table.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))`,
 			),
+		// story.5078: indexed orphan recovery & ledger scan for macro-parity rows.
+		index("poly_copy_trade_fills_macro_parity_unresolved_idx")
+			.on(table.billingAccountId, table.mode)
+			.where(
+				sql`${table.algorithmId} = 'poly.macro-parity' AND (${table.status} IN ('pending', 'open', 'partial', 'error') OR (${table.status} = 'canceled' AND (${table.attributes}->'final_order_observation'->>'status') IS DISTINCT FROM 'canceled'))`,
+			),
 		// Executor-bug canary — Polymarket order ids are unique by construction, so
 		// two fills ever carrying the same `order_id` indicates the mirror path
 		// double-submitted. Partial index skips the (common) null rows.
@@ -609,7 +615,8 @@ export const polyCopyTradeFills = pgTable(
           'poly.late-settle',
           'poly.rewards-maker',
           'poly.metar-lock',
-          'poly.weather-parity'
+          'poly.weather-parity',
+          'poly.macro-parity'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND
@@ -771,7 +778,8 @@ export const polyCopyTradeDecisions = pgTable(
           'poly.late-settle',
           'poly.rewards-maker',
           'poly.metar-lock',
-          'poly.weather-parity'
+          'poly.weather-parity',
+          'poly.macro-parity'
         ) AND
         ${table.algorithmVersionId} ~ '^sha256:[a-f0-9]{64}$' AND
         ${table.configHash} ~ '^sha256:[a-f0-9]{64}$' AND

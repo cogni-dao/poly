@@ -101,7 +101,7 @@ describe("algorithm origin read model", () => {
     );
     expect(rendered).toContain("decoded_snapshots AS MATERIALIZED");
     expect(rendered).toContain(
-      "e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle', 'poly.rewards-maker', 'poly.metar-lock', 'poly.weather-parity')"
+      "e.algorithm_id NOT IN ('poly.market-maker.two-sided', 'poly.late-settle', 'poly.rewards-maker', 'poly.metar-lock', 'poly.weather-parity', 'poly.macro-parity')"
     );
     expect(rendered).toContain("distinct_target_now_keys");
     expect(rendered).toContain("now_fact.shares");
