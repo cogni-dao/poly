@@ -34,6 +34,10 @@ import {
 	WeatherParityInputSchema,
 	type WeatherParityLadderBracket,
 } from "@/features/algorithms/weather-parity";
+import {
+	normCdf,
+	normInv,
+} from "@/features/algorithms/weather-parity/planner/cdf-shift";
 import { WEATHER_PARITY_PLANNER_DIGEST } from "@/features/algorithms/weather-parity/runtime";
 
 const IMPLEMENTATION_REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -104,30 +108,26 @@ function makeBaseInput(
 }
 
 describe("weather-parity CDF shift parity and hygiene", () => {
-	it("matches continuous piecewise-linear + exponential-tail CDF math with +0.8F high and -0.4F low shifts", () => {
+	it("matches monotone Fritsch-Carlson Probit-PCHIP CDF math with +0.8F high and -0.4F low shifts", () => {
 		const brackets = makeStandardBrackets();
 		const cdf = buildKalshiCdf({ unit: "F", brackets, tailTauF: 1.5 });
 		expect(cdf).not.toBeNull();
 		if (cdf === null) return;
 
-		// Unshifted probabilities recover exact normalized bracket masses.
-		expect(probShifted(cdf, null, 69, 0)).toBeCloseTo(0.1, 10);
-		expect(probShifted(cdf, 70, 71, 0)).toBeCloseTo(0.25, 10);
-		expect(probShifted(cdf, 72, 73, 0)).toBeCloseTo(0.35, 10);
-		expect(probShifted(cdf, 74, 75, 0)).toBeCloseTo(0.2, 10);
-		expect(probShifted(cdf, 76, null, 0)).toBeCloseTo(0.1, 10);
+		// Unshifted probabilities recover normalized bracket masses.
+		expect(probShifted(cdf, null, 69, 0)).toBeCloseTo(0.1, 6);
+		expect(probShifted(cdf, 70, 71, 0)).toBeCloseTo(0.25, 6);
+		expect(probShifted(cdf, 72, 73, 0)).toBeCloseTo(0.35, 6);
+		expect(probShifted(cdf, 74, 75, 0)).toBeCloseTo(0.2, 6);
+		expect(probShifted(cdf, 76, null, 0)).toBeCloseTo(0.1, 6);
 
-		// Shifted daily_high (+0.8F): F(72.3) - F(70.3) = 0.49 - 0.20 = 0.29.
-		expect(probShifted(cdf, 70, 71, 0.8)).toBeCloseTo(0.29, 10);
-		// Upper tail check under +0.8F: F(76.3) = 1 - 0.1 * exp(-0.8 / 1.5).
-		const expectedUpper74_75 =
-			1 - 0.1 * Math.exp(-0.8 / 1.5) - (0.7 + (0.8 / 2) * 0.2);
-		expect(probShifted(cdf, 74, 75, 0.8)).toBeCloseTo(expectedUpper74_75, 10);
-
-		// Shifted daily_low (-0.4F): F(71.1) - F(69.1).
-		const expectedLow70_71 =
-			0.1 + (1.6 / 2) * 0.25 - 0.1 * Math.exp(-0.4 / 1.5);
-		expect(probShifted(cdf, 70, 71, -0.4)).toBeCloseTo(expectedLow70_71, 10);
+		// Probit-PCHIP shifts (smooth monotone curve vs flat-box linear 0.29).
+		const shiftedHigh70_71 = probShifted(cdf, 70, 71, 0.8);
+		expect(shiftedHigh70_71).toBeCloseTo(0.316681, 5);
+		const shiftedHigh74_75 = probShifted(cdf, 74, 75, 0.8);
+		expect(shiftedHigh74_75).toBeCloseTo(0.139073, 5);
+		const shiftedLow70_71 = probShifted(cdf, 70, 71, -0.4);
+		expect(shiftedLow70_71).toBeCloseTo(0.213599, 5);
 
 		// Total mass across disjoint brackets telescopes to 1 for any deltaF.
 		for (const deltaF of [-1.2, -0.4, 0, 0.8, 2.3]) {
@@ -141,14 +141,184 @@ describe("weather-parity CDF shift parity and hygiene", () => {
 		}
 
 		// Boundary continuity at knots.
-		expect(evalCdf(cdf, 69.5)).toBeCloseTo(0.1, 10);
-		expect(evalCdf(cdf, 75.5)).toBeCloseTo(0.9, 10);
+		expect(evalCdf(cdf, 69.5)).toBeCloseTo(0.1, 5);
+		expect(evalCdf(cdf, 75.5)).toBeCloseTo(0.9, 5);
 		expect(evalCdf(cdf, 10)).toBeGreaterThanOrEqual(0);
 		expect(evalCdf(cdf, 150)).toBeLessThanOrEqual(1);
 
 		// Probability clamps to [0.001, 0.999].
 		expect(probShifted(cdf, 70, 71, 50)).toBe(0.001);
 		expect(probShifted(cdf, null, 69, 50)).toBe(0.999);
+	});
+
+	it("preserves the KXHIGHMIA-27JAN01 modal peak without flat-box smearing", () => {
+		const miamiBrackets: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 69, mid: 0.005, halfSpread: 0.005 },
+			{ lo: 70, hi: 71, mid: 0.005, halfSpread: 0.005 },
+			{ lo: 72, hi: 73, mid: 0.095, halfSpread: 0.005 },
+			{ lo: 74, hi: 75, mid: 0.655, halfSpread: 0.005 },
+			{ lo: 76, hi: 77, mid: 0.225, halfSpread: 0.005 },
+			{ lo: 78, hi: null, mid: 0.015, halfSpread: 0.005 },
+		];
+		const cdf = buildKalshiCdf({ unit: "F", brackets: miamiBrackets });
+		expect(cdf).not.toBeNull();
+		if (cdf === null) return;
+
+		const peak = probShifted(cdf, 74, 75, 0.8);
+		const upper = probShifted(cdf, 76, 77, 0.8);
+		expect(peak).not.toBeNull();
+		expect(upper).not.toBeNull();
+		// Avoids box-smear (0.483) on 74-75 and fake edge (0.141) on 76-77.
+		expect(peak as number).toBeGreaterThanOrEqual(0.54);
+		expect(peak as number).toBeLessThanOrEqual(0.64);
+		expect(upper as number).toBeLessThan(0.09);
+	});
+
+	it("interpolates interior knots exactly, stays monotone in [0, 1] across unimodal/skewed/degenerate ladders, and guards non-finite inputs", () => {
+		const miamiBrackets: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 69, mid: 0.005, halfSpread: 0.005 },
+			{ lo: 70, hi: 71, mid: 0.005, halfSpread: 0.005 },
+			{ lo: 72, hi: 73, mid: 0.095, halfSpread: 0.005 },
+			{ lo: 74, hi: 75, mid: 0.655, halfSpread: 0.005 },
+			{ lo: 76, hi: 77, mid: 0.225, halfSpread: 0.005 },
+			{ lo: 78, hi: null, mid: 0.015, halfSpread: 0.005 },
+		];
+		const skewedBrackets: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 59, mid: 0.002, halfSpread: 0.01 },
+			{ lo: 60, hi: 61, mid: 0.008, halfSpread: 0.01 },
+			{ lo: 62, hi: 63, mid: 0.04, halfSpread: 0.01 },
+			{ lo: 64, hi: 65, mid: 0.15, halfSpread: 0.01 },
+			{ lo: 66, hi: 67, mid: 0.72, halfSpread: 0.01 },
+			{ lo: 68, hi: 69, mid: 0.075, halfSpread: 0.01 },
+			{ lo: 70, hi: null, mid: 0.005, halfSpread: 0.01 },
+		];
+		const degenerateOneBucket: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 69, mid: 0, halfSpread: 0.01 },
+			{ lo: 70, hi: 71, mid: 1, halfSpread: 0.01 },
+			{ lo: 72, hi: null, mid: 0, halfSpread: 0.01 },
+		];
+		const twoProbitKnots: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 69, mid: 0.2, halfSpread: 0.01 },
+			{ lo: 70, hi: 71, mid: 0.6, halfSpread: 0.01 },
+			{ lo: 72, hi: null, mid: 0.2, halfSpread: 0.01 },
+		];
+		const allTailMass: WeatherParityLadderBracket[] = [
+			{ lo: null, hi: 69, mid: 0.6, halfSpread: 0.01 },
+			{ lo: 70, hi: 71, mid: 0, halfSpread: 0.01 },
+			{ lo: 72, hi: null, mid: 0.4, halfSpread: 0.01 },
+		];
+
+		for (const ladder of [
+			makeStandardBrackets(),
+			miamiBrackets,
+			skewedBrackets,
+			degenerateOneBucket,
+			twoProbitKnots,
+			allTailMass,
+		]) {
+			const cdf = buildKalshiCdf({ unit: "F", brackets: ladder });
+			expect(cdf).not.toBeNull();
+			if (cdf === null) continue;
+
+			// Exact knot interpolation on every interior probit knot.
+			for (let i = 0; i < cdf.knotsX.length; i += 1) {
+				const fi = cdf.knotsF[i] as number;
+				if (fi <= 1e-4 || fi >= 1 - 1e-4) continue;
+				expect(
+					Math.abs(evalCdf(cdf, cdf.knotsX[i] as number) - fi),
+				).toBeLessThan(1e-5);
+			}
+
+			// Strict monotonicity & [0, 1] bounds across 200+ points from min-5 to max+5.
+			const xMin = (cdf.knotsX[0] as number) - 5;
+			const xMax = (cdf.knotsX[cdf.knotsX.length - 1] as number) + 5;
+			const steps = 240;
+			let prev = -1;
+			for (let s = 0; s <= steps; s += 1) {
+				const x = xMin + ((xMax - xMin) * s) / steps;
+				const fx = evalCdf(cdf, x);
+				expect(Number.isFinite(fx)).toBe(true);
+				expect(fx).toBeGreaterThanOrEqual(0);
+				expect(fx).toBeLessThanOrEqual(1);
+				expect(fx).toBeGreaterThanOrEqual(prev - 1e-12);
+				prev = fx;
+			}
+		}
+
+		// Confirm degenerate 1-bucket exercises the Gaussian fallback (probitX.length < 2).
+		const oneBucketCdf = buildKalshiCdf({
+			unit: "F",
+			brackets: degenerateOneBucket,
+		});
+		expect(oneBucketCdf?.probitX.length).toBeLessThan(2);
+
+		// Confirm 2-knot branch exercises n === 2.
+		const twoKnotCdf = buildKalshiCdf({
+			unit: "F",
+			brackets: twoProbitKnots,
+		});
+		expect(twoKnotCdf?.probitX.length).toBe(2);
+
+		// Confirm all-tail-mass fallback uses sigW = 1.0 when interior wSum = 0.
+		const tailCdf = buildKalshiCdf({ unit: "F", brackets: allTailMass });
+		expect(tailCdf?.sigG).toBe(1);
+
+		// Non-finite guards and extreme shifts.
+		const stdCdf = buildKalshiCdf({
+			unit: "F",
+			brackets: makeStandardBrackets(),
+		});
+		expect(stdCdf).not.toBeNull();
+		if (stdCdf === null) return;
+		expect(evalCdf(stdCdf, Number.NaN)).toBeNaN();
+		expect(evalCdf(stdCdf, Number.NEGATIVE_INFINITY)).toBe(0);
+		expect(evalCdf(stdCdf, Number.POSITIVE_INFINITY)).toBe(1);
+		expect(probShifted(stdCdf, 70, 71, Number.POSITIVE_INFINITY)).toBeNull();
+		expect(probShifted(stdCdf, 70, 71, Number.NEGATIVE_INFINITY)).toBeNull();
+		expect(probShifted(stdCdf, 70, 71, Number.NaN)).toBeNull();
+		expect(probShifted(stdCdf, Number.NEGATIVE_INFINITY, 71, 0)).toBeNull();
+		expect(probShifted(stdCdf, 70, Number.POSITIVE_INFINITY, 0)).toBeNull();
+
+		for (const deltaF of [-10, 0, 10]) {
+			const p = probShifted(stdCdf, 70, 71, deltaF);
+			expect(p).not.toBeNull();
+			expect(Number.isFinite(p)).toBe(true);
+			expect(p as number).toBeGreaterThanOrEqual(0.001);
+			expect(p as number).toBeLessThanOrEqual(0.999);
+		}
+
+		// ABSENT_IS_OLD: invalid tailTauF still returns null; valid tailTauF is unused.
+		for (const badTau of [0, -1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(
+				buildKalshiCdf({
+					unit: "F",
+					brackets: makeStandardBrackets(),
+					tailTauF: badTau,
+				}),
+			).toBeNull();
+		}
+		const altTauCdf = buildKalshiCdf({
+			unit: "F",
+			brackets: makeStandardBrackets(),
+			tailTauF: 5.0,
+		});
+		expect(altTauCdf).not.toBeNull();
+		if (altTauCdf !== null) {
+			for (const x of [60, 69.5, 72.3, 75.5, 85]) {
+				expect(evalCdf(altTauCdf, x)).toBe(evalCdf(stdCdf, x));
+			}
+		}
+
+		// normCdf(normInv(p)) round-trip accuracy < 1e-6.
+		for (const p of [1e-4, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1 - 1e-4]) {
+			expect(Math.abs(normCdf(normInv(p)) - p)).toBeLessThan(1e-6);
+		}
+		expect(normCdf(Number.NaN)).toBeNaN();
+		expect(normCdf(Number.NEGATIVE_INFINITY)).toBe(0);
+		expect(normCdf(Number.POSITIVE_INFINITY)).toBe(1);
+		expect(normInv(0)).toBe(Number.NEGATIVE_INFINITY);
+		expect(normInv(1)).toBe(Number.POSITIVE_INFINITY);
+		expect(normInv(Number.NaN)).toBeNaN();
 	});
 
 	it("normalizes non-unit rawSum inside [0.75, 1.35] and filters invalid mids before requiring >= 3 brackets", () => {
@@ -160,7 +330,7 @@ describe("weather-parity CDF shift parity and hygiene", () => {
 		expect(cdf).not.toBeNull();
 		expect(probShifted(cdf as NonNullable<typeof cdf>, 72, 73, 0)).toBeCloseTo(
 			0.35,
-			10,
+			6,
 		);
 
 		// With invalid mids filtered first, only 2 valid brackets remain -> null.
@@ -712,7 +882,7 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 		expect(expiredExit.cancellations).toHaveLength(1);
 
 		// Symmetric exit sells even when native fair < mid (no profit-only floor).
-		// pStar = 0.29 (daily_high +0.8F on 70-71), native YES mid = 0.40 -> SELL @ 0.40.
+		// pStar ≈ 0.3167 (daily_high +0.8F on 70-71), native YES mid = 0.40 -> SELL @ 0.40.
 		const symYesSell = planWeatherParityOrders({
 			input: makeBaseInput({
 				heldTokenId: "yes-tok-1",
@@ -742,8 +912,8 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 			},
 		]);
 
-		// Native NO exit uses p = 1 - pStar = 0.71 and noBook.
-		// noBook mid = 0.60, p - off = 0.70 -> SELL NO @ 0.70.
+		// Native NO exit uses p = 1 - pStar ≈ 0.6833 and noBook.
+		// noBook mid = 0.60, floor(p - off) = 0.67 -> SELL NO @ 0.67.
 		const symNoSell = planWeatherParityOrders({
 			input: makeBaseInput({
 				heldTokenId: "no-tok-1",
@@ -759,7 +929,7 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 			tokenId: "no-tok-1",
 			outcome: "NO",
 			side: "SELL",
-			limitPrice: 0.7,
+			limitPrice: 0.67,
 			shares: 10,
 			positionBranch: "exit_no",
 		});
@@ -790,8 +960,8 @@ describe("weather-parity tick parity (scale=100 & scale=1000) and state machine"
 	});
 
 	it("supports native NO entry, edge ranking, band refusal, and slot capacity sizing", () => {
-		// pStar = 0.29, hSpd = 0.01 -> kA = 0.30, NO fair = 0.70.
-		// NO book bid=0.58, ask=0.62 -> mid=0.60, limN=min(0.60, 0.59, 0.61)=0.59, edge=0.11 >= 0.05.
+		// pStar ≈ 0.3167, hSpd = 0.01 -> kA ≈ 0.3267, NO fair ≈ 0.6733.
+		// NO book bid=0.58, ask=0.62 -> mid=0.60, limN=min(0.60, 0.59, 0.61)=0.59, edge≈0.0833 >= 0.05.
 		const noEntry = planWeatherParityOrders({
 			input: makeBaseInput({
 				yesBook: { bestBid: 0.38, bestAsk: 0.42 },
@@ -1103,7 +1273,7 @@ describe("weather-parity contract, split/join, digest, trace, and naming", () =>
 
 	it("pins golden planner digest and complies with naming rules", () => {
 		expect(WEATHER_PARITY_PLANNER_DIGEST).toBe(
-			"sha256:5604a49efa96bf3dd5fe678fcc1a25048bc116df0ee1925d982b2ce0a539d99f",
+			"sha256:4c0b1695243b9a60fed6d936db7d91e80b2abc4336c208769785e95adb65980c",
 		);
 		const fileNames = [
 			...readdirSync(path.resolve("src/features/algorithms/weather-parity")),
