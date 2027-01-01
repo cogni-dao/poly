@@ -45,6 +45,7 @@ export const MACRO_PARITY_ALLOWED_SERIES = [
 	"KXCPICORE",
 	"KXCPICOREYOY",
 	"KXCPIYOY",
+	"KXPAYROLLS",
 	"KXPCECORE",
 	"KXU3",
 ] as const;
@@ -405,7 +406,30 @@ function isConfigValid(config: MacroParityConfig): boolean {
 	);
 }
 
+function isMultipleOf1000(v: number): boolean {
+	return Number.isFinite(v) && Number.isInteger(v) && Math.abs(v) % 1000 === 0;
+}
+
 function isBracketValid(bracket: MacroSurvivalBracketSpec): boolean {
+	if (bracket.unit === "jobs") {
+		if (!isMultipleOf1000(bracket.lo10)) return false;
+		switch (bracket.op) {
+			case "between":
+				return (
+					bracket.hi10 !== null &&
+					isMultipleOf1000(bracket.hi10) &&
+					bracket.hi10 > bracket.lo10
+				);
+			case "le":
+			case "lt":
+			case "ge":
+			case "gt":
+				return bracket.hi10 === null;
+			default:
+				return false;
+		}
+	}
+	if (bracket.unit !== undefined && bracket.unit !== "tenths") return false;
 	if (!Number.isInteger(bracket.lo10)) return false;
 	switch (bracket.op) {
 		case "eq":
@@ -457,6 +481,12 @@ function hasInvalidCoreInput(input: MacroParityInput): string | null {
 		return "unsupported_series";
 	}
 	if (!isBracketValid(input.bracket)) {
+		return "invalid_bracket_spec";
+	}
+	if (input.seriesTicker === "KXPAYROLLS" && input.bracket.unit !== "jobs") {
+		return "invalid_bracket_spec";
+	}
+	if (input.seriesTicker !== "KXPAYROLLS" && input.bracket.unit === "jobs") {
 		return "invalid_bracket_spec";
 	}
 	if (input.tickSize === null || tickScale(input.tickSize) === null) {

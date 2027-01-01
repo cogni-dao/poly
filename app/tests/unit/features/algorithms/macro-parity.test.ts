@@ -263,6 +263,257 @@ describe("macro-parity PAV survival curve", () => {
 			),
 		).toBeNull();
 	});
+
+	it("evaluates unit: 'jobs' brackets exactly without lo-1000 fallback and keeps omitted unit as 'tenths'", () => {
+		const jobsStrikes = [
+			{ k10: -25000, yesBid: 0.9, yesAsk: 0.94 },
+			{ k10: 0, yesBid: 0.78, yesAsk: 0.82 },
+			{ k10: 25000, yesBid: 0.58, yesAsk: 0.62 },
+			{ k10: 50000, yesBid: 0.38, yesAsk: 0.42 },
+			{ k10: 250000, yesBid: 0.08, yesAsk: 0.12 },
+		];
+		const curve = buildMacroSurvivalCurve(jobsStrikes, 2);
+		if (!curve) throw new Error("expected jobs survival curve");
+
+		const cases = [
+			{
+				br: {
+					op: "between" as const,
+					lo10: -25000,
+					hi10: 0,
+					unit: "jobs" as const,
+				},
+				expMid: 0.92 - 0.8,
+				expHs: 0.04,
+				expLow: 0.9 - 0.82,
+				expHigh: 0.94 - 0.78,
+			},
+			{
+				br: {
+					op: "between" as const,
+					lo10: 0,
+					hi10: 25000,
+					unit: "jobs" as const,
+				},
+				expMid: 0.8 - 0.6,
+				expHs: 0.04,
+				expLow: 0.78 - 0.62,
+				expHigh: 0.82 - 0.58,
+			},
+			{
+				br: {
+					op: "lt" as const,
+					lo10: 0,
+					hi10: null,
+					unit: "jobs" as const,
+				},
+				expMid: 1 - 0.8,
+				expHs: 0.02,
+				expLow: 1 - 0.82,
+				expHigh: 1 - 0.78,
+			},
+			{
+				br: {
+					op: "le" as const,
+					lo10: 0,
+					hi10: null,
+					unit: "jobs" as const,
+				},
+				expMid: 1 - 0.8,
+				expHs: 0.02,
+				expLow: 1 - 0.82,
+				expHigh: 1 - 0.78,
+			},
+			{
+				br: {
+					op: "ge" as const,
+					lo10: 250000,
+					hi10: null,
+					unit: "jobs" as const,
+				},
+				expMid: 0.1,
+				expHs: 0.02,
+				expLow: 0.08,
+				expHigh: 0.12,
+			},
+			{
+				br: {
+					op: "gt" as const,
+					lo10: 250000,
+					hi10: null,
+					unit: "jobs" as const,
+				},
+				expMid: 0.1,
+				expHs: 0.02,
+				expLow: 0.08,
+				expHigh: 0.12,
+			},
+		];
+
+		for (const tc of cases) {
+			const mid = evalBracketFromSurvival(
+				tc.br,
+				curve.sMid,
+				curve.hsMap,
+				curve.spdMap,
+			);
+			const cons = evalBracketConservative(
+				tc.br,
+				curve.sBid,
+				curve.sAsk,
+				curve.spdMap,
+			);
+			if (!mid || !cons) throw new Error(`expected jobs eval for ${tc.br.op}`);
+			expect(mid.p).toBeCloseTo(tc.expMid, 10);
+			expect(mid.hs).toBeCloseTo(tc.expHs, 10);
+			expect(cons.pLow).toBeCloseTo(tc.expLow, 10);
+			expect(cons.pHigh).toBeCloseTo(tc.expHigh, 10);
+		}
+
+		// Missing strike 55000 fails closed (zero +/-5k or +/-50k approximation).
+		expect(
+			evalBracketFromSurvival(
+				{ op: "between", lo10: 50000, hi10: 55000, unit: "jobs" },
+				curve.sMid,
+				curve.hsMap,
+				curve.spdMap,
+			),
+		).toBeNull();
+		expect(
+			evalBracketConservative(
+				{ op: "between", lo10: 50000, hi10: 55000, unit: "jobs" },
+				curve.sBid,
+				curve.sAsk,
+				curve.spdMap,
+			),
+		).toBeNull();
+
+		// eq and non-1000 multiples rejected for unit: "jobs".
+		expect(
+			evalBracketFromSurvival(
+				{ op: "eq", lo10: 25000, hi10: 25000, unit: "jobs" },
+				curve.sMid,
+				curve.hsMap,
+				curve.spdMap,
+			),
+		).toBeNull();
+		expect(
+			evalBracketConservative(
+				{ op: "between", lo10: 25500, hi10: 50000, unit: "jobs" },
+				curve.sBid,
+				curve.sAsk,
+				curve.spdMap,
+			),
+		).toBeNull();
+		expect(
+			evalBracketConservative(
+				{ op: "between", lo10: 50000, hi10: 25000, unit: "jobs" },
+				curve.sBid,
+				curve.sAsk,
+				curve.spdMap,
+			),
+		).toBeNull();
+
+		// Omitted unit stays ABSENT_IS_OLD = "tenths" (looks up lo10 - 1 = -1, not 0).
+		expect(
+			evalBracketFromSurvival(
+				{ op: "between", lo10: 0, hi10: 25000 },
+				curve.sMid,
+				curve.hsMap,
+				curve.spdMap,
+			),
+		).toBeNull();
+
+		// Planner tick parity at scale=100 and scale=1000 for KXPAYROLLS unit: "jobs".
+		const payrollInput = (tickSize: number, yesBid: number, yesAsk: number) =>
+			baseInput({
+				seriesTicker: "KXPAYROLLS",
+				eventId: "ev-nfp-2026-12",
+				eventSlug: "how-many-jobs-added-in-december-20270108",
+				bracketLabel: "0 to 25k",
+				bracket: { op: "between", lo10: 0, hi10: 25000, unit: "jobs" },
+				tickSize,
+				referenceCurve: {
+					seriesTicker: "KXPAYROLLS",
+					eventTicker: "KXPAYROLLS-26DEC",
+					strikes: jobsStrikes.map((s) => ({ ...s })),
+					observedAtMs: NOW - 10_000,
+					receiptAtMs: NOW - 5_000,
+				},
+				yesBook: { bestBid: yesBid, bestAsk: yesAsk },
+				noBook: { bestBid: 1 - yesAsk, bestAsk: 1 - yesBid },
+			});
+		// fairYesLow = 0.78 - 0.62 = 0.16, fairYesHigh = 0.82 - 0.58 = 0.24
+		const p100 = planMacroParityOrders({
+			input: payrollInput(0.01, 0.12, 0.14),
+			config: makeConfig(),
+		});
+		expect(p100).toMatchObject({
+			status: "ready",
+			reason: "entry_quote_placed",
+			orders: [{ outcome: "YES", side: "BUY", limitPrice: 0.12 }],
+		});
+		const p1000 = planMacroParityOrders({
+			input: payrollInput(0.001, 0.139, 0.14),
+			config: makeConfig(),
+		});
+		expect(p1000).toMatchObject({
+			status: "ready",
+			reason: "entry_quote_placed",
+			orders: [{ outcome: "YES", side: "BUY", limitPrice: 0.139 }],
+		});
+
+		// Rejects mismatched unit vs seriesTicker in planner.
+		expect(
+			planMacroParityOrders({
+				input: baseInput({
+					seriesTicker: "KXPAYROLLS",
+					bracket: { op: "between", lo10: 0, hi10: 25000 },
+					referenceCurve: {
+						seriesTicker: "KXPAYROLLS",
+						eventTicker: "KXPAYROLLS-26DEC",
+						strikes: jobsStrikes.map((s) => ({ ...s })),
+						observedAtMs: NOW - 10_000,
+						receiptAtMs: NOW - 5_000,
+					},
+				}),
+				config: makeConfig(),
+			}),
+		).toMatchObject({ status: "blocked", reason: "invalid_input" });
+		expect(
+			planMacroParityOrders({
+				input: baseInput({
+					bracket: { op: "between", lo10: 0, hi10: 25000, unit: "jobs" },
+				}),
+				config: makeConfig(),
+			}),
+		).toMatchObject({ status: "blocked", reason: "invalid_input" });
+
+		// Zod schema accepts valid jobs bracket and rejects eq / non-1000.
+		const validJobs = MacroParityInputSchema.parse(
+			payrollInput(0.01, 0.12, 0.14),
+		);
+		const splitJobs = splitMacroParityInput(validJobs);
+		expect(joinMacroParityInput(splitJobs.facts, splitJobs.runFacts)).toEqual(
+			validJobs,
+		);
+		expect(
+			MacroParityInputSchema.safeParse(
+				baseInput({
+					seriesTicker: "KXPAYROLLS",
+					bracket: { op: "eq", lo10: 25000, hi10: 25000, unit: "jobs" },
+				}),
+			).success,
+		).toBe(false);
+		expect(
+			MacroParityInputSchema.safeParse(
+				baseInput({
+					seriesTicker: "KXPAYROLLS",
+					bracket: { op: "between", lo10: 25500, hi10: 50000, unit: "jobs" },
+				}),
+			).success,
+		).toBe(false);
+	});
 });
 
 describe("macro-parity planner & contract", () => {

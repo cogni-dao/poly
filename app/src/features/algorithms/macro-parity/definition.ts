@@ -140,9 +140,48 @@ const MacroParityBracketSpecSchema = z
 		op: z.enum(["eq", "between", "le", "lt", "ge", "gt"]),
 		lo10: z.number().int(),
 		hi10: z.number().int().nullable(),
+		unit: z.enum(["tenths", "jobs"]).optional(),
 	})
 	.strict()
 	.superRefine((br, ctx) => {
+		if (br.unit === "jobs") {
+			if (br.op === "eq") {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["op"],
+					message: "jobs bracket does not support eq op",
+				});
+			}
+			if (!Number.isFinite(br.lo10) || Math.abs(br.lo10) % 1000 !== 0) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["lo10"],
+					message: "jobs bracket lo10 must be an integer multiple of 1000",
+				});
+			}
+			if (br.op === "between") {
+				if (
+					br.hi10 === null ||
+					!Number.isFinite(br.hi10) ||
+					Math.abs(br.hi10) % 1000 !== 0 ||
+					br.hi10 <= br.lo10
+				) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: ["hi10"],
+						message:
+							"jobs between bracket requires integer hi10 > lo10 in multiples of 1000",
+					});
+				}
+			} else if (br.hi10 !== null) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["hi10"],
+					message: "one-sided bracket requires hi10 === null",
+				});
+			}
+			return;
+		}
 		if (br.op === "eq" && br.hi10 !== br.lo10) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,

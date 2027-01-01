@@ -4,12 +4,13 @@
 /**
  * Module: `@adapters/server/market-data/kalshi-macro-feed`
  * Purpose: Unauthenticated public Kalshi REST v2 macro survival-curve poller
- *   for `poly.macro-parity`. Fetches strictly the 6 whitelisted BLS/BEA series
- *   (`KXCPIYOY`, `KXCPI`, `KXCPICOREYOY`, `KXCPICORE`, `KXPCECORE`, `KXU3`),
- *   enforces `>= 300ms` global request spacing, host-level `429 Retry-After`
- *   cooldowns, `<= 2 MiB` bounded response reads, Trap #16 dollar-string
- *   parsing (NEVER `/100`), and strict `greater` strike parsing to exact
- *   integer tenths `k10`.
+ *   for `poly.macro-parity`. Fetches strictly the 7 whitelisted BLS/BEA series
+ *   (`KXCPIYOY`, `KXCPI`, `KXCPICOREYOY`, `KXCPICORE`, `KXPAYROLLS`,
+ *   `KXPCECORE`, `KXU3`), enforces `>= 300ms` global request spacing, host-level
+ *   `429 Retry-After` cooldowns, `<= 2 MiB` bounded response reads, Trap #16
+ *   dollar-string parsing (NEVER `/100`), and strict `greater` strike parsing
+ *   (exact integer tenths `k10` for percent series, raw integer multiples of
+ *   `1000` for `KXPAYROLLS`).
  * Scope: Adapter I/O only. Do NOT use RSA-authenticated `KalshiAdapter`.
  *   Zero planner/selector/algorithm-family imports.
  * Side-effects: outbound HTTP GET to public `api.elections.kalshi.com`.
@@ -26,6 +27,7 @@ export const KALSHI_MACRO_ALLOWED_SERIES = [
 	"KXCPICORE",
 	"KXCPICOREYOY",
 	"KXCPIYOY",
+	"KXPAYROLLS",
 	"KXPCECORE",
 	"KXU3",
 ] as const;
@@ -201,12 +203,15 @@ export function parseKalshiDollarQuote(market: RawKalshiMacroMarket): {
 }
 
 /**
- * Strictly parses Kalshi `strike_type === "greater"` `floor_strike` values
- * into exact `0.1%` integer-tenths coordinates `k10`. Rejects all other
- * strike types and non-tenth values (e.g. `2.35`).
+ * Strictly parses Kalshi `strike_type === "greater"` `floor_strike` values:
+ * - Percent series (default): exact `0.1%` integer-tenths coordinates `k10`.
+ *   Rejects all other strike types and non-tenth values (e.g. `2.35`).
+ * - `KXPAYROLLS`: raw integer multiples of `1000` jobs (NEVER multiplied by `10`).
+ *   Rejects all other strike types and non-1000 values (e.g. `25500`, `25000.5`).
  */
 export function parseKalshiGreaterStrikeK10(
 	market: RawKalshiMacroMarket,
+	seriesTicker?: string,
 ): number | null {
 	if (typeof market.strike_type !== "string") return null;
 	if (market.strike_type.trim().toLowerCase() !== "greater") return null;
@@ -221,6 +226,12 @@ export function parseKalshiGreaterStrikeK10(
 		return null;
 	}
 	if (!Number.isFinite(floor)) return null;
+	if (seriesTicker?.trim().toUpperCase() === "KXPAYROLLS") {
+		if (!Number.isInteger(floor) || Math.abs(floor) % 1000 !== 0) {
+			return null;
+		}
+		return floor === 0 ? 0 : floor;
+	}
 	const scaled = floor * 10;
 	const rounded = Math.round(scaled);
 	if (!Number.isFinite(rounded) || Math.abs(scaled - rounded) > 1e-6) {
@@ -321,7 +332,7 @@ export function parseKalshiMacroEventsResponse(args: {
 
 		for (const market of rawMarkets) {
 			if (!market || typeof market !== "object") continue;
-			const k10 = parseKalshiGreaterStrikeK10(market);
+			const k10 = parseKalshiGreaterStrikeK10(market, normalizedSeries);
 			if (k10 === null) {
 				ignoredNonGreaterCount += 1;
 				continue;

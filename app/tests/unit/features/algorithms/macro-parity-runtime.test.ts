@@ -23,6 +23,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	classifyPolyMacroSeries,
 	createCachedClobFeeDescriptorReader,
+	createMacroParityScannerService,
 	createMacroParityUniverseSource,
 	parsePolyMacroEventYm,
 } from "@/bootstrap/macro-parity-scanner";
@@ -707,7 +708,7 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 		expect(queries[0]).toContain("poly.macro-parity");
 	});
 
-	it("enforces strict 6-series classification, non-ambiguous YM parsing, Gamma array guard, and cached CLOB fd reads", async () => {
+	it("enforces strict 7-series classification, anchored YM parsing, jobs-report tag, Gamma array guard, and cached CLOB fd reads", async () => {
 		expect(
 			classifyPolyMacroSeries({
 				eventSlug: "january-inflation-us-annual-2027",
@@ -732,6 +733,30 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 				eventTitle: "US Unemployment Rate January 2027",
 			}),
 		).toBe("KXU3");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "how-many-jobs-added-in-december-20270108",
+				eventTitle: "How many jobs added in December?",
+			}),
+		).toBe("KXPAYROLLS");
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "december-unemployment-rate-canada",
+				eventTitle: "Canada December Unemployment Rate",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "jolts-job-openings-november-2026",
+				eventTitle: "JOLTS Job Openings November 2026",
+			}),
+		).toBeNull();
+		expect(
+			classifyPolyMacroSeries({
+				eventSlug: "how-many-jobs-added-in-december-20270108",
+				eventTitle: "Unemployment vs jobs added",
+			}),
+		).toBeNull();
 		expect(
 			classifyPolyMacroSeries({
 				eventSlug: "us-gdp-q1-2027",
@@ -763,6 +788,52 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 				eventTitle: "January 2027 vs February 2027 CPI",
 			}),
 		).toBeNull();
+		// 8-digit release suffix -20270108 never parses as year 2027; endDate fallback resolves 2026-12.
+		expect(
+			parsePolyMacroEventYm({
+				eventSlug: "how-many-jobs-added-in-december-20270108",
+				eventTitle: "How many jobs added in December?",
+				endDate: "2027-01-09T04:59:00Z",
+			}),
+		).toBe("2026-12");
+		// Explicit 4-digit year always wins over endDate.
+		expect(
+			parsePolyMacroEventYm({
+				eventSlug: "how-many-jobs-added-in-december-2026",
+				eventTitle: "How many jobs added in December?",
+				endDate: "2028-01-09T04:59:00Z",
+			}),
+		).toBe("2026-12");
+		// Numeric non-year suffix -321 falls back to endDate year.
+		expect(
+			parsePolyMacroEventYm({
+				eventSlug: "how-many-jobs-added-in-january-321",
+				eventTitle: "How many jobs added in January?",
+				endDate: "2025-02-07T04:59:00Z",
+			}),
+		).toBe("2025-01");
+		// Bare December without year falls back to previous year when endDate is January.
+		expect(
+			parsePolyMacroEventYm({
+				eventSlug: "how-many-jobs-added-in-december",
+				eventTitle: "How many jobs added in December?",
+				endDate: "2026-01-09T04:59:00Z",
+			}),
+		).toBe("2025-12");
+
+		// DEFAULT_TAG_SLUGS includes both "economy" and "jobs-report".
+		const seenUrls: string[] = [];
+		const tagSource = createMacroParityUniverseSource({
+			pageSize: 50,
+			fetchFn: vi.fn(async (url) => {
+				seenUrls.push(String(url));
+				return new Response(JSON.stringify([]), { status: 200 });
+			}),
+		});
+		const emptyOk = await tagSource.read();
+		expect(emptyOk.scanComplete).toBe(true);
+		expect(seenUrls.some((u) => u.includes("tag_slug=economy"))).toBe(true);
+		expect(seenUrls.some((u) => u.includes("tag_slug=jobs-report"))).toBe(true);
 
 		// Gamma non-array response fails closed (scanComplete: false).
 		const source = createMacroParityUniverseSource({
@@ -800,5 +871,112 @@ describe("macro-parity lane, control-runtime, and scanner hygiene", () => {
 		expect(await feeReader.read(COND_ID)).toEqual({ r: 0.01, e: 1, to: true });
 		expect(calls).toBe(1);
 		expect(await feeReader.read(`0x${"d".repeat(64)}`)).toBeNull();
+	});
+
+	it("emits parsedBracket.unit === 'jobs' for KXPAYROLLS through universe source and scanner service", async () => {
+		const payrollCond = `0x${"e".repeat(64)}`;
+		const source = createMacroParityUniverseSource({
+			pageSize: 50,
+			now: () => NOW,
+			fetchFn: vi.fn(async (url) => {
+				if (String(url).includes("tag_slug=jobs-report")) {
+					return new Response(
+						JSON.stringify([
+							{
+								id: "ev-nfp",
+								slug: "how-many-jobs-added-in-december-20270108",
+								title: "How many jobs added in December?",
+								endDate: "2027-01-09T04:59:00Z",
+								markets: [
+									{
+										conditionId: payrollCond,
+										groupItemTitle: "0 to 25k",
+										question: "Will 0 to 25k jobs be added in December?",
+										clobTokenIds: JSON.stringify(["yes-nfp", "no-nfp"]),
+										orderPriceMinTickSize: 0.01,
+										orderMinSize: 5,
+										closed: false,
+										acceptingOrders: true,
+										bestBid: 0.12,
+										bestAsk: 0.14,
+										liquidityNum: 10_000,
+										endDate: "2027-01-09T04:59:00Z",
+									},
+								],
+							},
+							{
+								id: "ev-ca",
+								slug: "december-unemployment-rate-canada",
+								title: "Canada December Unemployment Rate",
+								markets: [],
+							},
+							{
+								id: "ev-jolts",
+								slug: "jolts-job-openings-november-2026",
+								title: "JOLTS Job Openings November 2026",
+								markets: [],
+							},
+						]),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify([]), { status: 200 });
+			}),
+		});
+		const kalshiClose = Date.parse("2027-01-08T13:29:00Z");
+		const scanner = createMacroParityScannerService({
+			source,
+			now: () => NOW,
+			feeReader: { read: async () => ({ r: 0, e: 1, to: false }) },
+			kalshiFeed: {
+				subscribe: () => ({
+					seriesTicker: null,
+					eventTicker: "",
+					current: () => null,
+					stop: () => {},
+				}),
+				refreshSeries: async () =>
+					new Map([
+						[
+							"KXPAYROLLS|2026-12",
+							{
+								seriesTicker: "KXPAYROLLS",
+								eventTicker: "KXPAYROLLS-26DEC",
+								ym: "2026-12",
+								pairKey: "KXPAYROLLS|2026-12",
+								kalshiCloseUtcMs: kalshiClose,
+								strikes: [
+									{ k10: 0, yesBid: 0.78, yesAsk: 0.82 },
+									{ k10: 25000, yesBid: 0.58, yesAsk: 0.62 },
+								],
+								observedAtMs: NOW - 1_000,
+								receiptAtMs: NOW - 1_000,
+							},
+						],
+					]),
+				getCachedEventsByPairKey: () => new Map(),
+				close: () => {},
+			},
+		});
+		const res = await scanner.getCandidates({
+			held: [],
+			liveSlots: 4,
+			limit: 10,
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.snapshot.candidates).toHaveLength(1);
+		expect(res.snapshot.candidates[0]).toMatchObject({
+			seriesTicker: "KXPAYROLLS",
+			kalshiEventTicker: "KXPAYROLLS-26DEC",
+			parsedBracket: {
+				op: "between",
+				lo10: 0,
+				hi10: 25000,
+				unit: "jobs",
+				neededK10: [0, 25000],
+			},
+			item: { ym: "2026-12", pairKey: "KXPAYROLLS|2026-12" },
+		});
 	});
 });

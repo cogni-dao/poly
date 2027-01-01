@@ -5,11 +5,12 @@
  * Module: `@features/algorithms/selectors/macro-parity-ranker/rules/rank-us-macro-parity`
  * Purpose: Pure, deterministic selector (`macro-parity-ranker/v1`) ordering
  *   complete Polymarket US macro bracket snapshots for `poly.macro-parity`.
- *   Admits strictly the 6 verified BLS/BEA series (`KXCPIYOY`, `KXCPI`,
- *   `KXCPICOREYOY`, `KXCPICORE`, `KXPCECORE`, `KXU3`) with exact `0.1%`
- *   integer-tenths brackets; hard-rejects `KXGDP`/GDP, `KXFED`/FOMC,
- *   ethics-banned keywords, unparseable brackets, and `closeDeltaHours`
- *   exceeding `maxCloseDeltaHours` (default `48h`).
+ *   Admits strictly the 7 verified BLS/BEA series (`KXCPIYOY`, `KXCPI`,
+ *   `KXCPICOREYOY`, `KXCPICORE`, `KXPAYROLLS`, `KXPCECORE`, `KXU3`) with exact
+ *   `0.1%` integer-tenths brackets for percent series and exact integer-1000
+ *   jobs brackets for `KXPAYROLLS`; hard-rejects `KXGDP`/GDP, `KXFED`/FOMC,
+ *   foreign/non-NFP topics, ethics-banned keywords, unparseable brackets, and
+ *   `closeDeltaHours` exceeding `maxCloseDeltaHours` (default `48h`).
  * Scope: Pure. Zero I/O, zero imports, zero clocks, zero randomness.
  * Invariants:
  *   - DETERMINISTIC — identical input yields identical output bytes in any
@@ -29,13 +30,14 @@
 
 export const MACRO_PARITY_RANKER_VERSION = "macro-parity-ranker/v1";
 
-/** Sorted allowlist of the 6 verified BLS/BEA US macro series. */
+/** Sorted allowlist of the 7 verified BLS/BEA US macro series. */
 export const DEFAULT_MACRO_PARITY_ALLOWED_SERIES: readonly string[] =
 	Object.freeze([
 		"KXCPI",
 		"KXCPICORE",
 		"KXCPICOREYOY",
 		"KXCPIYOY",
+		"KXPAYROLLS",
 		"KXPCECORE",
 		"KXU3",
 	]);
@@ -51,6 +53,7 @@ export interface ParsedMacroBracket {
 	readonly lo10: number;
 	readonly hi10: number | null;
 	readonly neededK10: readonly number[];
+	readonly unit?: "tenths" | "jobs" | undefined;
 }
 
 export type MacroParityExclusionReason =
@@ -158,6 +161,11 @@ const EPS = 1e-9;
 
 const BLOCKED_MACRO_TOPIC_RE = /\b(?:kxgdp|gdp|kxfed|fed|fomc)\b/i;
 
+const FOREIGN_OR_NON_NFP_TOPIC_RE =
+	/\b(?:canada|canadian|uk|u\.k\.|britain|british|euro|eurozone|china|chinese|japan|japanese|australia|australian|jolts|recession|trump)\b/i;
+
+const PAYROLLS_UNEMPLOYMENT_RE = /\bunemployment\b/i;
+
 const ETHICS_BANNED_RE =
 	/\b(?:war|military|strike|ceasefire|invasion|assassination|death|terrorism|nuclear|blockade|airspace|khamenei|conflict)\b|(?:regime[\s_-]+fall|regime[\s_-]+change|putin[\s_-]+out|xi[\s_-]+jinping)/i;
 
@@ -185,6 +193,46 @@ const GT_RE =
 const EQ_EXACT_RE = /^(?:exactly\s+|=\s*)?(-?\d+(?:\.\d+)?)\s*%$/i;
 const EQ_DEC_RE = /decrease\s+by\s+(\d+(?:\.\d+)?)\s*%/i;
 const EQ_INC_RE = /(?:increase\s+by|be)\s+(-?\d+(?:\.\d+)?)\s*%/i;
+
+// Strict KXPAYROLLS jobs-value token: explicit "k" suffix, bare >=4-digit
+// integer, or exact 0. Rejects ambiguous 1..3-digit non-zero numbers like
+// "100-125" and rejects percent-suffixed tokens.
+const JOBS_NUM_SRC =
+	"(?:[+-]?\\d+(?:\\.\\d+)?\\s*k|[-+]?\\d{4,}|[+-]?0)(?!\\d|\\.\\d|\\s*%|[a-z])";
+const JOBS_RANGE_BETWEEN_RE = new RegExp(
+	`\\bbetween\\s+\\(?(${JOBS_NUM_SRC})\\)?\\s+and\\s+\\(?(${JOBS_NUM_SRC})\\)?(?:\\s|$|[?.!,])`,
+	"i",
+);
+const JOBS_RANGE_TO_RE = new RegExp(
+	`(?:^|\\s)\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:to|\\s-\\s|-)\\s*\\(?(${JOBS_NUM_SRC})\\)?(?:\\s|$|[?.!,])`,
+	"i",
+);
+const JOBS_LE_SYM_RE = new RegExp(`(?:<=|≤)\\s*\\(?(${JOBS_NUM_SRC})\\)?`, "i");
+const JOBS_LE_WORD_RE = new RegExp(
+	`\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or less|or lower|or below|or fewer)`,
+	"i",
+);
+const JOBS_LE_MOST_RE = new RegExp(
+	`\\bat most\\s+\\(?(${JOBS_NUM_SRC})\\)?`,
+	"i",
+);
+const JOBS_LT_RE = new RegExp(
+	`(?:<|\\bless than\\b|\\bbelow\\b|\\bunder\\b|\\blower than\\b)\\s*\\(?(${JOBS_NUM_SRC})\\)?`,
+	"i",
+);
+const JOBS_GE_SYM_RE = new RegExp(`(?:>=|≥)\\s*\\(?(${JOBS_NUM_SRC})\\)?`, "i");
+const JOBS_GE_WORD_RE = new RegExp(
+	`\\(?(${JOBS_NUM_SRC})\\)?\\s*(?:or more|or higher|or above|\\+)`,
+	"i",
+);
+const JOBS_GE_LEAST_RE = new RegExp(
+	`\\bat least\\s+\\(?(${JOBS_NUM_SRC})\\)?`,
+	"i",
+);
+const JOBS_GT_RE = new RegExp(
+	`(?:>|\\bmore than\\b|\\babove\\b|\\bover\\b|\\bhigher than\\b|\\bgreater than\\b)\\s*\\(?(${JOBS_NUM_SRC})\\)?`,
+	"i",
+);
 
 function compareStrings(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
@@ -336,19 +384,113 @@ function parseSingleBracketText(raw: string): ParsedMacroBracket | null {
 	return null;
 }
 
+function toExactJobs(raw: string): number | null {
+	const cleaned = raw.trim().toLowerCase().replace(/\s+/g, "");
+	let value: number;
+	if (cleaned.endsWith("k")) {
+		const numStr = cleaned.slice(0, -1);
+		if (!/^[+-]?\d+(?:\.\d+)?$/.test(numStr)) return null;
+		const num = Number(numStr);
+		if (!Number.isFinite(num)) return null;
+		const scaled = num * 1000;
+		const rounded = Math.round(scaled);
+		if (!Number.isFinite(rounded) || Math.abs(scaled - rounded) > 1e-6) {
+			return null;
+		}
+		value = rounded;
+	} else {
+		if (!/^[+-]?(?:0|\d{4,})$/.test(cleaned)) return null;
+		value = Number(cleaned);
+	}
+	if (!Number.isFinite(value) || !Number.isInteger(value)) return null;
+	if (Math.abs(value) % 1000 !== 0) return null;
+	return value === 0 ? 0 : value;
+}
+
 /**
- * Parses a Polymarket US macro bracket label/question into exact `0.1%`
- * integer-tenths coordinates matching Kalshi's `S(k10) = P(val > k10/10)`
- * survival grid. Refuses non-tenth values (e.g. `2.35%`) as `null`.
+ * Strictly parses a `KXPAYROLLS` bracket label into exact integer-1000 jobs
+ * coordinates (`unit: "jobs"`). Rejects `op === "eq"`, ambiguous bare numbers
+ * (e.g. `"100-125"`), non-1000 multiples, and `hi <= lo`.
+ */
+function parseJobsBracket(raw: string): ParsedMacroBracket | null {
+	const text = cleanBracketText(raw.replace(/,/g, ""));
+	if (!text) return null;
+
+	const rangeMatch =
+		JOBS_RANGE_BETWEEN_RE.exec(text) ?? JOBS_RANGE_TO_RE.exec(text);
+	if (rangeMatch?.[1] !== undefined && rangeMatch?.[2] !== undefined) {
+		const lo = toExactJobs(rangeMatch[1]);
+		const hi = toExactJobs(rangeMatch[2]);
+		if (lo === null || hi === null || !(hi > lo)) return null;
+		return {
+			op: "between",
+			lo10: lo,
+			hi10: hi,
+			unit: "jobs",
+			neededK10: [lo, hi],
+		};
+	}
+
+	const leMatch =
+		JOBS_LE_SYM_RE.exec(text) ??
+		JOBS_LE_WORD_RE.exec(text) ??
+		JOBS_LE_MOST_RE.exec(text);
+	if (leMatch?.[1] !== undefined) {
+		const a = toExactJobs(leMatch[1]);
+		return a === null
+			? null
+			: { op: "le", lo10: a, hi10: null, unit: "jobs", neededK10: [a] };
+	}
+
+	const ltMatch = JOBS_LT_RE.exec(text);
+	if (ltMatch?.[1] !== undefined) {
+		const a = toExactJobs(ltMatch[1]);
+		return a === null
+			? null
+			: { op: "lt", lo10: a, hi10: null, unit: "jobs", neededK10: [a] };
+	}
+
+	const geMatch =
+		JOBS_GE_SYM_RE.exec(text) ??
+		JOBS_GE_WORD_RE.exec(text) ??
+		JOBS_GE_LEAST_RE.exec(text);
+	if (geMatch?.[1] !== undefined) {
+		const a = toExactJobs(geMatch[1]);
+		return a === null
+			? null
+			: { op: "ge", lo10: a, hi10: null, unit: "jobs", neededK10: [a] };
+	}
+
+	const gtMatch = JOBS_GT_RE.exec(text);
+	if (gtMatch?.[1] !== undefined) {
+		const a = toExactJobs(gtMatch[1]);
+		return a === null
+			? null
+			: { op: "gt", lo10: a, hi10: null, unit: "jobs", neededK10: [a] };
+	}
+
+	return null;
+}
+
+/**
+ * Parses a Polymarket US macro bracket label/question into exact survival-grid
+ * coordinates:
+ * - Percent series (default): `0.1%` integer-tenths matching `S(k10) = P(val > k10/10)`.
+ * - `KXPAYROLLS`: exact integer-1000 jobs coordinates (`unit: "jobs"`, no `eq`,
+ *   requires explicit `"k"` suffix, bare >=4-digit integer, or `0`).
+ * Refuses non-tenth / non-1000 values and unparseable labels as `null`.
  */
 export function parseMacroBracketOp(
 	bracketLabel: string,
 	question?: string | null,
+	seriesTicker?: string | null,
 ): ParsedMacroBracket | null {
+	const isJobs = seriesTicker?.trim().toUpperCase() === "KXPAYROLLS";
+	const parser = isJobs ? parseJobsBracket : parseSingleBracketText;
 	if (bracketLabel.trim().length > 0) {
-		return parseSingleBracketText(bracketLabel);
+		return parser(bracketLabel);
 	}
-	return question ? parseSingleBracketText(question) : null;
+	return question ? parser(question) : null;
 }
 
 /** Returns true when text triggers any Poly ethics-ban keyword or phrase. */
@@ -484,6 +626,7 @@ export function rankUsMacroParityMarkets(
 		const parsedBracket = parseMacroBracketOp(
 			candidate.bracketLabel,
 			candidate.question,
+			seriesTicker,
 		);
 		const rawDeltaHrs =
 			Number.isFinite(candidate.polyCloseUtcMs) &&
@@ -545,7 +688,10 @@ export function rankUsMacroParityMarkets(
 			].join(" ");
 			if (
 				blockedSet.has(seriesTicker) ||
-				BLOCKED_MACRO_TOPIC_RE.test(topicText)
+				BLOCKED_MACRO_TOPIC_RE.test(topicText) ||
+				FOREIGN_OR_NON_NFP_TOPIC_RE.test(topicText) ||
+				(seriesTicker === "KXPAYROLLS" &&
+					PAYROLLS_UNEMPLOYMENT_RE.test(topicText))
 			) {
 				excluded.blocked_series += 1;
 				continue;
