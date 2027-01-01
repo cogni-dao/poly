@@ -141,6 +141,7 @@ export const PolyAlgorithmIdSchema = z.enum([
   "poly.rewards-maker",
   "poly.metar-lock",
   "poly.weather-parity",
+  "poly.macro-parity",
 ]);
 
 const PolyAccountRecentAttemptsQueryFields = {

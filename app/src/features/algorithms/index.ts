@@ -18,6 +18,12 @@ export {
 	lateSettlePlugin,
 } from "./late-settle";
 export {
+	DEFAULT_MACRO_PARITY_CONFIG,
+	MACRO_PARITY_CONTROL,
+	macroParityDefinition,
+	macroParityPlugin,
+} from "./macro-parity";
+export {
 	DEFAULT_MARKET_MAKER_CONFIG,
 	MARKET_MAKER_CONTROL,
 	marketMakerDefinition,

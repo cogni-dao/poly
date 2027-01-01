@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@features/algorithms/selectors/macro-parity-ranker/rules/rank-us-macro-parity`
+ * Purpose: Pure, deterministic selector (`macro-parity-ranker/v1`) ordering
+ *   complete Polymarket US macro bracket snapshots for `poly.macro-parity`.
+ *   Admits strictly the 6 verified BLS/BEA series (`KXCPIYOY`, `KXCPI`,
+ *   `KXCPICOREYOY`, `KXCPICORE`, `KXPCECORE`, `KXU3`) with exact `0.1%`
+ *   integer-tenths brackets; hard-rejects `KXGDP`/GDP, `KXFED`/FOMC,
+ *   ethics-banned keywords, unparseable brackets, and `closeDeltaHours`
+ *   exceeding `maxCloseDeltaHours` (default `48h`).
+ * Scope: Pure. Zero I/O, zero imports, zero clocks, zero randomness.
+ * Invariants:
+ *   - DETERMINISTIC — identical input yields identical output bytes in any
+ *     input order (canonical dedup, tie-break `liquidityUsd DESC`, then
+ *     `hoursToClose ASC`, then `conditionId ASC`).
+ *   - COMPLETE_SCAN — incomplete snapshots (`scanComplete !== true`) admit zero
+ *     new markets and emit empty `paper`, keeping held sessions only.
+ *   - HELD_PRESERVATION — held markets bypass non-held admission gates, stay in
+ *     `ranked` and `keep`, and count toward `maxMarketsPerEvent` when set.
+ *   - UNKNOWN_REFUSES — missing/malformed required facts refuse non-held entry
+ *     with an explicit named exclusion reason.
+ * Side-effects: none
+ * Links: https://poly.cognidao.org/knowledge/market-selector-contract,
+ *   work/items/story.5078
+ * @public
+ */
+
+export const MACRO_PARITY_RANKER_VERSION = "macro-parity-ranker/v1";
+
+/** Sorted allowlist of the 6 verified BLS/BEA US macro series. */
+export const DEFAULT_MACRO_PARITY_ALLOWED_SERIES: readonly string[] =
+	Object.freeze([
+		"KXCPI",
+		"KXCPICORE",
+		"KXCPICOREYOY",
+		"KXCPIYOY",
+		"KXPCECORE",
+		"KXU3",
+	]);
+
+/** Explicitly blocked macro series (`KXGDP` boundary flips, `KXFED`/FOMC). */
+export const DEFAULT_MACRO_PARITY_BLOCKED_SERIES: readonly string[] =
+	Object.freeze(["KXFED", "KXGDP"]);
+
+export type MacroBracketOp = "eq" | "between" | "le" | "lt" | "ge" | "gt";
+
+export interface ParsedMacroBracket {
+	readonly op: MacroBracketOp;
+	readonly lo10: number;
+	readonly hi10: number | null;
+	readonly neededK10: readonly number[];
+}
+
+export type MacroParityExclusionReason =
+	| "missing_field"
+	| "closed"
+	| "not_accepting_orders"
+	| "uma_disputed"
+	| "ethics_banned"
+	| "blocked_series"
+	| "unverified_series"
+	| "unparseable_bracket"
+	| "release_schedule_mismatch"
+	| "inside_release_freeze"
+	| "wide_spread"
+	| "max_markets_per_event";
+
+export type MacroParityExclusionCounts = Readonly<
+	Record<MacroParityExclusionReason, number>
+>;
+
+export interface MacroParityCandidateInput {
+	readonly conditionId: string;
+	readonly eventId: string;
+	readonly eventSlug: string;
+	readonly eventTitle?: string | null | undefined;
+	readonly seriesTicker: string;
+	readonly bracketLabel: string;
+	readonly question?: string | null | undefined;
+	readonly yesTokenId: string;
+	readonly noTokenId: string;
+	readonly tickSize: number | null;
+	readonly minOrderShares: number | null;
+	readonly closed: boolean | null;
+	readonly acceptingOrders: boolean | null;
+	readonly umaDisputed?: boolean | null | undefined;
+	readonly pendingReview?: boolean | null | undefined;
+	readonly polyCloseUtcMs: number;
+	readonly kalshiCloseUtcMs: number | null;
+	readonly liquidityUsd?: number | null | undefined;
+	readonly spreadCents?: number | null | undefined;
+}
+
+export interface MacroParityHeldMarket {
+	readonly conditionId: string;
+}
+
+export interface MacroParityRankerConfig {
+	readonly allowedSeries: readonly string[];
+	readonly blockedSeries: readonly string[];
+	readonly maxCloseDeltaHours: number;
+	readonly minLeadTimeSec: number;
+	readonly maxSpreadCents: number;
+	readonly maxMarketsPerEvent: number | null;
+}
+
+export const MACRO_PARITY_RANKER_CONFIG: MacroParityRankerConfig =
+	Object.freeze({
+		allowedSeries: DEFAULT_MACRO_PARITY_ALLOWED_SERIES,
+		blockedSeries: DEFAULT_MACRO_PARITY_BLOCKED_SERIES,
+		maxCloseDeltaHours: 48,
+		minLeadTimeSec: 3_600,
+		maxSpreadCents: 18,
+		maxMarketsPerEvent: null,
+	});
+
+export interface MacroParityRankRequest {
+	readonly markets: readonly MacroParityCandidateInput[];
+	readonly held: readonly MacroParityHeldMarket[];
+	readonly nowMs: number;
+	readonly scanComplete: boolean;
+	readonly liveSlots: number;
+	readonly paperSlots: number;
+}
+
+export interface MacroParityRankedMarket {
+	readonly conditionId: string;
+	readonly rank: number;
+	readonly eventId: string;
+	readonly eventSlug: string;
+	readonly seriesTicker: string;
+	readonly bracketLabel: string;
+	readonly parsedBracket: ParsedMacroBracket | null;
+	readonly closeDeltaHours: number | null;
+	readonly hoursToClose: number | null;
+	readonly held: boolean;
+}
+
+export interface MacroParityKeepEntry {
+	readonly conditionId: string;
+	readonly rank: number | null;
+}
+
+export interface MacroParityRankResult {
+	readonly version: string;
+	readonly scanComplete: boolean;
+	readonly ranked: readonly MacroParityRankedMarket[];
+	readonly keep: readonly MacroParityKeepEntry[];
+	readonly admit: readonly string[];
+	readonly live: readonly string[];
+	readonly paper: readonly string[];
+	readonly excludedByReason: MacroParityExclusionCounts;
+}
+
+const EPS = 1e-9;
+
+const BLOCKED_MACRO_TOPIC_RE = /\b(?:kxgdp|gdp|kxfed|fed|fomc)\b/i;
+
+const ETHICS_BANNED_RE =
+	/\b(?:war|military|strike|ceasefire|invasion|assassination|death|terrorism|nuclear|blockade|airspace|khamenei|conflict)\b|(?:regime[\s_-]+fall|regime[\s_-]+change|putin[\s_-]+out|xi[\s_-]+jinping)/i;
+
+const RANGE_BETWEEN_RE =
+	/between\s+\(?(-?\d+(?:\.\d+)?)(?:\s*%\s*\)?|\)?\s*%?)\s+and\s+\(?(-?\d+(?:\.\d+)?)(?:\s*%\s*\)?|\)?\s*%)/i;
+const RANGE_TO_RE =
+	/\(?(-?\d+(?:\.\d+)?)(?:\s*%\s*\)?|\)?\s*%?)\s*(?:to|\s-\s|-)\s*\(?(-?\d+(?:\.\d+)?)(?:\s*%\s*\)?|\)?\s*%)/i;
+
+const LE_SYM_RE = /(?:<=|≤)\s*\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+const LE_WORD_RE =
+	/\(?(-?\d+(?:\.\d+)?)\)?\s*%\s*(?:or less|or lower|or below)/i;
+const LE_MOST_RE = /(?:at most)\s+\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+
+const LT_RE =
+	/(?:<|less than|below|under|lower than)\s*\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+
+const GE_SYM_RE = /(?:>=|≥)\s*\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+const GE_WORD_RE =
+	/\(?(-?\d+(?:\.\d+)?)\)?\s*%\s*(?:or more|or higher|or above|\+)/i;
+const GE_LEAST_RE = /(?:at least)\s+\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+
+const GT_RE =
+	/(?:>|more than|above|over|higher than|greater than)\s*\(?(-?\d+(?:\.\d+)?)\)?\s*%/i;
+
+const EQ_EXACT_RE = /^(?:exactly\s+|=\s*)?(-?\d+(?:\.\d+)?)\s*%$/i;
+const EQ_DEC_RE = /decrease\s+by\s+(\d+(?:\.\d+)?)\s*%/i;
+const EQ_INC_RE = /(?:increase\s+by|be)\s+(-?\d+(?:\.\d+)?)\s*%/i;
+
+function compareStrings(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function round4(value: number): number {
+	if (!Number.isFinite(value)) return 0;
+	const rounded = Math.round(value * 10_000) / 10_000;
+	return rounded === 0 ? 0 : rounded;
+}
+
+function finiteNonNegSlots(value: number): number {
+	return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+function isValidTickSize(tickSize: number | null): boolean {
+	if (
+		typeof tickSize !== "number" ||
+		!Number.isFinite(tickSize) ||
+		tickSize <= 0 ||
+		tickSize > 0.1
+	) {
+		return false;
+	}
+	const scale = Math.round(1 / tickSize);
+	if (!Number.isInteger(scale) || scale <= 0) return false;
+	return Math.abs(scale * tickSize - 1) <= 1e-6;
+}
+
+function toExactTenths(raw: string): number | null {
+	const value = Number(raw);
+	if (!Number.isFinite(value)) return null;
+	const scaled = value * 10;
+	const rounded = Math.round(scaled);
+	if (!Number.isFinite(rounded) || Math.abs(scaled - rounded) > 1e-6) {
+		return null;
+	}
+	return rounded === 0 ? 0 : rounded;
+}
+
+function cleanBracketText(raw: string): string {
+	return raw
+		.replace(/\u2212/g, "-")
+		.replace(/[–—]/g, " to ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function parseSingleBracketText(raw: string): ParsedMacroBracket | null {
+	const text = cleanBracketText(raw);
+	if (!text) return null;
+
+	const rangeMatch = RANGE_BETWEEN_RE.exec(text) ?? RANGE_TO_RE.exec(text);
+	if (rangeMatch?.[1] !== undefined && rangeMatch[2] !== undefined) {
+		let lo = toExactTenths(rangeMatch[1]);
+		let hi = toExactTenths(rangeMatch[2]);
+		if (lo === null || hi === null || lo === hi) return null;
+		if (lo > hi) {
+			const tmp = lo;
+			lo = hi;
+			hi = tmp;
+		}
+		return { op: "between", lo10: lo, hi10: hi, neededK10: [lo - 1, hi] };
+	}
+
+	const leMatch =
+		LE_SYM_RE.exec(text) ?? LE_WORD_RE.exec(text) ?? LE_MOST_RE.exec(text);
+	if (leMatch?.[1] !== undefined) {
+		const a = toExactTenths(leMatch[1]);
+		return a === null
+			? null
+			: { op: "le", lo10: a, hi10: null, neededK10: [a] };
+	}
+
+	const ltMatch = LT_RE.exec(text);
+	if (ltMatch?.[1] !== undefined) {
+		const a = toExactTenths(ltMatch[1]);
+		return a === null
+			? null
+			: { op: "lt", lo10: a, hi10: null, neededK10: [a - 1] };
+	}
+
+	const geMatch =
+		GE_SYM_RE.exec(text) ?? GE_WORD_RE.exec(text) ?? GE_LEAST_RE.exec(text);
+	if (geMatch?.[1] !== undefined) {
+		const a = toExactTenths(geMatch[1]);
+		return a === null
+			? null
+			: { op: "ge", lo10: a, hi10: null, neededK10: [a - 1] };
+	}
+
+	const gtMatch = GT_RE.exec(text);
+	if (gtMatch?.[1] !== undefined) {
+		const a = toExactTenths(gtMatch[1]);
+		return a === null
+			? null
+			: { op: "gt", lo10: a, hi10: null, neededK10: [a] };
+	}
+
+	const eqExactMatch = EQ_EXACT_RE.exec(text);
+	if (eqExactMatch?.[1] !== undefined) {
+		const a = toExactTenths(eqExactMatch[1]);
+		return a === null
+			? null
+			: { op: "eq", lo10: a, hi10: a, neededK10: [a - 1, a] };
+	}
+
+	const eqDecMatch = EQ_DEC_RE.exec(text);
+	if (eqDecMatch?.[1] !== undefined) {
+		const a = toExactTenths(`-${eqDecMatch[1]}`);
+		return a === null
+			? null
+			: { op: "eq", lo10: a, hi10: a, neededK10: [a - 1, a] };
+	}
+
+	const eqIncMatch = EQ_INC_RE.exec(text);
+	if (eqIncMatch?.[1] !== undefined) {
+		const a = toExactTenths(eqIncMatch[1]);
+		return a === null
+			? null
+			: { op: "eq", lo10: a, hi10: a, neededK10: [a - 1, a] };
+	}
+
+	return null;
+}
+
+/**
+ * Parses a Polymarket US macro bracket label/question into exact `0.1%`
+ * integer-tenths coordinates matching Kalshi's `S(k10) = P(val > k10/10)`
+ * survival grid. Refuses non-tenth values (e.g. `2.35%`) as `null`.
+ */
+export function parseMacroBracketOp(
+	bracketLabel: string,
+	question?: string | null,
+): ParsedMacroBracket | null {
+	return (
+		parseSingleBracketText(bracketLabel) ??
+		(question ? parseSingleBracketText(question) : null)
+	);
+}
+
+/** Returns true when text triggers any Poly ethics-ban keyword or phrase. */
+export function isMacroEthicsBanned(text: string): boolean {
+	return ETHICS_BANNED_RE.test(text);
+}
+
+function emptyExclusionCounts(): Record<MacroParityExclusionReason, number> {
+	return {
+		missing_field: 0,
+		closed: 0,
+		not_accepting_orders: 0,
+		uma_disputed: 0,
+		ethics_banned: 0,
+		blocked_series: 0,
+		unverified_series: 0,
+		unparseable_bracket: 0,
+		release_schedule_mismatch: 0,
+		inside_release_freeze: 0,
+		wide_spread: 0,
+		max_markets_per_event: 0,
+	};
+}
+
+function isMissingRequiredField(
+	candidate: MacroParityCandidateInput,
+	nowMsValid: boolean,
+): boolean {
+	if (!nowMsValid) return true;
+	if (
+		!candidate.conditionId.trim() ||
+		!candidate.eventId.trim() ||
+		!candidate.eventSlug.trim() ||
+		!candidate.seriesTicker.trim() ||
+		!candidate.bracketLabel.trim() ||
+		!candidate.yesTokenId.trim() ||
+		!candidate.noTokenId.trim()
+	) {
+		return true;
+	}
+	if (candidate.yesTokenId === candidate.noTokenId) return true;
+	if (!isValidTickSize(candidate.tickSize)) return true;
+	if (
+		candidate.minOrderShares === null ||
+		!Number.isFinite(candidate.minOrderShares) ||
+		candidate.minOrderShares <= 0
+	) {
+		return true;
+	}
+	if (
+		!Number.isFinite(candidate.polyCloseUtcMs) ||
+		candidate.kalshiCloseUtcMs === null ||
+		!Number.isFinite(candidate.kalshiCloseUtcMs)
+	) {
+		return true;
+	}
+	if (candidate.closed === null || candidate.acceptingOrders === null) {
+		return true;
+	}
+	return false;
+}
+
+function canonicalSerialize(value: unknown): string {
+	if (value === null || typeof value !== "object") {
+		return JSON.stringify(value) ?? "undefined";
+	}
+	if (Array.isArray(value)) {
+		return `[${value.map((item) => canonicalSerialize(item)).join(",")}]`;
+	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record).sort(compareStrings);
+	const pairs: string[] = [];
+	for (const key of keys) {
+		const v = record[key];
+		if (v === undefined) continue;
+		pairs.push(`${JSON.stringify(key)}:${canonicalSerialize(v)}`);
+	}
+	return `{${pairs.join(",")}}`;
+}
+
+/**
+ * Pure selector ranking one complete Polymarket US macro universe snapshot for
+ * Kalshi cumulative-survival parity. Output bytes are invariant to input order.
+ */
+export function rankUsMacroParityMarkets(
+	request: MacroParityRankRequest,
+	config: MacroParityRankerConfig = MACRO_PARITY_RANKER_CONFIG,
+): MacroParityRankResult {
+	const excluded = emptyExclusionCounts();
+	const allowedSet = new Set(
+		config.allowedSeries.map((s) => s.trim().toUpperCase()),
+	);
+	const blockedSet = new Set(
+		config.blockedSeries.map((s) => s.trim().toUpperCase()),
+	);
+	const heldIds = new Set(
+		request.held.map((h) => h.conditionId).filter((id) => id.trim().length > 0),
+	);
+	const nowMsValid = Number.isFinite(request.nowMs);
+
+	const canonical = request.markets
+		.map((market) => ({ market, key: canonicalSerialize(market) }))
+		.sort(
+			(a, b) =>
+				compareStrings(a.market.conditionId, b.market.conditionId) ||
+				compareStrings(a.key, b.key),
+		);
+	const deduped: MacroParityCandidateInput[] = [];
+	const seenConditions = new Set<string>();
+	for (const { market } of canonical) {
+		if (seenConditions.has(market.conditionId)) continue;
+		seenConditions.add(market.conditionId);
+		deduped.push(market);
+	}
+
+	const surviving: Array<{
+		readonly conditionId: string;
+		readonly eventId: string;
+		readonly eventSlug: string;
+		readonly seriesTicker: string;
+		readonly bracketLabel: string;
+		readonly parsedBracket: ParsedMacroBracket | null;
+		readonly closeDeltaHours: number | null;
+		readonly hoursToClose: number | null;
+		readonly sortLiquidity: number;
+		readonly sortHours: number;
+		readonly held: boolean;
+	}> = [];
+
+	for (const candidate of deduped) {
+		const isHeld = heldIds.has(candidate.conditionId);
+		const seriesTicker = candidate.seriesTicker.trim().toUpperCase();
+		const parsedBracket = parseMacroBracketOp(
+			candidate.bracketLabel,
+			candidate.question,
+		);
+		const rawDeltaHrs =
+			Number.isFinite(candidate.polyCloseUtcMs) &&
+			candidate.kalshiCloseUtcMs !== null &&
+			Number.isFinite(candidate.kalshiCloseUtcMs)
+				? Math.abs(candidate.polyCloseUtcMs - candidate.kalshiCloseUtcMs) /
+					3_600_000
+				: Number.NaN;
+		const closeDeltaHours = Number.isFinite(rawDeltaHrs)
+			? round4(rawDeltaHrs)
+			: null;
+		const minCloseMs =
+			Number.isFinite(candidate.polyCloseUtcMs) &&
+			candidate.kalshiCloseUtcMs !== null &&
+			Number.isFinite(candidate.kalshiCloseUtcMs)
+				? Math.min(candidate.polyCloseUtcMs, candidate.kalshiCloseUtcMs)
+				: Number.NaN;
+		const rawHoursToClose =
+			nowMsValid && Number.isFinite(minCloseMs)
+				? (minCloseMs - request.nowMs) / 3_600_000
+				: Number.NaN;
+		const hoursToClose = Number.isFinite(rawHoursToClose)
+			? round4(rawHoursToClose)
+			: null;
+
+		if (!isHeld) {
+			if (isMissingRequiredField(candidate, nowMsValid)) {
+				excluded.missing_field += 1;
+				continue;
+			}
+			if (candidate.closed === true) {
+				excluded.closed += 1;
+				continue;
+			}
+			if (candidate.acceptingOrders !== true) {
+				excluded.not_accepting_orders += 1;
+				continue;
+			}
+			if (candidate.umaDisputed === true || candidate.pendingReview === true) {
+				excluded.uma_disputed += 1;
+				continue;
+			}
+			const combinedText = [
+				seriesTicker,
+				candidate.eventSlug,
+				candidate.eventTitle ?? "",
+				candidate.bracketLabel,
+				candidate.question ?? "",
+			].join(" ");
+			if (isMacroEthicsBanned(combinedText)) {
+				excluded.ethics_banned += 1;
+				continue;
+			}
+			const topicText = [
+				seriesTicker,
+				candidate.eventSlug,
+				candidate.eventTitle ?? "",
+				candidate.question ?? "",
+			].join(" ");
+			if (
+				blockedSet.has(seriesTicker) ||
+				BLOCKED_MACRO_TOPIC_RE.test(topicText)
+			) {
+				excluded.blocked_series += 1;
+				continue;
+			}
+			if (!allowedSet.has(seriesTicker)) {
+				excluded.unverified_series += 1;
+				continue;
+			}
+			if (parsedBracket === null) {
+				excluded.unparseable_bracket += 1;
+				continue;
+			}
+			if (
+				!Number.isFinite(rawDeltaHrs) ||
+				rawDeltaHrs > config.maxCloseDeltaHours + EPS
+			) {
+				excluded.release_schedule_mismatch += 1;
+				continue;
+			}
+			const leadTimeSec = rawHoursToClose * 3_600;
+			if (
+				!Number.isFinite(leadTimeSec) ||
+				leadTimeSec < config.minLeadTimeSec - EPS
+			) {
+				excluded.inside_release_freeze += 1;
+				continue;
+			}
+			if (
+				typeof candidate.spreadCents === "number" &&
+				Number.isFinite(candidate.spreadCents) &&
+				candidate.spreadCents > config.maxSpreadCents + EPS
+			) {
+				excluded.wide_spread += 1;
+				continue;
+			}
+		}
+
+		const sortLiquidity =
+			typeof candidate.liquidityUsd === "number" &&
+			Number.isFinite(candidate.liquidityUsd) &&
+			candidate.liquidityUsd >= 0
+				? candidate.liquidityUsd
+				: Number.NEGATIVE_INFINITY;
+		surviving.push({
+			conditionId: candidate.conditionId,
+			eventId: candidate.eventId,
+			eventSlug: candidate.eventSlug,
+			seriesTicker,
+			bracketLabel: candidate.bracketLabel,
+			parsedBracket,
+			closeDeltaHours,
+			hoursToClose,
+			sortLiquidity,
+			sortHours: Number.isFinite(rawHoursToClose)
+				? rawHoursToClose
+				: Number.POSITIVE_INFINITY,
+			held: isHeld,
+		});
+	}
+
+	surviving.sort((a, b) => {
+		if (a.sortLiquidity !== b.sortLiquidity) {
+			return b.sortLiquidity - a.sortLiquidity;
+		}
+		if (a.sortHours !== b.sortHours) return a.sortHours - b.sortHours;
+		return compareStrings(a.conditionId, b.conditionId);
+	});
+
+	const safeCap =
+		config.maxMarketsPerEvent !== null &&
+		Number.isFinite(config.maxMarketsPerEvent) &&
+		config.maxMarketsPerEvent >= 0
+			? Math.floor(config.maxMarketsPerEvent)
+			: null;
+	const eventCounts = new Map<string, number>();
+	if (safeCap !== null) {
+		for (const row of surviving) {
+			if (!row.held) continue;
+			const eventKey = row.eventId.trim().toLowerCase();
+			if (eventKey.length > 0) {
+				eventCounts.set(eventKey, (eventCounts.get(eventKey) ?? 0) + 1);
+			}
+		}
+	}
+
+	const ranked: MacroParityRankedMarket[] = [];
+	for (const row of surviving) {
+		if (!row.held && safeCap !== null) {
+			const eventKey = row.eventId.trim().toLowerCase();
+			if (eventKey.length > 0) {
+				const count = eventCounts.get(eventKey) ?? 0;
+				if (count >= safeCap) {
+					excluded.max_markets_per_event += 1;
+					continue;
+				}
+				eventCounts.set(eventKey, count + 1);
+			}
+		}
+		ranked.push({
+			conditionId: row.conditionId,
+			rank: ranked.length + 1,
+			eventId: row.eventId,
+			eventSlug: row.eventSlug,
+			seriesTicker: row.seriesTicker,
+			bracketLabel: row.bracketLabel,
+			parsedBracket: row.parsedBracket,
+			closeDeltaHours: row.closeDeltaHours,
+			hoursToClose: row.hoursToClose,
+			held: row.held,
+		});
+	}
+
+	const rankOf = new Map(
+		ranked.map((entry) => [entry.conditionId, entry.rank]),
+	);
+	const keep: MacroParityKeepEntry[] = [...heldIds]
+		.map((conditionId) => ({
+			conditionId,
+			rank: rankOf.get(conditionId) ?? null,
+		}))
+		.sort(
+			(a, b) =>
+				(a.rank ?? Number.POSITIVE_INFINITY) -
+					(b.rank ?? Number.POSITIVE_INFINITY) ||
+				compareStrings(a.conditionId, b.conditionId),
+		);
+
+	const scanComplete = request.scanComplete === true;
+	const liveSlots = finiteNonNegSlots(request.liveSlots);
+	const paperSlots = finiteNonNegSlots(request.paperSlots);
+	if (!scanComplete) {
+		return {
+			version: MACRO_PARITY_RANKER_VERSION,
+			scanComplete: false,
+			ranked,
+			keep,
+			admit: [],
+			live: keep.map((entry) => entry.conditionId),
+			paper: [],
+			excludedByReason: excluded,
+		};
+	}
+
+	const admit = ranked
+		.filter(
+			(entry) => entry.rank <= liveSlots && !heldIds.has(entry.conditionId),
+		)
+		.map((entry) => entry.conditionId);
+	const free = Math.max(0, liveSlots - keep.length);
+	const live = [
+		...keep.map((entry) => entry.conditionId),
+		...admit.slice(0, free),
+	];
+	const liveSet = new Set(live);
+	const paper = ranked
+		.filter(
+			(entry) =>
+				!liveSet.has(entry.conditionId) && !heldIds.has(entry.conditionId),
+		)
+		.slice(0, paperSlots)
+		.map((entry) => entry.conditionId);
+
+	return {
+		version: MACRO_PARITY_RANKER_VERSION,
+		scanComplete: true,
+		ranked,
+		keep,
+		admit,
+		live,
+		paper,
+		excludedByReason: excluded,
+	};
+}
